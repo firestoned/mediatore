@@ -486,6 +486,56 @@ wait_for "$TIMEOUT" "sb-trip swept with its released record, never claiming agai
 log_has "claim swept after its retention" "$TRIP_UID" || fail "sb-trip went without the sweep's audit line"
 echo "sb-trip: tripped on its record, Failed with Tripped=True, claim deleted, record released, never a second claim, swept at retention; status.tripwires served by both versions"
 
+say "quarantine (ADR-0079): a held sandbox keeps its claim until its hold ends, through the retention sweep and its owner's delete; status.quarantine is served by both versions"
+manifest sb-held octocat '[]' | admitted "the broker ServiceAccount naming octocat for the hold" "${KSA[@]}" create -f -
+has_held_claim() { "${K[@]}" -n "$NS" get virtualmachineclaim sb-held >/dev/null 2>&1; }
+wait_for "$TIMEOUT" "claim sb-held" has_held_claim
+HELD_UID=$("${K[@]}" -n "$NS" get virtualmachineclaim sb-held -o jsonpath='{.metadata.uid}')
+held_recorded() { [ "$(field sb-held '.status.record.claimUid')" = "$HELD_UID" ]; }
+wait_for "$TIMEOUT" "a record on sb-held" held_recorded
+# The hold as the reconciler writes it, through v1alpha1, then `tripped` as the API writes it for a
+# contained trip: one merge patch, so the reconciler's pass that sees the trip finds the hold. No
+# pool binds a member here, so the reconciler cannot decide a hold itself (no deadline): this
+# tier proves what it does with one, the schema and the sweep, not the decision.
+NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+HOLD_SECS=${MEDIATORE_KIND_HOLD_SECS:-75}
+UNTIL=$(date -u -d "+${HOLD_SECS} seconds" +%Y-%m-%dT%H:%M:%SZ)
+"${KBROKER[@]}" -n "$NS" patch agentsandboxes.v1alpha1.mediatore.io sb-held --subresource=status --type=merge \
+  -p "{\"status\":{\"quarantine\":{\"since\":\"$NOW\",\"until\":\"$UNTIL\"},\"record\":{\"tripped\":{\"id\":\"$(cat /proc/sys/kernel/random/uuid)\",\"at\":\"$NOW\",\"recorded_at\":\"$NOW\",\"kind\":\"port\",\"trap\":\"redis\",\"target\":{\"port\":6379},\"source\":\"drawn\",\"contained\":true}}}}" >/dev/null \
+  || fail "status.quarantine refused through v1alpha1"
+"${K[@]}" -n "$NS" get agentsandboxes.v1beta1.mediatore.io sb-held -o json \
+  | jq -e --arg u "$UNTIL" '.status.quarantine.until == $u and .status.quarantine.since != null' >/dev/null \
+  || fail "status.quarantine written as v1alpha1 is not read back whole as v1beta1"
+if out=$("${KBROKER[@]}" -n "$NS" patch agentsandbox sb-held --subresource=status --type=merge \
+  -p '{"status":{"quarantine":{"since":"not a time","until":"2026-11-28T10:00:00Z"}}}' 2>&1); then
+  fail "a status.quarantine whose since is not a date-time was admitted"
+fi
+HELD_SB=""
+held_failed() {
+  HELD_SB=$(sandbox sb-held)
+  echo "$HELD_SB" | jq -e '.status.phase == "Failed" and .status.reason == "tripped: port" and ([.status.conditions[]? | select(.type == "Tripped" and .status == "True")] | length == 1) and ([.status.conditions[]? | select(.type == "Quarantined" and .status == "True" and .reason == "Held")] | length == 1)' >/dev/null
+}
+wait_for "$TIMEOUT" "sb-held Failed with Tripped=True and Quarantined=True" held_failed
+echo "$HELD_SB" | jq -e '.status.record.revokedAt != null' >/dev/null || fail "the held sandbox's record is not released: the claim's end waited on the hold"
+has_held_claim || fail "the held sandbox's claim was deleted before its hold ended"
+# The kind config keeps ended claims for 0 s and resyncs every 15 s: a resync passes, and the held
+# sandbox is not swept, and its owner's delete does not end the hold either.
+"${K[@]}" -n "$NS" delete agentsandbox sb-held --wait=false >/dev/null
+held_terminating() { [ -n "$(field sb-held '.metadata.deletionTimestamp')" ]; }
+wait_for "$TIMEOUT" "sb-held Terminating" held_terminating
+sleep 20
+has_held_claim || fail "the owner's delete or the retention sweep ended the hold"
+[ -n "$(sandbox sb-held)" ] || fail "the held sandbox went before its hold ended"
+log_has "claim swept after its retention" "$HELD_UID" && fail "the held sandbox was swept before its hold ended"
+echo "sb-held: Terminating and swept by nobody while held; its claim kept"
+held_claim_gone() { ! has_held_claim; }
+wait_for $((HOLD_SECS + TIMEOUT)) "sb-held's claim deleted at the end of its hold" held_claim_gone
+[ "$(date -u +%s)" -ge "$(date -u -d "$UNTIL" +%s)" ] || fail "the claim went before $UNTIL"
+wait_for "$TIMEOUT" "'quarantine ended' in the broker log" log_has "quarantine ended" "sb-held"
+held_gone() { [ -z "$(sandbox sb-held)" ]; }
+wait_for "$TIMEOUT" "sb-held gone after its hold" held_gone
+echo "sb-held: held until $UNTIL through its owner's delete and the retention sweep; then its claim deleted and the sandbox gone"
+
 say "delete: the finalizer retracts the entry, deletes the claim, then lets the sandbox go"
 "${K[@]}" -n "$NS" delete agentsandbox sb-e2e --wait=false >/dev/null
 claim_gone() { ! "${K[@]}" -n "$NS" get virtualmachineclaim sb-e2e >/dev/null 2>&1; }
@@ -505,4 +555,4 @@ archived() { broker_logs | grep -F "resync" | grep -qE 'archived=[1-9]'; }
 wait_for "$TIMEOUT" "a resync archiving at least one row" archived
 echo "archived at resync"
 
-say "PASS: ADR-0008, ADR-0034, ADR-0044, ADR-0047, ADR-0049, ADR-0069 and ADR-0072 hold against a real cluster (subject policy, the issuer list with no fallback and the broker's mark, owned claim and record on the resource, bind to Ready, a restart on the Kubernetes store, fail-closed audience, the pool selector and its exactly-one rule, the selection strategy carried as written, v1alpha1 served as the same object, a tripped sandbox failed and never claiming again, finalizer, the retention sweep)"
+say "PASS: ADR-0008, ADR-0034, ADR-0044, ADR-0047, ADR-0049, ADR-0069 and ADR-0072 hold against a real cluster (subject policy, the issuer list with no fallback and the broker's mark, owned claim and record on the resource, bind to Ready, a restart on the Kubernetes store, fail-closed audience, the pool selector and its exactly-one rule, the selection strategy carried as written, v1alpha1 served as the same object, a tripped sandbox failed and never claiming again, a held one kept until its hold ends (ADR-0079), finalizer, the retention sweep)"

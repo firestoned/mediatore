@@ -278,6 +278,10 @@ pub enum Cleanup {
     /// stays loaded, so the survivor keeps its network bound, and the user stays, so its
     /// uid is not freed for another name. The VM is destroyed with the claim anyway.
     KeepRulesetAndUser,
+    /// After a trip, with the VM held for its operator (ADR-0079 decision 2): the cut and the
+    /// user stay as for [`Self::KeepRulesetAndUser`], and the claim's tmpfs stays mounted,
+    /// remounted read-only and `noexec` ([`sandboxfs::freeze`]), with nothing removed from it.
+    KeepForQuarantine,
 }
 
 impl Cleanup {
@@ -291,6 +295,12 @@ impl Cleanup {
     #[must_use]
     pub fn removes_user(self) -> bool {
         self == Self::Everything
+    }
+
+    /// Whether the sandbox's files stay, frozen, rather than being unmounted and wiped.
+    #[must_use]
+    pub fn keeps_files(self) -> bool {
+        self == Self::KeepForQuarantine
     }
 }
 
@@ -313,6 +323,18 @@ pub fn cleanup_for(survivors: bool, tripped: bool) -> Cleanup {
         Cleanup::KeepRulesetAndUser
     } else {
         cleanup_after(survivors)
+    }
+}
+
+/// [`cleanup_for`] when the broker said the VM is held after a trip (`traps.quarantine`,
+/// ADR-0079 decision 2): a trip under the hold keeps the files as well. Without a trip, or
+/// without the hold, the decision is [`cleanup_for`]'s, unchanged.
+#[must_use]
+pub fn cleanup_held(survivors: bool, tripped: bool, quarantine: bool) -> Cleanup {
+    if tripped && quarantine {
+        Cleanup::KeepForQuarantine
+    } else {
+        cleanup_for(survivors, tripped)
     }
 }
 
@@ -562,8 +584,33 @@ pub async fn teardown(sandbox_root: &Path, username: &str) {
 /// its network back ([`cleanup_for`]). The user stays with it, so the uid the cut is keyed
 /// on is not freed for another name. Everything else is torn down as ever.
 pub async fn teardown_after(sandbox_root: &Path, username: &str, tripped: bool) {
+    teardown_held(sandbox_root, username, tripped, false).await;
+}
+
+/// [`teardown_after`] for a claim the broker said is held after a trip (`traps.quarantine`,
+/// ADR-0079 decision 2). Without both a trip and the hold it is [`teardown_after`], byte for
+/// byte. With both, the kill comes first as ever, the cut and the user stay, and the claim's
+/// tmpfs stays mounted, remounted read-only and `noexec`, with nothing removed: the VM is
+/// held, and its files go when it is destroyed. A remount that fails is logged and the tree
+/// is wiped as it would be without the hold: nothing writable or executable is kept.
+pub async fn teardown_held(sandbox_root: &Path, username: &str, tripped: bool, quarantine: bool) {
     let survivors = kill_sandbox_processes(username, None).await;
-    let cleanup = cleanup_for(survivors, tripped);
+    let mut cleanup = cleanup_held(survivors, tripped, quarantine);
+    if cleanup.keeps_files() {
+        if survivors {
+            tracing::error!(
+                user = username,
+                "a process of the sandbox uid may still be alive after the kill; it is cut, and the files are frozen read-only and noexec under it (ADR-0079)"
+            );
+        }
+        match sandboxfs::freeze(sandbox_root).await {
+            Ok(()) => {}
+            Err(e) => {
+                tracing::error!(error = %format!("{e:#}"), "the sandbox files could not be frozen for the hold; they are wiped as without it (ADR-0079 decision 2)");
+                cleanup = Cleanup::KeepRulesetAndUser;
+            }
+        }
+    }
     if cleanup.unloads_ruleset() {
         net::unload().await;
     } else if tripped {
@@ -577,6 +624,10 @@ pub async fn teardown_after(sandbox_root: &Path, username: &str, tripped: bool) 
             user = username,
             "the sandbox ruleset stays loaded and the user stays: a process of the uid may still be alive"
         );
+    }
+    if cleanup.keeps_files() {
+        tracing::info!(user = username, ?cleanup, tripped, "teardown complete");
+        return;
     }
     match sandboxfs::is_mounted(sandbox_root) {
         Ok(true) => sandboxfs::unmount(sandbox_root).await,
@@ -834,6 +885,7 @@ os._exit(0 if os.read(r, 1) == b"x" else 4)
             decoy_ports: std::collections::BTreeSet::new(),
             metadata: false,
             trap_port: None,
+            chaff_ports: std::collections::BTreeSet::new(),
         }
     }
 
@@ -1425,5 +1477,38 @@ os._exit(0 if os.read(r, 1) == b"x" else 4)
         assert_eq!(cleanup_for(false, false), cleanup_after(false));
         assert_eq!(cleanup_for(true, false), cleanup_after(true));
         assert_eq!(cleanup_for(false, false), Cleanup::Everything);
+    }
+
+    #[test]
+    fn teardown_without_quarantine_is_unchanged_byte_for_byte() {
+        // ADR-0079: without the hold, or without a trip, the decision is the one it was.
+        for survivors in [false, true] {
+            for tripped in [false, true] {
+                assert_eq!(
+                    cleanup_held(survivors, tripped, false),
+                    cleanup_for(survivors, tripped)
+                );
+            }
+            assert_eq!(
+                cleanup_held(survivors, false, true),
+                cleanup_for(survivors, false),
+                "the hold changes nothing for a run no trap ended"
+            );
+            assert!(!cleanup_held(survivors, false, true).keeps_files());
+            assert!(!cleanup_held(survivors, true, false).keeps_files());
+        }
+    }
+
+    #[test]
+    fn teardown_after_a_trip_under_quarantine_keeps_the_files_the_table_and_the_user() {
+        for survivors in [false, true] {
+            let held = cleanup_held(survivors, true, true);
+            assert_eq!(held, Cleanup::KeepForQuarantine);
+            assert!(held.keeps_files());
+            assert!(!held.unloads_ruleset(), "the cut stays");
+            assert!(!held.removes_user(), "the uid the cut is keyed on stays");
+        }
+        assert!(!Cleanup::Everything.keeps_files());
+        assert!(!Cleanup::KeepRulesetAndUser.keeps_files());
     }
 }

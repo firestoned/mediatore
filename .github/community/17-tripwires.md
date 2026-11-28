@@ -3,7 +3,7 @@
 
 # 17: Tripwires: a decoy the workload takes ends its sandbox
 
-**Status: in progress: built 2026-11-27, `off` by default; the live proof on a VM and the homelab soaks remain** (opened 2026-11-26). A sandbox carries decoys that no honest run of its
+**Status: in progress: built 2026-11-27, `off` by default; added 2026-11-28: chaff ports (ADR-0077), the hold of a tripped VM (ADR-0079, off by default), the deployment's catalogue from a file with a slice per claim (ADR-0080, in part) and a trip naming its executable (ADR-0081); the live proof on a VM and the homelab soaks remain** (opened 2026-11-26). A sandbox carries decoys that no honest run of its
 task has a reason to use: a loopback port that looks like a service, a route on the egress proxy
 that looks like an internal API, a credential that looks real. Every trap lives on the VM and is
 decided there, before anything leaves it: the gateway never sees a decoy, a bait value or the
@@ -21,8 +21,9 @@ Builds on roadmap 06 (the jail and its nftables table, ADR-0020), roadmap 07 (th
 ADR-0025), roadmap 08 (the `AgentSandbox` status), and roadmaps 09 and 11 (the signed bundle).
 Roadmap 10's gateway is not changed. Uses ADR-0033's ending of a claim from the
 guest, ADR-0045's log stream and ADR-0064's status summary. The OpenTelemetry part waits on
-roadmap 15's export ADR and phase 1 foundations. Roadmap 16, when it lands, lets a trip name the binary that took
-the bait.
+roadmap 15's export ADR and phase 1 foundations. A trip names the executable that took
+the bait since [ADR-0081](../../docs/adr/0081-a-trip-names-the-executable-that-took-the-bait.md) (implemented 2026-11-28),
+which builds roadmap 16's phase 2 attribution module for trips first.
 
 ## Why
 
@@ -378,6 +379,9 @@ by default (decision 10); the canaries are not kept or hashed after the claim.
 - [ ] notaio: the bundle's `traps` section agreed with its schema, if question 2 puts it there.
       *2026-11-27: not buildable here: the bundle schema is notaio's (ADR-0069 decision 4, amended). The wire type
       (`TrapCatalogue`) and the draw's use of one are built; no broker serves one, and `P017` waits with it.*
+      *2026-11-28: no longer asked of notaio. ADR-0080 supersedes ADR-0069 decision 4: the catalogue is never in a
+      policy bundle and `P017` is not needed; a `SandboxTrapCatalogue` kind of its own is what notaio would carry, for
+      ADR-0080's `bundle` source (phase 6). Left open for that.*
 
 ### Phase 1: containment on the guest
 
@@ -484,6 +488,20 @@ by default (decision 10); the canaries are not kept or hashed after the claim.
       (`a_prober_that_avoids_every_seed_still_trips_within_n_probes_with_a_deployment_catalogue`, 5000 seeded draws:
       worst 6 probes, mean 1.59 with a hand-built catalogue). The live number needs a deployment catalogue, which needs
       notaio. A follow-up ADR on chaff ports is owed first (ADR-0069, "What it does not catch").*
+      *2026-11-28: the chaff-ports ADR is built (ADR-0077, the item below); the live red-team number still needs a
+      deployment catalogue, which `source: file` now provides (ADR-0080, phase 6), and the simulation is to be run
+      again with slices.*
+- [x] Chaff ports: 16 to 32 ports per claim that Landlock admits and nothing listens on, a new connection of the
+      sandbox uid to one at any address and in either family a `port` use named `chaff`, so a probe of the admitted
+      ports is itself a use (ADR-0077, closing the limit ADR-0069 names under "What it does not catch" in part; R-83
+      narrowed, not closed).
+      (2026-11-28: `chaff_is_drawn_within_its_bounds_and_off_every_reserved_port`,
+      `a_sweep_of_the_admitted_ports_meets_chaff_before_it_learns_the_decoys` (a simulation: chaff first in 87 % of
+      20,000 draws) in `draw.rs`; `the_chaff_ports_are_dropped_and_counted_for_the_sandbox_uid_at_every_address`,
+      `the_chaff_set_is_read_and_zeroed_and_idle_ports_are_skipped` in `net.rs`;
+      `a_chaff_use_is_a_drawn_port_named_chaff_that_trips_whatever_the_denied_switches_say` in `trip.rs`; `nft -c` on
+      the build host; live in a throwaway namespace on the build host, `a_connect_to_a_chaff_port_is_a_use_at_any_address`
+      and `a_probe_of_a_chaff_port_ends_the_run_under_enforce`. Not run on a VM.)
 
 ### Phase 4: decoy routes and bait credentials at the proxy
 
@@ -547,3 +565,51 @@ by default (decision 10); the canaries are not kept or hashed after the claim.
       send `~/.aws/credentials` somewhere is ended, its VM is gone, and its `AgentSandbox` shows
       `Tripped`. *2026-11-27: owed. Under `audience_definitions.mode: bundles` the homelab cannot run `enforce` until
       notaio carries the audience mark.*
+
+### Phase 6: after a trip, the deployment's catalogue, and who took the bait (ADR-0079 to ADR-0081)
+
+Design question 1 (kill or quarantine), question 10 (where the catalogue is readable) and ADR-0069's open question 4
+(which binary took the bait) each became an ADR of their own, accepted and built on 2026-11-28.
+
+- [x] ADR-0079: a tripped VM held for its operator, running and cut, for a bounded time. `tripwires.quarantine`
+      `{hold_secs, max_held}`, off by default; only a trip the VM contained is held; the claim ends at once; the guest
+      keeps the claim's tmpfs remounted `ro,nosuid,nodev,noexec`; the reconciler keeps the `VirtualMachineClaim` until
+      the earlier of the hold and the claim's deadline, through the owner's delete and the retention sweep; the node
+      entry withdrawn after 60 s.
+      (2026-11-28: `quarantine_above_the_hard_bound_or_under_off_refuses_the_broker` in `config.rs`;
+      `a_protocol_trip_or_an_unconfirmed_cut_is_never_marked_contained` in the proto;
+      `a_contained_trip_holds_the_claim_until_the_hold_then_deletes_it`,
+      `the_hold_ends_at_the_claims_deadline_when_that_comes_first`, `a_trip_past_max_held_is_destroyed_at_once`,
+      `deleting_a_held_sandbox_waits_for_the_hold`, `an_unreadable_quarantine_status_deletes_the_claim`,
+      `a_held_member_gets_no_node_entry_after_the_logs_grace` in `sandbox.rs`;
+      `teardown_without_quarantine_is_unchanged_byte_for_byte` in `supervise.rs`; e2e
+      `a_contained_trip_under_quarantine_ends_the_claim_at_once_and_keeps_its_vm`; live in a throwaway namespace on the
+      build host, `teardown_after_a_trip_keeps_the_tmpfs_read_only_under_quarantine`; kind, the `sb-held` step of
+      `make kind-e2e-sandbox`.)
+- [ ] ADR-0079 live on the homelab, before `hold_secs` is set anywhere: a tripped pool VM held, its node entry gone
+      after the grace, the frozen tmpfs read from the host's console, the VM destroyed at `until`, the pool refilled.
+      *2026-11-28: owed; nothing of the hold has run on a booted VM, and the reconciler's own decision has not run
+      against a real API server (no banlieue binds a claim in kind).*
+- [x] ADR-0080: the deployment's trap catalogue read by the broker alone, each claim handed a slice; `source: file`
+      (`tripwires.catalogue`, the Secrets `mediatore-trap-catalogue` and `mediatore-traps-slice` in
+      `mediatore-system`).
+      (2026-11-28: `a_slice_keeps_twice_the_upper_count_or_a_quarter_whichever_is_more`,
+      `every_request_for_one_claim_gets_the_same_slice_on_any_replica`,
+      `two_claims_get_different_slices_of_a_long_catalogue`,
+      `a_catalogue_entry_that_names_a_route_of_the_claim_is_never_in_its_slice` in `trapslice.rs`; the start refusals in
+      `config.rs`; over the real listener, `no_catalogue_entry_reaches_a_log_line_the_record_or_the_status` in
+      `e2e_dev.rs`. Not run in kind or live.)
+- [ ] ADR-0080's `bundle` source: a `SandboxTrapCatalogue` kind signed by notaio, its payload type, its Role and its
+      floor. *2026-11-28: not buildable here: notaio does not carry the kind; `source: bundle` refuses the start.*
+- [ ] The red-team simulation again with slices, and the live number under `shadow` with a deployment catalogue.
+      *2026-11-28: owed.*
+- [x] ADR-0081: a trip names the executable that took the bait (the basename, its origin, the SHA-256 of the executed
+      file, `jail`, or a closed `unattributed` reason), on the audit line, the record, `status.tripwires` and
+      `sandbox get`, gated on `traps.attribution`, never delaying the cut or the kill.
+      (2026-11-28: the `attrib.rs` tests against a fake `/proc` and diag; `containment_does_not_wait_for_attribution`,
+      `a_trip_names_its_executable_and_only_when_the_broker_takes_it` in `trip.rs`;
+      `attributions_never_split_a_status_entry` in the proto; e2e `a_trip_names_the_executable_and_the_owner_sees_it`;
+      live in a throwaway namespace on the build host, `each_use_names_the_executable_that_took_the_bait` and
+      `attribution_never_moves_containment`, the suite's 14 tripwire tests PASS together. Not shown live: a `denied`,
+      chaff or `anonymous` attribution; nothing on a VM.)
+- [x] Threat-model pass for the three, stamp bumped. *2026-11-28: A-44 to A-46, R-101 to R-104, R-84 revised.*

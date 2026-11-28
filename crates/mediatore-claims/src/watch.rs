@@ -131,6 +131,35 @@ pub struct WatcherConfig {
     /// `watcher.provider_namespace` (ADR-0049 decision 10, banlieue ADR-0133): where a
     /// machine's Provider is looked for when the machine's own namespace holds none.
     pub provider_namespace: Option<String>,
+    /// `tripwires.quarantine` (ADR-0079): how long a VM that contained its own trip is held
+    /// for the operator before its claim is deleted, and how many at once. Off by default.
+    pub quarantine: QuarantineConfig,
+}
+
+/// The hold of ADR-0079 as the reconciler takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuarantineConfig {
+    /// `hold_secs`: zero is off.
+    pub hold: Duration,
+    /// `max_held`: how many sandboxes this broker holds at once.
+    pub max_held: u32,
+}
+
+impl Default for QuarantineConfig {
+    fn default() -> Self {
+        Self {
+            hold: Duration::ZERO,
+            max_held: 2,
+        }
+    }
+}
+
+impl QuarantineConfig {
+    /// Whether the hold is on.
+    #[must_use]
+    pub fn is_on(&self) -> bool {
+        !self.hold.is_zero() && self.max_held > 0
+    }
 }
 
 impl WatcherConfig {
@@ -310,6 +339,7 @@ impl Default for WatcherConfig {
             logs_retention: Duration::from_hours(1),
             x509pop_pools: std::collections::BTreeSet::new(),
             provider_namespace: None,
+            quarantine: QuarantineConfig::default(),
         }
     }
 }
@@ -362,6 +392,10 @@ pub trait ClaimsApi: Send + Sync + 'static {
         sandbox: &AgentSandbox,
         present: bool,
     ) -> Result<(), WatchError>;
+    /// Every `AgentSandbox` in the cluster, for counting the ones held for the operator
+    /// (ADR-0079 decision 6) when a trip asks for one more. A failed listing is an error,
+    /// never an empty list: the trip is then not held.
+    async fn list_sandboxes(&self) -> Result<Vec<AgentSandbox>, WatchError>;
 }
 
 /// The real thing.
@@ -464,6 +498,14 @@ impl ClaimsApi for KubeClaimsApi {
             )
             .await
             .map(|_| ())
+            .map_err(|e| WatchError::Api(e.to_string()))
+    }
+
+    async fn list_sandboxes(&self) -> Result<Vec<AgentSandbox>, WatchError> {
+        Api::<AgentSandbox>::all(self.client.clone())
+            .list(&ListParams::default())
+            .await
+            .map(|list| list.items)
             .map_err(|e| WatchError::Api(e.to_string()))
     }
 
@@ -643,6 +685,15 @@ pub struct Watcher {
     pub(crate) bundles: Option<Arc<BundleCache>>,
     first_unresolved: Mutex<HashMap<Uuid, Instant>>,
     declared: Mutex<HashSet<String>>,
+    /// The node keys of VMs held for the operator whose node entry was retracted (ADR-0079
+    /// decision 9): never declared again by this process. A held VM is never bound again
+    /// (banlieue's "Bound once, ever") and is destroyed at the end of its hold, so a key here
+    /// never needs its entry back.
+    withheld: Mutex<HashSet<String>>,
+    /// One hold decided at a time (ADR-0079 decision 6): the count of held sandboxes and the
+    /// status write of a new hold are one step, so two trips reconciled at once cannot both
+    /// take the last place.
+    pub(crate) quarantine_lock: tokio::sync::Mutex<()>,
 }
 
 impl Watcher {
@@ -655,6 +706,8 @@ impl Watcher {
             bundles: None,
             first_unresolved: Mutex::new(HashMap::new()),
             declared: Mutex::new(HashSet::new()),
+            withheld: Mutex::new(HashSet::new()),
+            quarantine_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1081,6 +1134,16 @@ impl Watcher {
         {
             return Ok(after);
         }
+        // A VM held for the operator after a trip gets no node entry again (ADR-0079 decision 9).
+        if self
+            .withheld
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&key)
+        {
+            tracing::debug!(vm = %name, node_key = %key, "no node entry: the VM is held after a trip (ADR-0079)");
+            return Ok(after);
+        }
         let entry = self
             .reconciler
             .spire
@@ -1102,6 +1165,73 @@ impl Watcher {
             }
         }
         Ok(after)
+    }
+
+    /// ADR-0079 decision 9: the node entry of the VM a held claim was bound to is retracted
+    /// once [`HELD_NODE_GRACE`] has passed since the trip was recorded, and this process
+    /// declares none for that node again. Returns when the grace ends while it has not, so the
+    /// caller comes back then; `None` once the entry is withheld, or when the record names no
+    /// node this broker knows (nothing to withhold). The node record stays until its VM is
+    /// gone (ADR-0039).
+    ///
+    /// # Errors
+    /// The nodes could not be listed, or the entry not retracted: the caller retries.
+    pub(crate) async fn withhold_node_entry(
+        &self,
+        record: &mediatore_store::ClaimRecord,
+        now: jiff::Timestamp,
+    ) -> Result<Option<jiff::Timestamp>, WatchError> {
+        let Some(tripped) = &record.tripped else {
+            return Ok(None);
+        };
+        let grace =
+            jiff::SignedDuration::try_from(HELD_NODE_GRACE).unwrap_or(jiff::SignedDuration::MAX);
+        let ends = tripped
+            .recorded_at
+            .checked_add(grace)
+            .unwrap_or(jiff::Timestamp::MAX);
+        if now < ends {
+            return Ok(Some(ends));
+        }
+        let Some(node_id) = record.node_id.as_deref() else {
+            return Ok(None);
+        };
+        let Some(key) = self
+            .reconciler
+            .store
+            .list_nodes()
+            .await?
+            .into_iter()
+            .find(|n| n.node_id == node_id)
+            .map(|n| n.ek_hash)
+        else {
+            return Ok(None);
+        };
+        if self
+            .withheld
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&key)
+        {
+            return Ok(None);
+        }
+        let entry = mediatore_spire::node_entry_name(&key);
+        self.reconciler.spire.delete_entry(&entry).await?;
+        self.withheld
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.clone());
+        self.declared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key);
+        tracing::warn!(
+            claim_uid = %record.uid,
+            node_key = %key,
+            %entry,
+            "node entry of a held VM retracted: its node SVID is not renewed, and no entry is declared for it again (ADR-0079 decision 9)"
+        );
+        Ok(None)
     }
 
     /// Remove the nodes whose VM no longer exists in banlieue (ADR-0039), returning how
@@ -1297,6 +1427,12 @@ impl Watcher {
         Ok((released, swept, archived))
     }
 }
+
+/// How long after a trip a held VM keeps its node entry (ADR-0079 decision 9): the broker's
+/// `LOGS_AFTER_A_TRIP` (`mediatore_api::tripwires`), the window in which the guest's last
+/// output still reaches the broker over its node SVID. A test in the broker's crate holds the
+/// two equal.
+pub const HELD_NODE_GRACE: Duration = Duration::from_secs(60);
 
 /// How long a parked session may wait for its record before the resync sweeps it.
 const SESSION_GRACE_SECS: i64 = 3600;
@@ -1673,6 +1809,7 @@ mod tests {
                 count,
                 first_at: at,
                 last_at: at,
+                process: None,
             }],
             at,
         );

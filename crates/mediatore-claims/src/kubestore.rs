@@ -2523,6 +2523,14 @@ impl ClaimStore for KubeStore {
             if rec.ended_at().is_none_or(|e| e >= before) {
                 continue;
             }
+            // ADR-0079 decision 7: a sandbox held for the operator is not swept before its
+            // hold ends; its finalizer keeps the claim, and the VM, until then.
+            if let Some(until) = held_until(&sb)
+                && Timestamp::now() < until
+            {
+                tracing::debug!(sandbox = %sb.name_any(), claim_uid = %rec.uid, %until, "retention sweep waits for the hold (ADR-0079)");
+                continue;
+            }
             let name = sb.name_any();
             tracing::info!(
                 sandbox = %name,
@@ -2822,6 +2830,17 @@ impl ClaimStore for KubeStore {
             .map(|_| ())
             .map_err(|e| backend(&e))
     }
+}
+
+/// `status.quarantine.until` of a sandbox (ADR-0079), when this build reads one.
+/// Only a hold the reconciler could have written counts (`QuarantineStatus::is_bounded`).
+fn held_until(sb: &AgentSandbox) -> Option<Timestamp> {
+    sb.status
+        .as_ref()?
+        .quarantine
+        .as_ref()
+        .filter(|q| q.is_bounded(Timestamp::now()))
+        .map(|q| q.until)
 }
 
 #[cfg(test)]
@@ -3970,6 +3989,34 @@ mod tests {
             before,
             "the hint went with the sandbox: the list answers"
         );
+    }
+
+    #[tokio::test]
+    async fn the_retention_sweep_waits_for_a_hold_and_ignores_one_it_could_not_have_written() {
+        // ADR-0079 decision 7: a sandbox held for its operator is not swept before its hold ends.
+        let (state, claim) = fake::seed(true);
+        let store = fake::store(&state);
+        let now = Timestamp::now();
+        let hold = |until: Timestamp| serde_json::json!({ "since": now.to_string(), "until": until.to_string() });
+        state.lock().unwrap().sandboxes[0]["status"]["quarantine"] =
+            hold(now + jiff::SignedDuration::from_mins(30));
+        assert_eq!(store.sweep(now).await.unwrap(), 0, "held: not swept");
+        assert_eq!(state.lock().unwrap().sandboxes.len(), 1);
+        store.get_claim(claim).await.unwrap();
+        // A hold longer than any the reconciler writes is not one.
+        state.lock().unwrap().sandboxes[0]["status"]["quarantine"] =
+            hold(now + jiff::SignedDuration::from_hours(5));
+        assert_eq!(
+            store.sweep(now).await.unwrap(),
+            1,
+            "swept as without a hold"
+        );
+        // And a hold that has ended is history: swept.
+        let (state, _) = fake::seed(true);
+        let store = fake::store(&state);
+        state.lock().unwrap().sandboxes[0]["status"]["quarantine"] =
+            hold(now - jiff::SignedDuration::from_secs(1));
+        assert_eq!(store.sweep(Timestamp::now()).await.unwrap(), 1);
     }
 
     #[tokio::test]
@@ -6263,6 +6310,7 @@ mod tests {
             count,
             first_at: second(secs),
             last_at: second(secs),
+            process: None,
         }
     }
 
@@ -6276,6 +6324,8 @@ mod tests {
             class: Some(TripClass::UnknownHost),
             target: Some(TripTarget::Host("mirror.example".into())),
             source: TripSource::Workload,
+            contained: false,
+            process: None,
         }
     }
 

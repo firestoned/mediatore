@@ -59,6 +59,7 @@ use uuid::Uuid;
 mod audiences;
 mod classify;
 mod follow;
+pub mod trapslice;
 mod trip;
 pub mod tripwires;
 pub use audiences::{AudienceCatalogSource, AudienceView, CatalogView};
@@ -1386,6 +1387,7 @@ fn record_response(rec: &ClaimRecord) -> ClaimResponse {
     ClaimResponse {
         tripped: None,
         tripwires: None,
+        quarantined_until: None,
         name: rec.name.clone(),
         uid: Some(rec.uid),
         phase: phase_of(rec),
@@ -1741,6 +1743,8 @@ fn response_of(sb: &AgentSandbox) -> ClaimResponse {
     ClaimResponse {
         tripped: None,
         tripwires: None,
+        // ADR-0079 decision 10: the owner is told the operator holds the VM, and until when.
+        quarantined_until: st.quarantine.as_ref().map(|q| q.until),
         name: sb.metadata.name.clone().unwrap_or_default(),
         uid: st
             .claim_uid
@@ -2823,7 +2827,7 @@ async fn me(
         tracing::debug!(claim_uid = %rec.uid, registry = %c.host, "registry credential attached");
     }
     Ok(Json(Me {
-        traps: st.tripwires.policy(),
+        traps: st.tripwires.policy_for(rec.uid, &routes),
         claim_uid: rec.uid,
         subject: rec.subject,
         expires_at,
@@ -3154,9 +3158,11 @@ async fn gateway_decisions(
         );
     }
     // ADR-0070 decisions 4, 5 and 8: what the gateway's host table dropped, one line a probe,
-    // the word of whoever holds the authorizer's identity. Recorded unattributed, folded
-    // nowhere, and no class here ends anything whatever the configuration says.
+    // the word of whoever holds the authorizer's identity. Folded nowhere, on no claim, and no
+    // class here ends anything whatever the configuration says. ADR-0078: the line names the
+    // holder of the source address from the machine cache, a hint read from memory alone.
     for p in &batch.probes {
+        let who = tripwires::Who::of(&st, p.source_address.as_deref());
         tracing::warn!(
             kind = "segment",
             class = p.class.as_str(),
@@ -3164,6 +3170,12 @@ async fn gateway_decisions(
             count = p.count,
             port = %p.port.map(|port| port.to_string()).unwrap_or_default(),
             source_address = p.source_address.as_deref().unwrap_or_default(),
+            attribution = who.attribution,
+            source_vm = %who.vm,
+            source_namespace = %who.namespace,
+            source_node = %who.node,
+            source_claim_uid = %who.claim_uid,
+            source_host = %who.host,
             user = p.user.as_deref().unwrap_or_default(),
             at = %p.at,
             "gateway probe"

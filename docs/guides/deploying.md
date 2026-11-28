@@ -131,6 +131,11 @@ namespace is its bound: keep it to the broker.
   or ConfigMaps anywhere. A claimable namespace (`sandboxes.namespace`, or a key of
   `sandboxes.namespaces`) that is the broker's own is warned about at start, one line, and
   still works.
+- **Tenants hold no `delete` on `virtualmachineclaims`** in the namespaces where their
+  sandboxes' claims live. A VM held after a trip is ended by deleting its claim, the
+  operator's act alone ([ADR-0079](../adr/0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md),
+  [Tripwires](tripwires.md#quarantine-a-tripped-vm-held-for-its-operator-adr-0079)), and the
+  same verb lets a tenant destroy a running claim's VM behind mediatore.
 - **The home namespace is not configuration.** It is the namespace of the pod's
   `ServiceAccount`; the start-up line `store: the Kubernetes API (ADR-0034)
   namespace=<home>` states it. The broker refuses to start when it is `default`, which is
@@ -232,6 +237,59 @@ read -rs ANTHROPIC_KEY && kubectl -n mediatore-system create secret generic medi
 The broker reads each file once at start and refuses to start on an empty one; it never
 writes the value anywhere. Rotate by editing the Secret and restarting the broker: every
 proxy holds the old value for at most that audience's `max_ttl`.
+
+### The deployment's trap catalogue (ADR-0080)
+
+Optional, and only with tripwires on the VM armed (`policy.traps: shadow` or `enforce`,
+[Tripwires](tripwires.md#the-deployments-catalogue-adr-0080)): your own decoy entries, which
+the broker alone reads and hands each claim's guest a slice of. Two more Secrets in
+`mediatore-system`, never ConfigMaps and never in a tenant namespace:
+
+```sh
+# The catalogue, a JSON TrapCatalogue kept in your own (private) repository.
+kubectl -n mediatore-system create secret generic mediatore-trap-catalogue \
+  --from-file=catalogue.json=./trap-catalogue.json
+
+# The slice key: 32 random bytes that choose each claim's slice.
+openssl rand -hex 32 > slice.key
+kubectl -n mediatore-system create secret generic mediatore-traps-slice --from-file=key=slice.key
+rm slice.key
+```
+
+Mount both into the broker in your overlay, beside the STS and sealing Secrets (same
+`defaultMode: 0440` and `fsGroup`), without `subPath`, so an edit of the catalogue's Secret
+reaches the running broker:
+
+```yaml
+containers:
+  - name: mediatore
+    volumeMounts:
+      - { name: trap-catalogue, mountPath: /etc/mediatore-traps, readOnly: true }
+      - { name: traps-slice, mountPath: /etc/mediatore-traps-slice, readOnly: true }
+volumes:
+  - name: trap-catalogue
+    secret: { secretName: mediatore-trap-catalogue, defaultMode: 0440 }
+  - name: traps-slice
+    secret: { secretName: mediatore-traps-slice, defaultMode: 0440 }
+```
+
+and point the broker's file at them:
+
+```yaml
+tripwires:
+  catalogue:
+    source: file
+    file: /etc/mediatore-traps/catalogue.json
+    slice_key_file: /etc/mediatore-traps-slice/key
+```
+
+The start log then has `the deployment's trap catalogue is read by the broker alone` with
+`source="file" signed=false`, a `digest` and the per-list counts, never an entry. An edit of the
+catalogue's Secret is picked up within about two minutes (the kubelet's sync, then the broker's
+one-minute read) and logged with the new `digest`; one that does not validate is logged at `warn`
+and the previous version is kept. A missing or invalid file or key at start refuses the broker.
+Rotating the slice key is an edit of its Secret and a restart. Every replica must mount the same
+two Secrets, or one claim gets a different slice per replica.
 
 ## 3. Apply, and read the start-up log
 

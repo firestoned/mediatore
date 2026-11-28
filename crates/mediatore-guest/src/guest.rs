@@ -398,6 +398,20 @@ async fn wait_for_subject(client: &SandboxClient) -> anyhow::Result<Me> {
     }
 }
 
+/// The teardown after the claim's run. After a trip the claim's table is the cut and stays
+/// (ADR-0069 decision 7); with the hold on (`traps.quarantine`, ADR-0079 decision 2) the claim's
+/// files stay too, frozen read-only and noexec, and the guest says so once.
+async fn tear_down(sandbox_root: &std::path::Path, me: &Me, username: &str, tripped: bool) {
+    let quarantine = me.traps.as_ref().is_some_and(|t| t.quarantine);
+    supervise::teardown_held(sandbox_root, username, tripped, quarantine).await;
+    if tripped && quarantine {
+        tracing::warn!(
+            claim_uid = %me.claim_uid,
+            "the VM may be held for the operator after this trip: the sandbox uid is cut and dead, its files kept read-only and noexec; the guest starts nothing more, and the VM's destruction takes the files (ADR-0079)"
+        );
+    }
+}
+
 /// Run the guest role: register, wait for a claim, set up the user and the jail, supervise
 /// until the deadline, tear down.
 pub async fn run(args: GuestArgs) -> anyhow::Result<()> {
@@ -504,8 +518,7 @@ pub async fn run(args: GuestArgs) -> anyhow::Result<()> {
         &mut tripped,
     )
     .await;
-    // After a trip the claim's table is the cut and stays (ADR-0069 decision 7).
-    supervise::teardown_after(&args.sandbox_root, &username, tripped).await;
+    tear_down(&args.sandbox_root, &me, &username, tripped).await;
     match result {
         // The pull failed and the broker has the exit that ends the claim (ADR-0076 decision 4):
         // the guest stops without a failure, so systemd does not start it again to pull for a

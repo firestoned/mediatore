@@ -1084,6 +1084,7 @@ mod tests {
             count: 1,
             first_at: at,
             last_at: at,
+            process: None,
         };
         store.fold_trips(uid, &[entry], at).await.unwrap();
         store.revoke_claim(uid, at).await.unwrap();

@@ -298,6 +298,29 @@ spec:
                 required:
                 - name
                 type: object
+              quarantine:
+                description: |-
+                  The hold of a tripped VM for its operator (ADR-0079 decision 5): when it began and when
+                  the claim is deleted. Written by the reconciler, under the broker's service account,
+                  which alone may write the status. Never removed once written; past `until` it is history. A
+                  value this build cannot read reads as absent, and an absent hold under
+                  `Quarantined=True` deletes the claim: an unreadable hold fails towards destruction.
+                nullable: true
+                properties:
+                  since:
+                    description: When the reconciler decided the hold.
+                    format: date-time
+                    type: string
+                  until:
+                    description: |-
+                      When the claim is deleted and banlieue destroys the VM: the earlier of the trip's
+                      `recorded_at` plus `tripwires.quarantine.hold_secs` and the claim's deadline.
+                    format: date-time
+                    type: string
+                required:
+                - since
+                - until
+                type: object
               ready:
                 default: false
                 description: "`phase == Bound && entry_set` (decision 11)."
@@ -483,6 +506,40 @@ spec:
                           description: The latest.
                           format: date-time
                           type: string
+                        process:
+                          description: |-
+                            The first executable named for this entry (ADR-0081 decision 4): its basename, origin,
+                            SHA-256 and whether it was in the jail, or `unattributed` and why. Never a path, argv or
+                            pid. An older CRD prunes it.
+                          maxProperties: 4
+                          minProperties: 1
+                          properties:
+                            exe:
+                              maxLength: 63
+                              minLength: 1
+                              pattern: ^[A-Za-z0-9._+-]+$
+                              type: string
+                            jail:
+                              type: boolean
+                            origin:
+                              enum:
+                              - image
+                              - writable
+                              - deleted
+                              - anonymous
+                              - outside
+                              type: string
+                            sha256:
+                              pattern: ^[0-9a-f]{64}$
+                              type: string
+                            unattributed:
+                              enum:
+                              - gone
+                              - late
+                              - ambiguous
+                              - unreadable
+                              type: string
+                          type: object
                         source:
                           description: "Whose value the target is: `drawn` (the guest's own), `workload` or `peer`."
                           enum:
@@ -834,6 +891,29 @@ spec:
                 required:
                 - name
                 type: object
+              quarantine:
+                description: |-
+                  The hold of a tripped VM for its operator (ADR-0079 decision 5): when it began and when
+                  the claim is deleted. Written by the reconciler, under the broker's service account,
+                  which alone may write the status. Never removed once written; past `until` it is history. A
+                  value this build cannot read reads as absent, and an absent hold under
+                  `Quarantined=True` deletes the claim: an unreadable hold fails towards destruction.
+                nullable: true
+                properties:
+                  since:
+                    description: When the reconciler decided the hold.
+                    format: date-time
+                    type: string
+                  until:
+                    description: |-
+                      When the claim is deleted and banlieue destroys the VM: the earlier of the trip's
+                      `recorded_at` plus `tripwires.quarantine.hold_secs` and the claim's deadline.
+                    format: date-time
+                    type: string
+                required:
+                - since
+                - until
+                type: object
               ready:
                 default: false
                 description: "`phase == Bound && entry_set` (decision 11)."
@@ -1019,6 +1099,40 @@ spec:
                           description: The latest.
                           format: date-time
                           type: string
+                        process:
+                          description: |-
+                            The first executable named for this entry (ADR-0081 decision 4): its basename, origin,
+                            SHA-256 and whether it was in the jail, or `unattributed` and why. Never a path, argv or
+                            pid. An older CRD prunes it.
+                          maxProperties: 4
+                          minProperties: 1
+                          properties:
+                            exe:
+                              maxLength: 63
+                              minLength: 1
+                              pattern: ^[A-Za-z0-9._+-]+$
+                              type: string
+                            jail:
+                              type: boolean
+                            origin:
+                              enum:
+                              - image
+                              - writable
+                              - deleted
+                              - anonymous
+                              - outside
+                              type: string
+                            sha256:
+                              pattern: ^[0-9a-f]{64}$
+                              type: string
+                            unattributed:
+                              enum:
+                              - gone
+                              - late
+                              - ambiguous
+                              - unreadable
+                              type: string
+                          type: object
                         source:
                           description: "Whose value the target is: `drawn` (the guest's own), `workload` or `peer`."
                           enum:

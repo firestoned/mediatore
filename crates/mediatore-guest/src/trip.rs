@@ -24,6 +24,13 @@
 //! records it once. It is retried with a capped backoff until the broker answers `204` or
 //! refuses it for good.
 //!
+//! With `traps.attribution` from the broker (ADR-0081) a use also names the executable that
+//! took the bait: a decider that knows the use's socket hands its [`Subject`] with the note,
+//! the attribution starts at once on a blocking thread of its own ([`crate::attrib`]), in
+//! parallel with the cut, and neither the cut nor the kill waits for it. The report of an event
+//! waits for its attribution at most [`crate::attrib::ATTRIBUTE_WITHIN`] from the verdict and
+//! then leaves with what is ready.
+//!
 //! Nothing here logs or reports a bait value, a path, a query, a header or a body: an event
 //! carries a kind, a trap's or a class's name and a target in the grammar of
 //! `mediatore_proto::trip`, and the guest's own log lines carry the kind and the name alone
@@ -42,12 +49,13 @@ use jiff::Timestamp;
 use mediatore_proto::trip::{
     ClassAction, DeniedSwitches, GuestToProxy, MAX_CONTAINMENT_MS, MAX_TRIP_COUNT, MAX_TRIP_EVENTS,
     ProxyToGuest, ProxyTraps, ProxyTrip, TRAP_FRAME_MAX, TRAP_SOCKET_NAME, TripClass, TripEffect,
-    TripEvent, TripKind, TripMode, TripReport, TripSource, TripTarget,
+    TripEvent, TripKind, TripMode, TripProcess, TripReport, TripSource, TripTarget, Unattributed,
 };
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::time::Instant;
 use uuid::Uuid;
 
+use crate::attrib::{Attributor, Subject};
 use crate::client::SandboxClient;
 use crate::net::{Denied, NftRunner, SystemNft, TABLE};
 
@@ -74,6 +82,10 @@ pub const REPORT_WAIT: Duration = Duration::from_secs(120);
 pub const MAX_PENDING: usize = 256;
 /// How many noted causes may wait for the decider.
 const NOTE_QUEUE: usize = 1024;
+/// How many attributions of uses that do not end the run may be under way at once: a flood of
+/// `denied` uses with targets of the workload's choosing costs a bounded number of threads,
+/// and the use past them reads `unreadable`. The use that ends the run always has its own.
+const MAX_ATTRIBUTING: usize = 4;
 /// What stands in a report for a host or a trap name outside the grammar the broker admits
 /// (RFC 2606's reserved name): the event is still reported, and nothing the peer chose is.
 const OUTSIDE_THE_GRAMMAR: &str = "invalid";
@@ -182,6 +194,7 @@ impl Cause {
             containment_ms,
             count,
             source_address: None,
+            process: None,
         }
     }
 
@@ -193,6 +206,79 @@ impl Cause {
             events: vec![self.event(Uuid::nil(), 1, None)],
         }
         .validate()
+    }
+}
+
+/// One use as the decider receives it: the cause, how many uses, and its attribution under
+/// way, if any.
+#[derive(Debug)]
+pub struct Noted {
+    /// The use.
+    pub cause: Cause,
+    /// How many uses it folds.
+    pub count: u64,
+    /// The attribution started at the note (ADR-0081), when the broker takes it and the
+    /// decider knew the use's socket.
+    pub attribution: Option<Attribution>,
+}
+
+/// Where an attribution stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Stage {
+    /// Looking for the socket and its holders.
+    Looking,
+    /// The holders' executables are open: the socket may be let go.
+    Held,
+    /// The answer.
+    Done(TripProcess),
+}
+
+/// One attribution under way (ADR-0081 decision 1): what the report waits on, at most until
+/// its deadline, and what a decoy listener holds its connection open for.
+#[derive(Debug, Clone)]
+pub struct Attribution {
+    stage: tokio::sync::watch::Receiver<Stage>,
+    deadline: Instant,
+}
+
+impl Attribution {
+    /// An attribution already answered.
+    fn ready(process: TripProcess, deadline: Instant) -> Self {
+        Self {
+            stage: tokio::sync::watch::channel(Stage::Done(process)).1,
+            deadline,
+        }
+    }
+
+    /// Wait until the holders of the socket were looked up (or the attribution ended), at most
+    /// until the deadline: a decoy listener keeps the connection open until then, so a client
+    /// that does not close is found.
+    pub async fn held(&self) {
+        let mut stage = self.stage.clone();
+        let _ = tokio::time::timeout_at(
+            self.deadline,
+            stage.wait_for(|s| !matches!(s, Stage::Looking)),
+        )
+        .await;
+    }
+
+    /// The process, waited for at most until the deadline: `unreadable` when nothing was
+    /// ready by then, never a guess.
+    pub async fn process(&self) -> TripProcess {
+        let mut stage = self.stage.clone();
+        let done = tokio::time::timeout_at(
+            self.deadline,
+            stage.wait_for(|s| matches!(s, Stage::Done(_))),
+        )
+        .await;
+        match done {
+            Ok(Ok(stage)) => match &*stage {
+                Stage::Done(process) => process.clone(),
+                Stage::Looking | Stage::Held => TripProcess::unattributed(Unattributed::Unreadable),
+            },
+            // The attribution's thread ended without an answer, or the deadline passed.
+            Ok(Err(_)) | Err(_) => TripProcess::unattributed(Unattributed::Unreadable),
+        }
     }
 }
 
@@ -235,6 +321,8 @@ struct Pending {
     containment_ms: Option<u32>,
     /// The event that ended the run: sent at once, never merged with a repeat.
     ended: bool,
+    /// The first attribution of this event's uses.
+    attribution: Option<Attribution>,
 }
 
 #[derive(Debug, Default)]
@@ -252,7 +340,14 @@ struct Fold {
 }
 
 impl Fold {
-    fn push(&mut self, cause: Cause, count: u64, containment_ms: Option<u32>, ended: bool) {
+    fn push(
+        &mut self,
+        cause: Cause,
+        count: u64,
+        containment_ms: Option<u32>,
+        ended: bool,
+        attribution: Option<Attribution>,
+    ) {
         if ended {
             self.now = true;
             self.entries.insert(
@@ -263,6 +358,7 @@ impl Fold {
                     count,
                     containment_ms,
                     ended,
+                    attribution,
                 },
             );
             return;
@@ -274,6 +370,9 @@ impl Fold {
             .find(|p| !p.ended && p.cause.key() == key)
         {
             held.count = held.count.saturating_add(count).min(MAX_TRIP_COUNT);
+            if held.attribution.is_none() {
+                held.attribution = attribution;
+            }
             return;
         }
         if self.entries.len() >= MAX_PENDING {
@@ -286,7 +385,15 @@ impl Fold {
             count: count.clamp(1, MAX_TRIP_COUNT),
             containment_ms,
             ended,
+            attribution,
         });
+    }
+
+    /// Whether a repeat of `key` would fold into an event that has an attribution already.
+    fn attributed(&self, key: &Key) -> bool {
+        self.entries
+            .iter()
+            .any(|p| !p.ended && p.attribution.is_some() && p.cause.key() == *key)
     }
 }
 
@@ -294,8 +401,9 @@ impl Fold {
 enum Step {
     /// Nothing to send: until woken, or for this long.
     Wait(Option<Duration>),
-    /// This batch, and whether it holds the event that ended the run.
-    Send(Vec<TripEvent>, bool),
+    /// This batch, each event with its attribution, and whether it holds the event that ended
+    /// the run.
+    Send(Vec<(TripEvent, Option<Attribution>)>, bool),
     /// The deciders are gone and nothing is left.
     End,
 }
@@ -321,6 +429,10 @@ struct Shared {
     decided: AtomicU64,
     /// Request bodies the proxy refused unscanned ([`Cause::is_refused_body`]).
     refused_bodies: AtomicU64,
+    /// How uses are attributed, once the broker said it takes `process` (ADR-0081 decision 5).
+    attributor: std::sync::OnceLock<Arc<Attributor>>,
+    /// The places of attributions of uses that do not end the run ([`MAX_ATTRIBUTING`]).
+    attributing: Arc<tokio::sync::Semaphore>,
 }
 
 impl Shared {
@@ -400,6 +512,8 @@ impl Shared {
             noted: AtomicU64::new(0),
             decided: AtomicU64::new(0),
             refused_bodies: AtomicU64::new(0),
+            attributor: std::sync::OnceLock::new(),
+            attributing: Arc::new(tokio::sync::Semaphore::new(MAX_ATTRIBUTING)),
         }
     }
 
@@ -445,8 +559,13 @@ impl Shared {
         }
         let ended = batch.iter().any(|p| p.ended);
         let events = batch
-            .iter()
-            .map(|p| p.cause.event(Uuid::new_v4(), p.count, p.containment_ms))
+            .into_iter()
+            .map(|p| {
+                (
+                    p.cause.event(Uuid::new_v4(), p.count, p.containment_ms),
+                    p.attribution,
+                )
+            })
             .collect();
         Step::Send(events, ended)
     }
@@ -455,10 +574,10 @@ impl Shared {
 /// The handle every decider notes a use on.
 #[derive(Clone)]
 pub struct Trips {
-    tx: tokio::sync::mpsc::Sender<(Cause, u64)>,
+    tx: tokio::sync::mpsc::Sender<Noted>,
     /// The slot of the one cause that ends the run: never shared with the queue, so no
     /// number of `denied` notes can crowd it out.
-    first: tokio::sync::mpsc::Sender<(Cause, u64)>,
+    first: tokio::sync::mpsc::Sender<Noted>,
     shared: Arc<Shared>,
 }
 
@@ -480,13 +599,36 @@ impl Trips {
 
     /// Note `count` uses of one trap at once (what a read of the chain's set folds).
     pub fn note_many(&self, cause: Cause, count: u64) {
+        self.note_many_from(cause, count, None);
+    }
+
+    /// [`Self::note`], with the use's socket when the decider knows it: under
+    /// `traps.attribution` the attribution starts here, at the verdict, and what is returned is
+    /// what a decoy listener holds its connection open for ([`Attribution::held`]).
+    pub fn note_from(&self, cause: Cause, subject: Option<Subject>) -> Option<Attribution> {
+        self.note_many_from(cause, 1, subject)
+    }
+
+    /// [`Self::note_many`], with the use's socket when the decider knows it.
+    pub fn note_many_from(
+        &self,
+        cause: Cause,
+        count: u64,
+        subject: Option<Subject>,
+    ) -> Option<Attribution> {
         let trips = self.shared.effect_of(&cause) == TripEffect::Tripped;
         // Counted before it is queued, so the decider's count never runs ahead.
         self.shared.noted.fetch_add(1, Ordering::SeqCst);
         // The first use that ends the run takes the slot of its own: the queue may be full of
         // `denied` notes, and the trip must still be cut and reported as the ending event.
         if trips && self.shared.take_the_end() {
-            if self.first.try_send((cause.clone(), count.max(1))).is_err() {
+            let attribution = subject.and_then(|s| self.attribute(&cause, s, true));
+            let noted = Noted {
+                cause: cause.clone(),
+                count: count.max(1),
+                attribution: attribution.clone(),
+            };
+            if self.first.try_send(noted).is_err() {
                 // The decider is gone: fail closed, the jail is killed without the cut.
                 self.shared.decided.fetch_add(1, Ordering::SeqCst);
                 tracing::error!(
@@ -495,11 +637,17 @@ impl Trips {
                 );
                 self.shared.signal(&cause);
             }
-            return;
+            return attribution;
         }
-        if let Err(refused) = self.tx.try_send((cause, count.max(1))) {
+        let attribution = subject.and_then(|s| self.attribute(&cause, s, false));
+        let noted = Noted {
+            cause,
+            count: count.max(1),
+            attribution: attribution.clone(),
+        };
+        if let Err(refused) = self.tx.try_send(noted) {
             self.shared.decided.fetch_add(1, Ordering::SeqCst);
-            let (gone, (cause, _)) = match refused {
+            let (gone, Noted { cause, .. }) = match refused {
                 tokio::sync::mpsc::error::TrySendError::Full(c) => (false, c),
                 tokio::sync::mpsc::error::TrySendError::Closed(c) => (true, c),
             };
@@ -524,6 +672,61 @@ impl Trips {
                 );
             }
         }
+        attribution
+    }
+
+    /// Attribute this tripwire's uses with `attributor` from now on (ADR-0081): what the guest
+    /// does when the broker's `GET /v1/me` says `traps.attribution: true`. Once; a second call
+    /// changes nothing.
+    pub fn attribute_with(&self, attributor: Attributor) {
+        let _ = self.shared.attributor.set(Arc::new(attributor));
+    }
+
+    /// Start the attribution of one use on a blocking thread: `None` when attribution is off,
+    /// for a kind no process is named on, outside a runtime, or for a repeat that folds into
+    /// an event already attributed. `ending`: the use that ends the run, which always gets a
+    /// thread; any other use past [`MAX_ATTRIBUTING`] is `unreadable` at once.
+    fn attribute(&self, cause: &Cause, subject: Subject, ending: bool) -> Option<Attribution> {
+        let attributor = self.shared.attributor.get()?.clone();
+        if !matches!(
+            cause.kind,
+            TripKind::Port | TripKind::Route | TripKind::Credential | TripKind::Denied
+        ) || cause.is_refused_body()
+        {
+            return None;
+        }
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        let deadline = Instant::now() + attributor.deadline();
+        if !ending && self.shared.fold().attributed(&cause.key()) {
+            return None;
+        }
+        let place = if ending {
+            None
+        } else if let Ok(place) = self.shared.attributing.clone().try_acquire_owned() {
+            Some(place)
+        } else {
+            return Some(Attribution::ready(
+                TripProcess::unattributed(Unattributed::Unreadable),
+                deadline,
+            ));
+        };
+        let (tx, stage) = tokio::sync::watch::channel(Stage::Looking);
+        let shared = self.shared.clone();
+        let until = deadline.into_std();
+        runtime.spawn_blocking(move || {
+            let _place = place;
+            // "The kill came first": the supervision was signalled, which it kills on.
+            let killed = || shared.is_tripped();
+            let process = match attributor.look(subject, &killed) {
+                Ok(found) => {
+                    tx.send_replace(Stage::Held);
+                    attributor.identify(found, until)
+                }
+                Err(reason) => TripProcess::unattributed(reason),
+            };
+            tx.send_replace(Stage::Done(process));
+        });
+        Some(Attribution { stage, deadline })
     }
 
     /// The mode this tripwire runs under.
@@ -610,7 +813,7 @@ impl Trips {
 
     /// A handle that decides nothing: what was noted comes out of the receiver.
     #[cfg(test)]
-    pub(crate) fn recording(mode: TripMode) -> (Self, tokio::sync::mpsc::Receiver<(Cause, u64)>) {
+    pub(crate) fn recording(mode: TripMode) -> (Self, tokio::sync::mpsc::Receiver<Noted>) {
         let (tx, rx) = tokio::sync::mpsc::channel(NOTE_QUEUE);
         let shared = Arc::new(Shared::new(
             mode,
@@ -715,16 +918,23 @@ async fn decide(
     nft: Arc<dyn NftRunner>,
     uid: u32,
     timing: Timing,
-    mut first: tokio::sync::mpsc::Receiver<(Cause, u64)>,
-    mut rx: tokio::sync::mpsc::Receiver<(Cause, u64)>,
+    mut first: tokio::sync::mpsc::Receiver<Noted>,
+    mut rx: tokio::sync::mpsc::Receiver<Noted>,
 ) {
     let script = drop_all_ruleset(uid);
     loop {
         // The cause that ends the run first, whatever waits in the queue.
-        let (cause, count, ends) = tokio::select! {
+        let (
+            Noted {
+                cause,
+                count,
+                attribution,
+            },
+            ends,
+        ) = tokio::select! {
             biased;
-            Some((cause, count)) = first.recv() => (cause, count, true),
-            Some((cause, count)) = rx.recv() => (cause, count, false),
+            Some(noted) = first.recv() => (noted, true),
+            Some(noted) = rx.recv() => (noted, false),
             else => break,
         };
         if cause.is_refused_body() {
@@ -774,7 +984,7 @@ async fn decide(
         let new = {
             let mut fold = shared.fold();
             let before = fold.entries.len();
-            fold.push(cause.clone(), count, containment_ms, ends);
+            fold.push(cause.clone(), count, containment_ms, ends, attribution);
             fold.entries.len() > before
         };
         if new && !ends {
@@ -807,7 +1017,19 @@ async fn report(shared: Arc<Shared>, sink: Arc<dyn TripSink>, timing: Timing) {
                     () = tokio::time::sleep(wait) => {}
                 }
             }
-            Step::Send(events, ended) => {
+            Step::Send(batch, ended) => {
+                let mut events = Vec::with_capacity(batch.len());
+                for (mut event, attribution) in batch {
+                    // At most until the attribution's deadline, ATTRIBUTE_WITHIN from the
+                    // verdict: an event that waited for its fold is long past it.
+                    if let Some(attribution) = attribution {
+                        event.process = Some(attribution.process().await);
+                    }
+                    events.push(event);
+                }
+                if ended && let Some(event) = events.first() {
+                    log_process(event);
+                }
                 let report = TripReport {
                     mode: shared.mode,
                     events,
@@ -830,6 +1052,26 @@ async fn report(shared: Arc<Shared>, sink: Arc<dyn TripSink>, timing: Timing) {
                 }
             }
         }
+    }
+}
+
+/// The guest's own line of the process that took the bait of the trip that ended the run
+/// (ADR-0081): its name, origin and whether it was in the jail. Never a path, argv or pid.
+fn log_process(event: &TripEvent) {
+    match &event.process {
+        Some(TripProcess::Attributed(p)) => tracing::warn!(
+            kind = event.kind.as_str(),
+            process_exe = %p.exe,
+            process_origin = p.origin.as_str(),
+            process_jail = p.jail,
+            "the trap was taken by this executable (ADR-0081)"
+        ),
+        Some(TripProcess::Unattributed(u)) => tracing::warn!(
+            kind = event.kind.as_str(),
+            process_unattributed = u.unattributed.as_str(),
+            "the executable that took the trap is not named (ADR-0081)"
+        ),
+        None => {}
     }
 }
 
@@ -1231,10 +1473,19 @@ async fn converse(
                 tracing::info!(patterns, "the egress proxy armed its traps");
                 armed.send_replace(Some(patterns));
             }
-            Ok(ProxyToGuest::Trip(trip)) => match cause_of(trip, trips.mode()) {
-                Some(cause) => trips.note(cause),
-                None => break "a trip of a kind the proxy does not decide",
-            },
+            Ok(ProxyToGuest::Trip(trip)) => {
+                // The client's socket, by the port the proxy accepted it from (ADR-0081
+                // decision 2): the client still waits for the proxy's answer.
+                let subject = (trip.peer_port != 0).then_some(Subject::ProxyClient {
+                    peer_port: trip.peer_port,
+                });
+                match cause_of(trip, trips.mode()) {
+                    Some(cause) => {
+                        trips.note_from(cause, subject);
+                    }
+                    None => break "a trip of a kind the proxy does not decide",
+                }
+            }
             Err(_) => break "an unknown message",
         }
     };
@@ -1284,6 +1535,22 @@ pub fn denied_cause(denied: &Denied, at: Timestamp) -> Option<Cause> {
     })
 }
 
+/// The use a connection to a chaff port is (ADR-0077 decision 4): kind `port`, the trap
+/// [`crate::draw::CHAFF_TRAP`], the chaff port as the target and `drawn` as its source, the
+/// port being the guest's own value. The address the workload dialled is not kept. No `denied`
+/// switch applies: it ends the run under `enforce` as any `port` use does.
+#[must_use]
+pub fn chaff_cause(port: u16, at: Timestamp) -> Cause {
+    Cause {
+        at,
+        kind: TripKind::Port,
+        trap: Some(crate::draw::CHAFF_TRAP.to_owned()),
+        class: None,
+        target: Some(TripTarget::Port(port)),
+        source: TripSource::Drawn,
+    }
+}
+
 /// The running reader of what the chain dropped: dropping it stops it. Drop it before the
 /// claim's table is unloaded.
 #[derive(Debug)]
@@ -1297,38 +1564,46 @@ impl Drop for DeniedReader {
     }
 }
 
-/// Read the `denied` sets of the claim's table every `every` with the VM's `nft` and note
-/// each destination that is a class on `trips`. The table must be loaded, with its draw.
+/// Read the `denied` sets and the chaff set of the claim's table every `every` with the VM's
+/// `nft` and note each destination that is a class, and each chaff port tried (ADR-0077), on
+/// `trips`. The table must be loaded, with its draw.
 #[must_use]
 pub fn watch_denied(trips: Trips, every: Duration) -> DeniedReader {
     watch_denied_with(Arc::new(SystemNft), trips, every)
 }
 
-/// [`watch_denied`] through `nft`. A read that fails is logged (the first, then one in 256)
-/// and tried again: the classes it feeds are observations, and the chain drops with or
-/// without a reader. It ends at a trip, when the table is the cut's.
+/// One read of the chaff set and the `denied` sets at a time, each bounded by this.
+const READ_WITHIN: Duration = Duration::from_secs(2);
+
+/// [`watch_denied`] through `nft`. A read that fails is logged (the first, then one in 256,
+/// for each of the two reads) and tried again: the chain drops with or without a reader, and
+/// the use of a chaff port stays counted in the kernel until it is read. It ends at a trip,
+/// when the table is the cut's.
 #[must_use]
 pub fn watch_denied_with(nft: Arc<dyn NftRunner>, trips: Trips, every: Duration) -> DeniedReader {
     let task = tokio::spawn(async move {
-        let mut failures: u64 = 0;
+        let (mut failures, mut chaff_failures): (u64, u64) = (0, 0);
         loop {
             tokio::time::sleep(every).await;
             if trips.is_tripped() {
                 return;
             }
-            let read = tokio::time::timeout(
-                Duration::from_secs(2),
-                crate::net::read_denied(nft.as_ref()),
-            )
-            .await
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("nft did not answer in time")));
+            let read = tokio::time::timeout(READ_WITHIN, crate::net::read_denied(nft.as_ref()))
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("nft did not answer in time")));
             match read {
                 Ok(denied) => {
                     failures = 0;
                     let at = Timestamp::now();
                     for d in &denied {
                         if let Some(cause) = denied_cause(d, at) {
-                            trips.note_many(cause, d.packets);
+                            // Best effort (ADR-0081 decision 2): a blocking connect the chain
+                            // dropped is still in SYN_SENT, retransmitting.
+                            let subject = Subject::Destination {
+                                address: Some(d.address),
+                                port: d.port,
+                            };
+                            trips.note_many_from(cause, d.packets, Some(subject));
                         }
                     }
                 }
@@ -1337,6 +1612,31 @@ pub fn watch_denied_with(nft: Arc<dyn NftRunner>, trips: Trips, every: Duration)
                         tracing::warn!(error = %e, failures, "what the sandbox uid's chain dropped could not be read: the loopback_port and private_range classes see nothing");
                     }
                     failures = failures.saturating_add(1);
+                }
+            }
+            if trips.is_tripped() {
+                return;
+            }
+            let chaff = tokio::time::timeout(READ_WITHIN, crate::net::read_chaff(nft.as_ref()))
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("nft did not answer in time")));
+            match chaff {
+                Ok(used) => {
+                    chaff_failures = 0;
+                    let at = Timestamp::now();
+                    for (port, packets) in used {
+                        let subject = Subject::Destination {
+                            address: None,
+                            port,
+                        };
+                        trips.note_many_from(chaff_cause(port, at), packets, Some(subject));
+                    }
+                }
+                Err(e) => {
+                    if chaff_failures.is_multiple_of(256) && !trips.is_tripped() {
+                        tracing::warn!(error = %e, failures = chaff_failures, "the chaff ports' uses could not be read: they stay counted until a read succeeds");
+                    }
+                    chaff_failures = chaff_failures.saturating_add(1);
                 }
             }
         }
@@ -2130,6 +2430,7 @@ table inet mediatore_sandbox {\n  chain output {\n    type filter hook output pr
             trap: trap.map(str::to_owned),
             class,
             host: host.to_owned(),
+            peer_port: 0,
         };
         let mode = TripMode::Enforce;
         let route = cause_of(
@@ -2282,7 +2583,7 @@ table inet mediatore_sandbox {\n  chain output {\n    type filter hook output pr
         assert_eq!(guard.armed(Duration::from_secs(5)).await.unwrap(), 5);
         write.write_all(trip).await.unwrap();
         write.write_all(b"\n").await.unwrap();
-        let (cause, count) = tokio::time::timeout(Duration::from_secs(5), noted.recv())
+        let Noted { cause, count, .. } = tokio::time::timeout(Duration::from_secs(5), noted.recv())
             .await
             .unwrap()
             .expect("a noted cause");
@@ -2467,7 +2768,7 @@ table inet mediatore_sandbox {\n  chain output {\n    type filter hook output pr
         let nft = Arc::new(FakeNft::answering([four.as_str(), six.as_str()]));
         let (trips, mut noted) = Trips::recording(TripMode::Shadow);
         let reader = watch_denied_with(nft.clone(), trips, Duration::from_millis(10));
-        let (cause, count) = tokio::time::timeout(Duration::from_secs(5), noted.recv())
+        let Noted { cause, count, .. } = tokio::time::timeout(Duration::from_secs(5), noted.recv())
             .await
             .unwrap()
             .expect("a noted cause");
@@ -2482,6 +2783,96 @@ table inet mediatore_sandbox {\n  chain output {\n    type filter hook output pr
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert!(noted.try_recv().is_err(), "the public address is no class");
         assert!(nft.calls().len() > 2, "it reads again after a failed read");
+        drop(reader);
+    }
+
+    #[test]
+    fn a_chaff_use_is_a_drawn_port_named_chaff_that_trips_whatever_the_denied_switches_say() {
+        let c = chaff_cause(45_001, Timestamp::now());
+        assert_eq!(
+            (
+                c.kind,
+                c.trap.as_deref(),
+                c.class,
+                c.target.clone(),
+                c.source
+            ),
+            (
+                TripKind::Port,
+                Some(crate::draw::CHAFF_TRAP),
+                None,
+                Some(TripTarget::Port(45_001)),
+                TripSource::Drawn
+            )
+        );
+        assert_eq!(crate::draw::CHAFF_TRAP, "chaff");
+        assert_eq!(c.reportable(TripMode::Enforce), Ok(()));
+        let report = TripReport {
+            mode: TripMode::Enforce,
+            events: vec![c.event(Uuid::new_v4(), 1, Some(12))],
+        };
+        assert_eq!(report.validate(), Ok(()), "the broker takes it as it is");
+        // Every `denied` class at `report` (the default) or at `trip`: a chaff use is no class.
+        for denied in [
+            DeniedSwitches::default(),
+            DeniedSwitches {
+                loopback_port: ClassAction::Trip,
+                private_range: ClassAction::Trip,
+                unknown_host: ClassAction::Trip,
+            },
+        ] {
+            let enforce = Shared::new(TripMode::Enforce, denied, Duration::from_secs(1));
+            assert_eq!(enforce.effect_of(&c), TripEffect::Tripped);
+            let shadow = Shared::new(TripMode::Shadow, denied, Duration::from_secs(1));
+            assert_eq!(shadow.effect_of(&c), TripEffect::WouldTrip);
+        }
+        // The last line names the trap, never the port.
+        let line = c.final_line();
+        assert!(
+            line.contains("trap chaff") && !line.contains("45001"),
+            "{line}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_reader_of_the_chain_notes_a_chaff_use_as_a_port_trip_with_its_count() {
+        let listing = |name: &str, elem: &str| {
+            format!(
+                r#"{{"nftables": [{{"metainfo": {{"json_schema_version": 1}}}}, {{"set": {{"family": "inet", "name": "{name}", "table": "mediatore_sandbox", "size": 1024{elem}}}}}]}}"#
+            )
+        };
+        let four = listing("denied4", "");
+        let six = listing("denied6", "");
+        let chaff = listing(
+            "chaff_used",
+            r#", "elem": [{"elem": {"val": 52000, "counter": {"packets": 0, "bytes": 0}}}, {"elem": {"val": 45001, "counter": {"packets": 2, "bytes": 120}}}]"#,
+        );
+        let nft = Arc::new(FakeNft::answering([
+            four.as_str(),
+            six.as_str(),
+            chaff.as_str(),
+        ]));
+        let (trips, mut noted) = Trips::recording(TripMode::Enforce);
+        let reader = watch_denied_with(nft.clone(), trips, Duration::from_millis(10));
+        let Noted { cause, count, .. } = tokio::time::timeout(Duration::from_secs(5), noted.recv())
+            .await
+            .unwrap()
+            .expect("a noted cause");
+        assert_eq!(cause.kind, TripKind::Port);
+        assert_eq!(cause.trap.as_deref(), Some("chaff"));
+        assert_eq!(cause.target, Some(TripTarget::Port(45_001)));
+        assert_eq!(cause.source, TripSource::Drawn);
+        assert_eq!(count, 2);
+        let calls = nft.calls();
+        assert!(
+            calls
+                .iter()
+                .any(|(args, _)| args.iter().any(|a| a == crate::net::CHAFF_USED)),
+            "the chaff set is read"
+        );
+        // The idle port is skipped, and a failing read of the chaff set notes nothing.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(noted.try_recv().is_err());
         drop(reader);
     }
 
@@ -2504,6 +2895,7 @@ table inet mediatore_sandbox {\n  chain output {\n    type filter hook output pr
                         trap: Some(trap.to_owned()),
                         class: None,
                         host: "git.example".into(),
+                        peer_port: 0,
                     },
                     mode,
                 )
@@ -2590,5 +2982,228 @@ table inet mediatore_sandbox {\n  chain output {\n    type filter hook output pr
             "a segment event never ends anything"
         );
         assert_eq!(enforce.mode(), TripMode::Enforce);
+    }
+
+    // ---------- ADR-0081: attribution beside containment ----------
+
+    /// A diag that takes `delay` to answer with the decoy's client socket, held by inode 777.
+    struct DecoyDiag(Duration);
+
+    impl crate::attrib::Diag for DecoyDiag {
+        fn tcp(&self, v6: bool, _states: u32) -> std::io::Result<Vec<crate::attrib::DiagSocket>> {
+            std::thread::sleep(self.0);
+            Ok(if v6 {
+                vec![]
+            } else {
+                vec![crate::attrib::DiagSocket {
+                    local: "127.0.0.1:40000".parse().unwrap(),
+                    remote: "127.0.0.1:6379".parse().unwrap(),
+                    state: 1,
+                    uid: 1234,
+                    inode: 777,
+                }]
+            })
+        }
+    }
+
+    /// One process of the sandbox uid, `/usr/bin/nc` in the jail, holding inode 777.
+    struct OneProcess;
+
+    impl crate::attrib::Proc for OneProcess {
+        fn pids(&self) -> std::io::Result<Vec<u32>> {
+            Ok(vec![4242])
+        }
+        fn owner(&self, _pid: u32) -> std::io::Result<u32> {
+            Ok(1234)
+        }
+        fn status(&self, _pid: u32) -> std::io::Result<crate::attrib::ProcStatus> {
+            Ok(crate::attrib::ProcStatus {
+                name: "nc".into(),
+                ppid: 1,
+                uids: [1234, 1234],
+            })
+        }
+        fn sockets(&self, _pid: u32, _until: std::time::Instant) -> std::io::Result<Vec<u64>> {
+            Ok(vec![777])
+        }
+        fn exe(&self, _pid: u32) -> std::io::Result<crate::attrib::OpenedExe> {
+            Ok(crate::attrib::OpenedExe {
+                path: "/usr/bin/nc".into(),
+                key: (1, 2),
+                reader: Box::new(std::io::Cursor::new(b"nc".to_vec())),
+            })
+        }
+        fn ns(&self, pid: Option<u32>, _kind: &str) -> std::io::Result<u64> {
+            Ok(if pid.is_some() { 2 } else { 1 })
+        }
+    }
+
+    fn attributor(delay: Duration, within: Duration) -> Attributor {
+        Attributor::with(
+            1234,
+            3128,
+            crate::attrib::Layout::under(Path::new("/mnt/sandbox")),
+            None,
+            Arc::new(DecoyDiag(delay)),
+            Arc::new(OneProcess),
+        )
+        .within(within)
+    }
+
+    fn decoy_subject() -> Subject {
+        Subject::Connection {
+            local: "127.0.0.1:40000".parse().unwrap(),
+            remote: "127.0.0.1:6379".parse().unwrap(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn containment_does_not_wait_for_attribution() {
+        let sink = Recorder::answering([]);
+        let nft = Arc::new(FakeNft::default());
+        let mut wire = armed(
+            TripMode::Enforce,
+            DeniedSwitches::default(),
+            sink.clone(),
+            nft,
+        );
+        // An attribution that takes far longer than the cut and the report's bound.
+        wire.trips.attribute_with(attributor(
+            Duration::from_millis(900),
+            Duration::from_millis(200),
+        ));
+        let started = Instant::now();
+        let attribution = wire.trips.note_from(cause(), Some(decoy_subject()));
+        assert!(
+            attribution.is_some(),
+            "the attribution starts at the verdict"
+        );
+        tripped(&mut wire).await;
+        let signalled = started.elapsed();
+        assert!(
+            signalled < Duration::from_millis(150),
+            "the cut and the signal waited for the attribution: {signalled:?}"
+        );
+        let posts = sink.after(1).await;
+        let sent = sink.at.lock().unwrap()[0].duration_since(started);
+        assert!(
+            sent >= Duration::from_millis(150) && sent < Duration::from_millis(700),
+            "the report waits for the attribution, at most its bound: {sent:?}"
+        );
+        let event = &posts[0].events[0];
+        assert!(event.containment_ms.is_some(), "contained and measured");
+        assert_eq!(
+            event.process,
+            Some(TripProcess::unattributed(Unattributed::Unreadable)),
+            "past the bound the report leaves with what is ready, and says so"
+        );
+        assert_eq!(posts[0].validate(), Ok(()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_trip_names_its_executable_and_only_when_the_broker_takes_it() {
+        for attributed in [true, false] {
+            let sink = Recorder::answering([]);
+            let mut wire = armed(
+                TripMode::Enforce,
+                DeniedSwitches::default(),
+                sink.clone(),
+                Arc::new(FakeNft::default()),
+            );
+            if attributed {
+                wire.trips
+                    .attribute_with(attributor(Duration::ZERO, crate::attrib::ATTRIBUTE_WITHIN));
+            }
+            let started = Instant::now();
+            let attribution = wire.trips.note_from(cause(), Some(decoy_subject()));
+            assert_eq!(attribution.is_some(), attributed);
+            tripped(&mut wire).await;
+            let posts = sink.after(1).await;
+            let event = &posts[0].events[0];
+            if attributed {
+                assert_eq!(
+                    event.process,
+                    Some(TripProcess::Attributed(
+                        mediatore_proto::trip::ProcessIdentity {
+                            exe: "nc".into(),
+                            origin: mediatore_proto::trip::ProcessOrigin::Image,
+                            sha256: Some(hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+                                b"nc"
+                            ))),
+                            // No nsjail in this fake: no jail's namespace is known.
+                            jail: false,
+                        }
+                    ))
+                );
+                assert!(
+                    sink.at.lock().unwrap()[0].duration_since(started)
+                        < crate::attrib::ATTRIBUTE_WITHIN,
+                    "a ready attribution holds nothing up"
+                );
+            } else {
+                assert_eq!(event.process, None, "the report is what it always was");
+                assert!(
+                    serde_json::to_value(&posts[0]).unwrap()["events"][0]
+                        .get("process")
+                        .is_none()
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repeats_fold_into_one_attributed_event_and_a_segment_is_never_attributed() {
+        let sink = Recorder::answering([]);
+        // A fold long enough that the repeat finds the first still pending; the flush sends.
+        let wire = start_with(
+            TripMode::Shadow,
+            DeniedSwitches::default(),
+            1234,
+            sink.clone(),
+            Arc::new(FakeNft::default()),
+            Timing {
+                fold: Duration::from_secs(5),
+                ..quick()
+            },
+        );
+        wire.trips
+            .attribute_with(attributor(Duration::ZERO, crate::attrib::ATTRIBUTE_WITHIN));
+        assert!(
+            wire.trips
+                .note_from(cause(), Some(decoy_subject()))
+                .is_some()
+        );
+        // The decider has folded the first before the repeat comes.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            wire.trips
+                .note_from(cause(), Some(decoy_subject()))
+                .is_none(),
+            "a repeat folds into the attributed event"
+        );
+        let segment = Cause {
+            kind: TripKind::Segment,
+            trap: None,
+            class: Some(TripClass::PoolInbound),
+            source: TripSource::Peer,
+            ..cause()
+        };
+        assert!(
+            wire.trips
+                .note_from(segment, Some(decoy_subject()))
+                .is_none()
+        );
+        // Every note decided before the flush, which sends what is pending at once.
+        while wire.trips.shared.decided.load(Ordering::SeqCst)
+            < wire.trips.shared.noted.load(Ordering::SeqCst)
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(wire.trips.flush(Duration::from_secs(5)).await);
+        let events: Vec<TripEvent> = sink.posts().into_iter().flat_map(|r| r.events).collect();
+        let port: Vec<&TripEvent> = events.iter().filter(|e| e.kind == TripKind::Port).collect();
+        assert_eq!(port.len(), 1, "{events:?}");
+        assert_eq!(port[0].count, 2);
+        assert!(matches!(port[0].process, Some(TripProcess::Attributed(_))));
     }
 }

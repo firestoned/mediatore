@@ -595,6 +595,8 @@ fn tripped_at(secs: i64) -> Tripped {
         class: None,
         target: Some(TripTarget::Host("git.example".into())),
         source: TripSource::Workload,
+        contained: false,
+        process: None,
     }
 }
 
@@ -612,6 +614,7 @@ fn trip_entry(effect: TripEffect, port: u16, secs: i64, count: u64) -> TripEntry
         count,
         first_at: at(secs),
         last_at: at(secs),
+        process: None,
     }
 }
 

@@ -690,11 +690,13 @@ fn target_of(target: Option<&mediatore_proto::trip::TripTarget>) -> String {
 /// that ended the claim, when one did, then the latest folded events as the broker keeps them
 /// (at most sixteen), what did not fit, and that the counts are a lower bound. A claim with
 /// `tripped` is ended whatever its phase still says. Nothing for a claim nothing happened to.
-/// Only these fields: an event's id is not shown.
+/// Only these fields: an event's id is not shown. A line whose trip named its executable
+/// (ADR-0081) ends with one `process=` field: `node(origin=image,jail=true,sha256=<hex>)` or
+/// `unattributed(gone)`.
 fn trip_lines(claim: &mediatore_proto::ClaimResponse) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(t) = &claim.tripped {
-        lines.push(format!(
+        let mut line = format!(
             "ended=tripped\tat={}\trecorded_at={}\tkind={}\t{}\ttarget={}\tsource={}",
             t.at,
             t.recorded_at,
@@ -702,6 +704,16 @@ fn trip_lines(claim: &mediatore_proto::ClaimResponse) -> Vec<String> {
             trap_or_class(t.trap.as_deref(), t.class),
             target_of(t.target.as_ref()),
             t.source.as_str()
+        );
+        if let Some(process) = &t.process {
+            line = format!("{line}\tprocess={process}");
+        }
+        lines.push(line);
+    }
+    // ADR-0079 decision 10: the owner is told the operator holds the VM, and its files.
+    if let Some(until) = claim.quarantined_until {
+        lines.push(format!(
+            "quarantined_until={until}\tthe operator holds the tripped VM, and the workload's files on it, until then; the claim is ended and nothing of it runs"
         ));
     }
     let Some(summary) = &claim.tripwires else {
@@ -723,6 +735,9 @@ fn trip_lines(claim: &mediatore_proto::ClaimResponse) -> Vec<String> {
         }
         if let Some(address) = &e.source_address {
             fields.push(format!("source_address={address}"));
+        }
+        if let Some(process) = &e.process {
+            fields.push(format!("process={process}"));
         }
         lines.push(fields.join("\t"));
     }
@@ -1500,6 +1515,7 @@ mod tests {
                 "at": "2026-11-27T10:01:00Z", "recorded_at": "2026-11-27T10:01:01Z",
                 "kind": "credential", "trap": "aws", "target": { "host": "git.example" },
                 "source": "workload",
+                "process": { "exe": "node", "origin": "image", "jail": true },
             },
             "tripwires": {
                 "updated_at": "2026-11-27T10:02:00Z",
@@ -1508,13 +1524,15 @@ mod tests {
                     { "effect": "tripped", "kind": "credential", "trap": "aws",
                       "target": { "host": "git.example" }, "source": "workload",
                       "containment_ms": 41, "count": 1,
-                      "first_at": "2026-11-27T10:01:00Z", "last_at": "2026-11-27T10:01:00Z" },
+                      "first_at": "2026-11-27T10:01:00Z", "last_at": "2026-11-27T10:01:00Z",
+                      "process": { "exe": "node", "origin": "image", "jail": true } },
                     { "effect": "reported", "kind": "protocol", "class": "foreign_route",
                       "source": "peer", "count": 3,
                       "first_at": "2026-11-27T09:58:00Z", "last_at": "2026-11-27T10:00:30Z" },
                     { "effect": "would_trip", "kind": "port", "trap": "redis",
                       "target": { "port": 6379 }, "source": "drawn", "count": 2,
-                      "first_at": "2026-11-27T09:50:00Z", "last_at": "2026-11-27T09:51:00Z" },
+                      "first_at": "2026-11-27T09:50:00Z", "last_at": "2026-11-27T09:51:00Z",
+                      "process": { "unattributed": "gone" } },
                     { "effect": "reported", "kind": "segment", "class": "pool_inbound",
                       "target": { "port": 22 }, "source": "peer",
                       "source_address": "198.51.100.9", "count": 4,
@@ -1525,10 +1543,10 @@ mod tests {
         assert_eq!(
             trip_lines(&claim),
             [
-                "ended=tripped\tat=2026-11-27T10:01:00Z\trecorded_at=2026-11-27T10:01:01Z\tkind=credential\ttrap=aws\ttarget=git.example\tsource=workload",
-                "tripwire\teffect=tripped\tkind=credential\ttrap=aws\ttarget=git.example\tcount=1\tfirst_at=2026-11-27T10:01:00Z\tlast_at=2026-11-27T10:01:00Z\tcontainment_ms=41",
+                "ended=tripped\tat=2026-11-27T10:01:00Z\trecorded_at=2026-11-27T10:01:01Z\tkind=credential\ttrap=aws\ttarget=git.example\tsource=workload\tprocess=node(origin=image,jail=true)",
+                "tripwire\teffect=tripped\tkind=credential\ttrap=aws\ttarget=git.example\tcount=1\tfirst_at=2026-11-27T10:01:00Z\tlast_at=2026-11-27T10:01:00Z\tcontainment_ms=41\tprocess=node(origin=image,jail=true)",
                 "tripwire\teffect=reported\tkind=protocol\tclass=foreign_route\ttarget=-\tcount=3\tfirst_at=2026-11-27T09:58:00Z\tlast_at=2026-11-27T10:00:30Z",
-                "tripwire\teffect=would_trip\tkind=port\ttrap=redis\ttarget=6379\tcount=2\tfirst_at=2026-11-27T09:50:00Z\tlast_at=2026-11-27T09:51:00Z",
+                "tripwire\teffect=would_trip\tkind=port\ttrap=redis\ttarget=6379\tcount=2\tfirst_at=2026-11-27T09:50:00Z\tlast_at=2026-11-27T09:51:00Z\tprocess=unattributed(gone)",
                 "tripwire\teffect=reported\tkind=segment\tclass=pool_inbound\ttarget=22\tcount=4\tfirst_at=2026-11-27T09:40:00Z\tlast_at=2026-11-27T09:41:00Z\tsource_address=198.51.100.9",
                 "tripwires_overflow=5",
                 "tripwire counts are a lower bound of what was reported, not a ledger",
@@ -1553,6 +1571,27 @@ mod tests {
             trip_lines(&claim),
             [
                 "ended=tripped\tat=2026-11-27T10:01:00Z\trecorded_at=2026-11-27T10:01:00Z\tkind=protocol\tclass=deny_outside_rendered\ttarget=192.0.2.7:22\tsource=peer"
+            ]
+        );
+    }
+
+    #[test]
+    fn sandbox_get_says_until_when_the_operator_holds_a_tripped_vm() {
+        let claim = claim_of(&serde_json::json!({
+            "name": "sb-1", "phase": "Failed",
+            "tripped": {
+                "id": "08799118-4721-4406-85ce-21fcfb09f75b",
+                "at": "2026-11-27T10:01:00Z", "recorded_at": "2026-11-27T10:01:01Z",
+                "kind": "credential", "trap": "aws", "target": { "host": "git.example" },
+                "source": "workload", "contained": true,
+            },
+            "quarantined_until": "2026-11-27T11:01:01Z",
+        }));
+        assert_eq!(
+            trip_lines(&claim),
+            [
+                "ended=tripped\tat=2026-11-27T10:01:00Z\trecorded_at=2026-11-27T10:01:01Z\tkind=credential\ttrap=aws\ttarget=git.example\tsource=workload",
+                "quarantined_until=2026-11-27T11:01:01Z\tthe operator holds the tripped VM, and the workload's files on it, until then; the claim is ended and nothing of it runs",
             ]
         );
     }

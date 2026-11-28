@@ -969,6 +969,10 @@ impl PendingLink {
     }
 }
 
+/// The remote port of the connection a request came on: a request extension the listener sets.
+#[derive(Debug, Clone, Copy)]
+struct PeerPort(u16);
+
 /// An armed proxy's traps and the way to the guest.
 struct Traps {
     plan: TrapPlan,
@@ -991,6 +995,7 @@ impl Traps {
         class: Option<TripClass>,
         host: &str,
         ends: bool,
+        peer_port: u16,
     ) {
         use std::sync::atomic::Ordering;
         if ends && self.enforcing() {
@@ -1009,6 +1014,9 @@ impl Traps {
             trap: trap.map(ToOwned::to_owned),
             class,
             host: host.to_owned(),
+            // The client's port: the guest looks its socket up (ADR-0081 decision 2), while the
+            // client still waits for this proxy's answer. The proxy reads no `/proc`.
+            peer_port,
         });
         if self.link.tx.try_send(message).is_err() {
             if self.enforcing() {
@@ -1301,13 +1309,15 @@ impl Proxy {
     /// When `accept` fails, which ends the proxy and so the claim.
     pub async fn serve(self: Arc<Self>, listener: TcpListener) -> anyhow::Result<()> {
         loop {
-            let (stream, _) = listener.accept().await?;
+            let (stream, peer) = listener.accept().await?;
             // A failure only costs latency (Nagle against delayed ACKs on a streamed answer).
             let _ = stream.set_nodelay(true);
             let proxy = self.clone();
             tokio::spawn(async move {
-                let service = hyper::service::service_fn(move |req| {
+                let service = hyper::service::service_fn(move |mut req: Request<Incoming>| {
                     let proxy = proxy.clone();
+                    // The port the client connected from: what a trip tells the guest.
+                    req.extensions_mut().insert(PeerPort(peer.port()));
                     async move { Ok::<_, std::convert::Infallible>(proxy.handle(req).await) }
                 });
                 if let Err(e) = hyper::server::conn::http1::Builder::new()
@@ -1326,12 +1336,13 @@ impl Proxy {
         if self.is_tripped() {
             return trap_refusal();
         }
+        let peer = req.extensions().get::<PeerPort>().map_or(0, |p| p.0);
         let method = req.method().clone();
         let Some(path_and_query) = req.uri().path_and_query().map(ToString::to_string) else {
             return refuse(&Refusal::new(StatusCode::BAD_REQUEST, "bad_request"));
         };
         // The traps come before everything else and before any log line (decisions 6 and 12).
-        let trapped = match self.check_traps(&method, &path_and_query, req.headers()) {
+        let trapped = match self.check_traps(&method, &path_and_query, req.headers(), peer) {
             Trapped::Refuse(answer) => return answer,
             Trapped::Matched => true,
             Trapped::No => false,
@@ -1346,7 +1357,7 @@ impl Proxy {
             Ok(f) => f,
             Err(r) => {
                 if r.code == NO_ROUTE {
-                    self.tell_unknown_host(&path_and_query, trapped);
+                    self.tell_unknown_host(&path_and_query, trapped, peer);
                 }
                 tracing::warn!(method = method_for_log(&method), path = path_for_log(&path_and_query, trapped).map(tracing::field::display), status = %r.status, code = r.code, "request refused");
                 return refuse(&r);
@@ -1358,7 +1369,7 @@ impl Proxy {
             tracing::warn!(audience = forward.route.audience_label(), host = %forward.route.endpoint, method = method_for_log(&method), "a pull-only route asked from the jail; refused");
             return refuse(&Refusal::new(StatusCode::NOT_FOUND, "pull_only"));
         }
-        match self.guard_body(req, forward.route, trapped) {
+        match self.guard_body(req, forward.route, trapped, peer) {
             Guarded::Refused(answer) => answer,
             Guarded::Plain(req, guard) => self.dispatch(req, forward, &guard).await,
             Guarded::Scanned(req, guard) => self.dispatch(*req, forward, &guard).await,
@@ -1381,6 +1392,7 @@ impl Proxy {
         method: &http::Method,
         path_and_query: &str,
         headers: &http::HeaderMap,
+        peer: u16,
     ) -> Trapped {
         let Some(traps) = &self.traps else {
             return Trapped::No;
@@ -1389,7 +1401,7 @@ impl Proxy {
         let segment = host_segment(path_and_query);
         let host = segment_host(segment);
         if let Some(name) = traps.plan.decoys.get(&host) {
-            traps.tell(TripKind::Route, Some(name), None, &host, true);
+            traps.tell(TripKind::Route, Some(name), None, &host, true, peer);
             tracing::warn!(kind = "route", trap = %name, %host, mode, "a decoy route was named at the proxy: nothing is forwarded, resolved or tunnelled (ADR-0069)");
             return Trapped::Refuse(if traps.enforcing() {
                 trap_refusal()
@@ -1411,7 +1423,14 @@ impl Proxy {
             || HOST_OUTSIDE_THE_GRAMMAR.to_owned(),
             |route| route.endpoint.host.to_ascii_lowercase(),
         );
-        traps.tell(TripKind::Credential, Some(&hit.trap), None, &host, true);
+        traps.tell(
+            TripKind::Credential,
+            Some(&hit.trap),
+            None,
+            &host,
+            true,
+            peer,
+        );
         tracing::warn!(kind = "credential", trap = %hit.trap, %host, mode, "bait in a request's method, path, query or headers at the proxy (ADR-0069)");
         if traps.enforcing() {
             Trapped::Refuse(trap_refusal())
@@ -1425,7 +1444,7 @@ impl Proxy {
     /// own answer is not changed. A request that names no host at all is not a use. When a
     /// trap matched the request (`trapped`, under `shadow`) its host may be the bait itself:
     /// the target is then `invalid`.
-    fn tell_unknown_host(&self, path_and_query: &str, trapped: bool) {
+    fn tell_unknown_host(&self, path_and_query: &str, trapped: bool, peer: u16) {
         let Some(traps) = &self.traps else {
             return;
         };
@@ -1443,6 +1462,7 @@ impl Proxy {
                 reportable_host(&host)
             },
             traps.plan.unknown_host == ClassAction::Trip,
+            peer,
         );
     }
 
@@ -1451,7 +1471,13 @@ impl Proxy {
     /// value. A `traps_body: skip` route (the agent's own conversation) and a request with no
     /// body are forwarded as they came. An encoding the matcher cannot read is `415` under
     /// `enforce`, and under `shadow` forwarded unscanned and logged.
-    fn guard_body(&self, req: Request<Incoming>, route: &Route, trapped: bool) -> Guarded {
+    fn guard_body(
+        &self,
+        req: Request<Incoming>,
+        route: &Route,
+        trapped: bool,
+        peer: u16,
+    ) -> Guarded {
         use hyper::body::Body as _;
         let plain = Guard {
             trapped,
@@ -1493,6 +1519,7 @@ impl Proxy {
                     None,
                     &host,
                     stop == BodyStop::Bait,
+                    peer,
                 );
                 tracing::warn!(kind = "credential", trap = %hit.trap, %host, mode = traps.plan.mode.as_str(), "the bait matcher stopped on a request body at the proxy (ADR-0069)");
             })
@@ -4769,7 +4796,8 @@ mod tests {
             proxy.check_traps(
                 &http::Method::GET,
                 &format!("/{DECOY_HOST}/v1?k={BAIT}"),
-                &http::HeaderMap::new()
+                &http::HeaderMap::new(),
+                0
             ),
             Trapped::No
         ));
@@ -5531,7 +5559,7 @@ mod tests {
         .unwrap()
         .with_traps(plan, link.clone());
         assert!(!proxy.is_tripped());
-        proxy.tell_unknown_host("/nowhere.example/x", false);
+        proxy.tell_unknown_host("/nowhere.example/x", false, 0);
         assert!(
             proxy.is_tripped(),
             "a use that cannot be told ends the proxy's service"
@@ -5543,7 +5571,8 @@ mod tests {
             proxy.check_traps(
                 &http::Method::GET,
                 "/api.anthropic.example/v1/messages",
-                &http::HeaderMap::new()
+                &http::HeaderMap::new(),
+                0
             ),
             Trapped::No
         ));

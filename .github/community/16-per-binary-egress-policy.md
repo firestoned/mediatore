@@ -3,13 +3,18 @@
 
 # 16: Per-binary policy inside a sandbox
 
-**Status: not started** (opened 2026-11-24). A route a claim may use can be narrowed to the
+**Status: not started; phase 2's attribution module built for trips alone, 2026-11-28** (opened 2026-11-24). A route a claim may use can be narrowed to the
 binaries inside the jail that may use it: `git` reaches the Git host, `node` (Claude Code)
 reaches the Anthropic API, and `curl` in the same sandbox reaches neither. The decision is the
 guest's egress proxy's, made per connection from the process that holds the socket, against
 digests taken from the sandbox's image. Needs an ADR (not yet written, and without a number: ADR-0066, once meant for it, went to eligibility by group): it changes
 what the policy bundle carries, what `GET /v1/me` serves and what the jail trusts about a
 process.
+[ADR-0081](../../docs/adr/0081-a-trip-names-the-executable-that-took-the-bait.md) (accepted
+and implemented 2026-11-28) built phase 2's attribution (peer address, socket inode, holders,
+identity) in `crates/mediatore-guest/src/attrib.rs` for a trip alone, where nothing is refused
+on its account. ADR-0081 is not this roadmap's ADR: that one, still unwritten, decides
+enforcement at the proxy, the schema and the image's digests, and can take the module as it is.
 
 Builds on roadmap 06 (the jail's three layers: nsjail, Landlock, seccomp), roadmap 07 (the
 egress proxy, its routes and rules), roadmap 09 and 11 (the signed bundle and how a claim
@@ -102,11 +107,20 @@ Each item is test-first in `confine.rs` or `seccomp.rs`, and proven live in
 
 ### Phase 2: attribution in the proxy
 
-- [ ] An `attrib` module in `crates/mediatore-guest`: socket inode from the peer address, then
+- [x] An `attrib` module in `crates/mediatore-guest`: socket inode from the peer address, then
       holders, then identities. The pure parts are unit-tested against a fake `/proc` tree that
       is never more permissive than the kernel (`rules/testing.md`, rule 2): a socket with no
       holder, two holders of one identity, two of different identities, a holder that has
       exited.
+      *2026-11-28: built for trips alone by ADR-0081, as root in the guest, not in the proxy:
+      `crates/mediatore-guest/src/attrib.rs` (`INET_DIAG` over netlink, a `/proc` scan in two
+      passes bounded at 4096 processes and 50 ms, `/proc/<pid>/exe` opened before the kill), proven
+      against a fake `/proc` and diag never more permissive than the kernel
+      (`a_socket_held_by_one_process_names_its_executable`,
+      `a_forked_socket_with_one_identity_is_one_process`, `holders_of_two_identities_are_ambiguous`,
+      `a_holder_that_exited_is_late_or_gone`) and live on the build host
+      (`each_use_names_the_executable_that_took_the_bait`). Left open: the proxy calling it per
+      connection for enforcement, which this roadmap's ADR decides.*
 - [ ] Each request on a kept-alive connection checked again (question 5).
 - [ ] A live test on the build host: two binaries from one image, only one attributed to the
       route.
