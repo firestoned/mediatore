@@ -934,9 +934,11 @@ mod tests {
 
     #[test]
     fn a_ca_file_without_a_certificate_is_refused() {
-        let dir = std::env::temp_dir().join(format!("mediatore-ca-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("empty.pem");
+        let dir = tempfile::Builder::new()
+            .prefix("mediatore-ca-")
+            .tempdir()
+            .unwrap();
+        let f = dir.path().join("empty.pem");
         std::fs::write(&f, "not a certificate\n").unwrap();
         let err = target(&["--ca-file", f.to_str().unwrap()])
             .api()
@@ -944,7 +946,6 @@ mod tests {
             .expect("a CA file with no certificate is an error")
             .to_string();
         assert!(err.contains("no certificate"), "{err}");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // ----- ADR-0046 decisions 15 and 16: --namespace --------------------------------------
