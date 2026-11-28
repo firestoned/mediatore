@@ -2263,7 +2263,7 @@ pub(crate) mod tests {
             let (status, ..) = r.post(report("shadow", &[segment_event(id)])).await;
             assert_eq!(status, StatusCode::NO_CONTENT);
             let line = line_of(&captured(), id);
-            assert!(line.contains("WARN"), "{line}");
+            assert!(line.contains("WARN"), "the line is not as expected");
             for field in [
                 "attribution=\"member\"".to_owned(),
                 "source_vm=member-1".to_owned(),
@@ -2274,7 +2274,10 @@ pub(crate) mod tests {
                 "source_address=\"192.0.2.7\"".to_owned(),
                 "effect=\"reported\"".to_owned(),
             ] {
-                assert!(line.contains(&field), "{field} in {line}");
+                assert!(
+                    line.contains(&field),
+                    "the trip line lacks an expected field"
+                );
             }
             assert!(
                 line.contains("claim_uid= ") && line.contains("subject= "),
@@ -2350,16 +2353,16 @@ pub(crate) mod tests {
             let line = line_of(&logged, id);
             assert!(
                 line.contains(&format!("attribution=\"{attribution}\"")),
-                "{line}"
+                "the line is not as expected"
             );
             for field in empty.iter().chain(&["source_host= "]) {
-                assert!(line.contains(field), "{field} in {line}");
+                assert!(line.contains(field), "the line lacks an expected field");
             }
         }
         let line = line_of(&logged, host);
         assert!(line.contains("attribution=\"host\"") && line.contains("source_host=host-a"));
         for field in empty {
-            assert!(line.contains(field), "{field} in {line}");
+            assert!(line.contains(field), "the line lacks an expected field");
         }
         assert!(r.untouched().await);
         // An event that is not segment has no attribution at all.
@@ -2369,7 +2372,10 @@ pub(crate) mod tests {
         let (status, ..) = r.post(report("shadow", &[port_event(id)])).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
         let line = line_of(&captured(), id);
-        assert!(line.contains("attribution=\"\""), "{line}");
+        assert!(
+            line.contains("attribution=\"\""),
+            "the line is not as expected"
+        );
     }
 
     #[tokio::test]

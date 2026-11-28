@@ -2830,7 +2830,7 @@ table inet mediatore_sandbox {\n  chain output {\n    type filter hook output pr
         let line = c.final_line();
         assert!(
             line.contains("trap chaff") && !line.contains("45001"),
-            "{line}"
+            "the line is not as expected"
         );
     }
 

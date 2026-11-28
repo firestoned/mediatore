@@ -3084,6 +3084,7 @@ async fn a_segment_events_source_is_named_on_its_line_and_the_named_claim_is_unt
         None,
         None,
         tripwires,
+        false,
     )
     .await;
     h.register_node().await;
@@ -3134,8 +3135,14 @@ async fn a_segment_events_source_is_named_on_its_line_and_the_named_claim_is_unt
         );
     }
     let line = line_of(nobody);
-    assert!(line.contains("attribution=\"unattributed\""), "{line}");
-    assert!(line.contains("source_claim_uid= "), "{line}");
+    assert!(
+        line.contains("attribution=\"unattributed\""),
+        "the line is not as expected"
+    );
+    assert!(
+        line.contains("source_claim_uid= "),
+        "the line is not as expected"
+    );
 
     let held = h.claim_named(&user, &claim.name).await;
     assert_eq!(held.phase, mediatore_proto::ClaimPhase::Bound);
@@ -4227,6 +4234,7 @@ async fn no_catalogue_entry_reaches_a_log_line_the_record_or_the_status() {
         None,
         None,
         tripwires,
+        false,
     )
     .await;
     h.register_node().await;
