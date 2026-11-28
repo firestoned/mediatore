@@ -3128,7 +3128,10 @@ async fn a_segment_events_source_is_named_on_its_line_and_the_named_claim_is_unt
         format!("node=spiffe://{TRUST_DOMAIN}/spire/agent/tpm/{OTHER_EK_HASH}"),
         "claim_uid= ".to_owned(),
     ] {
-        assert!(line.contains(&want), "{want} in {line}");
+        assert!(
+            line.contains(&want),
+            "the trip line lacks an expected field"
+        );
     }
     let line = line_of(nobody);
     assert!(line.contains("attribution=\"unattributed\""), "{line}");

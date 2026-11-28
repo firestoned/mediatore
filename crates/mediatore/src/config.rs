@@ -5315,9 +5315,11 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
 
     /// A directory with a catalogue of `ports` ports and a hex slice key, for `tripwires.catalogue`.
     fn catalogue_files(ports: usize) -> (std::path::PathBuf, String) {
-        let dir =
-            std::env::temp_dir().join(format!("mediatore-catalogue-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("mediatore-catalogue-")
+            .tempdir()
+            .unwrap()
+            .keep();
         let catalogue = serde_json::json!({
             "ports": (0..ports).map(|i| 30_000 + i).collect::<Vec<_>>(),
             "host_stems": ["billing", "ledger"],

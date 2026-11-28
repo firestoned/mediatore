@@ -1464,7 +1464,10 @@ async fn a_probes_source_is_named_from_the_machine_cache_and_its_claim_is_untouc
         format!("source_node=spiffe://{TRUST_DOMAIN}/spire/agent/tpm/{EK_HASH}"),
         format!("source_claim_uid={uid}"),
     ] {
-        assert!(written[0].contains(&want), "{want} in {}", written[0]);
+        assert!(
+            written[0].contains(&want),
+            "the probe line lacks an expected field"
+        );
     }
     assert!(
         written[1].contains("attribution=\"unattributed\""),

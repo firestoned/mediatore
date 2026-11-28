@@ -653,8 +653,11 @@ mod tests {
 
     #[test]
     fn the_file_source_refuses_an_invalid_catalogue_and_a_reload_keeps_the_last_good_one() {
-        let dir = std::env::temp_dir().join(format!("trapslice-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("trapslice-")
+            .tempdir()
+            .unwrap()
+            .keep();
         let path = dir.join("catalogue.json");
         // Unknown fields, out-of-bound counts and a zero port refuse the start.
         for bad in [

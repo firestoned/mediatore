@@ -1568,12 +1568,16 @@ table inet mediatore_sandbox {
             let text = rs.render();
             assert!(
                 text.contains("  set chaff { type inet_service; elements = { 33333, 45001 } }\n"),
-                "{text}"
+                "the rendered ruleset is not as expected"
             );
             assert!(text.contains(
                 "  set chaff_used { type inet_service; size 64; flags dynamic; counter; }\n"
             ));
-            assert_eq!(text.matches(CHAFF_RULE).count(), 1, "{text}");
+            assert_eq!(
+                text.matches(CHAFF_RULE).count(),
+                1,
+                "the rendered ruleset is not as expected"
+            );
             assert_eq!(text.matches("tcp dport @chaff ").count(), 1);
             // In the chain the sandbox uid alone jumps to, after its allowlist and before the
             // `denied` rules, so a chaff port is never `loopback_port` or `private_range`.

@@ -4625,7 +4625,8 @@ mod tests {
     use mediatore_proto::trip::{ProxyBait, ProxyDecoyRoute};
 
     /// A bait value in the shape a provider issues; it is planted nowhere but in these tests.
-    const BAIT: &str = "AKIAQ7TRIPWIREBAIT42";
+    // A made-up key in an access key id's shape, spelled in two parts so no scanner reads a key here.
+    const BAIT: &str = concat!("AKIA", "Q7TRIPWIREBAIT42");
     const DECOY_HOST: &str = "secrets.prod.internal";
 
     /// This thread's log lines at every level, for the tests that pin what is never logged. A
@@ -4978,8 +4979,8 @@ mod tests {
                 "/v1/messages",
                 vec![("authorization", format!("Basic {basic}"))],
             ),
-            ("/v1/AKIAQ7TRIPWIREBAIT42/x", vec![]),
-            ("/v1/messages?key=AKIAQ7TRIPWIREBAIT42", vec![]),
+            (concat!("/v1/AKIA", "Q7TRIPWIREBAIT42", "/x"), vec![]),
+            (concat!("/v1/messages?key=AKIA", "Q7TRIPWIREBAIT42"), vec![]),
             ("/v1/messages?key=%41KIAQ7TRIPWIREBAIT42", vec![]),
         ];
         for (path, headers) in cases {

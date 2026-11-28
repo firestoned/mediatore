@@ -2651,14 +2651,19 @@ mod tests {
                     ),
                     format!("source_claim_uid={}", s.rec.uid),
                 ] {
-                    assert!(lines[0].contains(&want), "{want} in {}", lines[0]);
+                    assert!(
+                        lines[0].contains(&want),
+                        "the probe line lacks an expected field"
+                    );
                 }
                 assert!(
                     lines[1].contains("attribution=\"ambiguous\""),
-                    "{}",
-                    lines[1]
+                    "the second probe is not ambiguous"
                 );
-                assert!(lines[1].contains("source_vm= "), "{}", lines[1]);
+                assert!(
+                    lines[1].contains("source_vm= "),
+                    "the ambiguous probe names a VM"
+                );
             } else {
                 assert!(
                     lines[0].contains("attribution=\"unattributed\""),
