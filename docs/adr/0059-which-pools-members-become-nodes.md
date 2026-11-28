@@ -274,8 +274,8 @@ machines the broker vouches for is the root of that path. It belongs under the s
      2026-11-22, is ADR-0063: with `gateways` set a registry is an audience marked
      `role: registry`, a claim may pull only from a registry its namespace's signed bundles
      grant (`400 registry_not_granted`), and `registries[]` refuses the start. Under
-     `policy.audience_definitions.mode: bundles` that waits on notaio carrying the marker
-     (notaio ADR-0022, Proposed; R-63).
+     `policy.audience_definitions.mode: bundles` that waited on notaio carrying the marker
+     (notaio ADR-0022; R-63), which it does since v0.9.1, read by the broker since 2026-11-28.
    - **What stays global.** In an environment without gateways, `registries[]` and its pull
      credential (A-16) are still the broker's configuration and are served to any bound claim
      whose image names the registry. This ADR does not scope them; decision 8 and the residue of

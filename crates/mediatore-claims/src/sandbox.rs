@@ -1198,7 +1198,7 @@ impl Watcher {
             Err(e) => return Some(format!("workload image {:?}: {e}", spec.workload.image)),
             Ok(image) => {
                 if let Some(reason) = mediatore_proto::image::ungranted_registry(
-                    self.cfg.registry_audiences.as_ref(),
+                    self.cfg.registry_audiences_for(namespace).as_ref(),
                     &spec.audiences,
                     &image,
                 ) {
@@ -1206,7 +1206,10 @@ impl Watcher {
                 }
                 // A registry the gateway places a credential for serves a claim that names its audience (ADR-0043
                 // decision 1); without it the pull would be anonymous and fail later, so say so now.
-                if let Some(audience) = self.cfg.placed_registries.get(&image.registry)
+                if let Some(audience) = self
+                    .cfg
+                    .placed_registries_for(namespace)
+                    .get(&image.registry)
                     && !spec.audiences.contains(audience)
                 {
                     return Some(format!(

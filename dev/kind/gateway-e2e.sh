@@ -976,6 +976,24 @@ spec:
   rules:
     - { method: GET, path: "/**" }
   maxTtlSeconds: 300
+---
+# notaio ADR-0022 (v0.9.1): a registry, marked by role and signed as audience-bundle/v2. No
+# policy grants it, so it needs no ceiling (L014 is a policy's); L037 holds it to reading.
+apiVersion: sandbox.firestoned.io/v1alpha2
+kind: SandboxAudience
+metadata:
+  name: e2e-registry
+  namespace: $NS
+spec:
+  role: registry
+  credential:
+    backend: none
+    placement: proxy
+  endpoints: ["registry.internal:5000"]
+  rules:
+    - { method: GET, path: "/v2/**" }
+    - { method: HEAD, path: "/v2/**" }
+  maxTtlSeconds: 300
 YAML
   # Only now the switch: a policy granting e2e-egress needs its definition visible (notaio L027).
   "${K[@]}" -n notaio-system set env deployment/notaio NOTAIO_AUDIENCE_PLATFORM_NAMESPACE="$NSPLAT" >/dev/null
@@ -983,7 +1001,13 @@ YAML
   audience_published() { "${K[@]}" -n "$1" get configmap "$2-audience" -o jsonpath='{.data.audience\.dsse\.json}' 2>/dev/null | grep -q payload; }
   wait_for "$TIMEOUT" "notaio's $NS/e2e-egress-audience" audience_published "$NS" e2e-egress
   wait_for "$TIMEOUT" "notaio's $NSPLAT/e2e-platform-audience" audience_published "$NSPLAT" e2e-platform
-  echo "notaio published both audience bundles; platform audience namespace $NSPLAT"
+  wait_for "$TIMEOUT" "notaio's $NS/e2e-registry-audience" audience_published "$NS" e2e-registry
+  audience_schema() { "${K[@]}" -n "$1" get configmap "$2-audience" -o jsonpath='{.data.audience\.dsse\.json}' | jq -r .payload | base64 -d | jq -r .schema; }
+  [ "$(audience_schema "$NS" e2e-registry)" = "sandbox.firestoned.io/audience-bundle/v2" ] \
+    || fail "the registry audience was not signed under audience-bundle/v2: $(audience_schema "$NS" e2e-registry)"
+  [ "$(audience_schema "$NS" e2e-egress)" = "sandbox.firestoned.io/audience-bundle/v1" ] \
+    || fail "the API audience did not stay audience-bundle/v1: $(audience_schema "$NS" e2e-egress)"
+  echo "notaio published the three audience bundles (e2e-registry under audience-bundle/v2, the API ones under v1); platform audience namespace $NSPLAT"
 
   say "ADR-0055: the broker restarted once into policy.audience_definitions.mode: bundles, audiences[] removed"
   BUNDLES_MODE=1 broker_policy_config enforce "$NS" "$(cat <<CFG
@@ -1001,6 +1025,10 @@ CFG
   wait_for "$TIMEOUT" "the team definition admitted" log_has "audience definition admitted" "audience=e2e-egress"
   broker_logs | grep -F "audience definition admitted" | grep -F "audience=e2e-egress" | grep -qF "kind=team" || fail "e2e-egress was not admitted as a team audience"
   wait_for "$TIMEOUT" "the platform definition admitted" log_has "audience definition admitted" "audience=e2e-platform"
+  # notaio ADR-0022: the role is read from the signed definition, never guessed from the rules.
+  wait_for "$TIMEOUT" "the registry definition admitted" log_has "audience definition admitted" "audience=e2e-registry"
+  broker_logs | grep -F "audience definition admitted" | grep -F "audience=e2e-registry" | grep -qF "role=registry" || fail "e2e-registry was not admitted as a registry"
+  broker_logs | grep -F "audience definition admitted" | grep -F "audience=e2e-egress" | grep -qF "role=api" || fail "e2e-egress was not admitted as an API audience"
   wait_for "$TIMEOUT" "the team Secret read" log_has "audience credential read (ADR-0055)" "audience=e2e-egress"
   wait_for "$TIMEOUT" "the platform credential read from OpenBao KV" log_has "audience credential read (ADR-0055)" "audience=e2e-platform"
   broker_logs | grep -qF "$TEAM_V1" && fail "the broker logged the team credential"
@@ -1080,6 +1108,6 @@ wait_for "$LOG_WAIT" "the authorizer's claim_gone" authz_has "claim_uid=$CLAIM_U
 wait_for "$LOG_WAIT" "the gateway's claim_gone in the proxy's log" proxy_has probe-released "the gateway refused the tunnel" "claim_gone"
 echo "cut off: the broker's 404 dropped the cache; the workload sees 502 gateway_refused"
 
-[ -z "$AUDIENCES" ] || say "PASS: ADR-0055 holds against a real Envoy: notaio's signed audience bundles serve under bundles mode, a team SandboxAudience's Secret reaches the claim's destination and its rotation is served with no broker restart, a platform audience is read from OpenBao KV, the team audience is refused from another namespace, and no credential is logged"
+[ -z "$AUDIENCES" ] || say "PASS: ADR-0055 holds against a real Envoy: notaio's signed audience bundles serve under bundles mode, a team SandboxAudience's Secret reaches the claim's destination and its rotation is served with no broker restart, a platform audience is read from OpenBao KV, the team audience is refused from another namespace, a registry audience is signed under audience-bundle/v2 and admitted as role=registry (notaio ADR-0022), and no credential is logged"
 [ -z "$POLICY_STATE" ] || say "PASS: ADR-0030 holds against a real Envoy: under shadow the gateway's answer is today's and the broker logs what it would add; under enforce the bundle's exact entry opens at the gateway and the destination answers through it, an entry with rules is never served (P007), the audience endpoints stand; and ADR-0054 decision 6: two sandboxes in two namespaces naming one policy, the second port withdrawn for the one whose namespace no longer draws from the policy's and open for the other"
 say "PASS: ADR-0028 decisions 2 to 5, 7 and 8 hold against a real Envoy through the real forwarder (SDS identity, the validator, the proxy's tunnel through the authorizer with the token swapped in, the cache bounds, the outage, the release)"

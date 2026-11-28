@@ -498,8 +498,13 @@ probe's tunnel then reaches the destination with the team Secret (the destinatio
 `credential_sha256=` and the first 16 hex digits, never the value); the Secret is rotated and the
 next tunnel carries the new one with the broker pod and its restart count unchanged; a sandbox in the
 second namespace naming the team audience is `Failed` with `audience e2e-egress is not configured` and
-no claim; and neither credential appears in the broker's log. The kind notaio is v0.9.0, which
-reads bundle schema v3 and v4 and still signs v3 by default (both tiers green on it on 2026-11-28;
+no claim; and neither credential appears in the broker's log. Since notaio v0.9.1 a third
+audience, `e2e-registry` in the first namespace with `role: registry`, is asserted signed under
+`audience-bundle/v2` (the API ones under `v1`) and admitted with `role=registry` (notaio ADR-0022);
+no policy in the tier grants it, so its pull-only routes are proven over real listeners
+(`a_signed_registry_audience_is_granted_pulled_from_and_kept_from_the_workload`,
+`crates/mediatore/tests/e2e_dev.rs`), not in kind. The kind notaio is v0.9.1, which
+reads bundle schema v3 and v4 and still signs v3 by default (both tiers, and `kind-e2e-policy-v4`, green on it on 2026-11-28, as on v0.9.0 the same day;
 on v0.8.0 and its rc.1 on 2026-11-23; on v0.7.0 and its rc.2 on 2026-11-21; rc.1, the first with
 `SandboxAudience`, on 2026-11-20). Since v0.8.0-rc.1 `make kind-e2e-policy` also writes the older
 bundle back into the policy's own object for the floor to refuse (`Downgrade`), and puts a valid

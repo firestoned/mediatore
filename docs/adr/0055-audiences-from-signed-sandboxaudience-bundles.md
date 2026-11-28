@@ -3,7 +3,7 @@
 
 # ADR-0055: Audiences from signed SandboxAudience bundles, platform or team, read live
 
-**Status:** Accepted, implemented 2026-11-20, released in v0.4.0 (amended at implementation, each amendment in its decision: decision 1 reads the policy namespaces too and names the floor objects, decision 2 refuses both sides of a collision from the namespaces that see both and reads a snapshot per decision, decision 4 lists the checks built, decision 5 polls with `get` and does not zeroize; a `caRef` and a `basic` operator-held credential are refused, `NotBuilt`; threat-model pass of 2026-11-20, R-56 to R-60) · **Date:** 2026-11-20
+**Status:** Accepted, implemented 2026-11-20, released in v0.4.0 (amended at implementation, each amendment in its decision: decision 1 reads the policy namespaces too and names the floor objects, decision 2 refuses both sides of a collision from the namespaces that see both and reads a snapshot per decision, decision 4 lists the checks built, decision 5 polls with `get` and does not zeroize; a `caRef` and a `basic` operator-held credential are refused, `NotBuilt`; threat-model pass of 2026-11-20, R-56 to R-60) · **Amended:** 2026-11-28 (decision 4: a definition's `role` is read, notaio v0.9.1, and a registry is checked against `L037`; see ADR-0063's implementation notes) · **Date:** 2026-11-20
 
 Roadmap 04 (audiences and backends) and roadmap 11 (policy at the gateway). The consumer side of
 notaio's [ADR-0020](https://github.com/firestoned/notaio/blob/main/docs/adr/0020-sandbox-audience.md)
@@ -119,6 +119,11 @@ This ADR is how the broker reads it.
    (notaio ADR-0020) and the broker resolves it in the audience's own namespace, whatever the
    bundle says elsewhere. A platform audience must come from `platform_namespace` and nowhere
    else.
+
+   *Amended 2026-11-28 (notaio v0.9.1, its ADR-0022): a definition's `role` is read. A
+   `role: registry` definition must name at least one endpoint and have at least one rule, every
+   one `GET` or `HEAD` under `/v2/` (notaio's `L037`), or it is not taken (`L037`); taken, it is
+   a registry audience exactly as ADR-0063 has one in the file.*
 
    notaio publishes audience bundles only once `NOTAIO_AUDIENCE_PLATFORM_NAMESPACE` is set; until
    then it reconciles no `SandboxAudience` and policies behave as before. So a deployment turns

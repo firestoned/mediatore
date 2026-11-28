@@ -207,6 +207,27 @@ impl Harness {
             policy,
             catalog,
             mediatore_api::Tripwires::default(),
+            false,
+        )
+        .await
+    }
+
+    /// [`Self::start_catalog`] in an environment with gateways, where a claim pulls only from a
+    /// registry one of its `role: registry` audiences serves (ADR-0063 decision 4): the catalog's
+    /// registry definitions (notaio ADR-0022) are the only ones, the file listing none under
+    /// `bundles`.
+    async fn start_catalog_with_gateways(
+        namespaces: Namespaces,
+        catalog: mediatore_api::AudienceCatalogSource,
+    ) -> Self {
+        Self::start_tripwires(
+            namespaces,
+            None,
+            std::collections::BTreeMap::new(),
+            None,
+            Some(catalog),
+            mediatore_api::Tripwires::default(),
+            true,
         )
         .await
     }
@@ -229,6 +250,7 @@ impl Harness {
             None,
             None,
             tripwires,
+            false,
         )
         .await
     }
@@ -244,6 +266,7 @@ impl Harness {
         policy: Option<mediatore_api::PolicyEgress>,
         catalog: Option<mediatore_api::AudienceCatalogSource>,
         tripwires: mediatore_api::Tripwires,
+        registries_by_audience: bool,
     ) -> Self {
         let file = catalog.is_none();
         let idp = FakeIdp::start().await;
@@ -322,7 +345,7 @@ impl Harness {
             )]
             .into_iter()
             .collect(),
-            registry_audiences: None,
+            registry_audiences: registries_by_audience.then(std::collections::BTreeMap::new),
             policy_egress: policy,
             sandboxes: None,
             namespaces: with_fixture_issuer(namespaces, &idp.issuer),
@@ -2631,6 +2654,7 @@ fn audience_definition(endpoint: &str) -> mediatore_policy::types::AudienceDefin
         AudienceCredential, AudienceDefinition, Backend as B, CredentialFormat, Placement,
     };
     AudienceDefinition {
+        role: mediatore_policy::types::AudienceRole::Api,
         credential: AudienceCredential {
             // `none`: a team audience may not mint with the platform's keys (L022).
             backend: B::None,
@@ -2727,6 +2751,123 @@ async fn a_team_audience_is_claimed_in_its_namespace_and_unknown_from_another() 
     // The file's audiences are gone under bundles.
     let (status, body) = refusal(h.create_naming(&admin, "infra", AUDIENCE).await).await;
     assert_eq!((status, body.error.as_str()), (400, "unknown_audience"));
+}
+
+/// notaio ADR-0022 (v0.9.1): a `role: registry` definition, signed as `audience-bundle/v2`, is
+/// served under `bundles` as the file's registry audience is under `config` (ADR-0063 decisions 2
+/// and 5): it grants its registry to a claim that names it, a claim that does not is refused
+/// `registry_not_granted`, and its route is the puller's alone, left out of the jail's egress.
+#[tokio::test]
+async fn a_signed_registry_audience_is_granted_pulled_from_and_kept_from_the_workload() {
+    let now = jiff::Timestamp::now();
+    let mut registry = audience_definition("mirror.home.example:443");
+    registry.role = mediatore_policy::types::AudienceRole::Registry;
+    registry.rules = vec![mediatore_policy::types::EndpointRule {
+        method: "GET".into(),
+        path: "/v2/**".into(),
+    }];
+    let signed = [
+        ("team.test", audience_definition("team.home.example:443")),
+        ("mirror.test", registry),
+    ]
+    .map(|(name, d)| {
+        (
+            name,
+            mediatore_testkit::policy::signed_audience(now, 1, "team-a", name, d),
+        )
+    });
+    assert_eq!(
+        signed[1].1.payload.schema,
+        "sandbox.firestoned.io/audience-bundle/v2"
+    );
+    // The testkit signs every bundle under one key; a further signing hands over its keys.
+    let keys = mediatore_testkit::policy::signed_audience(
+        now,
+        1,
+        PLATFORM,
+        "keys.test",
+        audience_definition("keys.home.example:443"),
+    )
+    .keys;
+    let reflector = mediatore_claims::audience::AudienceReflector::new(
+        MemoryStore::shared(),
+        keys,
+        PLATFORM.into(),
+        vec![PLATFORM.into(), "infra".into(), "team-a".into()],
+    );
+    for ns in [PLATFORM, "infra", "team-a"] {
+        reflector.resynced(ns, &std::collections::HashSet::new());
+    }
+    for (name, a) in &signed {
+        let cm = mediatore_testkit::policy::audience_configmap("team-a", name, &a.envelope);
+        assert!(matches!(
+            reflector.applied(&cm).await,
+            mediatore_claims::audience::AudienceOutcome::Admitted { .. }
+        ));
+    }
+    let catalog = mediatore_api::AudienceCatalogSource {
+        live: reflector.live(),
+        credentials: Arc::new(mediatore_claims::credential::CredentialCache::new(
+            SignedDuration::from_secs(60),
+        )),
+    };
+    let h = Harness::start_catalog_with_gateways(tenant_map(), catalog).await;
+    h.register_node().await;
+    let tenant = h.login_in("octocat", &[TEAM_A_GROUP]);
+    let create = |audiences: &[&str]| {
+        h.http
+            .post(format!("{}/v1/claims", h.user_url))
+            .bearer_auth(&tenant)
+            .json(&serde_json::json!({
+                "pool_ref": "pool-a",
+                "ttl_seconds": 3600,
+                "audiences": audiences,
+                "namespace": "team-a",
+                "workload": { "image": "mirror.home.example/team/agent:1" },
+            }))
+            .send()
+    };
+
+    let (status, body) = refusal(create(&["team.test"]).await.expect("create")).await;
+    assert_eq!(
+        (status, body.error.as_str()),
+        (400, "registry_not_granted"),
+        "an API audience grants no registry"
+    );
+
+    let resp = create(&["team.test", "mirror.test"]).await.expect("create");
+    assert_eq!(resp.status(), 201, "the signed registry audience grants it");
+    let (status, me) = h
+        .sandbox(reqwest::Method::GET, "/v1/me", &node_svid(), None)
+        .await;
+    assert_eq!(status, 200, "{me}");
+    let me: serde_json::Value = serde_json::from_str(&me).expect("me");
+    let pull_only = |audience: &str| {
+        me["routes"]
+            .as_array()
+            .expect("routes")
+            .iter()
+            .find(|r| r["audience"] == audience)
+            .unwrap_or_else(|| panic!("the {audience} route: {me}"))["pull_only"]
+            .as_bool()
+            .unwrap_or(false)
+    };
+    assert!(
+        pull_only("mirror.test"),
+        "the registry's route is the puller's"
+    );
+    assert!(!pull_only("team.test"), "an API route is the workload's");
+    let hosts: Vec<&str> = me["egress"]
+        .as_array()
+        .expect("egress")
+        .iter()
+        .filter_map(|e| e["host"].as_str())
+        .collect();
+    assert_eq!(
+        hosts,
+        ["team.home.example"],
+        "the jail does not reach the registry"
+    );
 }
 
 // ---------- ADR-0069 decisions 8 and 9: a trip at the broker ----------
@@ -2995,6 +3136,7 @@ async fn a_tripped_claims_last_output_reaches_its_owner_after_the_report() {
         None,
         None,
         tripwires,
+        false,
     )
     .await;
     h.register_node().await;
@@ -3328,6 +3470,7 @@ impl Harness {
             policy,
             None,
             tripwires,
+            false,
         )
         .await
     }

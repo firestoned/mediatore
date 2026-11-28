@@ -9,7 +9,8 @@
 [ADR-0054](0054-which-policies-a-namespace-may-name.md) (decision 6: a `policyRef` is resolved
 in the sources of the sandbox's namespace; the resolution across the watched namespaces is
 withdrawn) · 2026-11-28 (decision 1: the pin is notaio v0.9.0, bundle schema v3 and v4 both
-admitted, v4 not required)
+admitted, v4 not required; the same day v0.9.1, which adds the registry audience of notaio
+ADR-0022)
 
 Roadmap 09, the first step of notaio's roadmap 00 (M3, "integrate the consumers"), phase 1.
 Decides notaio's question D3 (where a sandbox names its policy) for this phase. Amends
@@ -62,6 +63,13 @@ where they disagree is from refused sandboxes. This ADR reads the bundle first a
    Any other schema or payload type is refused. The conformance tests run notaio's v3 and v4
    vectors separately and check every accepted vector against the kit's schema of its version
    (`crates/mediatore-policy/src/lib.rs`).*
+
+   *Amended 2026-11-28, later the same day: the pin is notaio v0.9.1. The policy bundle is
+   unchanged; the release adds `role: api | registry` on an audience definition and the
+   `audience-bundle/v2` schema a registry definition is signed under (notaio ADR-0022), which the
+   broker reads under [ADR-0055](0055-audiences-from-signed-sandboxaudience-bundles.md) and
+   [ADR-0063](0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md)
+   as amended that day.*
 
 2. **The trusted keys are configuration, never cluster state.** A new `policy` section:
 

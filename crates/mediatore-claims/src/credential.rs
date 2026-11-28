@@ -454,6 +454,7 @@ mod tests {
 
     fn definition(source: Option<CredentialSource>, backend: Backend) -> AudienceDefinition {
         AudienceDefinition {
+            role: mediatore_policy::types::AudienceRole::Api,
             credential: AudienceCredential {
                 backend,
                 placement: Placement::Gateway,

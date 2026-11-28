@@ -1161,9 +1161,13 @@ claim carries `reason=pull_failed attempts=N error=<kind>` in `mediatore sandbox
 broker logs `the claim's image could not be pulled` at `warn`, and the guest stops without
 systemd starting it again. The guest's journal keeps the whole error.
 
-Under `policy.audience_definitions.mode: bundles` no registry is granted yet: notaio's
-`SandboxAudience` carries no `role` (ADR-0063, implementation notes), so with gateways every
-image is refused there until it does.
+Under `policy.audience_definitions.mode: bundles` a registry is a `SandboxAudience` with
+`role: registry` (notaio v0.9.1, its ADR-0022), served exactly as the file's: see "A registry
+audience" in [the policy bundle guide](the-policy-bundle.md). Before that pin the broker had no
+way to read the marker from a bundle, so with gateways every image was refused there. Run
+`shadow` first: the comparison counts `role`, so a file registry whose `SandboxAudience` lacks
+the marker is reported as a difference. A registry on your own PKI (`ca_file`) stays in the file
+until a `caRef` is served from a bundle.
 
 With `/etc/mediatore/gateways` present the image loads a second table at boot,
 `inet mediatore_host`, before the agent and the guest may start (ADR-0029 decision 3;

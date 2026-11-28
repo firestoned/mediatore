@@ -23,7 +23,7 @@ use kube::runtime::WatchStreamExt as _;
 use kube::runtime::watcher::{self, Event};
 use kube::{Api, Client, ResourceExt};
 use mediatore_policy::types::{
-    AudienceDefinition, Backend, CredentialFormat, CredentialSource, Placement,
+    AudienceDefinition, AudienceRole, Backend, CredentialFormat, CredentialSource, Placement,
 };
 use mediatore_policy::{AudienceBundlePayload, Envelope, Refusal, TrustedKeys, admit_audience};
 use mediatore_proto::{Endpoint, EndpointRule};
@@ -133,6 +133,11 @@ pub enum Inadmissible {
     /// Something this broker cannot serve yet; refused rather than served without it.
     #[error("{0} is not served by this broker yet")]
     NotBuilt(&'static str),
+    /// A registry audience (`role: registry`, notaio ADR-0022) that names no endpoint, has no rules
+    /// or has a rule other than `GET` or `HEAD` under `/v2/` (notaio's `L037`, mediatore ADR-0063
+    /// decision 2): a registry is pulled from, never written to.
+    #[error("a registry audience {0}")]
+    Registry(String),
 }
 
 impl Inadmissible {
@@ -147,6 +152,7 @@ impl Inadmissible {
             Self::NoSource => "NoSource",
             Self::NoTtl => "NoTtl",
             Self::NotBuilt(_) => "NotBuilt",
+            Self::Registry(_) => "L037",
         }
     }
 }
@@ -273,6 +279,9 @@ pub fn audience_of(
     endpoints.sort();
     endpoints.dedup();
     let rules = d.rules.iter().map(rule).collect::<Result<Vec<_>, _>>()?;
+    if d.role == AudienceRole::Registry {
+        registry_reads_only(&endpoints, &rules)?;
+    }
     Ok(Audience {
         namespace: content.audience.namespace.clone(),
         name: content.audience.name.clone(),
@@ -284,6 +293,54 @@ pub fn audience_of(
         endpoints,
         rules,
     })
+}
+
+/// notaio's `L037`, checked again on read (ADR-0055 decision 4): a registry audience names at least
+/// one registry, and has rules, every one `GET` or `HEAD` under `/v2/`. Stricter than the file's
+/// check (ADR-0063 decision 2), which allows an empty list: a bundle is never wider than notaio lets
+/// it be.
+fn registry_reads_only(endpoints: &[Endpoint], rules: &[EndpointRule]) -> Result<(), Inadmissible> {
+    if endpoints.is_empty() {
+        return Err(Inadmissible::Registry("names no endpoint".into()));
+    }
+    if rules.is_empty() {
+        return Err(Inadmissible::Registry(
+            "has no rules, which would admit every method and path".into(),
+        ));
+    }
+    if let Some(r) = rules.iter().find(|r| {
+        let method = r.method.to_ascii_uppercase();
+        !((method == "GET" || method == "HEAD") && r.path.starts_with("/v2/"))
+    }) {
+        return Err(Inadmissible::Registry(format!(
+            "admits only GET and HEAD under /v2/, got {} {}",
+            r.method, r.path
+        )));
+    }
+    Ok(())
+}
+
+impl Audience {
+    /// Whether the definition is of `role: registry` (notaio ADR-0022): an image registry the
+    /// claim's image is pulled from, its routes the puller's alone (mediatore ADR-0063 decision 5).
+    #[must_use]
+    pub fn is_registry(&self) -> bool {
+        self.definition.role == AudienceRole::Registry
+    }
+
+    /// The registries a registry audience serves, by the name an image reference on them carries
+    /// (the host, with the port only when it is not 443), as the file's `role: registry` audience
+    /// serves its `egress` (ADR-0063 decision 2). Empty for an API audience.
+    #[must_use]
+    pub fn registries(&self) -> std::collections::BTreeSet<String> {
+        if !self.is_registry() {
+            return std::collections::BTreeSet::new();
+        }
+        self.endpoints
+            .iter()
+            .map(mediatore_proto::image::registry_name)
+            .collect()
+    }
 }
 
 /// Why a name does not resolve from a namespace.
@@ -406,6 +463,44 @@ impl AudienceCatalog {
         })
     }
 
+    /// The live definitions that resolve from `namespace`: each [`Self::visible_from`] it whose name
+    /// resolves to that very definition, so a collision serves neither side.
+    pub fn served_from<'a>(
+        &'a self,
+        namespace: &'a str,
+        now: Timestamp,
+    ) -> impl Iterator<Item = &'a Arc<Audience>> + 'a {
+        self.visible_from(namespace, now).filter(move |a| {
+            self.resolve(namespace, &a.name, now)
+                .is_ok_and(|r| Arc::ptr_eq(r, a))
+        })
+    }
+
+    /// Per audience of `role: registry` a claim in `namespace` can name, the registries it serves
+    /// (ADR-0063 decision 2, from notaio ADR-0022's marker): the catalog's answer to what the file's
+    /// `role: registry` audiences answer under `config`.
+    #[must_use]
+    pub fn registry_audiences(
+        &self,
+        namespace: &str,
+        now: Timestamp,
+    ) -> BTreeMap<String, std::collections::BTreeSet<String>> {
+        self.served_from(namespace, now)
+            .filter(|a| a.is_registry())
+            .map(|a| (a.name.clone(), a.registries()))
+            .collect()
+    }
+
+    /// The registries a claim in `namespace` reaches through a gateway-placed registry audience
+    /// (ADR-0043 decision 1), each with that audience: a sandbox whose image is on one must name it.
+    #[must_use]
+    pub fn placed_registries(&self, namespace: &str, now: Timestamp) -> BTreeMap<String, String> {
+        self.served_from(namespace, now)
+            .filter(|a| a.is_registry() && a.definition.credential.placement == Placement::Gateway)
+            .flat_map(|a| a.registries().into_iter().map(|r| (r, a.name.clone())))
+            .collect()
+    }
+
     /// The definition of `name` for a claim whose record lives in `namespace` (ADR-0055 decisions 2
     /// and 3): the team audience of that namespace or the platform audience of that name, never
     /// both, never another namespace's team audience, and never one sharing an endpoint with
@@ -454,6 +549,8 @@ impl AudienceCatalog {
 /// (ADR-0055 decision 8). Names and values a log may carry, never a credential or a reference.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shape {
+    /// `api` or `registry` (ADR-0063 decision 2, notaio ADR-0022).
+    pub role: &'static str,
     /// `sts`, `secret`, `delegated`, `entra-obo` or `none`.
     pub backend: &'static str,
     /// `gateway` or `proxy`.
@@ -477,6 +574,7 @@ impl Shape {
     #[must_use]
     #[allow(clippy::too_many_arguments)] // one argument per compared field, each named at the call
     pub fn new(
+        role: &'static str,
         backend: &'static str,
         placement: &'static str,
         format: &'static str,
@@ -493,6 +591,7 @@ impl Shape {
             v
         };
         Self {
+            role,
             backend,
             placement,
             format,
@@ -536,6 +635,10 @@ pub const fn backend_name(b: Backend) -> &'static str {
 #[must_use]
 pub fn shape_of(d: &AudienceDefinition) -> Shape {
     Shape::new(
+        match d.role {
+            AudienceRole::Api => "api",
+            AudienceRole::Registry => "registry",
+        },
         backend_name(d.credential.backend),
         match d.credential.placement {
             Placement::Gateway => "gateway",
@@ -562,6 +665,7 @@ pub fn differences(file: &Shape, bundle: &Shape) -> Vec<&'static str> {
             out.push(name);
         }
     };
+    check("role", file.role == bundle.role);
     check("backend", file.backend == bundle.backend);
     check("placement", file.placement == bundle.placement);
     check("format", file.format == bundle.format);
@@ -843,6 +947,7 @@ impl AudienceReflector {
                     namespace = %namespace,
                     audience = %name,
                     kind = %kind.as_str(),
+                    role = %if a.is_registry() { "registry" } else { "api" },
                     version,
                     not_after = %a.not_after,
                     "audience definition admitted"
@@ -1050,6 +1155,7 @@ mod tests {
 
     fn definition(endpoint: &str) -> AudienceDefinition {
         AudienceDefinition {
+            role: mediatore_policy::types::AudienceRole::Api,
             credential: AudienceCredential {
                 backend: Backend::Secret,
                 placement: Placement::Gateway,
@@ -1255,6 +1361,140 @@ mod tests {
         d.credential.format = CredentialFormat::Basic;
         let r = audience_of(&payload("team-a", "a", d), PLATFORM).unwrap_err();
         assert_eq!(r.code(), "NotBuilt", "{r}");
+    }
+
+    /// A registry definition (notaio ADR-0022, `role: registry`) in the shape the file's registry
+    /// audience has (ADR-0063 decision 2): anonymous through the proxy, reading `/v2/` only.
+    fn registry_definition(endpoints: &[&str]) -> AudienceDefinition {
+        let mut d = definition(endpoints[0]);
+        d.role = AudienceRole::Registry;
+        d.credential.backend = Backend::None;
+        d.credential.placement = Placement::Proxy;
+        d.credential.source = None;
+        d.endpoints = endpoints.iter().map(|e| (*e).to_owned()).collect();
+        d.rules = ["GET", "HEAD"]
+            .into_iter()
+            .map(|m| mediatore_policy::types::EndpointRule {
+                method: m.into(),
+                path: "/v2/**".into(),
+            })
+            .collect();
+        d
+    }
+
+    #[test]
+    fn a_registry_definition_is_a_registry_audience_serving_its_registries() {
+        let d = registry_definition(&["Registry.Example.com:443", "mirror.example.com:5000"]);
+        let a = audience_of(&payload("team-a", "mirror", d), PLATFORM).unwrap();
+        assert!(a.is_registry());
+        assert_eq!(
+            a.registries().into_iter().collect::<Vec<_>>(),
+            ["mirror.example.com:5000", "registry.example.com"]
+        );
+        let api = admitted("team-a", "artifactory", "artifactory.example.com:443");
+        assert!(!api.is_registry());
+        assert!(
+            api.registries().is_empty(),
+            "an API audience serves no registry"
+        );
+    }
+
+    #[test]
+    fn a_registry_definition_that_could_write_or_names_nothing_is_refused() {
+        let refused = |d: AudienceDefinition| {
+            audience_of(&payload("team-a", "mirror", d), PLATFORM)
+                .unwrap_err()
+                .code()
+        };
+        let mut d = registry_definition(&["registry.example.com:443"]);
+        d.rules.clear();
+        assert_eq!(refused(d), "L037", "no rules would admit every method");
+        for (method, path) in [("PUT", "/v2/**"), ("*", "/v2/**"), ("GET", "/api/**")] {
+            let mut d = registry_definition(&["registry.example.com:443"]);
+            d.rules.push(mediatore_policy::types::EndpointRule {
+                method: method.into(),
+                path: path.into(),
+            });
+            assert_eq!(refused(d), "L037", "{method} {path}");
+        }
+        let mut d = registry_definition(&["registry.example.com:443"]);
+        d.endpoints.clear();
+        assert_eq!(refused(d), "L037", "a registry names at least one endpoint");
+        let mut d = registry_definition(&["registry.example.com:443"]);
+        d.rules[0].method = "get".into();
+        assert!(
+            audience_of(&payload("team-a", "mirror", d), PLATFORM).is_ok(),
+            "the method is read as the file reads it, case aside"
+        );
+    }
+
+    #[test]
+    fn the_catalog_says_which_registries_a_namespace_may_pull_from() {
+        let mut placed = registry_definition(&["private.example.com:443"]);
+        // A team audience's backend is `secret` or `none` (L022): an anonymous route the gateway serves.
+        placed.credential.placement = Placement::Gateway;
+        let c = AudienceCatalog::new(PLATFORM)
+            .with(
+                audience_of(
+                    &payload(
+                        PLATFORM,
+                        "mirror",
+                        registry_definition(&["mirror.example.com:443"]),
+                    ),
+                    PLATFORM,
+                )
+                .unwrap(),
+            )
+            .with(
+                audience_of(
+                    &payload(
+                        "team-a",
+                        "team-registry",
+                        registry_definition(&["team.example.com:5000"]),
+                    ),
+                    PLATFORM,
+                )
+                .unwrap(),
+            )
+            .with(audience_of(&payload("team-a", "private", placed), PLATFORM).unwrap())
+            .with(admitted("team-a", "api", "api.example.com:443"));
+        let names_in = |c: &AudienceCatalog, ns: &str| {
+            c.registry_audiences(ns, now())
+                .into_iter()
+                .map(|(a, r)| format!("{a}={}", r.into_iter().collect::<Vec<_>>().join(",")))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names_in(&c, "team-a"),
+            [
+                "mirror=mirror.example.com",
+                "private=private.example.com",
+                "team-registry=team.example.com:5000"
+            ]
+        );
+        assert_eq!(
+            names_in(&c, "team-b"),
+            ["mirror=mirror.example.com"],
+            "another namespace's team registry is not seen"
+        );
+        assert_eq!(
+            c.placed_registries("team-a", now()),
+            BTreeMap::from([("private.example.com".to_owned(), "private".to_owned())])
+        );
+        assert!(c.placed_registries("team-b", now()).is_empty());
+        // A team registry shadowing the platform one's name serves neither in that namespace.
+        let c = c.with(
+            audience_of(
+                &payload(
+                    "team-b",
+                    "mirror",
+                    registry_definition(&["b.example.com:443"]),
+                ),
+                PLATFORM,
+            )
+            .unwrap(),
+        );
+        assert_eq!(names_in(&c, "team-b"), Vec::<String>::new());
     }
 
     #[test]

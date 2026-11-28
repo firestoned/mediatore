@@ -1079,7 +1079,7 @@ async fn create_claim(
     // With gateways, a claim pulls only from a registry one of its own audiences of `role: registry` serves (ADR-0063
     // decision 2): one answer whether the registry is another namespace's or nobody's.
     if let Some(reason) = mediatore_proto::image::ungranted_registry(
-        st.registry_audiences.as_ref(),
+        view.registry_audiences(),
         &req.audiences,
         &image,
     ) {
@@ -2772,7 +2772,7 @@ fn handed(st: &AppState, rec: &ClaimRecord) -> (Vec<Endpoint>, Vec<Route>) {
             // ADR-0040: the gateways' inject port, on the routes of an audience placed
             // there; every other route is placed by the proxy.
             inject_port: view.inject(a).is_some().then_some(st.inject_port).flatten(),
-            pull_only: is_registry(st, a),
+            pull_only: view.is_registry(a),
         })
         .chain(direct.into_iter().map(|e| Route {
             traps_body: mediatore_proto::trip::TrapsBody::Match,
@@ -2994,18 +2994,12 @@ fn served_direct_egress(st: &AppState, rec: &ClaimRecord, audience: &[Endpoint])
 /// The endpoints of the claim's audiences of `role: registry` (ADR-0063 decision 5): the guest's puller reaches them,
 /// through the proxy's pull listener and a gateway, and the workload does not.
 fn pull_endpoints(st: &AppState, rec: &ClaimRecord) -> Vec<Endpoint> {
+    let view = st.view(&rec.namespace);
     claim_audiences(st, rec)
-        .filter(|a| is_registry(st, a))
+        .filter(|a| view.is_registry(a))
         .filter_map(|a| effective(st, rec, a))
         .flat_map(|e| e.egress)
         .collect()
-}
-
-/// Whether `audience` is of `role: registry` (ADR-0063 decision 2), where that role is in force.
-fn is_registry(st: &AppState, audience: &str) -> bool {
-    st.registry_audiences
-        .as_ref()
-        .is_some_and(|m| m.contains_key(audience))
 }
 
 /// The endpoints of the claim's gateway-placed audiences (ADR-0040): reachable through the
@@ -9088,6 +9082,7 @@ mod tests {
 
         fn def(backend: B, placement: P, endpoint: &str) -> AudienceDefinition {
             AudienceDefinition {
+                role: mediatore_policy::types::AudienceRole::Api,
                 credential: AudienceCredential {
                     backend,
                     placement,
