@@ -62,6 +62,7 @@ flowchart LR
     data-asset-workload-output["Workload output (the Secret ring)"]
     data-asset-host-signing-ca-bundle["Per-host signing CA bundle (x509pop trust anchors, ADR-0049)"]
     data-asset-trap-draw["The claim's tripwire draw (ADR-0069)"]
+    data-asset-trap-catalogue["The deployment's trap catalogue and its slice key (ADR-0080)"]
     subgraph sg_system-mediatore [System Mediatore]
         service-mediatore-user-api
         service-mediatore-sandbox-api
@@ -71,6 +72,7 @@ flowchart LR
         data-asset-sts-signing-key
         data-asset-agentsandbox-cr
         data-asset-policy-trusted-keys
+        data-asset-trap-catalogue
     end
     subgraph sg_system-sandbox-vm [System Sandbox Vm]
         service-spire-agent
@@ -161,6 +163,7 @@ flowchart LR
     service-guest-agent -->|mTLS| service-mediatore-sandbox-api
     service-mediatore-sandbox-api -->|HTTPS| data-asset-claim-store
     service-egress-gateway --> service-egress-gateway
+    service-mediatore-sandbox-api -->|HTTPS| service-kubernetes-api
 ```
 
 <sub>Source: nodes and relationships in `architecture.json`.</sub>

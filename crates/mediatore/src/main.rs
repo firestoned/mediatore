@@ -250,6 +250,8 @@ async fn serve(path: &std::path::Path) -> anyhow::Result<()> {
 
     // The classified refusals of ADR-0070, written as audit lines once a minute.
     mediatore_api::spawn_flush(state.clone(), mediatore_api::tripwires::FOLD_FLUSH_EVERY);
+    // The deployment's trap catalogue (ADR-0080), read again while the broker runs.
+    state.tripwires.watch_catalogue();
     let user = tokio::net::TcpListener::bind(&cfg.listen.user).await?;
     let sandbox = tokio::net::TcpListener::bind(&cfg.listen.sandbox).await?;
     tracing::info!(user = %cfg.listen.user, sandbox = %cfg.listen.sandbox, "listening");
@@ -279,13 +281,19 @@ async fn serve(path: &std::path::Path) -> anyhow::Result<()> {
                 .await
                 .map_err(std::io::Error::other)
         };
+        let machines_client = client.clone();
         let w = async {
             claim_watcher(&cfg, client, &state, bundles)
                 .await
                 .map_err(std::io::Error::other)
         };
-        tokio::try_join!(u, s, w, p, aud)?;
+        let cache = machine_cache(machines_client, state.tripwires.machines.clone());
+        tokio::try_join!(u, s, w, p, aud, cache)?;
     } else {
+        // No cluster to watch (ADR-0078 decision 1): the cache lists nothing at once, so only the
+        // declared segment hosts are named.
+        state.tripwires.machines.replace_machines(&[]);
+        state.tripwires.machines.replace_claims(&[]);
         if cfg.policy.is_some() {
             tracing::warn!("policy configured but no cluster client (dev_mode): no bundle is read");
         }
@@ -457,6 +465,19 @@ async fn policy_reflector(
     }
 }
 
+/// The machine cache's watches (ADR-0078 decision 1) on every replica, outside the Lease: the
+/// routes of every replica name a probe's source from it. Until shutdown. A watch that ends is
+/// an error, so the pod restarts with the cause in its log.
+async fn machine_cache(
+    client: kube::Client,
+    cache: Arc<mediatore_claims::machines::MachineCache>,
+) -> std::io::Result<()> {
+    tokio::select! {
+        r = mediatore_claims::machines::run(client, cache) => r.map_err(std::io::Error::other),
+        () = shutdown() => Ok(()),
+    }
+}
+
 /// The claim watcher on the replica holding the Lease (ADR-0011), until shutdown, reading
 /// the reflector's `bundles` when it creates a record.
 async fn claim_watcher(
@@ -518,6 +539,8 @@ async fn claim_watcher(
             // shared Provider lives.
             x509pop_pools: cfg.watcher.x509pop_pool_set(),
             provider_namespace: cfg.watcher.provider_namespace.clone(),
+            // ADR-0079: how long a VM that contained its own trip is held, and how many at once.
+            quarantine: cfg.tripwires.quarantine.watcher(),
             ..WatcherConfig::default()
         },
     );

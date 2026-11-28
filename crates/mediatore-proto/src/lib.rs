@@ -1341,6 +1341,10 @@ pub struct ClaimResponse {
     /// The claim's trip events, folded (ADR-0069 decision 9); absent when it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tripwires: Option<trip::TripSummary>,
+    /// Until when the operator holds the tripped VM, and with it the workload's files
+    /// (ADR-0079 decisions 5 and 10); absent for a claim that is not held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantined_until: Option<Timestamp>,
 }
 
 /// `GET /v1/me`, answered to the in-guest agent over the node SVID.

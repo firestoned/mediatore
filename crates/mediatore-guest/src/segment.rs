@@ -248,6 +248,8 @@ impl Reading {
                 containment_ms: None,
                 count: d.packets.clamp(1, MAX_TRIP_COUNT),
                 source_address: d.source.map(|a| a.to_string()),
+                // A pool VM names no process (ADR-0081 decision 2).
+                process: None,
             })
             .collect();
         (events, left_out)

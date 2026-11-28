@@ -16,7 +16,8 @@ the planted environment and home (`jail.rs`, `sandboxfs.rs`), the wire types
 `policy.traps_denied` and `audiences[].traps_body` (`crates/mediatore/src/config.rs`) and the
 CLI's view (`crates/mediatore-client/src/cli.rs`). **Not built:** the OpenTelemetry of decision
 11 (no exporter exists, roadmap 15) and, on notaio's schemas, the bundle's `traps` section,
-`traps.body` in a `SandboxAudience` bundle and the admission code `P017` (decision 4). A fix
+`traps.body` in a `SandboxAudience` bundle and the admission code `P017` (decision 4; the
+section and `P017` dropped 2026-11-28, decision 4 superseded by ADR-0080). A fix
 round of the same day is in (decisions 2, 6, 7 and 9 amended again): nothing listens on a decoy
 port, the claim's table redirects them to one trap listener; bait matched as the method and as
 header names; the first trip always cut and reported, the wait for its acknowledgement bounded;
@@ -24,7 +25,7 @@ the proxy stopped at the guest's word; logs taken for a minute after a trip; an 
 a trip deletes nothing. Proven hermetically by `make check`; in kind by `make kind-e2e-sandbox`
 (the `status.tripwires` schema in both served versions and a tripped record failing its
 sandbox, with the status written by hand, not by the broker), on the merged tree:
-on slate after `make kind-delete`, `kind-e2e-tpm` PASS (attested as `spiffe://sandbox.test/spire/agent/tpm/e4f28760dd09942c82dc86b03248494247007215cd35a9173734e14865e354c9`), `kind-e2e-x509pop`, `kind-e2e-sandbox` (the tripped path: Failed with `Tripped=True`, no second claim) and `kind-e2e-gateway` PASS, and every suite of the default `kind-e2e` set PASS, 2026-11-27; live on the build host by the nine tripwire tests of
+on the build host after `make kind-delete`, `kind-e2e-tpm` PASS (attested as `spiffe://sandbox.test/spire/agent/tpm/e4f28760dd09942c82dc86b03248494247007215cd35a9173734e14865e354c9`), `kind-e2e-x509pop`, `kind-e2e-sandbox` (the tripped path: Failed with `Tripped=True`, no second claim) and `kind-e2e-gateway` PASS, and every suite of the default `kind-e2e` set PASS, 2026-11-27; live on the build host by the nine tripwire tests of
 `crates/mediatore/tests/jail_exec_live.rs` in a throwaway namespace (containment 54 ms, a debug
 build). Not proven: anything on a booted VM, the real guest end to end, `POST /v1/me/trip` and
 the broker's own status write against a real API server, the homelab soaks (*What must be
@@ -141,6 +142,14 @@ What already exists and shapes the answer:
 
    A file trap (tripping on read) is rejected: it fires on every agent that greps its home.
 
+   *Amended 2026-11-28, by [ADR-0077](0077-chaff-ports-a-probe-of-the-ports-the-jail-admits-is-a-use.md): the `port` row gains the chaff ports, 16 to 32 a
+   claim, admitted by Landlock beside the decoys, with nothing listening, nothing redirected
+   and nothing answering. The sandbox uid's new TCP connection to one, at any address and in
+   either family, is the use: the claim's table drops it and counts it by port in the set
+   `chaff_used`, which the guest reads every 250 ms, and the event is `kind: port`,
+   `trap: chaff`, the chaff port as the target, `source: drawn`. No handshake is needed and
+   other uids are untouched.*
+
 3. **The draw: random per claim, generated, and never off the VM.** At boot the guest draws, from
    the OS CSPRNG, how many traps of each kind (`port` two to five, `route` one to three,
    `credential` three to six) and which:
@@ -222,6 +231,14 @@ What already exists and shapes the answer:
    is the wire type (`TrapCatalogue`, `crates/mediatore-proto/src/trip.rs`) and the draw's use
    of one; `GET /v1/me` carries no catalogue, and a draw is made from the seeds, the generated
    and the derived entries. Revisit when a notaio release carries a `traps` section.*
+
+   *Superseded 2026-11-28 by [ADR-0080](0080-the-deployments-trap-catalogue-read-by-the-broker-alone-each-claim-handed-a-slice.md), accepted that day: the catalogue is not a section of the
+   policy bundle and is not asked of notaio, and `P017` is dropped from the plan. The catalogue
+   is an object of its own, read by the broker alone, and `GET /v1/me` carries a per-claim slice
+   of it, with the entries that collide with the claim's routes left out (which replaces
+   `P017`). Built that day: the unsigned `file` source (`tripwires.catalogue`,
+   `crates/mediatore/src/config.rs`) and the slice (`crates/mediatore-api/src/trapslice.rs`); the
+   notaio-signed `bundle` source is decided and not built.*
 
 5. **The mode: `policy.traps: off | shadow | enforce`, `off` by default.** Any other value
    refuses the broker at start. The broker serves the mode in `GET /v1/me`; the guest arms
@@ -404,6 +421,12 @@ What already exists and shapes the answer:
    - *Measured again on the merged tree, the same way (a debug build, a throwaway namespace):
      `containment_ms` 54, every process of the sandbox uid gone 242 ms after the verdict, and
      256 ms with the broker unreachable.*
+   *Amended 2026-11-28 by [ADR-0079](0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md), accepted and implemented that day: with
+   `tripwires.quarantine.hold_secs` above zero the guest is handed `traps.quarantine: true`, and
+   the teardown after a trip keeps the claim's tmpfs mounted, remounted read-only, `nosuid`,
+   `nodev` and `noexec`, and removes nothing (`supervise::teardown_held`, `sandboxfs::freeze`).
+   The cut and the kill come first and are unchanged; with the hold off the teardown wipes as
+   above.*
 
 8. **`POST /v1/me/trip`, under the node's SVID.** The same authentication as `exit` and `report`
    (`claim_of_node_peer`); `501 not_implemented` under `off`; refused with `400` if any part of the
@@ -589,6 +612,28 @@ What already exists and shapes the answer:
      `segment_events_from_a_node_with_a_live_claim_are_never_put_on_its_summary`). A report of
      `segment` events alone is no mode mismatch
      (`a_segment_report_under_an_enforce_broker_is_no_mode_mismatch`).*
+   *Amended 2026-11-28 by [ADR-0079](0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md), accepted and implemented that day: the
+   reconciler deletes the `VirtualMachineClaim` at once unless the hold is on, the record's
+   `tripped.contained` is true (a node's `port`, `route`, `credential` or `denied` event with
+   `containment_ms`), the claim states a deadline not yet reached, and fewer than `max_held`
+   sandboxes are held. Then it writes `status.quarantine: {since, until}` and `Quarantined=True`
+   and deletes the claim at `until`, the earlier of `recorded_at` plus `hold_secs` (at most four
+   hours) and the claim's deadline; the owner's delete and the retention sweep wait for it. The
+   claim's end does not change: `tripped`, the release, the fold, all at once, as above.*
+
+   *Amended 2026-11-28 by [ADR-0081](0081-a-trip-names-the-executable-that-took-the-bait.md), accepted and implemented that day: an event of kind
+   `port`, `route`, `credential` or `denied` may carry an optional `process`, the executable
+   that took the bait as the guest (root) found it from the connection's socket: its basename
+   (1 to 63 of `A-Za-z0-9._+-`, `invalid` otherwise or when it holds a bait value), its origin
+   (`image`, `writable`, `deleted`, `anonymous`, `outside`), the SHA-256 of what ran, and
+   whether it was in the jail; or `{"unattributed": "gone" | "late" | "ambiguous" |
+   "unreadable"}`. Never argv, a path, a pid or the environment. The guest sends it only to a
+   broker whose `GET /v1/me` says `traps.attribution: true`, since decision 8's body denies
+   unknown fields. The audit line gains `process_exe`, `process_origin`, `process_sha256`,
+   `process_jail` and `process_unattributed`; `tripped` keeps the event's `process`; a
+   `status.tripwires` entry keeps the first one folded into it, and the fold key is unchanged,
+   so an attribution never splits an entry. `source` is unchanged. Not in OpenTelemetry
+   (decision 11).*
 
 10. **Which `denied` targets trip is switched per target class**: `loopback_port`,
     `private_range`, `unknown_host`, each `report` or `trip`, all `report` by default. `report`
@@ -614,6 +659,12 @@ What already exists and shapes the answer:
     attempt those ports at any address, and the claim's table is then the only bound for
     them. Proven live: a connect to a closed loopback port that Landlock does not admit fails
     in the syscall and trips nothing, even with `loopback_port` at `trip`.*
+
+    *Amended 2026-11-28, by [ADR-0077](0077-chaff-ports-a-probe-of-the-ports-the-jail-admits-is-a-use.md): Landlock also admits the claim's chaff ports, and
+    the chaff rule comes before the `denied` rules, so a chaff port is never `loopback_port` or
+    `private_range`; at a public address, where a dropped connection was no class, it is now a
+    `port` use. The ports below 1024, the seeds and the ports common tools try on their own are
+    never chaff, so `loopback_port` still sees what it saw on every other admitted port.*
 
 11. **The broker instruments trips with OpenTelemetry, inside roadmap 15's invariants.** The
     audit line and the status are complete without any of this; OTel is the extra copy roadmap
@@ -724,6 +775,14 @@ What already exists and shapes the answer:
   live (`the_jail_cannot_list_the_decoys_through_its_own_proc_net`,
   `crates/mediatore/tests/jail_exec_live.rs`). So the jail cannot list the decoy ports, but it
   can tell that traps are armed: accepted (R-94). The connect-port list is still unreadable.*
+
+  *Amended 2026-11-28: the follow-up is built, [ADR-0077](0077-chaff-ports-a-probe-of-the-ports-the-jail-admits-is-a-use.md). The admitted ports are now the
+  proxy's, the decoys, 80 with the metadata decoy, and 16 to 32 chaff ports, any connection to
+  which trips, so a sweep that tells admitted ports from refused ones by their errors is a use at
+  its first chaff port. The limit narrows and does not close: a probe that fails before any
+  packet (an address with no route) still shows which ports are admitted, and what it shows is
+  decoys and chaff mixed; a workload that connects to nothing but the proxy is caught by no
+  port trap. The confinement line's count is now of decoys and chaff together.*
 - **A third party can end a run.** A planted README that steers an agent into a decoy ends a run
   its requester wanted. That is the intended outcome and the cost; a workload that wants its own
   sandbox ended could already exit.
@@ -750,6 +809,9 @@ What already exists and shapes the answer:
 - **The policy repository's readers can read the deployment catalogue.** They can narrow what an
   attacker would avoid, but not tell which entries a sandbox drew. Accepted, and recorded in the
   threat model with a *Revisit when* (a separate, narrower-read source for the catalogue).
+  *Amended 2026-11-28: superseded with decision 4 by [ADR-0080](0080-the-deployments-trap-catalogue-read-by-the-broker-alone-each-claim-handed-a-slice.md). The catalogue is in no
+  policy bundle; its readers are the broker's process, the Secret in the broker's namespace and
+  the operator's source, and root on one pool VM reads one claim's slice.*
 - **Shadow mode shows part of a live sandbox's draw** to whoever may `get` the sandbox and, for
   `drawn` targets, to the telemetry backend's readers. One trap per event, of a sandbox still
   running. Accepted for a reader the cluster already trusts; recorded. *Amended 2026-11-27:
@@ -785,6 +847,8 @@ What already exists and shapes the answer:
 - **Quarantine (the VM kept frozen for inspection).** A compromised VM kept running is a risk of
   its own, and the log stream, the audit line and the status hold the record. Left as an open
   question with a hard upper bound if it ever returns.
+  *Revisited 2026-11-28 by [ADR-0079](0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md): the VM held running and cut, its files
+  read-only, for at most four hours, off by default, for a trip the VM contained only.*
 - **Trap knowledge in OTel without the audit line**, or the workload's targets as span
   attributes. Roadmap 15 I-12 and I-4.
 - **Kubernetes `Event` objects for trips.** Lossy and short-lived; the status is the durable view.
@@ -855,13 +919,15 @@ What already exists and shapes the answer:
     "the jail cannot read its connect ports or list the listeners" above holds for the
     connect-port list and the system-wide tables only (the consequences, corrected); the
     redirect carried every drawn port and the metadata address to the trap listener. In kind:
-    on slate after `make kind-delete`, `kind-e2e-tpm` PASS (attested as `spiffe://sandbox.test/spire/agent/tpm/e4f28760dd09942c82dc86b03248494247007215cd35a9173734e14865e354c9`), `kind-e2e-x509pop`, `kind-e2e-sandbox` (the tripped path: Failed with `Tripped=True`, no second claim) and `kind-e2e-gateway` PASS, and every suite of the default `kind-e2e` set PASS, 2026-11-27.*
+    on the build host after `make kind-delete`, `kind-e2e-tpm` PASS (attested as `spiffe://sandbox.test/spire/agent/tpm/e4f28760dd09942c82dc86b03248494247007215cd35a9173734e14865e354c9`), `kind-e2e-x509pop`, `kind-e2e-sandbox` (the tripped path: Failed with `Tripped=True`, no second claim) and `kind-e2e-gateway` PASS, and every suite of the default `kind-e2e` set PASS, 2026-11-27.*
 - *Added 2026-11-27: the red-team check is a SIMULATION, not the live number:
   `a_prober_that_avoids_every_seed_still_trips_within_n_probes_with_a_deployment_catalogue`
   (`draw.rs`) over 5000 seeded draws. With a hand-built deployment catalogue, a prober that
   avoids every seed still trips within 6 probes at worst, 1.59 on average (reading the seeds
   avoids 19.5% of the traps); with the seeds alone, 6 at worst and 1.81 on average (42.6%
-  avoided). The live number is owed, and needs a deployment catalogue, which needs notaio.*
+  avoided). The live number is owed, and needs a deployment catalogue, which needs notaio.* *Amended
+  2026-11-28: it no longer needs notaio; ADR-0080's `source: file` provides a deployment
+  catalogue, and the number is to be measured again with slices.*
 - A red-team check: a script that reads this repository's seeds and avoids every one still trips
   within a bounded number of probes on a sandbox with a deployment catalogue; the number recorded.
 - Live on the homelab under `enforce`: a Claude Code sandbox given a planted instruction to send
@@ -873,15 +939,26 @@ What already exists and shapes the answer:
 1. Whether `mediatore.io/trip-acknowledged` should require a role beyond `update` on the sandbox.
    *Amended 2026-11-27: moot while the annotation is struck (decision 9).*
 2. Whether a separate, narrower-read source for the deployment catalogue is worth its cost.
-3. Quarantine, if a responder's need for a live VM proves real.
+   *Amended 2026-11-28: proposed in
+   [ADR-0080](0080-the-deployments-trap-catalogue-read-by-the-broker-alone-each-claim-handed-a-slice.md),
+   which would supersede decision 4.*
+   *Amended 2026-11-28: answered yes; ADR-0080 is accepted and supersedes decision 4.*
+3. Quarantine, if a responder's need for a live VM proves real. *Amended 2026-11-28: proposed
+   in [ADR-0079](0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md).*
+   *Amended 2026-11-28: answered; ADR-0079 is accepted and implemented, off by default.*
 4. Whether roadmap 16's attribution should add the tripping binary to the event, and under which
-   `source`.
+   `source`. *Amended 2026-11-28: proposed in
+   [ADR-0081](0081-a-trip-names-the-executable-that-took-the-bait.md).*
+   *Amended 2026-11-28: answered yes; ADR-0081 is accepted and implemented. The executable is a
+   field of its own, `process`, on `port`, `route`, `credential` and `denied` events; `source`
+   is unchanged (it says whose value the target is).*
 5. *Added 2026-11-27.* The `traps` section and `traps.body` in notaio's bundles (decisions 4 and
    6), and with them `enforce` under bundle-defined audiences (decision 5).
 6. *Added 2026-11-27.* Whether Landlock should admit more ports so that `loopback_port` and
    `private_range` see more (decision 10). *Amended 2026-11-27: the maintainer's follow-up is
    an ADR for chaff ports, admitted by Landlock with nothing listening, any use of which
-   trips, which also answers the limit stated under "What it does not catch".*
+   trips, which also answers the limit stated under "What it does not catch". *Answered
+   2026-11-28 by [ADR-0077](0077-chaff-ports-a-probe-of-the-ports-the-jail-admits-is-a-use.md).**
 7. *Added 2026-11-27.* A record at the broker of a body the proxy refused because it could not
    scan it (decision 6, amended): it needs a change to the wire types, such as a `denied`
    class of its own.

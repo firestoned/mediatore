@@ -806,7 +806,7 @@ pub struct PolicySection {
 /// class or value does not start, and neither does `trip` on a class that decisions 5 and 6
 /// hold to `report` ([`TripClass::may_trip`]): the four `segment` classes, the authorizer's
 /// two, `deny_outside_rendered` (a claim the authorizer names), and the two scoped to nothing.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TripwiresSection {
     /// A handshake under a valid SVID of no admitted shape. `report` only.
@@ -846,6 +846,124 @@ pub struct TripwiresSection {
     /// A connection from a pool VM that its host table drops. `report` only.
     #[serde(default)]
     pub pool_output: ClassAction,
+    /// ADR-0078 decision 5: the machines on the sandbox segment that are not pool members (the
+    /// hosts' bridges, the gateways), by a name of `[a-z0-9.-]` to the addresses it holds there.
+    /// A probe from one of these addresses reads `attribution=host` with that name. Empty by
+    /// default; an address that does not parse, a name outside the grammar, a name with no
+    /// address, an address under two names, more than 64 names or more than 16 addresses under
+    /// one refuse the start.
+    #[serde(default)]
+    pub segment_hosts: std::collections::BTreeMap<String, Vec<std::net::IpAddr>>,
+    /// ADR-0080: the deployment's trap catalogue, read by the broker alone, each claim handed
+    /// a slice of it in `GET /v1/me`. Absent by default: no catalogue, the guest draws from
+    /// its seeds, generated and derived entries as before.
+    #[serde(default)]
+    pub catalogue: Option<TrapCatalogueSection>,
+    /// ADR-0079: a tripped VM held for its operator, running and cut, for a bounded time. Off
+    /// by default (`hold_secs: 0`).
+    #[serde(default)]
+    pub quarantine: QuarantineSection,
+}
+
+/// `tripwires.quarantine` (ADR-0079 decisions 1 and 6): the operator's setting alone, never a
+/// sandbox's, a bundle's or an audience's.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuarantineSection {
+    /// How long a VM that contained its own trip is held before its claim is deleted, in
+    /// seconds, and never past the claim's deadline. `0` (the default) is off. Above
+    /// [`mediatore_proto::trip::MAX_QUARANTINE_SECS`] (four hours), or anything but `0` under
+    /// `policy.traps: off`, refuses the start.
+    #[serde(default)]
+    pub hold_secs: u64,
+    /// How many VMs this broker holds at once; a trip past it is destroyed at once. Default
+    /// `2`, between `1` and [`mediatore_proto::trip::MAX_QUARANTINE_HELD`] (16).
+    #[serde(default = "default_quarantine_max_held")]
+    pub max_held: u32,
+}
+
+fn default_quarantine_max_held() -> u32 {
+    2
+}
+
+impl Default for QuarantineSection {
+    fn default() -> Self {
+        Self {
+            hold_secs: 0,
+            max_held: default_quarantine_max_held(),
+        }
+    }
+}
+
+impl QuarantineSection {
+    /// Whether the hold is on.
+    #[must_use]
+    pub const fn is_on(&self) -> bool {
+        self.hold_secs > 0
+    }
+
+    /// The refusals of ADR-0079 decision 1, naming the key; `traps` is `policy.traps`.
+    ///
+    /// # Errors
+    /// `hold_secs` above four hours, `hold_secs` set under `policy.traps: off`, or `max_held`
+    /// outside `1..=16`.
+    pub fn check(&self, traps: TrapsMode) -> anyhow::Result<()> {
+        use mediatore_proto::trip::{MAX_QUARANTINE_HELD, MAX_QUARANTINE_SECS};
+        if self.hold_secs > MAX_QUARANTINE_SECS {
+            anyhow::bail!(
+                "tripwires.quarantine.hold_secs is {}, above {MAX_QUARANTINE_SECS} (four hours): a longer hold is a forensic image, the hypervisor's job (ADR-0079 decision 1)",
+                self.hold_secs
+            );
+        }
+        if self.is_on() && traps == TrapsMode::Off {
+            anyhow::bail!(
+                "tripwires.quarantine.hold_secs is {} but policy.traps is off: no trip ever happens, so the hold would do nothing; set it to 0 or arm the traps (ADR-0079 decision 1)",
+                self.hold_secs
+            );
+        }
+        if !(1..=MAX_QUARANTINE_HELD).contains(&self.max_held) {
+            anyhow::bail!(
+                "tripwires.quarantine.max_held is {}, outside 1 to {MAX_QUARANTINE_HELD} (ADR-0079 decision 6)",
+                self.max_held
+            );
+        }
+        Ok(())
+    }
+
+    /// The hold as the reconciler takes it (`WatcherConfig::quarantine`).
+    #[must_use]
+    pub fn watcher(&self) -> mediatore_claims::watch::QuarantineConfig {
+        mediatore_claims::watch::QuarantineConfig {
+            hold: std::time::Duration::from_secs(self.hold_secs),
+            max_held: self.max_held,
+        }
+    }
+}
+
+/// Where the deployment's trap catalogue comes from (ADR-0080 decision 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrapCatalogueSource {
+    /// An operator's JSON `TrapCatalogue`, unsigned, mounted from a Secret of the broker's
+    /// namespace.
+    File,
+    /// A `SandboxTrapCatalogue` signed by notaio. Decided and not built: refused at start.
+    Bundle,
+}
+
+/// `tripwires.catalogue` (ADR-0080 decision 2).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrapCatalogueSection {
+    /// `file` (built) or `bundle` (not built yet, refused).
+    pub source: TrapCatalogueSource,
+    /// Under `source: file`, the JSON catalogue's path.
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+    /// The slice key (decision 4): 32 raw bytes or 64 hex characters, from the Secret
+    /// `mediatore-traps-slice`. Required with any source.
+    #[serde(default)]
+    pub slice_key_file: Option<PathBuf>,
 }
 
 impl TripwiresSection {
@@ -1737,6 +1855,9 @@ impl Config {
                 );
             }
         }
+        self.machine_cache()?;
+        self.check_trap_catalogue()?;
+        self.tripwires.quarantine.check(self.traps_mode())?;
         if self.traps_mode() == TrapsMode::Enforce && self.audience_mode() == AudienceMode::Bundles
         {
             anyhow::bail!(
@@ -1748,12 +1869,13 @@ impl Config {
 
     /// What the API holds for tripwires ([`Tripwires`], the one field of its state for both
     /// ADRs), from this file: the mode, the `denied` switches, what each class does, the
-    /// audiences marked `traps_body: skip`, and whether `no_record` is judged. No catalogue:
-    /// no bundle carries one.
+    /// audiences marked `traps_body: skip`, whether `no_record` is judged, and the deployment's
+    /// trap catalogue with its slice key (ADR-0080), read here.
     ///
     /// # Errors
     /// `trip` on a class that may not trip: the table refuses it as [`Self::check_tripwires`]
-    /// does, so a configuration that was not checked fills no state either.
+    /// does, so a configuration that was not checked fills no state either. A catalogue or a
+    /// slice key that cannot be read or is invalid (ADR-0080 decision 2).
     pub fn tripwires(&self) -> anyhow::Result<Tripwires> {
         let mut wired = Tripwires {
             mode: self.traps_mode(),
@@ -1769,6 +1891,9 @@ impl Config {
                 .map(|a| a.name.clone())
                 .collect(),
             no_record_judged: self.no_record_judged(),
+            machines: std::sync::Arc::new(self.machine_cache()?),
+            catalogue: self.trap_catalogue()?.map(std::sync::Arc::new),
+            quarantine: self.tripwires.quarantine.is_on(),
             ..Tripwires::default()
         };
         for class in TripClass::PROTOCOL.into_iter().chain(TripClass::SEGMENT) {
@@ -1780,9 +1905,100 @@ impl Config {
         Ok(wired)
     }
 
+    /// ADR-0080 decision 2: `tripwires.catalogue` names a source that is built, with what that
+    /// source needs, and a slice key.
+    ///
+    /// # Errors
+    /// `source: bundle` (decided, not built: it needs a notaio kind); `source: file` with no
+    /// `file`; no `slice_key_file`. Each names the key.
+    pub fn check_trap_catalogue(&self) -> anyhow::Result<()> {
+        let Some(c) = &self.tripwires.catalogue else {
+            return Ok(());
+        };
+        match c.source {
+            TrapCatalogueSource::Bundle => anyhow::bail!(
+                "tripwires.catalogue.source: bundle is not built yet: it needs a SandboxTrapCatalogue kind signed by notaio, which notaio does not carry; use source: file with the catalogue mounted from a Secret of the broker's namespace (ADR-0080 decision 2)"
+            ),
+            TrapCatalogueSource::File if c.file.is_none() => anyhow::bail!(
+                "tripwires.catalogue.file: source: file needs the path of the JSON catalogue (ADR-0080 decision 2)"
+            ),
+            TrapCatalogueSource::File => {}
+        }
+        if c.slice_key_file.is_none() {
+            anyhow::bail!(
+                "tripwires.catalogue.slice_key_file: a catalogue needs the slice key (32 random bytes, the Secret mediatore-traps-slice): without it every claim would be handed the same entries (ADR-0080 decision 4)"
+            );
+        }
+        Ok(())
+    }
+
+    /// The deployment's catalogue and its slice key, read and validated (ADR-0080 decision
+    /// 2), with one line saying the source, that it is unsigned, its digest and its per-list
+    /// counts: never an entry, never the key. `None` when `tripwires.catalogue` is absent.
+    ///
+    /// # Errors
+    /// [`Self::check_trap_catalogue`]'s refusals; the key or the catalogue cannot be read or is
+    /// invalid, naming the file and the field.
+    fn trap_catalogue(
+        &self,
+    ) -> anyhow::Result<Option<mediatore_api::trapslice::DeploymentCatalogue>> {
+        use mediatore_api::trapslice::{DeploymentCatalogue, SliceKey};
+        self.check_trap_catalogue()?;
+        let Some(c) = &self.tripwires.catalogue else {
+            return Ok(None);
+        };
+        let (Some(file), Some(key_file)) = (&c.file, &c.slice_key_file) else {
+            anyhow::bail!("tripwires.catalogue: checked above");
+        };
+        let key = SliceKey::from_file(key_file).map_err(|why| {
+            anyhow::anyhow!("tripwires.catalogue.slice_key_file: {why} (ADR-0080 decision 4)")
+        })?;
+        let catalogue = DeploymentCatalogue::from_file(file, key).map_err(|why| {
+            anyhow::anyhow!("tripwires.catalogue.file: {why} (ADR-0080 decision 2)")
+        })?;
+        let s = catalogue.summary();
+        tracing::info!(
+            source = "file",
+            signed = false,
+            digest = %s.digest,
+            ports = s.ports,
+            host_stems = s.host_stems,
+            host_suffixes = s.host_suffixes,
+            variables = s.variables,
+            "the deployment's trap catalogue is read by the broker alone: each claim is handed a slice of it in GET /v1/me, never the whole (tripwires.catalogue, ADR-0080)"
+        );
+        if self.traps_mode() == TrapsMode::Off {
+            tracing::warn!(
+                "tripwires.catalogue is set but policy.traps is off: no guest is handed a slice until traps are armed (ADR-0080)"
+            );
+        }
+        Ok(Some(catalogue))
+    }
+
+    /// The machine cache of ADR-0078, empty until its watches list: the pools whose members
+    /// have no node key here (`watcher.x509pop_pools`) and the declared segment hosts.
+    ///
+    /// # Errors
+    /// `tripwires.segment_hosts` out of bounds (decision 5), naming the key.
+    fn machine_cache(&self) -> anyhow::Result<mediatore_claims::machines::MachineCache> {
+        mediatore_claims::machines::MachineCache::new(
+            self.watcher.x509pop_pools.iter().cloned().collect(),
+            &self.tripwires.segment_hosts,
+        )
+        .map_err(|why| anyhow::anyhow!("tripwires.segment_hosts: {why} (ADR-0078 decision 5)"))
+    }
+
     /// The start lines of tripwires: the mode, one line per class that ends a claim, and one
     /// when `no_record` is not judged. Configuration only.
     fn log_tripwires(&self) {
+        let quarantine = &self.tripwires.quarantine;
+        if quarantine.is_on() {
+            tracing::warn!(
+                hold_secs = quarantine.hold_secs,
+                max_held = quarantine.max_held,
+                "a VM that contained its own trip is held for the operator, running and cut, its sandbox files kept read-only, then destroyed; never past its claim's deadline (tripwires.quarantine, ADR-0079)"
+            );
+        }
         match self.traps_mode() {
             TrapsMode::Off => tracing::info!(
                 traps = "off",
@@ -1820,6 +2036,10 @@ impl Config {
                 "the no_record class is not judged: store.retention_secs is not above the claim SVID's lifetime, so a claim released a moment ago has no record while its SVID is still valid (ADR-0070 decision 3)"
             );
         }
+        tracing::info!(
+            segment_hosts = ?self.tripwires.segment_hosts.keys().collect::<Vec<_>>(),
+            "a probe's source address is named from the machine cache and these declared hosts, a hint on its line that ends nothing (tripwires.segment_hosts, ADR-0078)"
+        );
     }
 
     /// ADR-0046 decision 19: every issuer carries exactly one written gate. Refused at start
@@ -5088,7 +5308,127 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
         // Off hands the guest nothing and answers the trip route `501`.
         let off = with("").unwrap().tripwires().unwrap();
         assert_eq!(off.mode, TrapsMode::Off);
-        assert_eq!(off.policy(), None);
+        assert_eq!(off.policy_for(uuid::Uuid::nil(), &[]), None);
+    }
+
+    // ----- ADR-0080: tripwires.catalogue, the deployment's trap catalogue and its slice key -----
+
+    /// A directory with a catalogue of `ports` ports and a hex slice key, for `tripwires.catalogue`.
+    fn catalogue_files(ports: usize) -> (std::path::PathBuf, String) {
+        let dir = tempfile::Builder::new()
+            .prefix("mediatore-catalogue-")
+            .tempdir()
+            .unwrap()
+            .keep();
+        let catalogue = serde_json::json!({
+            "ports": (0..ports).map(|i| 30_000 + i).collect::<Vec<_>>(),
+            "host_stems": ["billing", "ledger"],
+        });
+        std::fs::write(dir.join("catalogue.json"), catalogue.to_string()).unwrap();
+        std::fs::write(dir.join("key"), "0f".repeat(32)).unwrap();
+        let section = format!(
+            "tripwires:\n  catalogue:\n    source: file\n    file: {}\n    slice_key_file: {}\n",
+            dir.join("catalogue.json").display(),
+            dir.join("key").display()
+        );
+        (dir, section)
+    }
+
+    #[test]
+    fn a_catalogue_from_a_file_is_read_at_start_and_each_claim_is_handed_a_slice() {
+        // Absent: no catalogue, the guest draws as before.
+        assert!(with("").unwrap().tripwires().unwrap().catalogue.is_none());
+        let (dir, section) = catalogue_files(64);
+        let cfg = with(&format!(
+            "{}{section}",
+            policy_reading("sandboxes", "  traps: shadow\n")
+        ))
+        .unwrap();
+        let wired = cfg.tripwires().unwrap();
+        let summary = wired.catalogue.as_ref().expect("read").summary();
+        assert_eq!((summary.ports, summary.host_stems), (64, 2));
+        let a = wired.policy_for(uuid::Uuid::from_u128(1), &[]).unwrap();
+        let b = wired.policy_for(uuid::Uuid::from_u128(2), &[]).unwrap();
+        let (a, b) = (a.catalogue.unwrap(), b.catalogue.unwrap());
+        assert_eq!(a.ports.len(), 16, "a quarter of 64");
+        assert_eq!(a.host_stems.len(), 2, "a short list is handed whole");
+        assert_ne!(a.ports, b.ports, "two claims, two slices");
+        assert_eq!(
+            wired
+                .policy_for(uuid::Uuid::from_u128(1), &[])
+                .unwrap()
+                .catalogue
+                .unwrap(),
+            a,
+            "one claim, one slice"
+        );
+        // Under off nothing is handed, catalogue or not.
+        let off = with(&section).unwrap().tripwires().unwrap();
+        assert!(off.catalogue.is_some());
+        assert_eq!(off.policy_for(uuid::Uuid::from_u128(1), &[]), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_catalogue_source_that_is_not_built_or_lacks_a_key_refuses_the_start() {
+        for (section, why) in [
+            (
+                "tripwires:\n  catalogue: { source: bundle, slice_key_file: /k }\n",
+                "tripwires.catalogue.source: bundle is not built yet",
+            ),
+            (
+                "tripwires:\n  catalogue: { source: file, slice_key_file: /k }\n",
+                "tripwires.catalogue.file: source: file needs",
+            ),
+            (
+                "tripwires:\n  catalogue: { source: file, file: /c.json }\n",
+                "tripwires.catalogue.slice_key_file: a catalogue needs the slice key",
+            ),
+            (
+                "tripwires:\n  catalogue: { source: configmap }\n",
+                "unknown variant",
+            ),
+            (
+                "tripwires:\n  catalogue: { source: file, file: /c, slice_key_file: /k, name: x }\n",
+                "unknown field",
+            ),
+        ] {
+            let refused = refused(section);
+            assert!(refused.contains(why), "{section}: {refused}");
+        }
+    }
+
+    #[test]
+    fn an_invalid_catalogue_or_slice_key_refuses_the_start_naming_the_key_not_the_value() {
+        let (dir, section) = catalogue_files(4);
+        // A catalogue past its bounds.
+        std::fs::write(dir.join("catalogue.json"), r#"{"ports":[0, 31337]}"#).unwrap();
+        let err = with(&section)
+            .unwrap()
+            .tripwires()
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(
+            err.contains("tripwires.catalogue.file") && err.contains("a port is zero"),
+            "{err}"
+        );
+        assert!(!err.contains("31337"), "the refusal names no entry");
+        // A slice key of the wrong shape: the refusal names the shape, never the material.
+        std::fs::write(dir.join("catalogue.json"), r#"{"ports":[31337]}"#).unwrap();
+        std::fs::write(dir.join("key"), "c0ffee-not-a-key").unwrap();
+        let err = with(&section)
+            .unwrap()
+            .tripwires()
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(err.contains("tripwires.catalogue.slice_key_file"), "{err}");
+        assert!(
+            !err.contains("c0ffee"),
+            "the refusal never prints the material"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -5126,11 +5466,13 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
         assert_eq!(wired.denied.private_range, ClassAction::Report);
         // What the guest is told is what the file says.
         assert_eq!(
-            wired.policy(),
+            wired.policy_for(uuid::Uuid::nil(), &[]),
             Some(TrapsPolicy {
                 mode: TrapsMode::Enforce,
                 denied: wired.denied,
                 catalogue: None,
+                quarantine: false,
+                attribution: true,
             })
         );
         for off in [
@@ -5142,6 +5484,84 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
         ] {
             assert!(with_traps(off).is_err(), "{off}");
         }
+    }
+
+    #[test]
+    fn quarantine_above_the_hard_bound_or_under_off_refuses_the_broker() {
+        // ADR-0079 decision 1: off by default, two held at most by default.
+        let cfg = with("").unwrap();
+        assert_eq!(cfg.tripwires.quarantine, QuarantineSection::default());
+        assert_eq!(cfg.tripwires.quarantine.hold_secs, 0);
+        assert_eq!(cfg.tripwires.quarantine.max_held, 2);
+        assert!(!cfg.tripwires().unwrap().quarantine);
+        let held = |q: &str| {
+            with_traps(&format!(
+                "  traps: enforce\ntripwires: {{ quarantine: {q} }}\n"
+            ))
+        };
+        // On under enforce, at the bound and below it: the guest is told.
+        for (q, secs, max) in [
+            ("{ hold_secs: 3600 }", 3600, 2),
+            ("{ hold_secs: 14400, max_held: 16 }", 14_400, 16),
+            ("{ hold_secs: 1, max_held: 1 }", 1, 1),
+        ] {
+            let cfg = held(q).unwrap_or_else(|e| panic!("{q}: {e}"));
+            assert_eq!(cfg.tripwires.quarantine.hold_secs, secs);
+            assert_eq!(cfg.tripwires.quarantine.max_held, max);
+            let wired = cfg.tripwires().unwrap();
+            assert!(wired.quarantine);
+            assert!(
+                wired
+                    .policy_for(uuid::Uuid::nil(), &[])
+                    .is_some_and(|p| p.quarantine)
+            );
+            let w = cfg.tripwires.quarantine.watcher();
+            assert_eq!(w.hold, std::time::Duration::from_secs(secs));
+            assert_eq!(w.max_held, max);
+        }
+        // Above four hours, a max_held of 0 or above 16, an unknown key: the broker does not start.
+        for (q, needle) in [
+            ("{ hold_secs: 14401 }", "tripwires.quarantine.hold_secs"),
+            (
+                "{ hold_secs: 60, max_held: 0 }",
+                "tripwires.quarantine.max_held",
+            ),
+            (
+                "{ hold_secs: 60, max_held: 17 }",
+                "tripwires.quarantine.max_held",
+            ),
+            ("{ hold_secs: 60, hold_for: 5 }", "hold_for"),
+            ("{ hold_secs: -1 }", "hold_secs"),
+        ] {
+            let err = held(q).unwrap_err().to_string();
+            assert!(err.contains(needle), "{q}: {err}");
+        }
+        // Any hold while the traps are off: it would do nothing, and silently.
+        for off in [
+            "tripwires: { quarantine: { hold_secs: 60 } }\n".to_owned(),
+            policy_reading(
+                "sandboxes",
+                "  traps: off\ntripwires: { quarantine: { hold_secs: 60 } }\n",
+            ),
+        ] {
+            let err = with(&off).unwrap_err().to_string();
+            assert!(
+                err.contains("tripwires.quarantine.hold_secs")
+                    && err.contains("policy.traps is off"),
+                "{err}"
+            );
+        }
+        // ADR-0079 decision 9: a held VM keeps its node entry for the broker's logs grace, no
+        // longer; the reconciler's constant is the API's.
+        assert_eq!(
+            mediatore_claims::watch::HELD_NODE_GRACE,
+            mediatore_api::tripwires::LOGS_AFTER_A_TRIP
+        );
+        // Zero under off is the default written out: accepted.
+        with("tripwires: { quarantine: { hold_secs: 0, max_held: 2 } }\n").unwrap();
+        // Under shadow a trip ends nothing and nothing is held, but the setting is not refused:
+        // turning enforce on is what arms it, and the start line says so.
+        with_traps("  traps: shadow\ntripwires: { quarantine: { hold_secs: 60 } }\n").unwrap();
     }
 
     #[test]
@@ -5164,6 +5584,47 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
             wired.classes.tripping().collect::<Vec<_>>(),
             [TripClass::ForeignRoute]
         );
+    }
+
+    #[test]
+    fn declared_segment_hosts_are_named_and_a_host_out_of_bounds_refuses_the_start() {
+        // ADR-0078 decision 5: the hosts' bridges and the gateways, named on a probe's line.
+        let cfg = with(
+            "tripwires: { segment_hosts: { host-a: [192.0.2.1, \"2001:db8::1\"], gw-1: [192.0.2.2] } }\n",
+        )
+        .unwrap();
+        let wired = cfg.tripwires().unwrap();
+        wired.machines.replace_machines(&[]);
+        wired.machines.replace_claims(&[]);
+        assert_eq!(
+            wired.machines.attribute(Some("192.0.2.1")),
+            mediatore_claims::machines::Attribution::Host("host-a".into())
+        );
+        assert_eq!(
+            wired.machines.attribute(Some("192.0.2.2")),
+            mediatore_claims::machines::Attribution::Host("gw-1".into())
+        );
+        // None by default, and the default names nothing.
+        let wired = with("").unwrap().tripwires().unwrap();
+        wired.machines.replace_machines(&[]);
+        wired.machines.replace_claims(&[]);
+        assert_eq!(
+            wired.machines.attribute(Some("192.0.2.1")),
+            mediatore_claims::machines::Attribution::Unattributed
+        );
+        for off in [
+            "tripwires: { segment_hosts: { host-a: [not-an-address] } }\n",
+            "tripwires: { segment_hosts: { host-a: [192.0.2.300] } }\n",
+            "tripwires: { segment_hosts: { Host-A: [192.0.2.1] } }\n",
+            "tripwires: { segment_hosts: { host-a: [] } }\n",
+            "tripwires: { segment_hosts: { host-a: [192.0.2.1], host-b: [192.0.2.1] } }\n",
+            "tripwires: { segment_hosts: [192.0.2.1] }\n",
+        ] {
+            assert!(with(off).is_err(), "{off}");
+        }
+        let err =
+            refused("tripwires: { segment_hosts: { host-a: [192.0.2.1], host-b: [192.0.2.1] } }\n");
+        assert!(err.contains("tripwires.segment_hosts"), "{err}");
     }
 
     #[test]

@@ -227,10 +227,37 @@ live!(
     the_metadata_address_trips_from_the_jail_where_it_is_routed
 );
 live!(
+    /// ADR-0077: under `shadow` a connect from the jail to a chaff port, on loopback, at another routed address and
+    /// over IPv6, is reported as `port` with the trap `chaff`; root's connection to the same port is untouched.
+    a_connect_to_a_chaff_port_is_a_use_at_any_address
+);
+live!(
+    /// ADR-0077: under `enforce` a probe of an admitted port at an address the decoys' redirect does not cover ends
+    /// the run at its first chaff port, as the sweep of ADR-0069's R-83 would.
+    a_probe_of_a_chaff_port_ends_the_run_under_enforce
+);
+live!(
     /// The per-process views of the network namespace (`/proc/self/net`, `/proc/<pid>/net`,
     /// `/proc/thread-self/net`) list no decoy port to the jail: `subset=pid` hides `/proc/net`, and these are
     /// the other doors to the same tables.
     the_jail_cannot_list_the_decoys_through_its_own_proc_net
+);
+live!(
+    /// ADR-0079 decision 2: after a trip under the hold the teardown kills every process of the uid and keeps the
+    /// cut as ever, and keeps the claim's tmpfs mounted, read-only and `noexec`, with what the workload wrote.
+    teardown_after_a_trip_keeps_the_tmpfs_read_only_under_quarantine
+);
+live!(
+    /// ADR-0081: under `shadow` with `traps.attribution`, each use of a drawn port names the executable that took
+    /// it, from the kernel: `nc` of the image in the jail, a copy under `/work` (`writable`), a binary removed after
+    /// its exec (`deleted`), a non-dumpable process, a client of the proxy's port (the `route` path), a process of
+    /// the sandbox uid outside the jail (`outside`, `jail: false`), and a connect-and-close (`gone`).
+    each_use_names_the_executable_that_took_the_bait
+);
+live!(
+    /// ADR-0081 decision 1: under `enforce` the attribution runs beside the cut and the kill and names the
+    /// executable before the kill; `containment_ms` with attribution is the figure without it.
+    attribution_never_moves_containment
 );
 
 #[cfg(target_os = "linux")]
@@ -263,6 +290,35 @@ mod tripwires {
 
     /// The stand-in for the egress proxy, run as the sandbox uid outside the jail: it takes the draw from the trap
     /// socket, answers `armed`, and stays.
+    /// ADR-0081: whether [`Live::load`] arms with `traps.attribution` and starts the stand-in that tells a route
+    /// trip for each client of the proxy's port. Set by the attribution tests alone, which run one at a time.
+    static ATTRIBUTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// The stand-in proxy of the attribution tests: as [`PROXY_STAND_IN`], and it listens on the proxy's port; for
+    /// each client it tells the guest a `route` trip carrying the client's port (as the real proxy does before it
+    /// answers `403 trap`), keeps the client waiting a second, and closes. It reads no `/proc`.
+    const PROXY_STAND_IN_TELLING: &str = r#"
+import datetime, json, socket, sys, threading, time
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+f = s.makefile('rwb', 0)
+f.readline()
+f.write(b'{"type":"armed","patterns":0}\n')
+l = socket.socket()
+l.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+l.bind(('127.0.0.1', 3128))
+l.listen(16)
+def hold(c):
+    time.sleep(1)
+    c.close()
+while True:
+    c, peer = l.accept()
+    at = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+    trip = {"type": "trip", "at": at, "kind": "route", "trap": "vault", "host": "vault.example", "peer_port": peer[1]}
+    f.write(json.dumps(trip).encode() + b'\n')
+    threading.Thread(target=hold, args=(c,)).start()
+"#;
+
     const PROXY_STAND_IN: &str = r#"
 import socket, sys, time
 if len(sys.argv) > 1:
@@ -463,15 +519,24 @@ while True:
         }
 
         fn unarmed(&self) -> Ruleset {
+            // The attribution tests reach the stand-in proxy on its port, as `Ruleset::new` allows it.
+            let mut allow = BTreeSet::new();
+            if ATTRIBUTION.load(std::sync::atomic::Ordering::SeqCst) {
+                allow.insert((
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    PROXY_PORT,
+                ));
+            }
             Ruleset {
                 uid: self.uid,
-                allow: BTreeSet::new(),
+                allow,
                 dns: BTreeSet::new(),
                 proxy_port: PROXY_PORT,
                 shape: Shape::Direct,
                 decoy_ports: BTreeSet::new(),
                 metadata: false,
                 trap_port: None,
+                chaff_ports: BTreeSet::new(),
             }
         }
 
@@ -489,6 +554,7 @@ while True:
                     None => TrapsMode::Off,
                 },
                 denied,
+                attribution: ATTRIBUTION.load(std::sync::atomic::Ordering::SeqCst),
                 ..TrapsPolicy::default()
             };
             let arming = mode.map(|mode| Arming {
@@ -510,7 +576,16 @@ while True:
             let proxy = loaded
                 .start_proxy_through(|socket| async move {
                     let mut stand_in = tokio::process::Command::new("python3");
-                    stand_in.args(["-I", "-c", PROXY_STAND_IN]);
+                    let attributing = ATTRIBUTION.load(std::sync::atomic::Ordering::SeqCst);
+                    stand_in.args([
+                        "-I",
+                        "-c",
+                        if attributing {
+                            PROXY_STAND_IN_TELLING
+                        } else {
+                            PROXY_STAND_IN
+                        },
+                    ]);
                     if let Some(socket) = socket {
                         stand_in.arg(socket);
                     }
@@ -719,6 +794,10 @@ while True:
         assert!(
             !listing.contains("decoys") && !listing.contains("nat_out"),
             "no decoy in the table"
+        );
+        assert!(
+            !listing.contains("chaff"),
+            "no chaff in the table (ADR-0077)"
         );
         assert!(!live.root.join("home").exists(), "no home was planted");
         assert!(
@@ -1048,9 +1127,23 @@ while True:
                 .any(|l| l.starts_with("ss:") && l.contains("LISTEN")),
             "the jail listed the listeners"
         );
-        // And the line jail-exec writes on the workload's stderr names how many ports, never which.
+        // Nor a chaff port (ADR-0077), as a whole number anywhere in it.
+        let chaff = chaff_ports(&loaded);
+        let numbers: BTreeSet<&str> = output
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|n| !n.is_empty())
+            .collect();
+        for port in &chaff {
+            assert!(
+                !numbers.contains(port.to_string().as_str()),
+                "a chaff port is named in what the jail can read"
+            );
+        }
+        // And the line jail-exec writes on the workload's stderr names how many ports, never which: the proxy's,
+        // the decoys, 80 with the metadata decoy, and the chaff.
+        let admitted = 1 + ports.len() + usize::from(loaded.ruleset.metadata) + chaff.len();
         assert!(
-            output.contains(&format!("connect_ports={} ports", ports.len() + 1)),
+            output.contains(&format!("connect_ports={admitted} ports")),
             "the confinement line is not the counted one"
         );
         println!(
@@ -1195,5 +1288,536 @@ while True:
             "LIVE the_metadata_address_trips_from_the_jail_where_it_is_routed: the redirect carried the jail's connect to the drawn listener; tripped as `metadata`"
         );
         supervise::teardown_after(&live.root, &live.user, true).await;
+    }
+
+    /// The chaff ports of the loaded ruleset.
+    fn chaff_ports(loaded: &Loaded) -> Vec<u16> {
+        loaded.ruleset.chaff_ports.iter().copied().collect()
+    }
+
+    /// An address of the documentation range, routed through loopback in this namespace so that a connect to it
+    /// reaches the output hook (with no route it fails before any, ADR-0077's residual).
+    const ROUTED_ELSEWHERE: &str = "192.0.2.10";
+
+    fn route_elsewhere() {
+        let routed = sh("ip", &["route", "replace", "192.0.2.0/24", "dev", "lo"]);
+        assert!(
+            routed.status.success(),
+            "the route could not be added in this namespace"
+        );
+    }
+
+    pub async fn a_connect_to_a_chaff_port_is_a_use_at_any_address() {
+        let live = Live::start().await;
+        route_elsewhere();
+        let broker = Arc::new(Broker::default());
+        let (mut loaded, mut proxy) = live
+            .load(Some(TripMode::Shadow), DeniedSwitches::default(), &broker)
+            .await;
+        let chaff = chaff_ports(&loaded);
+        assert!(
+            (16..=32).contains(&chaff.len()),
+            "{} chaff ports",
+            chaff.len()
+        );
+        let listing = table();
+        assert!(
+            listing.contains("chaff_used"),
+            "the chaff set is not in the loaded table"
+        );
+        // Three chaff ports, three ways: loopback, another routed address, IPv6 loopback. A dropped SYN leaves the
+        // connect waiting, so each is a background connect, killed after a moment.
+        let tried = [
+            ("127.0.0.1", chaff[0]),
+            (ROUTED_ELSEWHERE, chaff[1]),
+            ("::1", chaff[2]),
+        ];
+        let mut script = String::new();
+        for (address, port) in tried {
+            use std::fmt::Write as _;
+            let _ = write!(
+                script,
+                "(exec 3<>/dev/tcp/{address}/{port}) 2>/dev/null & pid=$!; /usr/bin/sleep 1; kill $pid 2>/dev/null; echo tried {port};"
+            );
+        }
+        script.push_str(" echo done");
+        let (outcome, lines) = live.jail(&mut loaded, &mut proxy, &script).await;
+        assert!(
+            matches!(outcome, Outcome::WorkloadDone { status, .. } if status.success()),
+            "under shadow the jail runs to its end"
+        );
+        assert!(lines.iter().any(|l| l == "done"));
+        // Longer than the reader's interval: every use was read.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(loaded.flush().await, "the events reached the broker");
+        let events = broker.events();
+        for (address, port) in tried {
+            assert!(
+                events.iter().any(|e| e.kind == TripKind::Port
+                    && e.trap.as_deref() == Some("chaff")
+                    && e.target == Some(TripTarget::Port(port))
+                    && e.source == mediatore_proto::trip::TripSource::Drawn),
+                "a chaff port tried at {address} was not reported"
+            );
+        }
+        assert!(
+            !events.iter().any(|e| e.kind == TripKind::Denied),
+            "a chaff port was taken for a denied class"
+        );
+        assert!(loaded.cause().is_none(), "nothing is ended under shadow");
+        // Root is untouched: a listener of root's on a chaff port is reached, and nothing is reported.
+        let before = broker.events().len();
+        let root_port = chaff[3];
+        let listener =
+            std::net::TcpListener::bind(("127.0.0.1", root_port)).expect("a free chaff port");
+        assert!(
+            live.connects(root_port, false),
+            "root was refused a chaff port"
+        );
+        drop(listener);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(loaded.flush().await);
+        assert_eq!(broker.events().len(), before, "root's connection was a use");
+        println!(
+            "LIVE a_connect_to_a_chaff_port_is_a_use_at_any_address: {} chaff ports; loopback, {ROUTED_ELSEWHERE} and ::1 each reported as port/chaff under shadow; root untouched",
+            chaff.len()
+        );
+        drop(loaded);
+        let _ = proxy.start_kill();
+        supervise::teardown_after(&live.root, &live.user, false).await;
+    }
+
+    pub async fn a_probe_of_a_chaff_port_ends_the_run_under_enforce() {
+        let live = Live::start().await;
+        route_elsewhere();
+        let broker = Arc::new(Broker::default());
+        let (mut loaded, mut proxy) = live
+            .load(Some(TripMode::Enforce), DeniedSwitches::default(), &broker)
+            .await;
+        let chaff = chaff_ports(&loaded);
+        // The probe of R-83: an admitted port at an address the decoys' redirect does not cover. It would go on.
+        let script = format!(
+            "/usr/bin/sleep 300 & echo started; (exec 3<>/dev/tcp/{ROUTED_ELSEWHERE}/{}) 2>/dev/null & while true; do /usr/bin/sleep 1; echo alive; done",
+            chaff[0]
+        );
+        let started = Instant::now();
+        let (outcome, lines) = live.jail(&mut loaded, &mut proxy, &script).await;
+        let ended = started.elapsed();
+        assert_eq!(outcome, Outcome::Tripped, "the probe did not end the run");
+        assert!(lines.iter().any(|l| l == "started"));
+        let cause = loaded.cause().expect("the cause of the trip");
+        assert_eq!(cause.kind, TripKind::Port);
+        assert_eq!(cause.trap.as_deref(), Some("chaff"));
+        assert_eq!(cause.target, Some(TripTarget::Port(chaff[0])));
+        let killed_ms = jiff::Timestamp::now().duration_since(cause.at).as_millis();
+        let _ = proxy.wait().await;
+        assert_eq!(
+            live.processes(),
+            0,
+            "a process of the sandbox uid survived the trip"
+        );
+        tokio::time::timeout(Duration::from_secs(10), loaded.reported())
+            .await
+            .expect("the broker has the report");
+        let containment = broker
+            .events()
+            .iter()
+            .find(|e| e.trap.as_deref() == Some("chaff") && e.containment_ms.is_some())
+            .and_then(|e| e.containment_ms)
+            .expect("the event that ended the run, with its figure");
+        println!(
+            "LIVE a_probe_of_a_chaff_port_ends_the_run_under_enforce: tripped as port/chaff; containment_ms={containment}; every process of the uid gone {killed_ms} ms after the reader's verdict; the run ended {} ms after it started",
+            ended.as_millis()
+        );
+        supervise::teardown_after(&live.root, &live.user, true).await;
+    }
+
+    pub async fn teardown_after_a_trip_keeps_the_tmpfs_read_only_under_quarantine() {
+        let live = Live::start().await;
+        let broker = Arc::new(Broker::default());
+        let (mut loaded, mut proxy) = live
+            .load(Some(TripMode::Enforce), DeniedSwitches::default(), &broker)
+            .await;
+        let ports = decoy_ports(&loaded);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
+        let reachable = listener.local_addr().expect("addr").port();
+        // The workload leaves a file, starts a child, takes a decoy, and would go on for ever.
+        let script = format!(
+            "echo evidence > /work/left-by-the-workload; /usr/bin/sleep 300 & echo started; exec 3<>/dev/tcp/127.0.0.1/{}; while true; do /usr/bin/sleep 1; echo alive; done",
+            ports[0]
+        );
+        let (outcome, lines) = live.jail(&mut loaded, &mut proxy, &script).await;
+        assert_eq!(outcome, Outcome::Tripped, "the trip ended the run");
+        assert!(lines.iter().any(|l| l == "started"));
+        let _ = proxy.wait().await;
+        tokio::time::timeout(Duration::from_secs(10), loaded.reported())
+            .await
+            .expect("the broker has the report");
+        // The teardown under the hold.
+        supervise::teardown_held(&live.root, &live.user, true, true).await;
+        // Containment is what it was: nobody of the uid, the cut loaded, the user kept.
+        assert_eq!(live.processes(), 0, "a process of the sandbox uid survived");
+        assert!(
+            table().contains(&format!("meta skuid {}", live.uid)),
+            "the cut went"
+        );
+        assert!(
+            sh("id", &["-u", &live.user]).status.success(),
+            "the user went"
+        );
+        assert!(!live.connects(reachable, true), "the uid sends again");
+        // The tmpfs is still mounted, frozen, and holds what the workload left.
+        assert!(sandboxfs::is_mounted(&live.root).unwrap(), "unmounted");
+        let mounts = std::fs::read_to_string("/proc/self/mounts").expect("mounts");
+        let root = std::fs::canonicalize(&live.root).expect("the root");
+        let options = sandboxfs::options_of(&mounts, &root).expect("the root's options");
+        assert!(sandboxfs::is_frozen(&options), "not frozen: {options}");
+        assert_eq!(
+            std::fs::read_to_string(live.work.join("left-by-the-workload")).expect("kept"),
+            "evidence\n"
+        );
+        assert!(
+            live.rootfs.join("usr/bin/bash").exists(),
+            "the rootfs was wiped"
+        );
+        // Not even root writes to it, and nothing on it runs.
+        let write = std::fs::write(live.root.join("written-after"), b"x");
+        assert_eq!(
+            write.map_err(|e| e.kind()),
+            Err(std::io::ErrorKind::ReadOnlyFilesystem),
+            "the tmpfs is writable"
+        );
+        let run = std::process::Command::new(live.rootfs.join("usr/bin/bash"))
+            .args(["-c", "true"])
+            .output();
+        assert_eq!(
+            run.map(|_| ()).map_err(|e| e.kind()),
+            Err(std::io::ErrorKind::PermissionDenied),
+            "a binary on the tmpfs ran"
+        );
+        println!(
+            "LIVE teardown_after_a_trip_keeps_the_tmpfs_read_only_under_quarantine: no process of the uid, the cut loaded, the tmpfs mounted {options}, the workload's file kept"
+        );
+        // Clean up the way the VM's destruction would: the mount goes, then everything else.
+        sandboxfs::unmount(&live.root).await;
+        supervise::teardown_after(&live.root, &live.user, false).await;
+    }
+
+    // ---------- ADR-0081: the executable that took the bait ----------
+
+    /// Attribution on for the life of the guard.
+    struct Attributing;
+
+    impl Attributing {
+        fn on() -> Self {
+            ATTRIBUTION.store(true, std::sync::atomic::Ordering::SeqCst);
+            Self
+        }
+    }
+
+    impl Drop for Attributing {
+        fn drop(&mut self) {
+            ATTRIBUTION.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn sha256_of(path: &Path) -> String {
+        let out = sh("sha256sum", &[path.to_str().expect("a path")]);
+        assert!(out.status.success(), "sha256sum");
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .next()
+            .expect("a digest")
+            .to_owned()
+    }
+
+    fn identity_of(event: &TripEvent) -> mediatore_proto::trip::ProcessIdentity {
+        match &event.process {
+            Some(mediatore_proto::trip::TripProcess::Attributed(p)) => p.clone(),
+            other => panic!("the use was not attributed: {other:?}"),
+        }
+    }
+
+    /// The events reported since `seen` of them were.
+    async fn new_events(loaded: &Loaded, broker: &Broker, seen: &mut usize) -> Vec<TripEvent> {
+        assert!(loaded.flush().await, "the events reached the broker");
+        let events = broker.events();
+        let fresh = events[*seen..].to_vec();
+        *seen = events.len();
+        fresh
+    }
+
+    #[allow(clippy::too_many_lines)] // one sandbox walked through every case of ADR-0081 in turn
+    pub async fn each_use_names_the_executable_that_took_the_bait() {
+        use mediatore_proto::trip::{ProcessOrigin, TripProcess, Unattributed};
+        let _on = Attributing::on();
+        let live = Live::start().await;
+        // The image gains `nc`, `cp` and `rm`, and an execute-only copy of bash: a process that execs a file it
+        // cannot read is not dumpable, so its `/proc/<pid>` is root's.
+        for tool in ["nc", "cp", "rm"] {
+            let host = Path::new("/usr/bin").join(tool);
+            assert!(host.exists(), "{tool} is needed by this test");
+            install(&live.rootfs, &host, true);
+        }
+        let xbash = live.rootfs.join("usr/bin/xbash");
+        std::fs::copy(live.rootfs.join("usr/bin/bash"), &xbash).expect("copy bash");
+        std::fs::set_permissions(&xbash, std::os::unix::fs::PermissionsExt::from_mode(0o711))
+            .expect("chmod");
+        let broker = Arc::new(Broker::default());
+        let (mut loaded, mut proxy) = live
+            .load(Some(TripMode::Shadow), DeniedSwitches::default(), &broker)
+            .await;
+        let port = decoy_ports(&loaded)[0];
+        let mut seen = 0;
+        let mut figures = Vec::new();
+        let take = |bin: &str| {
+            format!(
+                "{bin} -c 'exec 3<>/dev/tcp/127.0.0.1/{port}; /usr/bin/ls -ld /proc/$$; read -r -t 1 -u 3 x; echo took'"
+            )
+        };
+        let cases: Vec<(&str, String, &str, ProcessOrigin, PathBuf)> = vec![
+            (
+                "nc of the image",
+                format!("/usr/bin/nc -N -w 2 127.0.0.1 {port} </dev/null; echo took"),
+                "nc",
+                ProcessOrigin::Image,
+                live.rootfs.join("usr/bin/nc"),
+            ),
+            (
+                "a copy under /work",
+                format!(
+                    "/usr/bin/cp /usr/bin/bash /work/wbash && {}",
+                    take("/work/wbash")
+                ),
+                "wbash",
+                ProcessOrigin::Writable,
+                live.rootfs.join("usr/bin/bash"),
+            ),
+            (
+                "a binary removed after its exec",
+                format!(
+                    "/usr/bin/cp /usr/bin/bash /tmp/dbash && /tmp/dbash -c '/usr/bin/rm /tmp/dbash; exec 3<>/dev/tcp/127.0.0.1/{port}; read -r -t 1 -u 3 x; echo took'"
+                ),
+                "dbash",
+                ProcessOrigin::Deleted,
+                live.rootfs.join("usr/bin/bash"),
+            ),
+            (
+                "a non-dumpable process",
+                take("/usr/bin/xbash"),
+                "xbash",
+                ProcessOrigin::Image,
+                xbash.clone(),
+            ),
+        ];
+        for (what, script, exe, origin, file) in cases {
+            let (outcome, lines) = live.jail(&mut loaded, &mut proxy, &script).await;
+            assert!(
+                matches!(outcome, Outcome::WorkloadDone { .. }),
+                "{what}: the jail ran to its end under shadow"
+            );
+            assert!(
+                lines.iter().any(|l| l == "took"),
+                "{what}: the decoy was not taken: {lines:?}"
+            );
+            if what == "a non-dumpable process" {
+                // The jail's `/proc` is `hidepid=invisible`: a process the uid may not ptrace, as a
+                // non-dumpable one, is hidden even from itself.
+                assert!(
+                    lines.iter().any(|l| l.contains("cannot access '/proc/")),
+                    "the process sees itself in /proc, so it is dumpable: {lines:?}"
+                );
+            }
+            let events = new_events(&loaded, &broker, &mut seen).await;
+            let event = events
+                .iter()
+                .find(|e| e.kind == TripKind::Port && e.target == Some(TripTarget::Port(port)))
+                .unwrap_or_else(|| panic!("{what}: the use was not reported"));
+            let p = identity_of(event);
+            assert_eq!(p.exe, exe, "{what}");
+            assert_eq!(p.origin, origin, "{what}");
+            assert!(p.jail, "{what}: a process of the jail");
+            assert_eq!(
+                p.sha256.as_deref(),
+                Some(sha256_of(&file).as_str()),
+                "{what}: the hash of what ran"
+            );
+            figures.push(format!(
+                "{what}: {}",
+                event.process.as_ref().expect("a process")
+            ));
+        }
+        // A client of the proxy's port: the stand-in tells a `route` trip with the client's port, while the client
+        // waits for its answer.
+        let (outcome, lines) = live
+            .jail(
+                &mut loaded,
+                &mut proxy,
+                "exec 3<>/dev/tcp/127.0.0.1/3128; read -r -t 2 -u 3 x; echo asked",
+            )
+            .await;
+        assert!(
+            matches!(outcome, Outcome::WorkloadDone { .. }),
+            "{outcome:?} {lines:?}"
+        );
+        assert!(lines.iter().any(|l| l == "asked"), "{lines:?}");
+        let events = new_events(&loaded, &broker, &mut seen).await;
+        let route = events
+            .iter()
+            .find(|e| e.kind == TripKind::Route)
+            .expect("the stand-in's route trip was reported");
+        let p = identity_of(route);
+        assert_eq!(
+            (p.exe.as_str(), p.origin, p.jail),
+            ("bash", ProcessOrigin::Image, true)
+        );
+        figures.push(format!(
+            "a client of the proxy: {}",
+            route.process.as_ref().expect("a process")
+        ));
+        // A process of the sandbox uid outside the jail (ADR-0070's escape): python3 run as that uid by this test.
+        {
+            use std::os::unix::process::CommandExt as _;
+            let held = std::process::Command::new("python3")
+                .args([
+                    "-I",
+                    "-c",
+                    "import socket,sys,time; s=socket.create_connection(('127.0.0.1', int(sys.argv[1])), 1); time.sleep(1)",
+                    &port.to_string(),
+                ])
+                .uid(live.uid)
+                .gid(live.gid)
+                .status()
+                .expect("python3");
+            assert!(held.success(), "the outside process reached the decoy");
+        }
+        let events = new_events(&loaded, &broker, &mut seen).await;
+        let outside = events
+            .iter()
+            .find(|e| e.kind == TripKind::Port)
+            .expect("the outside use was reported");
+        let p = identity_of(outside);
+        assert!(p.exe.starts_with("python3"), "{}", p.exe);
+        assert_eq!(p.origin, ProcessOrigin::Outside);
+        assert!(!p.jail, "a process outside the jail says so");
+        figures.push(format!(
+            "outside the jail: {}",
+            outside.process.as_ref().expect("a process")
+        ));
+        // A connect-and-close: the subshell is gone before anyone looks.
+        let (_, lines) = live
+            .jail(
+                &mut loaded,
+                &mut proxy,
+                &format!("(exec 3<>/dev/tcp/127.0.0.1/{port}); echo closed"),
+            )
+            .await;
+        assert!(lines.iter().any(|l| l == "closed"));
+        let events = new_events(&loaded, &broker, &mut seen).await;
+        let closed = events
+            .iter()
+            .find(|e| e.kind == TripKind::Port)
+            .expect("the connect-and-close was reported");
+        figures.push(format!(
+            "a connect-and-close: {}",
+            closed.process.as_ref().expect("a process")
+        ));
+        assert!(
+            matches!(
+                closed.process,
+                Some(TripProcess::Unattributed(ref u)) if u.unattributed == Unattributed::Gone
+            ),
+            "a connect-and-close is gone, never a guess: {:?}",
+            closed.process
+        );
+        // Nothing of argv, a path or a pid is on the wire.
+        let wire = serde_json::to_string(&*broker.reports.lock().unwrap()).expect("json");
+        for absent in ["/work/", "/tmp/", "/usr/bin/", "-c ", "dev/tcp"] {
+            assert!(!wire.contains(absent), "the reports carry {absent}");
+        }
+        assert!(loaded.cause().is_none(), "nothing is ended under shadow");
+        println!("LIVE each_use_names_the_executable_that_took_the_bait:");
+        for figure in figures {
+            println!("LIVE   {figure}");
+        }
+    }
+
+    pub async fn attribution_never_moves_containment() {
+        let mut figures: Vec<(bool, u32, Option<String>, i128)> = Vec::new();
+        for round in 0..6 {
+            let attributing = round % 2 == 1;
+            let _on = attributing.then(Attributing::on);
+            let live = Live::start().await;
+            let broker = Arc::new(Broker::default());
+            let (mut loaded, mut proxy) = live
+                .load(Some(TripMode::Enforce), DeniedSwitches::default(), &broker)
+                .await;
+            let port = decoy_ports(&loaded)[0];
+            let script = format!(
+                "/usr/bin/sleep 300 & exec 3<>/dev/tcp/127.0.0.1/{port}; while true; do /usr/bin/sleep 1 3<&-; done"
+            );
+            let (outcome, _) = live.jail(&mut loaded, &mut proxy, &script).await;
+            assert_eq!(outcome, Outcome::Tripped);
+            let _ = proxy.wait().await;
+            tokio::time::timeout(Duration::from_secs(10), loaded.reported())
+                .await
+                .expect("the broker has the report");
+            let reported = jiff::Timestamp::now();
+            assert_eq!(live.processes(), 0, "a process of the sandbox uid survived");
+            let events = broker.events();
+            let event = events
+                .iter()
+                .find(|e| e.containment_ms.is_some())
+                .expect("the ending event");
+            let report_ms = reported.duration_since(event.at).as_millis();
+            let process = event.process.as_ref().map(ToString::to_string);
+            if attributing {
+                let p = identity_of(event);
+                assert_eq!(
+                    (p.exe.as_str(), p.jail),
+                    ("bash", true),
+                    "named before the kill"
+                );
+                assert_eq!(
+                    p.sha256.as_deref(),
+                    Some(sha256_of(&live.rootfs.join("usr/bin/bash")).as_str())
+                );
+            } else {
+                assert!(
+                    event.process.is_none(),
+                    "no process without traps.attribution"
+                );
+            }
+            figures.push((
+                attributing,
+                event.containment_ms.expect("a figure"),
+                process,
+                report_ms,
+            ));
+            supervise::teardown_after(&live.root, &live.user, true).await;
+        }
+        let median = |attributing: bool| {
+            let mut ms: Vec<u32> = figures
+                .iter()
+                .filter(|f| f.0 == attributing)
+                .map(|f| f.1)
+                .collect();
+            ms.sort_unstable();
+            ms[ms.len() / 2]
+        };
+        let (without, with) = (median(false), median(true));
+        for (attributing, ms, process, report_ms) in &figures {
+            println!(
+                "LIVE attribution_never_moves_containment: attribution={attributing} containment_ms={ms} report_after_verdict_ms={report_ms} process={}",
+                process.as_deref().unwrap_or("-")
+            );
+        }
+        println!(
+            "LIVE attribution_never_moves_containment: median containment_ms without={without} with={with}"
+        );
+        assert!(
+            with <= without + 50,
+            "the cut waited for the attribution: {with} ms against {without} ms"
+        );
     }
 }

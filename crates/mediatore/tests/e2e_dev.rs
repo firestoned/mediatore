@@ -3027,6 +3027,131 @@ async fn the_pools_segment_events_are_taken_under_off_and_any_trap_event_is_stil
     );
 }
 
+// ---------- ADR-0078: a probe's source address named from the machine cache ----------
+
+/// A pool member `name` in `sandboxes` at `address`, publishing the test kit's endorsement
+/// certificate (the node registered under [`EK_HASH`]), as banlieue writes it.
+pub(crate) fn member_vm(name: &str, address: &str) -> banlieue_api::banlieue::VirtualMachine {
+    serde_json::from_value(serde_json::json!({
+        "metadata": {
+            "name": name, "namespace": "sandboxes", "uid": uuid::Uuid::new_v4().to_string(),
+            "labels": { "banlieue.io/pool": "pool" }
+        },
+        "spec": { "classRef": { "name": "small" }, "imageRef": { "name": "sandbox" } },
+        "status": {
+            "tpmEndorsementCertificates": [mediatore_testkit::ek::RSA_EK_PEM],
+            "addresses": [{ "type": "InternalIP", "address": address }]
+        }
+    }))
+    .expect("a VirtualMachine")
+}
+
+/// The managed claim with UID `uid`, `Bound` to `machine` in `sandboxes`.
+pub(crate) fn bound_vm_claim(
+    machine: &str,
+    uid: uuid::Uuid,
+) -> banlieue_api::banlieue::VirtualMachineClaim {
+    serde_json::from_value(serde_json::json!({
+        "metadata": {
+            "name": "sb-1", "namespace": "sandboxes", "uid": uid.to_string(),
+            "labels": { "app.kubernetes.io/managed-by": "mediatore" }
+        },
+        "spec": {
+            "poolRef": { "name": "pool" },
+            "subject": { "issuer": "https://issuer.example.com", "id": "octocat" },
+            "ttlSeconds": 600
+        },
+        "status": { "phase": "Bound", "virtualMachineRef": { "name": machine } }
+    }))
+    .expect("a VirtualMachineClaim")
+}
+
+/// ADR-0078 over the real listener: a pool VM reports an inbound probe from another member's
+/// address; its line names that member, its node and its bound claim, and that claim is not
+/// touched: no trip, no summary, still bound. An address nobody holds reads `unattributed`.
+#[tokio::test]
+async fn a_segment_events_source_is_named_on_its_line_and_the_named_claim_is_untouched() {
+    logs::capture();
+    let tripwires = mediatore_api::Tripwires {
+        mode: TrapsMode::Shadow,
+        ..mediatore_api::Tripwires::default()
+    };
+    let machines = tripwires.machines.clone();
+    let h = Harness::start_tripwires(
+        Namespaces::Single("sandboxes".into()),
+        None,
+        std::collections::BTreeMap::new(),
+        None,
+        None,
+        tripwires,
+        false,
+    )
+    .await;
+    h.register_node().await;
+    let user = h.login("octocat");
+    let (status, claim) = h.create_claim(&user).await;
+    assert_eq!(status, 201);
+    let uid = claim.uid.expect("uid");
+    // The reporter is another pool VM, with no claim of its own.
+    h.register_node_as(OTHER_EK_HASH).await;
+    machines.replace_machines(&[member_vm("member-1", "192.0.2.7")]);
+    machines.replace_claims(&[bound_vm_claim("member-1", uid)]);
+
+    let (named, nobody) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let inbound = |id, address: &str| {
+        trip_event(
+            id,
+            &serde_json::json!({ "kind": "segment", "class": "pool_inbound", "target": { "port": 22 }, "source": "peer", "source_address": address, "count": 1 }),
+        )
+    };
+    let resp = h
+        .trip(
+            &node_svid_of(OTHER_EK_HASH),
+            "shadow",
+            &[inbound(named, "192.0.2.7"), inbound(nobody, "192.0.2.99")],
+        )
+        .await;
+    assert_eq!(resp.status(), 204);
+    let lines = logs::captured();
+    let line_of = |id: uuid::Uuid| {
+        lines
+            .lines()
+            .find(|l| l.contains("trip reported") && l.contains(&id.to_string()))
+            .expect("the event's line")
+    };
+    let line = line_of(named);
+    for want in [
+        "attribution=\"member\"".to_owned(),
+        "source_vm=member-1".to_owned(),
+        "source_namespace=sandboxes".to_owned(),
+        format!("source_node=spiffe://{TRUST_DOMAIN}/spire/agent/tpm/{EK_HASH}"),
+        format!("source_claim_uid={uid}"),
+        format!("node=spiffe://{TRUST_DOMAIN}/spire/agent/tpm/{OTHER_EK_HASH}"),
+        "claim_uid= ".to_owned(),
+    ] {
+        assert!(
+            line.contains(&want),
+            "the trip line lacks an expected field"
+        );
+    }
+    let line = line_of(nobody);
+    assert!(
+        line.contains("attribution=\"unattributed\""),
+        "the line is not as expected"
+    );
+    assert!(
+        line.contains("source_claim_uid= "),
+        "the line is not as expected"
+    );
+
+    let held = h.claim_named(&user, &claim.name).await;
+    assert_eq!(held.phase, mediatore_proto::ClaimPhase::Bound);
+    assert!(
+        held.tripped.is_none() && held.tripwires.is_none(),
+        "the named claim is not touched"
+    );
+}
+
 #[tokio::test]
 async fn a_trip_ends_the_claim_and_the_owner_sees_it() {
     let h = Harness::start_traps(TrapsMode::Enforce, DeniedSwitches::default()).await;
@@ -4071,6 +4196,123 @@ async fn the_canary_scan_finds_nothing_the_peer_sent() {
     }
 }
 
+/// ADR-0080 decision 4 over the real listener: two claims' guests are handed different slices
+/// of the deployment's catalogue, one claim's guest the same slice however often it asks, each a
+/// quarter of a long list; and no entry reaches a line of the broker or the owner's view.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario: the catalogue, two claims, their slices and the scan
+async fn no_catalogue_entry_reaches_a_log_line_the_record_or_the_status() {
+    use mediatore_api::trapslice::{DeploymentCatalogue, SliceKey};
+    use mediatore_proto::trip::{TrapCatalogue, TrapGenerator, TrapVariable};
+    logs::capture();
+    let whole = TrapCatalogue {
+        ports: (0..64).map(|i| 41_000 + i).collect(),
+        host_stems: (0..64).map(|i| format!("slicecanary{i}")).collect(),
+        host_suffixes: vec![".slicecanary.internal".into()],
+        variables: (0..64)
+            .map(|i| TrapVariable {
+                name: format!("SLICE_CANARY_{i}"),
+                generator: TrapGenerator::JwtSecretHex,
+            })
+            .collect(),
+        counts: None,
+    };
+    let catalogue = DeploymentCatalogue::from_catalogue(
+        whole.clone(),
+        SliceKey::from_bytes(&[0x42; 32]).expect("a slice key"),
+    )
+    .expect("a valid catalogue");
+    let tripwires = mediatore_api::Tripwires {
+        mode: TrapsMode::Shadow,
+        catalogue: Some(Arc::new(catalogue)),
+        ..mediatore_api::Tripwires::default()
+    };
+    let h = Harness::start_tripwires(
+        Namespaces::Single("sandboxes".into()),
+        None,
+        std::collections::BTreeMap::new(),
+        None,
+        None,
+        tripwires,
+        false,
+    )
+    .await;
+    h.register_node().await;
+    let user = h.login("octocat");
+    let (_, first) = h.create_claim(&user).await;
+    h.register_node_as(OTHER_EK_HASH).await;
+    let (_, second) = h.create_claim(&user).await;
+    assert_eq!(second.phase, mediatore_proto::ClaimPhase::Bound);
+
+    let slice_of = |peer: String| {
+        let http = h.http.clone();
+        let url = format!("{}/v1/me", h.sandbox_url);
+        async move {
+            let me: Me = http
+                .get(url)
+                .header(PEER_HEADER, peer)
+                .send()
+                .await
+                .expect("me")
+                .json()
+                .await
+                .expect("me body");
+            me.traps
+                .expect("traps under shadow")
+                .catalogue
+                .expect("a slice")
+        }
+    };
+    let a = slice_of(node_svid()).await;
+    for _ in 0..5 {
+        assert_eq!(slice_of(node_svid()).await, a, "one claim, one slice");
+    }
+    let b = slice_of(node_svid_of(OTHER_EK_HASH)).await;
+    assert_ne!(a, b, "two claims, two slices");
+    for slice in [&a, &b] {
+        assert_eq!(slice.ports.len(), 16);
+        assert_eq!(slice.host_stems.len(), 16);
+        assert_eq!(slice.variables.len(), 16);
+        assert_eq!(
+            slice.host_suffixes, whole.host_suffixes,
+            "a short list whole"
+        );
+        assert!(slice.ports.iter().all(|p| whole.ports.contains(p)));
+        assert!(
+            slice
+                .host_stems
+                .iter()
+                .all(|s| whole.host_stems.contains(s))
+        );
+    }
+
+    // The owner's view of both claims, and every line the broker wrote.
+    let mut kept = String::new();
+    for claim in [&first, &second] {
+        let held = h.claim_named(&user, &claim.name).await;
+        kept.push_str(&serde_json::to_string(&held).expect("json"));
+    }
+    let lines = logs::captured();
+    assert!(
+        lines.contains("route=\"/v1/me\""),
+        "the capture is live down to the request span"
+    );
+    let broker: Vec<&str> = lines
+        .lines()
+        .filter(|l| !CLIENT_TARGETS.iter().any(|t| l.contains(t)))
+        .collect();
+    for marker in ["slicecanary", "SLICE_CANARY"] {
+        assert!(
+            !broker.iter().any(|l| l.contains(marker)),
+            "a catalogue entry is in a line of the broker"
+        );
+        assert!(
+            !kept.contains(marker),
+            "a catalogue entry is shown to the owner"
+        );
+    }
+}
+
 /// The log targets of the HTTP client these tests send with.
 const CLIENT_TARGETS: [&str; 3] = [" reqwest::", " hyper_util::client::", " hyper::client::"];
 
@@ -4457,4 +4699,71 @@ async fn the_reverse_conflict_a_key_registered_as_x509pop_refuses_a_later_ek_reg
     assert_eq!(resp.status(), 200);
     let again: NodeRegistered = resp.json().await.expect("node body");
     assert_eq!(again.node_id, node.agent_id);
+}
+
+/// ADR-0081: the broker says it takes `process` in `GET /v1/me`, records the executable a
+/// guest named on the audit line, the record and the summary, shows it to the owner, and never
+/// lets a later attribution split an entry.
+#[tokio::test]
+async fn a_trip_names_the_executable_and_the_owner_sees_it() {
+    let h = Harness::start_traps(TrapsMode::Enforce, DeniedSwitches::default()).await;
+    h.register_node().await;
+    let user = h.login("octocat");
+    let (status, claim) = h.create_claim(&user).await;
+    assert_eq!(status, 201);
+    let me: Me = h
+        .http
+        .get(format!("{}/v1/me", h.sandbox_url))
+        .header(PEER_HEADER, node_svid())
+        .send()
+        .await
+        .expect("me")
+        .json()
+        .await
+        .expect("me body");
+    assert!(
+        me.traps.expect("traps under enforce").attribution,
+        "this broker takes the field, so the guest sends it"
+    );
+    let node = serde_json::json!({
+        "exe": "node", "origin": "image", "sha256": "ab".repeat(32), "jail": true
+    });
+    // The use that ended the run, named; a later use of the same trap by another executable.
+    let (first, later) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let mut ending = port_trip(first);
+    ending["containment_ms"] = 38.into();
+    ending["process"] = node.clone();
+    assert_eq!(
+        h.trip(&node_svid(), "enforce", &[ending]).await.status(),
+        204
+    );
+    let mut again = port_trip(later);
+    again["process"] = serde_json::json!({ "unattributed": "late" });
+    assert_eq!(
+        h.trip(&node_svid(), "enforce", &[again]).await.status(),
+        204
+    );
+    let ended = h.claim_named(&user, &claim.name).await;
+    let tripped = ended.tripped.expect("tripped");
+    assert_eq!(serde_json::to_value(tripped.process).unwrap(), node);
+    let summary = ended.tripwires.expect("the summary");
+    assert_eq!(
+        summary.entries.len(),
+        1,
+        "an attribution never splits an entry"
+    );
+    assert_eq!(summary.entries[0].count, 2);
+    assert_eq!(
+        serde_json::to_value(&summary.entries[0].process).unwrap(),
+        node,
+        "the entry keeps its first process"
+    );
+    // A process with a path in it is refused whole, and nothing of it is recorded.
+    let mut pathy = port_trip(uuid::Uuid::new_v4());
+    pathy["process"] =
+        serde_json::json!({ "exe": "/work/node", "origin": "writable", "jail": true });
+    let resp = h.trip(&node_svid(), "enforce", &[pathy]).await;
+    assert_eq!(resp.status(), 400);
+    let after = h.claim_named(&user, &claim.name).await;
+    assert_eq!(after.tripwires.expect("the summary").entries[0].count, 2);
 }

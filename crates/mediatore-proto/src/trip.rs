@@ -38,6 +38,13 @@ pub const MAX_TRIP_STATUS_ENTRIES: usize = 16;
 pub const TRIP_RETRY_AFTER_SECS: u64 = 1;
 /// The most probes one gateway batch may carry (ADR-0070 decision 8).
 pub const MAX_GATEWAY_PROBES: usize = 64;
+/// The longest a tripped VM is held for its operator, in seconds (ADR-0079 decision 1): four
+/// hours, a responder's working session. `tripwires.quarantine.hold_secs` above it refuses the
+/// broker at start.
+pub const MAX_QUARANTINE_SECS: u64 = 14_400;
+/// The most tripped VMs one broker holds at once (ADR-0079 decision 6): the ceiling of
+/// `tripwires.quarantine.max_held`.
+pub const MAX_QUARANTINE_HELD: u32 = 16;
 /// The metadata service's address, the one `address` a `port` event may name (ADR-0069
 /// decision 13): a platform constant, nobody's own.
 pub const METADATA_ADDRESS: &str = "169.254.169.254:80";
@@ -403,8 +410,181 @@ fn ip_ok(s: &str) -> bool {
     s.len() <= MAX_SOURCE_ADDRESS_BYTES && address_bytes(s, false) && s.parse::<IpAddr>().is_ok()
 }
 
+/// The most bytes of a process's executable name (ADR-0081 decision 3).
+pub const MAX_PROCESS_EXE_BYTES: usize = 63;
+/// What stands for an executable name outside the grammar, or one holding a bait value.
+pub const PROCESS_EXE_INVALID: &str = "invalid";
+
+/// Where the executable of the process that took the bait lies (ADR-0081 decision 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessOrigin {
+    /// In the unpacked image, outside the writable directories.
+    Image,
+    /// Under `/work`, `/tmp` or the sandbox home: written during the run.
+    Writable,
+    /// The kernel reports the file unlinked.
+    Deleted,
+    /// A `memfd`: no file at all.
+    Anonymous,
+    /// Not under the sandbox root at all: the VM's own binaries.
+    Outside,
+}
+
+impl ProcessOrigin {
+    /// Every origin.
+    pub const ALL: [Self; 5] = [
+        Self::Image,
+        Self::Writable,
+        Self::Deleted,
+        Self::Anonymous,
+        Self::Outside,
+    ];
+
+    /// The word on the wire and in a log line.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Writable => "writable",
+            Self::Deleted => "deleted",
+            Self::Anonymous => "anonymous",
+            Self::Outside => "outside",
+        }
+    }
+}
+
+/// Why a trip names no process (ADR-0081 decision 3): never a guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unattributed {
+    /// No holder: the client closed, or the socket was not found.
+    Gone,
+    /// The kill came first.
+    Late,
+    /// Holders of more than one executable.
+    Ambiguous,
+    /// The scan's bounds, or a read of `/proc` that failed.
+    Unreadable,
+}
+
+impl Unattributed {
+    /// Every reason.
+    pub const ALL: [Self; 4] = [Self::Gone, Self::Late, Self::Ambiguous, Self::Unreadable];
+
+    /// The word on the wire and in a log line.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gone => "gone",
+            Self::Late => "late",
+            Self::Ambiguous => "ambiguous",
+            Self::Unreadable => "unreadable",
+        }
+    }
+}
+
+/// The executable that took the bait, small and kernel-sourced (ADR-0081 decision 3). Never
+/// its directory, argv, `comm`, the environment, the working directory or the pid.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessIdentity {
+    /// The basename of `/proc/<pid>/exe`'s target: 1 to 63 of `A-Z`, `a-z`, `0-9`, `.`, `_`,
+    /// `+` and `-`, else `invalid`; `invalid` too when it holds a bait value.
+    pub exe: String,
+    /// Where the executable lies.
+    pub origin: ProcessOrigin,
+    /// The SHA-256 of the executed file, lower-case hex: absent when it was larger than
+    /// 512 MiB or not read in time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Whether the holder's PID namespace is the jail's: `false` is an escape, seen.
+    pub jail: bool,
+}
+
+/// `{"unattributed": <reason>}` on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessUnattributed {
+    /// Why no process is named.
+    pub unattributed: Unattributed,
+}
+
+/// `process` on a trip event, the record and a status entry (ADR-0081 decision 3): exactly one
+/// of an identity and a reason it has none.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TripProcess {
+    /// The executable.
+    Attributed(ProcessIdentity),
+    /// No executable, and why.
+    Unattributed(ProcessUnattributed),
+}
+
+impl TripProcess {
+    /// A process with no identity, for `reason`.
+    #[must_use]
+    pub const fn unattributed(reason: Unattributed) -> Self {
+        Self::Unattributed(ProcessUnattributed {
+            unattributed: reason,
+        })
+    }
+
+    /// The grammar; the first fault, named, with nothing of the value in it.
+    fn check(&self) -> Result<(), &'static str> {
+        match self {
+            Self::Unattributed(_) => Ok(()),
+            Self::Attributed(p) => {
+                if !exe_ok(&p.exe) {
+                    return Err("process exe is not 1 to 63 of A-Z, a-z, 0-9, '.', '_', '+', '-'");
+                }
+                if !p.sha256.as_deref().is_none_or(sha256_ok) {
+                    return Err("process sha256 is not 64 lower-case hex characters");
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// For a log line and the CLI: `node(origin=image,jail=true,sha256=<hex>)` or
+/// `unattributed(gone)`, whose grammar was checked.
+impl std::fmt::Display for TripProcess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unattributed(u) => write!(f, "unattributed({})", u.unattributed.as_str()),
+            Self::Attributed(p) => {
+                write!(f, "{}(origin={},jail={}", p.exe, p.origin.as_str(), p.jail)?;
+                if let Some(sha256) = &p.sha256 {
+                    write!(f, ",sha256={sha256}")?;
+                }
+                f.write_str(")")
+            }
+        }
+    }
+}
+
+/// 1 to 63 of `A-Z`, `a-z`, `0-9`, `.`, `_`, `+` and `-`: an executable's name as a report
+/// may carry it.
+#[must_use]
+pub fn exe_ok(s: &str) -> bool {
+    (1..=MAX_PROCESS_EXE_BYTES).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+}
+
+/// 64 lower-case hex characters.
+fn sha256_ok(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn one() -> u64 {
     1
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` passes a reference
+fn is_zero_u16(n: &u16) -> bool {
+    *n == 0
 }
 
 /// One event of `POST /v1/me/trip` (ADR-0069 decision 8, extended by ADR-0070 decision 8).
@@ -438,6 +618,11 @@ pub struct TripEvent {
     /// The peer's address, without a port: on `segment`, the inbound classes only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_address: Option<String>,
+    /// The executable that took the bait, or why none is named (ADR-0081): on `port`,
+    /// `route`, `credential` and `denied` only, and sent only to a broker whose `GET /v1/me`
+    /// says `traps.attribution: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<TripProcess>,
 }
 
 impl TripEvent {
@@ -445,6 +630,12 @@ impl TripEvent {
     fn check(&self, mode: TripMode) -> Result<(), &'static str> {
         if !(1..=MAX_TRIP_COUNT).contains(&self.count) {
             return Err("count is not 1 to 2^53 - 1");
+        }
+        if let Some(process) = &self.process {
+            if matches!(self.kind, TripKind::Protocol | TripKind::Segment) {
+                return Err("a process on an event that is not port, route, credential or denied");
+            }
+            process.check()?;
         }
         if let Some(ms) = self.containment_ms {
             if mode != TripMode::Enforce {
@@ -622,10 +813,22 @@ pub struct Tripped {
     pub target: Option<TripTarget>,
     /// Whose value the target is.
     pub source: TripSource,
+    /// The VM contained this trip itself (ADR-0079 decision 3): a node's report of kind
+    /// `port`, `route`, `credential` or `denied` whose event carried `containment_ms`, the
+    /// guest's cut confirmed. Only such a trip may be held for the operator. Absent reads as
+    /// `false`: a record written before ADR-0079, a `protocol` or `segment` trip, and a cut
+    /// that was not confirmed are never held.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub contained: bool,
+    /// The executable that took the bait, or why none is named (ADR-0081 decision 4): the
+    /// event's own. Absent from a guest or a broker before ADR-0081.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<TripProcess>,
 }
 
 impl Tripped {
-    /// What the record keeps of `event`, recorded at `recorded_at`.
+    /// What the record keeps of `event`, a node's own report (`POST /v1/me/trip`), recorded
+    /// at `recorded_at`. `contained` is [`Self::contained_by_the_vm`] of the event.
     #[must_use]
     pub fn of(event: &TripEvent, recorded_at: Timestamp) -> Self {
         Self {
@@ -637,7 +840,22 @@ impl Tripped {
             class: event.class,
             target: event.target.clone(),
             source: event.source,
+            contained: Self::contained_by_the_vm(event),
+            process: event.process.clone(),
         }
+    }
+
+    /// Whether a node's event says its VM contained the trip (ADR-0079 decision 3): a kind
+    /// the guest itself cuts for (`port`, `route`, `credential`, `denied`) and a confirmed cut
+    /// (`containment_ms` present). A broker-decided `protocol` trip and a `segment` event
+    /// never are: the guest was not told, and only the VM's destruction stops its workload.
+    #[must_use]
+    pub const fn contained_by_the_vm(event: &TripEvent) -> bool {
+        event.containment_ms.is_some()
+            && matches!(
+                event.kind,
+                TripKind::Port | TripKind::Route | TripKind::Credential | TripKind::Denied
+            )
     }
 }
 
@@ -695,9 +913,14 @@ pub struct TripEntry {
     pub first_at: Timestamp,
     /// The latest.
     pub last_at: Timestamp,
+    /// The first process named for this entry (ADR-0081 decision 4). Never part of the key:
+    /// an attribution never splits an entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<TripProcess>,
 }
 
-/// What two entries must share to be one: everything but the counts and the times.
+/// What two entries must share to be one: everything but the counts, the times and the
+/// process.
 type EntryKey<'a> = (
     TripEffect,
     TripKind,
@@ -723,6 +946,7 @@ impl TripEntry {
             count: event.count.min(MAX_TRIP_COUNT),
             first_at: event.at,
             last_at: event.at,
+            process: event.process.clone(),
         }
     }
 
@@ -743,6 +967,9 @@ impl TripEntry {
         self.first_at = self.first_at.min(more.first_at);
         self.last_at = self.last_at.max(more.last_at);
         self.containment_ms = self.containment_ms.or(more.containment_ms);
+        if self.process.is_none() {
+            self.process.clone_from(&more.process);
+        }
     }
 }
 
@@ -819,6 +1046,17 @@ pub struct TrapsPolicy {
     /// bundle's `traps` section waits on notaio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalogue: Option<TrapCatalogue>,
+    /// The operator holds a tripped VM (ADR-0079 decision 2, `tripwires.quarantine`): the
+    /// teardown after a trip keeps the claim's tmpfs, remounted read-only and `noexec`, and
+    /// removes nothing. Absent (`false`) from a broker with the hold off, and an older guest
+    /// ignores it and wipes as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quarantine: bool,
+    /// This broker takes `process` on a trip event (ADR-0081 decision 5): a guest attributes
+    /// trips and sends the field only when this is `true`, since `TripEvent` denies unknown
+    /// fields and an older broker would refuse the report whole. An older guest ignores it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub attribution: bool,
 }
 
 /// `policy.traps_denied` (ADR-0069 decision 10): each `denied` class `report` or `trip`.
@@ -1193,6 +1431,11 @@ pub struct ProxyTrip {
     pub class: Option<TripClass>,
     /// The host the request named, in [`TripTarget::Host`]'s grammar.
     pub host: String,
+    /// The remote port of the connection the proxy accepted the request on (ADR-0081
+    /// decision 2), sent while the client still waits: the guest looks the client's socket up
+    /// by it. Zero when not known. The proxy reads no `/proc`.
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub peer_port: u16,
 }
 
 #[cfg(test)]
@@ -1221,6 +1464,7 @@ mod tests {
             containment_ms: None,
             count: 1,
             source_address: None,
+            process: None,
         };
         match kind {
             TripKind::Port => TripEvent {
@@ -2015,8 +2259,23 @@ mod tests {
                 mode: TrapsMode::Shadow,
                 denied: DeniedSwitches::default(),
                 catalogue: None,
+                quarantine: false,
+                attribution: false,
             })
         );
+        // ADR-0079 decision 2: `quarantine` is absent unless the hold is on, and read when set.
+        assert!(
+            !serde_json::to_value(TrapsPolicy::default())
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("quarantine"),
+            "a broker with the hold off serves what it served before"
+        );
+        let held: TrapsPolicy =
+            serde_json::from_value(serde_json::json!({ "mode": "enforce", "quarantine": true }))
+                .unwrap();
+        assert!(held.quarantine);
         // The defaults: off, and every denied class at report.
         assert_eq!(TrapsMode::default(), TrapsMode::Off);
         assert_eq!(TrapsMode::Off.trip_mode(), None);
@@ -2095,6 +2354,7 @@ mod tests {
             trap: Some("aws".into()),
             class: None,
             host: "git.example".into(),
+            peer_port: 0,
         });
         let line = serde_json::to_string(&trip).unwrap();
         assert_eq!(serde_json::from_str::<ProxyToGuest>(&line).unwrap(), trip);
@@ -2105,6 +2365,49 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<ProxyToGuest>(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_protocol_trip_or_an_unconfirmed_cut_is_never_marked_contained() {
+        // ADR-0079 decision 3: a kind the guest cuts for, with its cut confirmed.
+        for kind in [
+            TripKind::Port,
+            TripKind::Route,
+            TripKind::Credential,
+            TripKind::Denied,
+        ] {
+            let mut e = event(kind);
+            assert!(
+                !Tripped::of(&e, e.at).contained,
+                "{kind:?} with no containment_ms: the cut was not confirmed"
+            );
+            e.containment_ms = Some(54);
+            assert!(
+                Tripped::of(&e, e.at).contained,
+                "{kind:?} cut and confirmed"
+            );
+        }
+        // Never a broker-decided or a segment trip, whatever it carries.
+        for kind in [TripKind::Protocol, TripKind::Segment] {
+            let mut e = event(kind);
+            e.containment_ms = Some(54);
+            assert!(!Tripped::of(&e, e.at).contained, "{kind:?}");
+        }
+        // Absent reads as false: a record written before ADR-0079 is never held.
+        let mut e = event(TripKind::Credential);
+        e.containment_ms = Some(54);
+        let mut old = serde_json::to_value(Tripped::of(&e, e.at)).unwrap();
+        old.as_object_mut().unwrap().remove("contained");
+        assert!(!serde_json::from_value::<Tripped>(old).unwrap().contained);
+        // And false is not written.
+        let uncut = Tripped::of(&event(TripKind::Port), e.at);
+        assert!(
+            !serde_json::to_value(uncut)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("contained")
+        );
     }
 
     #[test]
@@ -2122,7 +2425,8 @@ mod tests {
                 "kind": "credential",
                 "trap": "aws",
                 "target": { "host": "git.example" },
-                "source": "workload"
+                "source": "workload",
+                "contained": true
             })
         );
         assert_eq!(
@@ -2144,5 +2448,201 @@ mod tests {
             TripTarget::Host("git.example".into()).to_string(),
             "git.example"
         );
+    }
+
+    // ---------- ADR-0081: the process that took the bait ----------
+
+    fn node() -> TripProcess {
+        TripProcess::Attributed(ProcessIdentity {
+            exe: "node".into(),
+            origin: ProcessOrigin::Image,
+            sha256: Some("ab".repeat(32)),
+            jail: true,
+        })
+    }
+
+    #[test]
+    fn a_process_is_one_of_two_shapes_and_nothing_else() {
+        let attributed = serde_json::json!({
+            "exe": "node", "origin": "image", "sha256": "ab".repeat(32), "jail": true
+        });
+        assert_eq!(
+            serde_json::from_value::<TripProcess>(attributed.clone()).unwrap(),
+            node()
+        );
+        assert_eq!(serde_json::to_value(node()).unwrap(), attributed);
+        for reason in Unattributed::ALL {
+            let wire = serde_json::json!({ "unattributed": reason.as_str() });
+            let read: TripProcess = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(read, TripProcess::unattributed(reason));
+            assert_eq!(serde_json::to_value(read).unwrap(), wire);
+        }
+        for origin in ProcessOrigin::ALL {
+            assert_eq!(
+                serde_json::to_value(origin).unwrap(),
+                serde_json::json!(origin.as_str())
+            );
+        }
+        // Never both, never a field of another kind (argv, a path, a pid), never a reason
+        // outside the closed set.
+        for off in [
+            serde_json::json!({ "exe": "node", "origin": "image", "jail": true, "unattributed": "gone" }),
+            serde_json::json!({ "exe": "node", "origin": "image", "jail": true, "argv": ["node"] }),
+            serde_json::json!({ "exe": "node", "origin": "image", "jail": true, "pid": 7 }),
+            serde_json::json!({ "exe": "node", "origin": "/usr/bin", "jail": true }),
+            serde_json::json!({ "unattributed": "guessed" }),
+            serde_json::json!({ "unattributed": "gone", "exe": "node" }),
+            serde_json::json!({}),
+        ] {
+            assert!(
+                serde_json::from_value::<TripProcess>(off.clone()).is_err(),
+                "{off}"
+            );
+        }
+        assert_eq!(
+            node().to_string(),
+            format!("node(origin=image,jail=true,sha256={})", "ab".repeat(32))
+        );
+        assert_eq!(
+            TripProcess::unattributed(Unattributed::Late).to_string(),
+            "unattributed(late)"
+        );
+    }
+
+    #[test]
+    fn a_process_on_an_event_is_checked_against_its_grammar_and_its_kind() {
+        let with = |kind: TripKind, process: TripProcess| {
+            let mut e = event(kind);
+            e.process = Some(process);
+            report(TripMode::Shadow, e)
+        };
+        for kind in [
+            TripKind::Port,
+            TripKind::Route,
+            TripKind::Credential,
+            TripKind::Denied,
+        ] {
+            assert_eq!(with(kind, node()), Ok(()), "{kind:?}");
+            assert_eq!(
+                with(kind, TripProcess::unattributed(Unattributed::Gone)),
+                Ok(())
+            );
+        }
+        assert!(
+            with(TripKind::Segment, node()).is_err(),
+            "no process is named on a VM's segment"
+        );
+        let named = |exe: &str, sha256: Option<String>| {
+            with(
+                TripKind::Port,
+                TripProcess::Attributed(ProcessIdentity {
+                    exe: exe.into(),
+                    origin: ProcessOrigin::Writable,
+                    sha256,
+                    jail: false,
+                }),
+            )
+        };
+        let (longest, too_long) = ("a".repeat(63), "a".repeat(64));
+        for good in [
+            "python3.12",
+            "g++",
+            "x86_64-linux-gnu-ld",
+            "invalid",
+            &longest,
+        ] {
+            assert_eq!(named(good, None), Ok(()), "{good}");
+        }
+        for bad in [
+            "",
+            "/usr/bin/node",
+            "node --eval",
+            "n\u{e9}ud",
+            "a:b",
+            &too_long,
+        ] {
+            assert!(named(bad, None).is_err(), "{bad}");
+        }
+        assert!(
+            named("node", Some("AB".repeat(32))).is_err(),
+            "lower case only"
+        );
+        assert!(
+            named("node", Some("ab".repeat(31))).is_err(),
+            "64 characters"
+        );
+    }
+
+    #[test]
+    fn a_report_without_attribution_is_byte_for_byte_what_it_was() {
+        let e = event(TripKind::Port);
+        let wire = serde_json::to_value(&e).unwrap();
+        assert!(wire.get("process").is_none());
+        let back: TripEvent = serde_json::from_value(wire).unwrap();
+        assert_eq!(back.process, None);
+        // An older proxy's message (no peer port) reads, and a zero port is not written.
+        let trip: ProxyTrip = serde_json::from_value(serde_json::json!({
+            "at": "2026-11-26T15:02:11.204Z", "kind": "route", "trap": "vault",
+            "host": "secrets.prod.internal"
+        }))
+        .unwrap();
+        assert_eq!(trip.peer_port, 0);
+        assert!(
+            serde_json::to_value(&trip)
+                .unwrap()
+                .get("peer_port")
+                .is_none()
+        );
+        // `traps.attribution` is absent unless the broker takes the field, and read when set.
+        assert!(
+            serde_json::to_value(TrapsPolicy::default())
+                .unwrap()
+                .get("attribution")
+                .is_none()
+        );
+        let takes: TrapsPolicy =
+            serde_json::from_value(serde_json::json!({ "mode": "shadow", "attribution": true }))
+                .unwrap();
+        assert!(takes.attribution);
+    }
+
+    #[test]
+    fn attributions_never_split_a_status_entry() {
+        let now = ts("2026-11-26T16:00:00Z");
+        let mut first = event(TripKind::Port);
+        first.process = Some(node());
+        let mut second = event(TripKind::Port);
+        second.at = ts("2026-11-26T15:03:00Z");
+        second.process = Some(TripProcess::Attributed(ProcessIdentity {
+            exe: "python3".into(),
+            origin: ProcessOrigin::Writable,
+            sha256: None,
+            jail: true,
+        }));
+        let mut third = event(TripKind::Port);
+        third.at = ts("2026-11-26T15:04:00Z");
+        let mut s = TripSummary::default();
+        s.fold(&[TripEntry::of(&first, TripEffect::WouldTrip)], now);
+        s.fold(
+            &[
+                TripEntry::of(&second, TripEffect::WouldTrip),
+                TripEntry::of(&third, TripEffect::WouldTrip),
+            ],
+            now,
+        );
+        assert_eq!(s.entries.len(), 1, "one entry whatever ran");
+        assert_eq!(s.entries[0].count, 3);
+        assert_eq!(
+            s.entries[0].process,
+            Some(node()),
+            "the first attribution stays"
+        );
+        // An entry with none takes the first that comes.
+        let mut s = TripSummary::default();
+        s.fold(&[TripEntry::of(&third, TripEffect::WouldTrip)], now);
+        s.fold(&[TripEntry::of(&first, TripEffect::WouldTrip)], now);
+        assert_eq!(s.entries[0].process, Some(node()));
+        // The record keeps the event's.
+        assert_eq!(Tripped::of(&first, now).process, Some(node()));
     }
 }

@@ -285,6 +285,10 @@ impl ClaimsApi for FakeClaims {
         if next.tripwires.is_none() {
             next.tripwires = trips;
         }
+        // And an absent `quarantine` (ADR-0079) is not a removal: the merge leaves it.
+        if next.quarantine.is_none() {
+            next.quarantine = sb.status.as_ref().and_then(|held| held.quarantine.clone());
+        }
         sb.status = Some(next);
         *self.patches.lock().unwrap() += 1;
         Ok(())
@@ -312,6 +316,13 @@ impl ClaimsApi for FakeClaims {
         held.metadata.finalizers = Some(fins);
         *self.patches.lock().unwrap() += 1;
         Ok(())
+    }
+
+    async fn list_sandboxes(&self) -> Result<Vec<AgentSandbox>, WatchError> {
+        if *self.fail_machines.lock().unwrap() {
+            return Err(WatchError::Api("the API server is unreachable".into()));
+        }
+        Ok(self.sandboxes.lock().unwrap().values().cloned().collect())
     }
 }
 

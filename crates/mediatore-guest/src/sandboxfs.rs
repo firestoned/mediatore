@@ -157,6 +157,76 @@ pub async fn unmount(root: &Path) {
     }
 }
 
+/// The options the sandbox tmpfs is remounted with when its VM is held after a trip
+/// (ADR-0079 decision 2): read-only, and nothing on it runs, setuid or not, as a device.
+pub const FROZEN_OPTIONS: &str = "remount,ro,nosuid,nodev,noexec";
+
+/// The `mount` argument vector of [`freeze`]: the options, then the mount point. Kept as data
+/// so it is testable; the size and mode of the mount stay as they were.
+#[must_use]
+pub fn freeze_args(root: &Path) -> Vec<String> {
+    vec![
+        "-o".into(),
+        FROZEN_OPTIONS.into(),
+        root.display().to_string(),
+    ]
+}
+
+/// Remount the sandbox tmpfs at `root` read-only, `nosuid,nodev,noexec` (ADR-0079 decision 2,
+/// `sandboxfs::freeze`), and check that the kernel says so.
+///
+/// # Errors
+/// The root is not a mount point, `mount` failed, or the mount table does not show the
+/// options afterwards: the caller wipes the tree as it would without the hold.
+pub async fn freeze(root: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        is_mounted(root)?,
+        "sandbox root {} is not mounted; nothing to freeze",
+        root.display()
+    );
+    let out = tokio::process::Command::new("mount")
+        .args(freeze_args(root))
+        .output()
+        .await?;
+    anyhow::ensure!(
+        out.status.success(),
+        "remount of {} read-only failed: {}",
+        root.display(),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    let mounts = std::fs::read_to_string("/proc/self/mounts")?;
+    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    anyhow::ensure!(
+        options_of(&mounts, &canonical).is_some_and(|o| is_frozen(&o)),
+        "sandbox root {} is not read-only and noexec after the remount",
+        root.display()
+    );
+    Ok(())
+}
+
+/// The options field of the last line of `mounts` whose mount point is `root` (the mount on
+/// top), escapes decoded as [`is_mounted`] does.
+#[must_use]
+pub fn options_of(mounts: &str, root: &Path) -> Option<String> {
+    let want = root.display().to_string();
+    mounts.lines().rev().find_map(|l| {
+        let mut fields = l.split_whitespace();
+        let point = fields.nth(1)?;
+        fields.next()?;
+        let options = fields.next()?;
+        (unescape(point) == want).then(|| options.to_owned())
+    })
+}
+
+/// Whether a mount's options say read-only, `nosuid`, `nodev` and `noexec`.
+#[must_use]
+pub fn is_frozen(options: &str) -> bool {
+    let set: Vec<&str> = options.split(',').collect();
+    ["ro", "nosuid", "nodev", "noexec"]
+        .iter()
+        .all(|o| set.contains(o))
+}
+
 /// The directories under the sandbox root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
@@ -417,6 +487,39 @@ mod tests {
         assert!(mounts_contain(mounts, Path::new("/mnt/sand box")));
         assert!(!mounts_contain(mounts, Path::new("/mnt")));
         assert!(!mounts_contain(mounts, Path::new("/mnt/sandbox/rootfs")));
+    }
+
+    #[test]
+    fn freezing_remounts_the_root_read_only_noexec_and_reads_the_top_mount_back() {
+        // ADR-0079 decision 2: the options after `remount`, then the root, nothing else.
+        assert_eq!(
+            freeze_args(Path::new("/var/lib/mediatore/sandbox")),
+            [
+                "-o",
+                "remount,ro,nosuid,nodev,noexec",
+                "/var/lib/mediatore/sandbox"
+            ]
+        );
+        let mounts = "tmpfs /mnt/sandbox tmpfs rw,nosuid,nodev,size=1024k,mode=711 0 0\n\
+                      tmpfs /mnt/sandbox tmpfs ro,nosuid,nodev,noexec,size=1024k,mode=711 0 0\n\
+                      tmpfs /mnt/other tmpfs ro,nosuid,nodev,noexec 0 0\n";
+        let top = options_of(mounts, Path::new("/mnt/sandbox")).expect("mounted");
+        assert!(is_frozen(&top), "the mount on top is the one that counts");
+        let first = "tmpfs /mnt/sandbox tmpfs rw,nosuid,nodev,size=1024k,mode=711 0 0\n";
+        assert!(!is_frozen(
+            &options_of(first, Path::new("/mnt/sandbox")).unwrap()
+        ));
+        assert_eq!(options_of(mounts, Path::new("/mnt")), None);
+        // Each of the four is needed; a word that only contains one is not it.
+        for missing in [
+            "rw,nosuid,nodev,noexec",
+            "ro,nodev,noexec",
+            "ro,nosuid,noexec",
+            "ro,nosuid,nodev",
+            "ro,nosuid,nodev,noexecx",
+        ] {
+            assert!(!is_frozen(missing), "{missing}");
+        }
     }
 
     /// Mounts the tmpfs for real and reads the options back from the kernel. Set

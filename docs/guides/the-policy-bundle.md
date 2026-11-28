@@ -472,29 +472,33 @@ read from is ever logged. Run `shadow` until no audience logs a difference befor
 and switched on: remove `audiences[]` and set `mode: bundles`. That switch is the last rollout an
 audience needs.
 
-## Traps: not yet in the bundle
+## Traps: not in the bundle
 
 [ADR-0069](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 4
-puts a deployment's own catalogue of tripwires (seed ports, host stems and suffixes, variable names
-each with a generator, the counts within the built-in bounds) in a `traps` section of the signed
-policy bundle, with admission refusing an entry that overlaps a grant of the same policy as `P017`.
-**None of that is built.** The bundle's schema is notaio's: its `BundleContent` is a closed type and
-the verifier recomputes the content digest from it, so nothing can be added to a bundle from this
-repository. The same holds for the mark `traps.body: skip` in a `SandboxAudience` bundle.
+put a deployment's own catalogue of tripwires in a `traps` section of the signed policy bundle,
+with admission refusing an entry that overlaps a grant as `P017`. **That decision is superseded**
+by [ADR-0080](../adr/0080-the-deployments-trap-catalogue-read-by-the-broker-alone-each-claim-handed-a-slice.md)
+(2026-11-28): a policy bundle is published as a ConfigMap in the policy's namespace, readable by
+the tenants who create sandboxes there and by anyone bound to the built-in `view` role, and a
+catalogue its attackers can read is worth little. The catalogue is not in a policy bundle at all,
+and neither the section nor `P017` is asked of notaio.
 
-What a deployment has today:
+The catalogue is an object of its own, read by the broker alone, and each claim's guest is handed
+a slice of it, never the whole: see
+[Tripwires, the deployment's catalogue](tripwires.md#the-deployments-catalogue-adr-0080). Today it
+comes from a file the operator mounts from a Secret of the broker's namespace
+(`tripwires.catalogue.source: file`); a catalogue signed by notaio, as a kind of its own, is
+decided and waits on notaio.
 
-- A draw made from the public seeds, generated entries and entries derived from the claim's own
-  routes; no deployment catalogue reaches a guest (`GET /v1/me` carries none).
-- `audiences[].traps_body: skip` in the broker's own file, for audiences defined there
-  (`audience_definitions.mode: config`).
-- `policy.traps: enforce` refused at start under `audience_definitions.mode: bundles`, because no
+What else holds:
+
+- `audiences[].traps_body: skip` is set in the broker's own file, for audiences defined there
+  (`audience_definitions.mode: config`); the mark `traps.body: skip` in a `SandboxAudience` bundle
+  is not built (the bundle's schema is notaio's).
+- `policy.traps: enforce` is refused at start under `audience_definitions.mode: bundles`, because no
   bundle-defined audience can be marked `skip`; `shadow` is allowed there.
 - `policy.traps` itself lives in this file's `policy` section, so it needs `trusted_keys` even
   though no bundle carries a trap.
-
-The work waits on a notaio release that carries the section and the mark. See
-[Tripwires](tripwires.md).
 
 ## Who may use a policy, in shadow (ADR-0066)
 

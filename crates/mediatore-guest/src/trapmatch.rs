@@ -1439,7 +1439,7 @@ mod tests {
         // S3 of the review. hyper keeps an extension method as sent and lower-cases a name; a
         // value that is all one case (hex, an access key id) survives that whole.
         let hex = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
-        let akia = "AKIAQ7TRIPWIREBAIT42";
+        let akia = concat!("AKIA", "Q7TRIPWIREBAIT42"); // made up, in two parts so no scanner reads a key here
         let m = Matcher::new(&bait(&[("jwt", hex), ("aws", akia)]));
         assert_eq!(m.in_method(akia).map(|h| h.trap), Some("aws".to_owned()));
         assert_eq!(

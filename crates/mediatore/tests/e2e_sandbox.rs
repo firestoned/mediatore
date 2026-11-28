@@ -595,8 +595,12 @@ mod tripped {
     use async_trait::async_trait;
     use banlieue_api::banlieue::{Provider, VirtualMachine, VirtualMachineClaim};
     use mediatore_claims::Reconciler;
-    use mediatore_claims::sandbox::{AgentSandbox, FINALIZER, SandboxFrontDoor, TRIPPED};
-    use mediatore_claims::watch::{ClaimsApi, WatchError, Watcher, WatcherConfig, claim_uid_of};
+    use mediatore_claims::sandbox::{
+        AgentSandbox, FINALIZER, QUARANTINED, SandboxFrontDoor, TRIPPED,
+    };
+    use mediatore_claims::watch::{
+        ClaimsApi, QuarantineConfig, WatchError, Watcher, WatcherConfig, claim_uid_of,
+    };
     use mediatore_proto::trip::{TrapsMode, TripEffect, TripKind, TripTarget};
     use mediatore_proto::{NodeRegistration, TokenRequest};
     use mediatore_tls::PeerSpiffeId;
@@ -646,9 +650,13 @@ mod tripped {
                 .get_mut(&(NAMESPACE.to_owned(), name.to_owned()))
                 .expect("the claim exists");
             let mut v = serde_json::to_value(&*claim).expect("claim");
+            // banlieue states the deadline it destroys the member at (ADR-0079 reads it).
+            let now = jiff::Timestamp::now();
             v["status"] = serde_json::json!({
                 "phase": "Bound",
                 "virtualMachineRef": { "name": "member-1" },
+                "boundAt": now.to_string(),
+                "expiresAt": (now + jiff::SignedDuration::from_hours(1)).to_string(),
             });
             *claim = serde_json::from_value(v).expect("claim with a status");
         }
@@ -746,6 +754,9 @@ mod tripped {
                 finalized.remove(&key);
             }
             Ok(())
+        }
+        async fn list_sandboxes(&self) -> Result<Vec<AgentSandbox>, WatchError> {
+            Ok(self.sandboxes.all())
         }
     }
 
@@ -977,5 +988,164 @@ mod tripped {
             .and_then(|sb| sb.status)
             .expect("a status");
         assert_eq!(status.reason.as_deref(), Some("tripped: credential"));
+    }
+
+    /// ADR-0079: a trip the VM contained, under the hold. The claim ends at once, exactly as
+    /// for a destroyed VM (record released, token refused, `GET /v1/me` 404 for the node), and
+    /// only the `VirtualMachineClaim`'s deletion waits; the owner is shown until when.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one scripted scenario, front to back
+    async fn a_contained_trip_under_quarantine_ends_the_claim_at_once_and_keeps_its_vm() {
+        let idp = FakeIdp::start().await;
+        let sandboxes = Arc::new(MemorySandboxes::default());
+        let mut state = app_state(&idp, &sandboxes, true);
+        state.tripwires.mode = TrapsMode::Enforce;
+        state.tripwires.quarantine = true;
+        let state = Arc::new(state);
+        let naming = state.naming.clone();
+        let cluster = Arc::new(Cluster {
+            sandboxes: sandboxes.clone(),
+            ..Cluster::default()
+        });
+        let reconciler = || Reconciler {
+            store: state.store.clone(),
+            spire: state.spire.clone(),
+            naming: naming.clone(),
+        };
+        let watcher = Watcher::new(
+            reconciler(),
+            cluster.clone(),
+            WatcherConfig {
+                issuers: vec![idp.issuer.clone()],
+                quarantine: QuarantineConfig {
+                    hold: std::time::Duration::from_mins(30),
+                    max_held: 2,
+                },
+                ..WatcherConfig::default()
+            },
+        );
+        let h = Harness::serve(idp, sandboxes, state.clone()).await;
+        let token = h.login("octocat");
+        let created: ClaimResponse = h.create(&token, &[]).await.json().await.expect("body");
+        let name = created.name.clone();
+        settle(&watcher, &cluster, &name).await;
+        let claim_uid = claim_uid_of(&cluster.claim(&name).expect("a claim")).expect("a uid");
+        let node_api = sandbox_api_as(&state, naming.node_id(EK_HASH)).await;
+        let resp = h
+            .http
+            .post(format!("{node_api}/v1/nodes"))
+            .json(&NodeRegistration {
+                ek_hash: EK_HASH.into(),
+                attestation: None,
+                dmi_uuid: uuid::Uuid::new_v4(),
+                hostname: "member-1".into(),
+                provider: None,
+            })
+            .send()
+            .await
+            .expect("register");
+        assert_eq!(resp.status(), 200);
+        cluster.bind(&name);
+        reconciler()
+            .bind(
+                claim_uid,
+                &mediatore_spire::NodeIdentity::of(
+                    &naming,
+                    &mediatore_spire::NodeAttestation::Tpm {
+                        ek_hash: EK_HASH.into(),
+                    },
+                )
+                .expect("a TPM identity"),
+            )
+            .await
+            .expect("bound");
+        settle(&watcher, &cluster, &name).await;
+        // The guest is told the hold is on.
+        let me: serde_json::Value = h
+            .http
+            .get(format!("{node_api}/v1/me"))
+            .send()
+            .await
+            .expect("me")
+            .json()
+            .await
+            .expect("body");
+        assert_eq!(me["traps"]["quarantine"], serde_json::json!(true), "{me}");
+
+        // The guest cut and reports.
+        let report = serde_json::json!({
+            "mode": "enforce",
+            "events": [{
+                "id": uuid::Uuid::new_v4(), "at": "2026-11-28T15:02:11.204Z",
+                "kind": "port", "trap": "redis", "target": { "port": 6379 },
+                "source": "drawn", "containment_ms": 54,
+            }],
+        });
+        let resp = h
+            .http
+            .post(format!("{node_api}/v1/me/trip"))
+            .json(&report)
+            .send()
+            .await
+            .expect("trip");
+        assert_eq!(resp.status(), 204);
+        // The claim ended at once: released, contained on the record, no token, no /v1/me.
+        let record = state.store.get_claim(claim_uid).await.expect("the record");
+        let tripped = record.tripped.clone().expect("tripped");
+        assert!(tripped.contained, "the cut was confirmed");
+        assert!(record.revoked_at.is_some(), "the record is released");
+        assert_eq!(
+            state.spire.list_entries().await.expect("entries").len(),
+            0,
+            "the claim entry is retracted"
+        );
+        let claim_api = sandbox_api_as(&state, naming.claim_id(claim_uid)).await;
+        let resp = h
+            .http
+            .post(format!("{claim_api}/v1/token"))
+            .json(&TokenRequest {
+                audience: AUDIENCE.into(),
+            })
+            .send()
+            .await
+            .expect("token");
+        assert_eq!(resp.status(), 403, "refused at once, held or not");
+        let resp = h
+            .http
+            .get(format!("{node_api}/v1/me"))
+            .send()
+            .await
+            .expect("me");
+        assert_eq!(resp.status(), 404, "the node has no claim any more");
+
+        // The reconciler holds the claim object, and only that.
+        settle(&watcher, &cluster, &name).await;
+        assert!(
+            cluster.claim(&name).is_some(),
+            "the VirtualMachineClaim stays for the hold"
+        );
+        assert_eq!(cluster.deleted.lock().unwrap().len(), 0, "nothing deleted");
+        let status = cluster
+            .sandbox(&name)
+            .await
+            .and_then(|sb| sb.status)
+            .expect("a status");
+        assert_eq!(status.reason.as_deref(), Some("tripped: port"));
+        let q = status.quarantine.clone().expect("status.quarantine");
+        assert_eq!(
+            q.until,
+            tripped.recorded_at + jiff::SignedDuration::from_mins(30)
+        );
+        let held = status
+            .conditions
+            .iter()
+            .find(|c| c.type_ == QUARANTINED)
+            .expect("Quarantined");
+        assert_eq!(held.status, "True");
+        assert!(status.conditions.iter().any(|c| c.type_ == TRIPPED));
+        // Its owner is told until when.
+        let seen: ClaimResponse = h.get(&token, &name).await.json().await.expect("body");
+        assert_eq!(seen.quarantined_until, Some(q.until));
+        assert!(!seen.ready && seen.tripped.is_some());
     }
 }

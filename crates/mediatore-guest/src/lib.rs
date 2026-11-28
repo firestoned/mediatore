@@ -20,6 +20,7 @@
 //! instead; release builds have no such path.
 
 pub mod arm;
+pub mod attrib;
 pub mod client;
 pub mod confine;
 pub mod decoy;

@@ -2014,6 +2014,7 @@ version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "aws-lc-rs",
  "axum",
  "banlieue-api",
  "base64 0.23.1",
@@ -2030,6 +2031,7 @@ dependencies = [
  "mediatore-tls",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tower",
  "tower-http 0.7.1",
@@ -2093,6 +2095,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokio",
  "uuid",
 ]

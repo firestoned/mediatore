@@ -22,6 +22,11 @@
 //! - a decoy that speaks second reads at most [`PEER_READ_MAX`] bytes, once, into a buffer that
 //!   is discarded: what the peer sent is never parsed, kept or logged;
 //! - each answer has [`ANSWER_WITHIN`] to finish.
+//!
+//! Under `traps.attribution` (ADR-0081) the client's socket is named at the note (the peer the
+//! listener accepted and the original destination: the client never saw the redirect), and
+//! the accepted connection is kept open until its holders were looked up, at most
+//! [`crate::attrib::ATTRIBUTE_WITHIN`], so a client that does not close is found.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -32,8 +37,9 @@ use jiff::Timestamp;
 use mediatore_proto::trip::{METADATA_ADDRESS, TripKind, TripSource, TripTarget};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+use crate::attrib::Subject;
 use crate::draw::{Banner, DecoyPort, METADATA_TRAP};
-use crate::trip::{Cause, Trips};
+use crate::trip::{Attribution, Cause, Trips};
 
 /// The most connections being answered at once.
 pub const MAX_ANSWERING: usize = 32;
@@ -154,17 +160,35 @@ impl Decoy {
     }
 }
 
-/// Answer one connection and close it. Nothing the peer sent leaves this function.
-async fn respond(mut stream: tokio::net::TcpStream, decoy: Arc<Decoy>) {
+/// Answer one connection and close it, once its holders were looked up when an attribution
+/// runs. Nothing the peer sent leaves this function.
+async fn respond(
+    mut stream: tokio::net::TcpStream,
+    decoy: Arc<Decoy>,
+    attribution: Option<Attribution>,
+) {
     let conversation = async {
         if decoy.reads_first {
             let mut sent = [0_u8; PEER_READ_MAX];
             let _ = stream.read(&mut sent).await;
         }
         let _ = stream.write_all(&decoy.answer).await;
+        if let Some(attribution) = &attribution {
+            attribution.held().await;
+        }
         let _ = stream.shutdown().await;
     };
     let _ = tokio::time::timeout(ANSWER_WITHIN, conversation).await;
+}
+
+/// Keep an unanswered connection open until its holders were looked up, then drop it.
+fn hold(stream: tokio::net::TcpStream, attribution: Option<Attribution>) {
+    if let Some(attribution) = attribution {
+        tokio::spawn(async move {
+            attribution.held().await;
+            drop(stream);
+        });
+    }
 }
 
 /// The claim's decoys by the original destination a redirected connection carries.
@@ -183,8 +207,8 @@ async fn serve(
     answering: Arc<tokio::sync::Semaphore>,
 ) {
     loop {
-        let stream = match listener.accept().await {
-            Ok((stream, _)) => stream,
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
             Err(e) => {
                 // Out of descriptors, or a connection reset before it was accepted: not a
                 // completed handshake this listener can name, and never a reason to stop.
@@ -193,22 +217,32 @@ async fn serve(
                 continue;
             }
         };
-        let known = origin(&stream).and_then(|to| decoys.by_destination.get(&to).cloned());
+        let to = origin(&stream);
+        let known = to.and_then(|to| decoys.by_destination.get(&to).cloned());
         let named = known.is_some();
         let decoy = known.unwrap_or_else(|| decoys.unknown.clone());
-        // The handshake completed: that is the use (ADR-0069 decision 2).
-        trips.note(decoy.cause());
+        // The handshake completed: that is the use (ADR-0069 decision 2). The client's socket
+        // is its own address and where it connected to (ADR-0081 decision 2).
+        let subject = to.map(|remote| Subject::Connection {
+            local: peer,
+            remote,
+        });
+        let attribution = trips.note_from(decoy.cause(), subject);
         if !named {
             tracing::warn!(
                 "the trap listener accepted a connection that names no decoy: noted as a use, closed unanswered"
             );
+            hold(stream, attribution);
             continue;
         }
-        if let Ok(place) = answering.clone().try_acquire_owned() {
-            tokio::spawn(async move {
-                respond(stream, decoy).await;
-                drop(place);
-            });
+        match answering.clone().try_acquire_owned() {
+            Ok(place) => {
+                tokio::spawn(async move {
+                    respond(stream, decoy, attribution).await;
+                    drop(place);
+                });
+            }
+            Err(_) => hold(stream, attribution),
         }
     }
 }
@@ -369,12 +403,12 @@ mod tests {
         METADATA_ADDRESS.parse().unwrap()
     }
 
-    async fn noted(rx: &mut tokio::sync::mpsc::Receiver<(Cause, u64)>) -> Cause {
+    async fn noted(rx: &mut tokio::sync::mpsc::Receiver<crate::trip::Noted>) -> Cause {
         tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("a use was noted in time")
             .expect("the handle is alive")
-            .0
+            .cause
     }
 
     #[tokio::test]
@@ -511,6 +545,7 @@ mod tests {
                     containment_ms: Some(3),
                     count: 1,
                     source_address: None,
+                    process: None,
                 }],
             };
             assert_eq!(report.validate(), Ok(()));
