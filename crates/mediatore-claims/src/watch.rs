@@ -143,6 +143,38 @@ impl WatcherConfig {
             .map(|a| (**a).clone())
     }
 
+    /// Per audience of `role: registry` a sandbox in `namespace` may name, the registries it serves
+    /// (ADR-0063 decision 2): the file's, or under the catalog its registry definitions (notaio
+    /// ADR-0022), seen from `namespace`. `None` without gateways, where nothing is refused by registry.
+    #[must_use]
+    pub fn registry_audiences_for(
+        &self,
+        namespace: &str,
+    ) -> Option<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>> {
+        let file = self.registry_audiences.as_ref()?;
+        Some(match &self.catalog {
+            Some(live) => live
+                .snapshot()
+                .registry_audiences(namespace, jiff::Timestamp::now()),
+            None => file.clone(),
+        })
+    }
+
+    /// The gateway-placed registries a sandbox in `namespace` meets (ADR-0043 decision 1), each with
+    /// its audience: the file's, or under the catalog its placed registry definitions.
+    #[must_use]
+    pub fn placed_registries_for(
+        &self,
+        namespace: &str,
+    ) -> std::collections::BTreeMap<String, String> {
+        match &self.catalog {
+            Some(live) => live
+                .snapshot()
+                .placed_registries(namespace, jiff::Timestamp::now()),
+            None => self.placed_registries.clone(),
+        }
+    }
+
     /// Under the catalog, whether a sandbox in `namespace` must wait: the platform namespace or
     /// its own has not completed its first list, so a missing audience may simply be unread. Its
     /// spec is immutable, so a refusal now would be for good.
@@ -3453,6 +3485,7 @@ mod tests {
 
         fn def(backend: Backend, endpoint: &str) -> AudienceDefinition {
             AudienceDefinition {
+                role: mediatore_policy::types::AudienceRole::Api,
                 credential: AudienceCredential {
                     backend,
                     placement: Placement::Proxy,
@@ -3533,6 +3566,52 @@ mod tests {
                 ..cfg
             };
             assert!(!cfg.usable("registry", "team-b"));
+        }
+
+        /// notaio ADR-0022: a registry definition, signed as `audience-bundle/v2` and read through
+        /// the reflector, is what the reconciler checks an image against under the catalog, as the
+        /// file's `role: registry` audience is under `config` (ADR-0063 decision 2); without
+        /// gateways nothing is refused by registry, as before.
+        #[tokio::test]
+        async fn a_signed_registry_definition_grants_its_registry_to_its_namespace() {
+            let mut registry = def(Backend::None, "mirror.example:443");
+            registry.role = mediatore_policy::types::AudienceRole::Registry;
+            registry.rules = vec![mediatore_policy::types::EndpointRule {
+                method: "GET".into(),
+                path: "/v2/**".into(),
+            }];
+            let signed = signed_audience(Timestamp::now(), 1, "team-a", "mirror", registry.clone());
+            assert_eq!(
+                signed.payload.schema,
+                sandboxpolicy_bundle::AUDIENCE_SCHEMA_V2,
+                "a registry definition is signed under v2"
+            );
+            let catalog = live(&[
+                ("team-a", "mirror", registry),
+                ("team-a", "api", def(Backend::None, "api.example:443")),
+            ])
+            .await;
+            let cfg = WatcherConfig {
+                catalog: Some(catalog),
+                registry_audiences: Some(std::collections::BTreeMap::new()),
+                ..WatcherConfig::default()
+            };
+            let granted = cfg.registry_audiences_for("team-a").unwrap();
+            assert_eq!(
+                granted.keys().collect::<Vec<_>>(),
+                ["mirror"],
+                "the API audience serves no registry"
+            );
+            assert!(granted["mirror"].contains("mirror.example"));
+            assert!(
+                cfg.registry_audiences_for("team-b").unwrap().is_empty(),
+                "another namespace's team registry grants nothing"
+            );
+            let direct = WatcherConfig {
+                registry_audiences: None,
+                ..cfg
+            };
+            assert_eq!(direct.registry_audiences_for("team-a"), None);
         }
 
         /// ADR-0055 decision 3: a team audience is granted only by a policy of its own namespace;

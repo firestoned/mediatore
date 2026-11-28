@@ -68,7 +68,7 @@ the bundle of that audience. A valid bundle copied under another name, or into a
 notaio would not have written, is refused with `WrongSubject` and the broker's log names the
 object; nothing is cached and no floor moves. Copy nothing by hand: notaio writes these.
 
-Both bundle schemas notaio writes are accepted (the pin is notaio v0.9.0, its ADR-0026):
+Both bundle schemas notaio writes are accepted (the pin is notaio v0.9.1; v0.9.0 brought v4, its ADR-0026):
 schema v3, which notaio signs by default, and schema v4, which it signs once an operator sets
 `NOTAIO_BUNDLE_SCHEMA=v4`. Each travels under its own payload type, and a v4 bundle is admitted
 and read exactly as its v3 twin: the same grants, the same egress, the same comparison. v4 adds
@@ -415,12 +415,40 @@ reserved (`host`, `content-length`, `proxy-authorization` and the rest); every e
 `host:port`. A name or an endpoint that two audiences share is refused, for both, from every namespace
 that can see both, and nowhere else.
 
+**A registry audience.** Since notaio v0.9.1 (its ADR-0022) a `SandboxAudience` may carry
+`role: registry`, and notaio signs it under `sandbox.firestoned.io/audience-bundle/v2` (an API
+audience, the field absent, stays `v1`, byte for byte). The broker reads the role from the signed
+definition and serves it as it serves a file audience of `role: registry`
+([ADR-0063](../adr/0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md)):
+with `gateways`, a claim may pull only from a registry one of its own registry audiences serves
+(`registry_not_granted` otherwise, at `POST /v1/claims` and in the watcher), the audience's routes
+are the puller's alone (`404 pull_only` to the workload, absent from the jail's egress), and a
+gateway-placed one must be named by a claim whose image is on it. It checks notaio's `L037` again:
+at least one endpoint and at least one rule, every rule `GET` or `HEAD` under `/v2/`; anything else
+is not taken (`L037`). That is stricter than the file, which allows a registry audience with no
+rules. A registry on your own PKI still needs the file: a `caRef` is not served from a bundle yet
+(`NotBuilt`).
+
+```yaml
+apiVersion: sandbox.firestoned.io/v1alpha2
+kind: SandboxAudience
+metadata: { name: mirror, namespace: sandbox-platform }   # a platform registry; a team one lives in its namespace
+spec:
+  role: registry
+  credential: { backend: none, placement: proxy }          # an anonymous pull-through mirror
+  endpoints: ["registry.example.com:443"]
+  rules:
+    - { method: GET, path: "/v2/**" }
+    - { method: HEAD, path: "/v2/**" }
+  maxTtlSeconds: 300
+```
+
 The broker needs the bundle `Role` of `deploy/policy-bundles` in the platform namespace and in each
 sandbox namespace it does not already read policies in. At start it logs `policy.audience_definitions
 (ADR-0055)` with the mode, the platform namespace and the namespaces read, then `audience definition
-admitted` with the namespace, name, kind and version of each bundle it takes, `audience bundle
+admitted` with the namespace, name, kind, role and version of each bundle it takes, `audience bundle
 refused; nothing changed` for one that does not verify, and `audience definition not taken` with the
-rule (`L022`, `L023`, `L026`, `L017`) for one that verifies but breaks a rule; that one also withdraws
+rule (`L022`, `L023`, `L026`, `L017`, `L037`) for one that verifies but breaks a rule; that one also withdraws
 any earlier definition of the audience.
 
 Each admitted audience with a credential source has its credential read, under `shadow` as well,
@@ -437,7 +465,7 @@ periods, then the audience has no credential until a read succeeds.
 
 Under `shadow`, once every namespace has been listed, each audience gets one `audience shadow
 (ADR-0055)` line whenever its verdict changes: `matches the file`, `differs from the file in:` and
-the fields (`backend`, `placement`, `format`, `header`, `extra_headers`, `endpoints`, `rules`,
+the fields (`role`, `backend`, `placement`, `format`, `header`, `extra_headers`, `endpoints`, `rules`,
 `max_ttl`), `in the file, no platform definition`, or `would appear:` for a definition the file does
 not have. A matching verdict is `info`; the others are `warn`. Neither a credential nor where it is
 read from is ever logged. Run `shadow` until no audience logs a difference before `bundles` is built

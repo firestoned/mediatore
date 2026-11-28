@@ -42,6 +42,8 @@ pub struct CatalogView {
     max_ttl: BTreeMap<String, i64>,
     /// The namespace of each team audience: the only one whose policies may grant it.
     team: BTreeMap<String, String>,
+    /// Per audience of `role: registry` (notaio ADR-0022), the registries it serves.
+    registries: BTreeMap<String, BTreeSet<String>>,
 }
 
 fn header_of(a: &Audience) -> String {
@@ -99,6 +101,9 @@ impl CatalogView {
         self.max_ttl.insert(name.clone(), ttl);
         if a.kind == mediatore_claims::audience::AudienceKind::Team {
             self.team.insert(name.clone(), a.namespace.clone());
+        }
+        if a.is_registry() {
+            self.registries.insert(name.clone(), a.registries());
         }
         let header = header_of(a);
         let extra_headers = extra_headers_of(a);
@@ -164,6 +169,9 @@ enum Source<'a> {
 pub struct AudienceView<'a> {
     namespace: String,
     source: Source<'a>,
+    /// With gateways, a claim pulls only from a registry one of its `role: registry` audiences
+    /// serves (ADR-0063 decision 4); without, nothing is decided by registry.
+    registries_in_force: bool,
 }
 
 impl AppState {
@@ -183,6 +191,7 @@ impl AppState {
         AudienceView {
             namespace: namespace.to_owned(),
             source,
+            registries_in_force: self.registry_audiences.is_some(),
         }
     }
 }
@@ -195,6 +204,29 @@ impl AudienceView<'_> {
             Source::File(st) => st.audiences.iter().any(|a| a == audience),
             Source::Catalog(v) => v.names.contains(audience),
         }
+    }
+
+    /// Per audience of `role: registry` a claim here may name, the registries it serves (ADR-0063
+    /// decision 2): the file's, or the catalog's registry definitions (notaio ADR-0022), so a
+    /// registry from a signed bundle is granted, pulled and kept from the workload exactly as one
+    /// from the file. `None` without gateways, where nothing is refused by registry.
+    #[must_use]
+    pub fn registry_audiences(&self) -> Option<&BTreeMap<String, BTreeSet<String>>> {
+        if !self.registries_in_force {
+            return None;
+        }
+        match &self.source {
+            Source::File(st) => st.registry_audiences.as_ref(),
+            Source::Catalog(v) => Some(&v.registries),
+        }
+    }
+
+    /// Whether `audience` is of `role: registry` where that role is in force (ADR-0063 decision 5):
+    /// its routes are the puller's, never the workload's.
+    #[must_use]
+    pub fn is_registry(&self, audience: &str) -> bool {
+        self.registry_audiences()
+            .is_some_and(|m| m.contains_key(audience))
     }
 
     /// Whether a claim in this namespace may use it (ADR-0053 decision 4 for the file, ADR-0055

@@ -151,8 +151,8 @@ registries it was granted.
 - [x] The pool image's own exits (decision 8): the host table before `network-pre.target`, `image/host-quiet` masking
       the base's dialling units for the boot and removing the DHCP catch-all, the datasource limited to local devices
 - [x] Unit, e2e and image tests; `make check`, `make host-table-test`, `make gateway-render-check` (2026-11-22)
-- [ ] notaio: `role` on `SandboxAudience` and its read-only lint, then the pin; until then bundles mode grants no
-      registry
+- [x] notaio: `role` on `SandboxAudience` and its read-only lint, then the pin (notaio v0.9.1, its ADR-0022; read by
+      the broker under bundles mode since 2026-11-28)
 - [ ] A kind tier: a claim pulls through a gateway, a claim in another namespace is refused the same registry, the
       relay has no registry leg
 - [ ] Live: a pool member's boot with no flow but to a gateway (the journal's `mediatore-host drop:` lines, the

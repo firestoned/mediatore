@@ -194,7 +194,12 @@ impl AudienceConfig {
             (Backend::Delegated, Credential::Basic) => "basic",
             _ => "bearer",
         };
+        let role = match self.role {
+            AudienceRole::Api => "api",
+            AudienceRole::Registry => "registry",
+        };
         mediatore_claims::audience::Shape::new(
+            role,
             backend,
             placement,
             format,
@@ -4380,6 +4385,7 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
         .unwrap();
         let file = &cfg.audience_shapes()["anthropic"];
         let signed = AudienceDefinition {
+            role: mediatore_policy::types::AudienceRole::Api,
             credential: AudienceCredential {
                 backend: B::Secret,
                 placement: Placement::Proxy,
@@ -4405,6 +4411,47 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
             ca_ref: None,
         };
         assert_eq!(differences(file, &shape_of(&signed)), Vec::<&str>::new());
+    }
+
+    /// notaio ADR-0022: a signed `role: registry` definition has the shape of the file's registry
+    /// audience it stands for, and the shadow comparison counts the role, so a bundle that drops or
+    /// adds it is reported as a difference before `bundles` serves it.
+    #[test]
+    fn the_shadow_comparison_counts_the_registry_role() {
+        use mediatore_claims::audience::{differences, shape_of};
+        use mediatore_policy::types::{
+            AudienceCredential, AudienceDefinition, AudienceRole as R, Backend as B,
+            CredentialFormat, EndpointRule, Placement,
+        };
+        let cfg = Config::parse(
+            "trust_domain: sandbox.test\nissuers: []\nlisten: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }\ndev_mode: true\naudiences:\n  - name: mirror\n    via: none\n    role: registry\n    egress: [\"registry.home.example:443\"]\n    rules:\n      - { method: GET, path: \"/v2/**\" }\n",
+        )
+        .unwrap();
+        let file = &cfg.audience_shapes()["mirror"];
+        let signed = |role| AudienceDefinition {
+            role,
+            credential: AudienceCredential {
+                backend: B::None,
+                placement: Placement::Proxy,
+                format: CredentialFormat::Bearer,
+                source: None,
+                header: None,
+                extra_headers: Vec::new(),
+                refresh: None,
+            },
+            endpoints: vec!["registry.home.example:443".into()],
+            rules: vec![EndpointRule {
+                method: "GET".into(),
+                path: "/v2/**".into(),
+            }],
+            max_ttl_seconds: 900,
+            ca_ref: None,
+        };
+        assert_eq!(
+            differences(file, &shape_of(&signed(R::Registry))),
+            Vec::<&str>::new()
+        );
+        assert_eq!(differences(file, &shape_of(&signed(R::Api))), vec!["role"]);
     }
 
     #[test]

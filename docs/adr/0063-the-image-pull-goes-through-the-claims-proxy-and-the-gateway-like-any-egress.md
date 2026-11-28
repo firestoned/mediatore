@@ -4,8 +4,8 @@
 # ADR-0063: The image pull goes through the claim's proxy and the gateway, like any egress
 
 **Status:** Accepted and implemented 2026-11-22, released in v0.4.0 (every open question answered, 3 by a spike on the build host;
-the threat-model pass the same day; not yet run live, and bundles mode grants no registry until notaio carries
-`role`: see the implementation notes) ·
+the threat-model pass the same day; not yet run live) · **Amended:** 2026-11-28 (bundles mode reads `role: registry`
+from a signed `SandboxAudience`, notaio v0.9.1 and its ADR-0022: see the implementation notes) ·
 **Date:** 2026-11-22
 
 Roadmap 10 (the gateways) and roadmap 06 (the guest). Generalizes
@@ -287,6 +287,17 @@ Not yet, and why:
   (`sandboxpolicy-types` v0.7.0). Until notaio carries it and the pin moves, a broker under
   `policy.audience_definitions.mode: bundles` with `gateways` refuses every image (fail closed). An older broker would
   ignore the field and serve a registry audience to the workload, so the broker moves first.
+  *Amended 2026-11-28: done. notaio v0.9.1 (its ADR-0022) carries `role: api | registry` on the definition, signs a
+  registry under `audience-bundle/v2` (a consumer before that release refuses it at the schema check, so the order
+  of rollout no longer matters) and lints it read-only (`L037`). The pin moved the same day, and the role maps one to
+  one onto this ADR's: the catalog checks `L037` again (`audience_of`, stricter than decision 2 here, since an empty
+  rule list is refused), answers which registries a namespace may pull from (`AudienceCatalog::registry_audiences`,
+  `placed_registries`), and every reader asks the namespace's view, the front door and `GET /v1/me`
+  (`AudienceView::registry_audiences`, `is_registry`, `crates/mediatore-api/src/audiences.rs`) and the watcher
+  (`WatcherConfig::registry_audiences_for`, `placed_registries_for`). The shadow comparison counts `role`. Tests:
+  units in `crates/mediatore-claims/src/audience.rs` and `watch.rs`, `the_shadow_comparison_counts_the_registry_role`,
+  and over real listeners `a_signed_registry_audience_is_granted_pulled_from_and_kept_from_the_workload`. One thing
+  the file can say and a bundle cannot yet: a registry on the operator's PKI (`ca_file`; a `caRef` is `NotBuilt`).*
 - **The puller answers no challenge through the proxy.** It sends no credential and follows no redirect (ADR-0043
   decision 2), so a registry whose anonymous pull needs a token from a realm is not served by a tunnelled route; a
   pull-through mirror that answers anonymously, or a placed credential, is. The kind tier will show which the
@@ -329,4 +340,4 @@ Not yet, and why:
       amended (2026-11-22)
 - [x] Threat model full pass (2026-11-22): TB-15 narrowed, TB-11 rewritten, TB-13 one row, R-13 revised, R-25
       withdrawn, R-63 to R-65 new, the stamp bumped
-- [ ] notaio: `role` on `SandboxAudience`, its read-only lint, the pin (R-63)
+- [x] notaio: `role` on `SandboxAudience`, its read-only lint, the pin (R-63; notaio v0.9.1, 2026-11-28)

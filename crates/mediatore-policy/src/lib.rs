@@ -632,6 +632,24 @@ mod tests {
                 .any(|v| v.name == "refused-lifetime-too-long"),
             "the lifetime bound has its vector for audiences too"
         );
+        // notaio v0.9.1 (its ADR-0022 decision 3): a registry definition is accepted under
+        // `audience-bundle/v2` only, and a schema that disagrees with the role is refused.
+        for (name, accepted) in [
+            ("accepted-registry-v2", true),
+            ("refused-v1-with-role", false),
+            ("refused-v2-without-role", false),
+        ] {
+            let v = suite
+                .vectors
+                .iter()
+                .find(|v| v.name == name)
+                .unwrap_or_else(|| panic!("notaio ships {name}"));
+            assert_eq!(
+                matches!(v.expect, Expect::Accepted { .. }),
+                accepted,
+                "{name}"
+            );
+        }
         let mut failed = Vec::new();
         for v in &suite.vectors {
             if let Err(why) = check_audience(&suite, &keys, v).await {
