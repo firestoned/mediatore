@@ -50,6 +50,7 @@ pub const CLOCK_SKEW: Duration = Duration::from_secs(300);
 /// The CSR's subject. Never used: the signer sets the subject itself (Decision 3).
 const CSR_COMMON_NAME: &str = "mediatore-node-cert";
 /// Connect, write and read bound on one request.
+#[cfg(target_os = "linux")]
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// The first retry's delay; each later one doubles, up to [`BACKOFF_MAX`].
 pub const BACKOFF_FIRST: Duration = Duration::from_secs(2);
