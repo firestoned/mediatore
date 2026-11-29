@@ -5,7 +5,7 @@
 
 > The homelab runbook installs one SPIRE server next to banlieue and mediatore. That is
 > the deliberate collapse of the topology this guide describes. Decision record:
-> [ADR-0005](../adr/0005-spire-topology.md); risk posture: threat model
+> [here](../adr/0005-spire-topology.md); risk posture: threat model
 > [§8 R-7](../security/threat-model.md).
 
 ## Why split it out
@@ -53,16 +53,15 @@ exchange) is for genuinely separate trust domains, e.g. two organisations.
 3. **mediatore declares entries in the downstream server's cluster, never the root's, and
    never holds a SPIRE admin identity.** Entries are `ClusterStaticEntry` resources that
    the downstream server's controller manager renders over its private socket
-   ([ADR-0006](../adr/0006-registration-entries-as-clusterstaticentry.md)); an admission
+   (more details [here](../adr/0006-registration-entries-as-clusterstaticentry.md)); an admission
    policy restricts the broker to two shapes under `/banlieue/`. A compromised broker can
    then forge at most those shapes, only in its own environment; the containment row in
    the threat model (TB-3) depends on this.
 4. **Revocation flows down.** Rotating or revoking one environment's intermediate cuts
    that environment off without touching the others.
 5. **Network:** pool VMs reach their downstream server only through a gateway's control
-   relay (`3129`, [ADR-0027](../adr/0027-control-plane-relay-on-the-egress-gateway.md))
-   and its bundle endpoint through the relay's bundle leg (`3131`, ADR-0037); only the
-   gateways reach TCP 8081 and the bundle endpoint. mediatore reaches only the Kubernetes
+   relay (`3129`, [more details here](../adr/0027-control-plane-relay-on-the-egress-gateway.md))
+   and its bundle endpoint through the relay's bundle leg (`3131`); only the gateways reach TCP 8081 and the bundle endpoint. mediatore reaches only the Kubernetes
    API of the cluster that hosts its downstream server, and never any SPIRE server port.
    Nothing in any workload cluster needs a route to the identity cluster except the
    downstream servers themselves.
@@ -75,13 +74,13 @@ Nothing structural: the SPIRE endpoint is already configuration, not an assumpti
   downstream server and controller manager (unset, meaning in-cluster, in the homelab; a
   kubeconfig with the same narrow RBAC and admission policy in the enterprise).
 - `spire.workload_api_socket` is the broker pod's own agent socket, delivered by the
-  SPIFFE CSI driver ([ADR-0007](../adr/0007-broker-identity-and-spiffe-mtls.md)); it is
+  SPIFFE CSI driver (more details [here](../adr/0007-broker-identity-and-spiffe-mtls.md)); it is
   the same in every topology.
-- The bundle the pool fetches at boot through the relay (ADR-0037), chaining to the
-  OpenBao root (ADR-0031), is the trust domain bundle, which is identical whether the
+- The bundle the pool fetches at boot through the relay (more details [here](../adr/0037-the-pool-fetches-its-spire-bundle-at-boot-through-the-relay.md)), chaining to the
+  OpenBao root (more details [here](../adr/0031-a-trust-anchor-that-outlives-the-servers-ca.md)), is the trust domain bundle, which is identical whether the
   tree has one server or ten.
 - Registration entry shapes, SPIFFE ID paths and the username derivation
-  ([ADR-0004](../adr/0004-spiffe-identity-scheme.md)) are unchanged.
+  (more details [here](../adr/0004-spiffe-identity-scheme.md)) are unchanged.
 
 ## Migration path from the collapsed homelab
 

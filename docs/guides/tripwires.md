@@ -10,13 +10,13 @@ end to the sandbox, the first time something touches one.
 
 Two ADRs, two places:
 
-- **On the VM** ([ADR-0069](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md),
+- **On the VM** ([more details here](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md),
   roadmap 17). The guest plants decoys for the jailed workload: loopback ports that answer like
   a service, routes on the egress proxy that are no audience, credentials in their providers'
   shapes. Every trap lives on
   the VM and is decided there, before anything leaves it. Under `enforce` the first use ends the
   sandbox: the network is cut and the jail killed on the VM, then the claim is released.
-- **Past the jail** ([ADR-0070](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md),
+- **Past the jail** ([more details here](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md),
   roadmap 18). A process that escaped the jail, root on a pool VM, a compromised gateway: their
   peers are mediatore's own code, so the honest requests are a closed set. The broker classifies
   refusals it already makes, and the host tables count drops they already make. No bait, no decoy
@@ -90,7 +90,7 @@ broker holds when the report arrives.
 | `private_range` | the same, to a private or link-local address | the same |
 
 A dropped connection to any other address is refused and logged by the chain and is no class,
-unless its port is a chaff port, which is a `port` use at every address (ADR-0077).
+unless its port is a chaff port, which is a `port` use at every address (more details [here](../adr/0077-chaff-ports-a-probe-of-the-ports-the-jail-admits-is-a-use.md)).
 A `denied` count is packets (a SYN and its retransmissions).
 
 ## What the workload sees
@@ -121,7 +121,7 @@ Under `shadow` and `enforce`, and never under `off`:
   beside the proxy's port: the proxy's pull listener (`MEDIATORE_EGRESS_PULL_PORT`, default
   18129) when the claim's image is pulled through the proxy, and, when traps are armed, the trap
   listener on its drawn port. So it can tell that traps are armed, not where the decoys are.
-- **Chaff ports** ([ADR-0077](../adr/0077-chaff-ports-a-probe-of-the-ports-the-jail-admits-is-a-use.md)).
+- **Chaff ports** (more details [here](../adr/0077-chaff-ports-a-probe-of-the-ports-the-jail-admits-is-a-use.md)).
   Beside the decoys the guest draws 16 to 32 chaff ports per claim, from 1024 to 65535, never a
   seed port, never a port common tools try on their own (`HONEST_PROBES` in
   `crates/mediatore-guest/src/draw.rs`: an OpenTelemetry exporter's 4317, a local model server's
@@ -183,7 +183,7 @@ At the broker: one audit line per event; `tripped` on the claim's record by comp
 release (the SPIRE entry retracted, the record revoked); the event folded into the sandbox's
 `status.tripwires`. The reconciler then deletes the `VirtualMachineClaim`, so banlieue destroys
 the VM (under an operator's hold, at the hold's end: see
-[Quarantine](#quarantine-a-tripped-vm-held-for-its-operator-adr-0079)), and marks the sandbox `Failed` with `Tripped=True`. A tripped claim is never restarted,
+[Quarantine](#quarantine-a-tripped-vm-held-for-its-operator)), and marks the sandbox `Failed` with `Tripped=True`. A tripped claim is never restarted,
 its token is refused, and the sandbox never gets a second claim.
 
 **A tripped sandbox is not kept forever.** Its record is released, so the retention sweep
@@ -198,8 +198,7 @@ The workload's last output still reaches its owner: for 60 s after the trip is r
 broker takes the claim's log batches from the node it was bound to, so the final line and what
 the workload wrote just before the trip are kept.
 
-## Quarantine: a tripped VM held for its operator (ADR-0079)
-
+## Quarantine: a tripped VM held for its operator
 Off by default. With it on, a VM that contained its own trip is not destroyed at once: it is
 held, running, cut and with nothing of the sandbox uid alive, so that the operator can read the
 sandbox's files from the host before the VM goes. Everything of the claim is on a tmpfs in RAM,
@@ -320,7 +319,7 @@ tripwire counts are a lower bound of what was reported, not a ledger
   the port belongs in `HONEST_PROBES`: open an issue.
 - An event's id is never shown. For a `credential` the trap is the catalogue entry's name
   (`aws`, `github`), never the value; the rest of the draw is never shown.
-- `process=` (ADR-0081) is the executable that took the bait, as the guest found it from the
+- `process=` (more details [here](../adr/0081-a-trip-names-the-executable-that-took-the-bait.md)) is the executable that took the bait, as the guest found it from the
   kernel: its file name, where it lies, whether it ran inside the jail, and the SHA-256 of what
   ran (abbreviated above; printed whole). It is on a `port`, `route`, `credential` or `denied`
   line whose guest and broker both have ADR-0081, and on no `segment` or `protocol` line. An
@@ -403,7 +402,7 @@ is ended where the class is at `trip`.
 
 `unknown_route` can be set to `trip`. Then a version-skewed guest that calls a route an older
 broker lacks ends its own claim. Keep it at `report` across every upgrade; a scope of its own or
-a start-up refusal would change that (ADR-0070 open question 5).
+a start-up refusal would change that (more details [here](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)).
 
 ### The runbook, class by class
 
@@ -417,7 +416,7 @@ a start-up refusal would change that (ADR-0070 open question 5).
 - **`unknown_route`.** Almost always a guest and a broker of different releases. Check the
   versions of both before anything else.
 - **`no_record`.** Honest sources: a node removed from the register after `store.node_grace_secs`
-  (ADR-0039) while its guest still polls `GET /v1/me`; a restore of the datastore, which forgets
+  (more details [here](../adr/0039-a-node-leaves-the-register-when-its-vm-is-gone.md)) while its guest still polls `GET /v1/me`; a restore of the datastore, which forgets
   claims and nodes created after the backup; and nothing at all at a low retention, where the
   class is not judged (below). Otherwise an identity minted for a claim or a node the broker
   never had. It is `report` only.
@@ -526,18 +525,15 @@ forged source names whoever holds that address; that is why it is a hint.
 Limits: TCP only for `gateway_port` and the pool's classes; a full set still counts but names
 nothing, and what it could not name is a count with no port (logged, never reported under an
 invented port); the resets of a set and of the counters are separate dumps, so a remainder may
-be off by a packet; the holder of a probe's source address is named from a machine cache
-(ADR-0078), a hint that a forged address or a status lagging its guest can make wrong, and never
+be off by a packet; the holder of a probe's source address is named from a machine cache (more details [here](../adr/0078-a-probes-source-address-named-from-a-machine-cache-a-hint-never-a-verdict.md)), a hint that a forged address or a status lagging its guest can make wrong, and never
 acted on; root on the gateway or the pool VM can silence the reader. No probe ends anything,
 whatever the configuration says.
 
-## The deployment's catalogue (ADR-0080)
-
+## The deployment's catalogue
 A guest draws its traps from the public seeds, generated entries and entries derived from the
 claim's own routes. A deployment can add its own entries, which the draw weights above the seeds
 (6 against 2), so that an attacker who has read this repository still cannot tell its decoys from
-the real thing: the deployment's **trap catalogue**
-([ADR-0080](../adr/0080-the-deployments-trap-catalogue-read-by-the-broker-alone-each-claim-handed-a-slice.md)). Its value is that the attacker has not read it, so it is read by the broker
+the real thing: the deployment's **trap catalogue** (more details [here](../adr/0080-the-deployments-trap-catalogue-read-by-the-broker-alone-each-claim-handed-a-slice.md)). Its value is that the attacker has not read it, so it is read by the broker
 alone, and each claim's guest is handed a **slice** of it, never the whole.
 
 **What it holds** is the `TrapCatalogue` wire type, as JSON: seed `ports`, `host_stems`,
@@ -589,7 +585,7 @@ computed per request and kept nowhere: not on the record, not in `rendered`, not
 takes it as it would take a whole catalogue.
 
 **Providing it** (`source: file`): two Secrets in `mediatore-system`, mounted into the broker
-([Deploying](deploying.md#the-deployments-trap-catalogue-adr-0080)), and:
+([Deploying](deploying.md#the-deployments-trap-catalogue)), and:
 
 ```yaml
 policy:
@@ -626,8 +622,8 @@ stays unseen. A jailed workload reads only the entries drawn for it, as decoys i
 | `policy.traps_denied` | a map of `loopback_port`, `private_range`, `unknown_host` to `report` or `trip` | `report` for each | an unknown class or value (`unknown field`, `unknown variant`) |
 | `audiences[].traps_body` | `match`, `skip` | `match` | an unknown value; only for audiences defined in the broker's file |
 | `tripwires` | a map of the twelve classes above to `report` or `trip` | `report` for each | an unknown class or value; `trip` on a class that may not trip |
-| `tripwires.segment_hosts` | a map of a name (`[a-z0-9.-]`, 1 to 63 bytes) to the addresses it holds on the sandbox segment (ADR-0078) | empty | an address that does not parse; a name outside the grammar or with no address; an address under two names; more than 64 names or 16 addresses under one |
-| `tripwires.quarantine.hold_secs` | seconds a VM that contained its trip is held for its operator (ADR-0079) | `0`: off | above 14400 (four hours); anything but `0` under `policy.traps: off` |
+| `tripwires.segment_hosts` | a map of a name (`[a-z0-9.-]`, 1 to 63 bytes) to the addresses it holds on the sandbox segment (more details [here](../adr/0078-a-probes-source-address-named-from-a-machine-cache-a-hint-never-a-verdict.md)) | empty | an address that does not parse; a name outside the grammar or with no address; an address under two names; more than 64 names or 16 addresses under one |
+| `tripwires.quarantine.hold_secs` | seconds a VM that contained its trip is held for its operator (more details [here](../adr/0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md)) | `0`: off | above 14400 (four hours); anything but `0` under `policy.traps: off` |
 | `tripwires.quarantine.max_held` | how many VMs this broker holds at once | `2` | outside 1 to 16 |
 | `tripwires.catalogue.source` | `file` (`bundle` is decided, not built) | absent: no catalogue | `bundle`; any other value (`unknown variant`); an unknown key under `tripwires.catalogue` |
 | `tripwires.catalogue.file` | the path of a JSON `TrapCatalogue` | none | absent under `source: file`; unreadable, over 256 KiB, not a catalogue, or past its bounds |
@@ -696,7 +692,7 @@ broker's request span names the method and the matched route template only
 
 | Line | Level |
 | --- | --- |
-| `trip reported` (claim_uid, subject, node, id, mode, effect, kind, trap, class, target, source, source_address, attribution, source_vm, source_namespace, source_node, source_claim_uid, source_host, count, containment_ms, process_exe, process_origin, process_sha256, process_jail, process_unattributed, at): the audit line of ADR-0069; for a `segment` event `claim_uid` and `subject` are empty, since it is never put on a claim, and the `source_*` fields name who holds its source address (ADR-0078); the `process_*` fields are the executable that took the bait, or `process_unattributed` and why (ADR-0081), empty when the event carries none. `attribution` is ADR-0078's naming of a probe's source address, not the process | `warn` when either mode is `enforce` or the kind is `segment`, else `info` |
+| `trip reported` (claim_uid, subject, node, id, mode, effect, kind, trap, class, target, source, source_address, attribution, source_vm, source_namespace, source_node, source_claim_uid, source_host, count, containment_ms, process_exe, process_origin, process_sha256, process_jail, process_unattributed, at): the audit line of ADR-0069; for a `segment` event `claim_uid` and `subject` are empty, since it is never put on a claim, and the `source_*` fields name who holds its source address (more details [here](../adr/0078-a-probes-source-address-named-from-a-machine-cache-a-hint-never-a-verdict.md)); the `process_*` fields are the executable that took the bait, or `process_unattributed` and why (more details [here](../adr/0081-a-trip-names-the-executable-that-took-the-bait.md)), empty when the event carries none. `attribution` is ADR-0078's naming of a probe's source address, not the process | `warn` when either mode is `enforce` or the kind is `segment`, else `info` |
 | `claim ended by a trip: entry retracted, record revoked (ADR-0069 decision 9)` | `warn` |
 | `the deployment's trap catalogue is read by the broker alone: each claim is handed a slice of it in GET /v1/me, never the whole (tripwires.catalogue, ADR-0080)` (source, signed, digest, counts) | `info` |
 | `a new version of the deployment's trap catalogue is served: each claim is handed a slice of it (tripwires.catalogue, ADR-0080)` (source, signed, digest, counts) | `info` |
@@ -786,14 +782,14 @@ Built and `off` or `report` by default: everything above but the items below.
 | --- | --- |
 | The draw, the matcher, containment against a fake `nft`, the proxy's refusals, the route, the record, the summary, every class, the canary scans | hermetic: unit and e2e tests in `make check` |
 | Every drawn port trips from a real jail, through the redirect to the trap listener; nothing open under `off`; after a trip nothing of the uid leaves and no jail process remains; containment with the broker unreachable; bait files and `env` trip nothing; a closed port Landlock refuses trips nothing; the jail cannot read its connect ports, and lists no decoy port in any table it can read (the listeners it sees are the trap listener, which Landlock refuses it, and the proxy's); the metadata redirect | live on the build host: the first nine tripwire tests of `crates/mediatore/tests/jail_exec_live.rs` in a throwaway namespace, a debug build ([testing](testing.md#tripwires-by-hand-on-the-build-host)) |
-| A chaff port is a use at any address and in either family, and a probe of one ends the run under `enforce` (ADR-0077) | live on the build host: two more tests of the same file |
-| After a trip under the hold no process of the uid remains, the tmpfs is `ro,nosuid,nodev,noexec` with the workload's file, the cut stays (ADR-0079) | live on the build host: `teardown_after_a_trip_keeps_the_tmpfs_read_only_under_quarantine` |
-| The hold in the status of both served versions, kept through the owner's delete and the retention sweep, the claim deleted at `until` (ADR-0079) | kind: `make kind-e2e-sandbox`, the `sb-held` step (the hold written as the reconciler writes it) |
-| The slice: its size, stable per claim, different per claim, the routes' collisions left out, nothing logged or recorded (ADR-0080) | hermetic: `crates/mediatore-api/src/trapslice.rs`, `crates/mediatore/src/config.rs`, `e2e_dev.rs` over the real listener |
-| Each use names its executable from the kernel (`image`, `writable`, `deleted`, non-dumpable, the proxy's client, `outside`, a connect-and-close `gone`); attribution leaves `containment_ms` within the noise (ADR-0081) | live on the build host: `each_use_names_the_executable_that_took_the_bait`, `attribution_never_moves_containment`; all 14 tripwire tests pass together |
+| A chaff port is a use at any address and in either family, and a probe of one ends the run under `enforce` (more details [here](../adr/0077-chaff-ports-a-probe-of-the-ports-the-jail-admits-is-a-use.md)) | live on the build host: two more tests of the same file |
+| After a trip under the hold no process of the uid remains, the tmpfs is `ro,nosuid,nodev,noexec` with the workload's file, the cut stays (more details [here](../adr/0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md)) | live on the build host: `teardown_after_a_trip_keeps_the_tmpfs_read_only_under_quarantine` |
+| The hold in the status of both served versions, kept through the owner's delete and the retention sweep, the claim deleted at `until` (more details [here](../adr/0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md)) | kind: `make kind-e2e-sandbox`, the `sb-held` step (the hold written as the reconciler writes it) |
+| The slice: its size, stable per claim, different per claim, the routes' collisions left out, nothing logged or recorded (more details [here](../adr/0080-the-deployments-trap-catalogue-read-by-the-broker-alone-each-claim-handed-a-slice.md)) | hermetic: `crates/mediatore-api/src/trapslice.rs`, `crates/mediatore/src/config.rs`, `e2e_dev.rs` over the real listener |
+| Each use names its executable from the kernel (`image`, `writable`, `deleted`, non-dumpable, the proxy's client, `outside`, a connect-and-close `gone`); attribution leaves `containment_ms` within the noise (more details [here](../adr/0081-a-trip-names-the-executable-that-took-the-bait.md)) | live on the build host: `each_use_names_the_executable_that_took_the_bait`, `attribution_never_moves_containment`; all 14 tripwire tests pass together |
 | The host tables' counters move per class and not for honest traffic; the reader holds `CAP_NET_ADMIN` alone | live on the build host's kernel, in fresh network namespaces; the image checks |
 | `status.tripwires` in both served versions and a `tripped` record failing its sandbox | kind: `make kind-e2e-sandbox` (the status written by hand, as the broker writes it) |
-| Who holds a probe's source address (ADR-0078): one, none, several, a reused address, a member not live, an incomplete listing; the fields on both lines; no answer changed, no claim touched | hermetic: `crates/mediatore-claims/src/machines.rs`, the route tests, `e2e_dev.rs` and `e2e_gateway.rs` over the real listeners |
+| Who holds a probe's source address (more details [here](../adr/0078-a-probes-source-address-named-from-a-machine-cache-a-hint-never-a-verdict.md)): one, none, several, a reused address, a member not live, an incomplete listing; the fields on both lines; no answer changed, no claim touched | hermetic: `crates/mediatore-claims/src/machines.rs`, the route tests, `e2e_dev.rs` and `e2e_gateway.rs` over the real listeners |
 
 **Not proven:** anything on a booted VM; the real guest end to end with the real proxy;
 `POST /v1/me/trip`, the classifier and the broker's own status write against a real API server
@@ -806,7 +802,7 @@ on the homelab; the matcher's latency and memory.
 - **A workload that knows how mediatore works.** The credential traps mostly catch generic
   attacks; a workload that knows a sandbox never holds a real credential ignores them. The `port`
   traps have a limit of the same kind: such a workload can tell which ports are admitted to it
-  without touching a listener, and so which to leave alone. Chaff ports (ADR-0077), admitted
+  without touching a listener, and so which to leave alone. Chaff ports (more details [here](../adr/0077-chaff-ports-a-probe-of-the-ports-the-jail-admits-is-a-use.md)), admitted
   with nothing listening, make a sweep of the admitted ports trip at its first chaff port; a
   probe that fails before any packet still shows the admitted set, decoys and chaff mixed.
 - **The jail can tell that traps are armed.** It cannot list the decoy ports, but it sees in its
@@ -845,7 +841,7 @@ on the homelab; the matcher's latency and memory.
 ## Read next
 
 [ADR-0069](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md),
-[ADR-0070](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md), roadmaps 17
+[more details here](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md), roadmaps 17
 and 18; [the store](the-store.md) (`tripped`, `status.tripwires`, the retention sweep);
 [locking down a sandbox VM's network](sandbox-network-lockdown.md) (the claim's table under a
 draw); [configuration](../design/configuration.md); the threat model.

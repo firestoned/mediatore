@@ -12,9 +12,9 @@ a real cluster address or a real credential in a tracked file.
 | --- | --- | --- | --- |
 | Unit | `make check` | Every crate's own contract, over fakes that validate like production | everywhere, every commit |
 | Dev-mode loop | `make e2e` | The roles of the one binary agree on the wire contract as separate processes | everywhere, every PR |
-| Session e2e | `make check` (`crates/mediatore/tests/e2e_session.rs`) | The session path (ADR-0013) over real listeners against the fake issuer's real authorization-code and refresh grants: delegation, rotation, fresh groups, outage, revocation, the group gate at refresh, the per-claim limit; the CLI's PKCE login in `crates/mediatore-client` | everywhere, every commit |
+| Session e2e | `make check` (`crates/mediatore/tests/e2e_session.rs`) | The session path (more details [here](../adr/0013-dex-session-delegation.md)) over real listeners against the fake issuer's real authorization-code and refresh grants: delegation, rotation, fresh groups, outage, revocation, the group gate at refresh, the per-claim limit; the CLI's PKCE login in `crates/mediatore-client` | everywhere, every commit |
 | Live against SPIRE in kind | `make kind-e2e` | Kubernetes, the SPIRE Controller Manager and the admission policy behave as the ADRs say, as the broker's own ServiceAccount; the broker image runs on the CSI driver's socket and agent-issued SVIDs meet on the sandbox listener | CI on every PR, any laptop with a container runtime |
-| TPM attestation in kind | `make kind-e2e-tpm` | A SPIRE agent on the image's own configuration attests with a vTPM through the pinned plugin on both sides, the EK trust bundle refuses what it should, the node entry lands under that agent; the agent starts from the OpenBao PKI root alone and the server's bundle is that root (ADR-0031) | by hand, a Linux host with `sudo`, swtpm and the `tpm_vtpm_proxy` module (not GitHub's runners) |
+| TPM attestation in kind | `make kind-e2e-tpm` | A SPIRE agent on the image's own configuration attests with a vTPM through the pinned plugin on both sides, the EK trust bundle refuses what it should, the node entry lands under that agent; the agent starts from the OpenBao PKI root alone and the server's bundle is that root (more details [here](../adr/0031-a-trust-anchor-that-outlives-the-servers-ca.md)) | by hand, a Linux host with `sudo`, swtpm and the `tpm_vtpm_proxy` module (not GitHub's runners) |
 | Live against a real cluster | `make live-admission-test` | The same, against a deployment you operate | by hand, before a release or after changing the deployment |
 | Live proofs on the homelab | the claims below, by hand | The whole path on real hardware: TPM-attested pool members and gateway VMs, the broker on a real cluster, a workload in the jail reaching a real API through a gateway's Envoy with the credential the design says, and nothing else | by hand, recorded in [Live proofs on the homelab](#live-proofs-on-the-homelab-2026-11-08) |
 
@@ -72,8 +72,7 @@ Either way, what is exercised is what production gets: the `ClusterRole` in
 `deploy/base/admission/clusterstaticentry-mediatore.yaml`, never the credential that
 runs the test. The scenario, in order:
 
-0. Run the broker's own self-check ([ADR-0056](../adr/0056-the-broker-in-a-namespace-of-its-own.md)
-   decision 5) as the ServiceAccount: a dry run of an entry the policy must refuse,
+0. Run the broker's own self-check (more details [here](../adr/0056-the-broker-in-a-namespace-of-its-own.md)) as the ServiceAccount: a dry run of an entry the policy must refuse,
    passing only on the policy's refusal, persisting nothing.
 1. Declare the node entry for a fixture EK hash (no real TPM has that key) and observe
    the controller manager set it on the server. Declare it again: a 409 is tolerated.
@@ -118,7 +117,7 @@ from `dev/kind/spire` (SPIRE's distribution, the same hardened charts and versio
 homelab runs, rendered once by `make kind-spire-render` into tracked manifests from
 `dev/kind/spire/values.yaml`, release name `spire` in namespace `spire-server` so the
 controller manager's class is `spire-server-spire`; no Helm release, kustomize only)
-together with the TPM node attestor component `deploy/spire-tpm` (ADR-0018) and the
+together with the TPM node attestor component `deploy/spire-tpm` (more details [here](../adr/0018-tpm-attestation-with-the-spiffe-plugin.md)) and the
 x509pop one, `deploy/spire-x509pop` (ADR-0049), whose
 loading `make kind-spire` asserts from the server's log, applies the broker's own
 namespace (`mediatore-system`, `deploy/base/namespace.yaml`, Pod Security `restricted`),
@@ -128,8 +127,7 @@ the directory is git-ignored). `make kind-e2e` then runs every live suite with
 `MEDIATORE_LIVE_IDENTITY=self`. `make kind-e2e-ci` is the CI shape: suites, cluster
 state and logs on failure (`make kind-e2e-logs`), cluster deleted after.
 
-The cluster has the shape the guides describe
-([ADR-0056](../adr/0056-the-broker-in-a-namespace-of-its-own.md)): the broker in
+The cluster has the shape the guides describe (more details [here](../adr/0056-the-broker-in-a-namespace-of-its-own.md)): the broker in
 `mediatore-system`, with the tiers' Dex, glauth and OpenBao beside it (all three run under
 `restricted`), and the pools, claims and sandboxes of each tier in a namespace of its own
 (`mediatore-e2e-*`). So every tier that binds a claim proves the Lease, the session Secrets,
@@ -139,7 +137,7 @@ Suites today:
 
 | Target | ADR | Suite |
 | --- | --- | --- |
-| `make kind-e2e-entries` | 0006, 0075 | the live entries round trip above; then `dev/kind/clusterspiffeid-admission.sh`, server-side dry runs as an administrator against the `ClusterSPIFFEID` policy (ADR-0075): the chart's `ns/sa` template and the base's broker object admitted, the reserved paths, a template over a pod annotation, a templated first segment, `/mediatore` for another namespace and `/mediatore/x` refused, an excluded fixture name admitted |
+| `make kind-e2e-entries` | 0006, 0075 | the live entries round trip above; then `dev/kind/clusterspiffeid-admission.sh`, server-side dry runs as an administrator against the `ClusterSPIFFEID` policy (more details [here](../adr/0075-a-clusterspiffeid-renders-none-of-the-identities-the-broker-trusts.md)): the chart's `ns/sa` template and the base's broker object admitted, the reserved paths, a template over a pod annotation, a templated first segment, `/mediatore` for another namespace and `/mediatore/x` refused, an excluded fixture name admitted |
 | `make kind-e2e-mtls` | 0007 | the broker image on the CSI socket, agent-issued client SVIDs over SPIFFE mTLS, below |
 | `make kind-e2e-watcher` | 0011 | the watcher Lease, a member's certificate becoming a node entry, a claim without a record binding nothing, below |
 | `make kind-e2e-sandbox` | 0008, 0034, 0069, 0072, 0079 | the `AgentSandbox` CRD and its subject policy (with `issuerPrefixes` set: an unlisted issuer and an unsound list refused; the broker's `mediatore.io/front-door` mark refused to anybody else and immutable; a listed broker's sandbox at an undeclared issuer `Failed` by the reconciler), a sandbox becoming an owned claim and a record on its own status, the claim bound end to end to a claim entry and the guest fetching the subject, a broker restart on the Kubernetes store with the sandbox staying `Ready`, deletion through the finalizer, the released sandbox held and then swept at resync; since ADR-0069 `status.tripwires` in both served versions and a tripped record failing its sandbox with `Tripped=True`, never claimed again; since ADR-0079 a held sandbox (`sb-held`) kept through its owner's delete and the sweep until its hold ends, below |
@@ -150,7 +148,7 @@ Suites today:
 | `make kind-e2e-gateway-policy` | 0030 | the gateway tier under a notaio bundle: a direct egress entry refused under `policy.egress: shadow` and opened at the real Envoy under `enforce`, an entry with rules never served, below |
 | `make kind-e2e-gateway-audience` | 0055 | the gateway-policy tier, then notaio's audience bundles serving under `policy.audience_definitions.mode: bundles`: a team `SandboxAudience`'s Secret reaching the claim's destination through the real Envoy and rotated with no broker restart (the destination logs a fingerprint of the credential, never the value), a platform audience read from OpenBao KV, the team audience refused from another namespace; replaces `kind-e2e-gateway-policy` in `make kind-e2e`, below |
 | `make kind-e2e-x509pop` | 0049 | an agent attesting with `x509pop` on `image/spire/agent-x509pop.conf` under a host CA made for the run, refused while the server's bundle lacks that CA and when its certificate was signed by another key under the CA's name, listed as `x509pop/<host CA CN>/<machine UID>`; the node entry declared from the `Provider`'s inline host CA and the machine's subject for a pool in `watcher.x509pop_pools`, nothing for a listed machine without a subject or under a CA with no path length of zero; the guest registering with `--node-attestation x509pop` and only then announcing `GuestReady`; a fresh pod re-attesting as the same agent; a pool that is not listed still getting its `tpm` entry; `mediatore x509pop-bundle check` passing the server's bundle and refusing a shared name and a loose CA; a sandbox's claim bound under the x509pop node, its entry parented to that agent; needs nothing of the host, so part of `make kind-e2e` and of CI, below |
-| `make kind-e2e-tpm` | 0018 | an agent attesting with a vTPM behind the kind node through the `tpm` plugin, on `image/spire/agent.conf`, refused under a CA that never signed its EK and listed under the EK's hash under the right one, the member's certificate becoming the node entry under that agent, the guest registering over the SVID it issues and only then announcing `GuestReady` (ADR-0019), a fresh pod re-attesting as the same agent; since ADR-0031 the agent's bundle is the OpenBao PKI root alone and the server's `bundle show` is asserted to be that root and nothing self-signed of its own; not part of `make kind-e2e` and not in CI (it needs `sudo`, swtpm and the kernel's vtpm proxy on the host), below |
+| `make kind-e2e-tpm` | 0018 | an agent attesting with a vTPM behind the kind node through the `tpm` plugin, on `image/spire/agent.conf`, refused under a CA that never signed its EK and listed under the EK's hash under the right one, the member's certificate becoming the node entry under that agent, the guest registering over the SVID it issues and only then announcing `GuestReady` (more details [here](../adr/0019-guestready-after-attestation-and-registration.md)), a fresh pod re-attesting as the same agent; since ADR-0031 the agent's bundle is the OpenBao PKI root alone and the server's `bundle show` is asserted to be that root and nothing self-signed of its own; not part of `make kind-e2e` and not in CI (it needs `sudo`, swtpm and the kernel's vtpm proxy on the host), below |
 
 ### The store: the Kubernetes API, proven by every tier
 
@@ -170,8 +168,7 @@ The conformance suite over the in-memory store runs in `make check`; the pure ma
 between records and resources (status, Secret, the two CRDs) have their units in
 `crates/mediatore-claims/src/kubestore.rs`.
 
-Every kind tier also runs the broker on the transit sealer
-([ADR-0015](../adr/0015-transit-sealer.md)). `make kind-openbao` (a dependency of
+Every kind tier also runs the broker on the transit sealer (more details [here](../adr/0015-transit-sealer.md)). `make kind-openbao` (a dependency of
 `make kind-broker`) mints a certificate for `mediatore-openbao.mediatore-system.svc`,
 applies `dev/kind/openbao/openbao.yaml` (OpenBao 2.7.1, in-memory storage, TLS 1.3
 only) and runs `dev/kind/openbao-setup.sh`, which initialises and unseals it, enables
@@ -228,7 +225,7 @@ above.
 
 ### The Entra path: by hand, against a tenant
 
-Entra does not run in kind. The Entra path (ADR-0016) is proven in `make check` against
+Entra does not run in kind. The Entra path (more details [here](../adr/0016-entra-on-behalf-of.md)) is proven in `make check` against
 the fake issuer playing Entra (`crates/mediatore/tests/e2e_entra.rs`: the exchange at
 claim creation, the refresh per audience, the refusals, the outage, the three credential
 shapes, and `crates/mediatore-entra` for the assertion and the grants), and against a
@@ -239,7 +236,7 @@ closes when that run is green.
 
 ### The jail's ruleset: by hand, on the build host
 
-The guest's nftables ruleset ([ADR-0020](../adr/0020-jail-network-nftables-keyed-by-sandbox-uid.md))
+The guest's nftables ruleset (more details [here](../adr/0020-jail-network-nftables-keyed-by-sandbox-uid.md))
 is rendered as text and pinned by unit tests in `crates/mediatore-guest/src/net.rs`.
 Whether the installed `nft` accepts that text is a different question, and `nft -c` asks
 the kernel even to check (it opens netlink, which wants `CAP_NET_ADMIN`), so that check
@@ -252,18 +249,15 @@ MEDIATORE_NFT='sudo /usr/sbin/nft' cargo test -p mediatore-guest net:: -- --incl
 
 Run it on the build host whenever `net.rs` changes; it hands `nft -c` both shapes, the
 direct one and the gateway one, the table with a tripwire draw on it (the decoys, the `denied` sets and the metadata
-redirect, ADR-0069) and the cut a trip loads, ([ADR-0028](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md)
-decision 6: the relay, the gateways and the proxy by address, no DNS). The gateway host's
-own table (`image/gateway/nftables.conf.in`, [ADR-0027](../adr/0027-control-plane-relay-on-the-egress-gateway.md)
-decision 5) is checked the same way, rendered from the examples:
+redirect, ADR-0069) and the cut a trip loads, ([more details here](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md): the relay, the gateways and the proxy by address, no DNS). The gateway host's
+own table (`image/gateway/nftables.conf.in`, [more details here](../adr/0027-control-plane-relay-on-the-egress-gateway.md)) is checked the same way, rendered from the examples:
 
 ```sh
 ./image/gateway/render image/gateway/nftables.conf.in /tmp/gw.conf image/gateway/env.example image/gateway/vm.env.example
 sudo /usr/sbin/nft -c -f /tmp/gw.conf
 ```
 
-The pool VM's own host table ([ADR-0029](../adr/0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md)
-decision 3, `image/host-table`) is pinned on any host by `make host-table-test` (the exact
+The pool VM's own host table ([more details here](../adr/0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md), `image/host-table`) is pinned on any host by `make host-table-test` (the exact
 render from a pool's files, names and missing inputs refused; a step of the image check in
 CI) and checked by `nft -c` the same way on the build host, rendered from any four files of
 the shapes the script documents:
@@ -273,29 +267,28 @@ make host-table-test
 ./image/host-table --render gateways registries env agent.conf | sudo /usr/sbin/nft -c -f -
 ```
 
-The test pins two renders ([ADR-0068](../adr/0068-the-cloud-platforms-host-addresses-root-alone-on-azure-the-metadata-service-for-nobody.md)): the table off Azure, byte for byte, and on
+The test pins two renders (more details [here](../adr/0068-the-cloud-platforms-host-addresses-root-alone-on-azure-the-metadata-service-for-nobody.md)): the table off Azure, byte for byte, and on
 Azure, chosen by the DMI chassis asset tag, with IMDS dropped first and WireServer admitted to root and
 `systemd-networkd`'s DHCP renewal alone. It points `CHASSIS_ASSET_TAG_FILE` at a file of its own for every
 render, because a CI runner may itself be an Azure VM. To check the Azure render with `nft -c`, give it a tag
 file holding `7783-7084-3265-9085-8269-3286-77`; the check resolves the user `systemd-network`, so run it where
 that user exists (the built image: `podman run --rm --cap-add NET_ADMIN --entrypoint sh <image> -c '...'`).
 
-The boot-time bundle fetch ([ADR-0037](../adr/0037-the-pool-fetches-its-spire-bundle-at-boot-through-the-relay.md),
+The boot-time bundle fetch ([more details here](../adr/0037-the-pool-fetches-its-spire-bundle-at-boot-through-the-relay.md),
 `image/spire-bundle-fetch`) is pinned the same way by `make bundle-fetch-test`, with a stub for
 curl: the exact request to the gateway's bundle leg, the atomic write, a gateway given by name,
 a missing CA and a reply that is not a SPIFFE bundle refused. The live proof is a pool member's
 boot: `journalctl -u spire-bundle-fetch` shows the write, the relay's access log the
 `upstream=bundle` line.
 
-The pull through the gateway ([ADR-0063](../adr/0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md),
+The pull through the gateway ([more details here](../adr/0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md),
 which removed ADR-0038's registry leg) is pinned in four places: `make host-table-test` (no registry set, a
 registries file or `MEDIATORE_RELAY_REGISTRIES` refused, `host-quiet`'s units and its removal of the DHCP
 catch-all), `make gateway-render-check` (three relay legs and no registry), the unit tests (`role: registry` and
 its read-only rules, `registry_not_granted` at the front door and the reconciler, `pull_only` routes left out of
 the jail's egress, the workload listener's `404 pull_only`, the guest's refusal of a claim with no route for its
 registry and of the old variables, the pull's bounds) and `e2e_forward` (a pull through a stand-in gateway's
-tunnel as the claim, the same route refused to the jail). The cost was measured on kind (ADR-0063 open question
-3). The live proof is a pool member pulling through a gateway: the gateway's tunnel line keyed by the claim SVID,
+tunnel as the claim, the same route refused to the jail). The cost was measured on kind (more details [here](../adr/0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md)). The live proof is a pool member pulling through a gateway: the gateway's tunnel line keyed by the claim SVID,
 the guest's `workload image pulled` line with the digest, and the jail's request for the registry refused.
 
 The kind tiers run the guest with `--dev-skip-setup` and load no ruleset; the live proof is
@@ -303,13 +296,13 @@ a libvirt member (roadmap 06).
 
 ### The jail's confinement: by hand, on the build host
 
-What the workload may touch under Landlock ([ADR-0024](../adr/0024-landlock-inside-the-jail.md))
+What the workload may touch under Landlock (more details [here](../adr/0024-landlock-inside-the-jail.md))
 is a plan pinned by unit tests in `crates/mediatore-guest/src/confine.rs` and `jail.rs` on
 every platform. Whether the kernel enforces it is the question an ignored test answers by
 running the real `mediatore jail-exec` around a probe: a write inside a granted directory
 succeeds and one outside fails, a TCP connect to a granted port succeeds and to another
 fails, a bind fails, and a run with no port is refused with exit 125. The same run proves
-the seccomp layer ([ADR-0051](../adr/0051-socket-families-and-io-uring-denied-to-the-workload-by-seccomp.md)):
+the seccomp layer (more details [here](../adr/0051-socket-families-and-io-uring-denied-to-the-workload-by-seccomp.md)):
 `AF_VSOCK`, `AF_NETLINK` and `AF_PACKET` fail with `EAFNOSUPPORT`, a UDP or raw inet socket and
 `io_uring_setup` fail with `EPERM`, a non-blocking inet stream socket and `AF_UNIX` work, and a
 forked child keeps the filter. On a pool member the same layer shows in the guest's journal as
@@ -378,7 +371,7 @@ and that `nft list tables` on the host is unchanged.
 | `the_jail_cannot_read_its_connect_ports_or_list_the_listeners` | the jail sees no command line with the `--connect-port` list, no `/proc/net` and no `ss` listing |
 | `the_jail_cannot_list_the_decoys_through_its_own_proc_net` | no decoy port in any per-process table the jail can read (`/proc/self/net/tcp`, `/proc/1/net/tcp`, `/proc/thread-self/net/tcp` and their `tcp6`); the listeners listed are the trap listener and, when the image is pulled through the proxy, the proxy's pull listener, both of which Landlock refuses the jail; a direct connection to it is refused to the sandbox uid and to root; nothing is reported |
 | `the_metadata_address_trips_from_the_jail_where_it_is_routed` | the `nat` redirect carries the jail's connect to the trap listener, which trips as `metadata` |
-| `a_connect_to_a_chaff_port_is_a_use_at_any_address` | under `shadow`, a connect from the jail to a chaff port (ADR-0077) on loopback, at `192.0.2.10` (routed through loopback in the namespace) and at `::1` is each reported `port`/`chaff` with source `drawn`, none as a `denied` class; root reaches a listener of its own on a chaff port and nothing is reported |
+| `a_connect_to_a_chaff_port_is_a_use_at_any_address` | under `shadow`, a connect from the jail to a chaff port (more details [here](../adr/0077-chaff-ports-a-probe-of-the-ports-the-jail-admits-is-a-use.md)) on loopback, at `192.0.2.10` (routed through loopback in the namespace) and at `::1` is each reported `port`/`chaff` with source `drawn`, none as a `denied` class; root reaches a listener of its own on a chaff port and nothing is reported |
 | `a_probe_of_a_chaff_port_ends_the_run_under_enforce` | under `enforce`, a probe of a chaff port at `192.0.2.10` is noted by the reader of the claim's table and ends the run: the cut, the kill and the report |
 | `teardown_after_a_trip_keeps_the_tmpfs_read_only_under_quarantine` | ADR-0079: after a trip under the hold the teardown kills every process of the uid and keeps the cut, and the claim's tmpfs stays mounted `ro,nosuid,nodev,noexec` with the file the workload wrote |
 | `each_use_names_the_executable_that_took_the_bait` | ADR-0081, under `shadow` with `traps.attribution`: each use of a drawn port names its executable from the kernel: `nc` of the image in the jail, a copy under `/work` (`writable`), a binary removed after its exec (`deleted`), a non-dumpable process, a client of the proxy's port (the `route` path through `peer_port`), `python3` of the sandbox uid outside the jail (`outside`, `jail: false`), and a connect-and-close (`gone`), each with the SHA-256 of the file where it finished in time |
@@ -389,7 +382,7 @@ every process of the uid gone 242 ms after the verdict, 256 ms with the broker u
 day showed the eighth test's reading too narrow: the jail could list every decoy listener in its own
 `/proc/self/net/tcp`, which the ninth test now pins and the redirect to one trap listener closed. The run of 2026-11-28 with the chaff (same kernel and nftables, a debug build): 11 passed; a chaff probe under `enforce`
 cut in 43 and 61 ms in two runs, every process of the uid gone 263 and 272 ms after the reader's verdict, which comes up to
-250 ms after the SYN. The runs of 2026-11-28 with the hold (ADR-0079) and the attribution (ADR-0081), a debug build: 12
+250 ms after the SYN. The runs of 2026-11-28 with the hold (more details [here](../adr/0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md)) and the attribution (more details [here](../adr/0081-a-trip-names-the-executable-that-took-the-bait.md)), a debug build: 12
 of 12 with the hold's test, then all 14 together, twice; under `enforce`, `bash` named before the kill in each round, and
 `containment_ms` median 50 without and 45 with attribution over three rounds each (single rounds 29 to 68 ms either
 way, the build host's noise); `python3` outside the jail named but with no `sha256`, its 7 MB not hashed within the
@@ -397,7 +390,7 @@ way, the build host's noise); `python3` outside the jail named but with no `sha2
 drop) and `anonymous`. That is a namespace, not a VM: the guest binary
 end to end as root, the real proxy over the socket, a pool VM beside its host table and Azure are not proven by it.
 
-The host tables' counters (ADR-0070) were proven the same way, by hand in fresh network namespaces on the build host:
+The host tables' counters (more details [here](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)) were proven the same way, by hand in fresh network namespaces on the build host:
 both tables load, each class's counter moves for its case and not for honest traffic, a full set fails closed, and the
 gateway's reader under its unit's exact `[Service]` lines holds `CAP_NET_ADMIN` alone, opens netlink alone and writes
 nowhere but its directory. On every platform, `make host-table-test` and `make gateway-render-check`
@@ -476,8 +469,7 @@ answer's parsing) is unit-tested over a scripted attempt in
 the image carries (`image/gateway/envoy/gateway.yaml.in` rendered with
 `dev/kind/gateway/envoy.env`; `make gateway-render-check` fails on drift and runs before
 the tier) beside `mediatore gateway`, each holding an identity of its own from the agent
-through the CSI volume
-([ADR-0053](../adr/0053-the-gateways-authorizer-has-an-identity-of-its-own.md)): Envoy's
+through the CSI volume (more details [here](../adr/0053-the-gateways-authorizer-has-an-identity-of-its-own.md)): Envoy's
 container `spiffe://<td>/gateway` and the authorizer's `spiffe://<td>/gateway/authorizer`, from
 two `ClusterSPIFFEID` fixtures told apart by container name, and a destination
 behind it (the testkit's `gateway-probe` in its serve mode, over TLS on a certificate
@@ -512,7 +504,7 @@ directory the authorizer reports none, silently, and the tier asserts nothing ab
 are proven in process only (`e2e_gateway.rs`, `crates/mediatore-api`). The checks are listed in the script; a
 mismatch names the authority, the status and what was expected.
 
-`make kind-e2e-gateway-audience` (ADR-0055) runs all of that and then the audience stage: notaio's
+`make kind-e2e-gateway-audience` (more details [here](../adr/0055-audiences-from-signed-sandboxaudience-bundles.md)) runs all of that and then the audience stage: notaio's
 platform audience namespace is set, a team `SandboxAudience` defines `e2e-egress` in the claim's
 namespace (a `secret` backend, a Secret there, the `deploy/audience-credentials` Role naming it) and a
 platform one reads OpenBao KV (`openbao-setup.sh` grants the broker `read` on `audiences/data/platform/*`
@@ -523,7 +515,7 @@ next tunnel carries the new one with the broker pod and its restart count unchan
 second namespace naming the team audience is `Failed` with `audience e2e-egress is not configured` and
 no claim; and neither credential appears in the broker's log. Since notaio v0.9.1 a third
 audience, `e2e-registry` in the first namespace with `role: registry`, is asserted signed under
-`audience-bundle/v2` (the API ones under `v1`) and admitted with `role=registry` (notaio ADR-0022);
+`audience-bundle/v2` (the API ones under `v1`) and admitted with `role=registry`;
 no policy in the tier grants it, so its pull-only routes are proven over real listeners
 (`a_signed_registry_audience_is_granted_pulled_from_and_kept_from_the_workload`,
 `crates/mediatore/tests/e2e_dev.rs`), not in kind. The kind notaio is v0.9.1, which
@@ -534,7 +526,7 @@ bundle back into the policy's own object for the floor to refuse (`Downgrade`), 
 copy under another name for the subject check to refuse (`WrongSubject`), its deletion dropping
 nothing from the cache.
 
-`make kind-e2e-gateway-policy` is the same run under a policy (ADR-0030): notaio (from
+`make kind-e2e-gateway-policy` is the same run under a policy (more details [here](../adr/0030-policy-egress-enforced-at-the-gateway.md)): notaio (from
 `make kind-notaio`) publishes the bundle of a policy whose direct `egress[]` names the
 destination's second port and a host with rules, the broker's configuration gains a `policy`
 section trusting notaio's key with `egress: shadow`, and the sandbox names the policy. Under
@@ -547,8 +539,7 @@ broker's configuration is restored to the overlay's at the end, for the tiers af
 
 ### The sandbox filesystem and the pull: by hand, on the build host
 
-The tmpfs the guest mounts per claim and the image pull
-([ADR-0021](../adr/0021-sandbox-filesystem-tmpfs-and-rootfs-from-the-registry.md)) are unit-tested
+The tmpfs the guest mounts per claim and the image pull (more details [here](../adr/0021-sandbox-filesystem-tmpfs-and-rootfs-from-the-registry.md)) are unit-tested
 as far as a test can go without root or the network: the mount arguments and the layout
 are pinned, and the pull runs against a fake registry in `mediatore-testkit`
 (`crates/mediatore-testkit/src/registry.rs`), layers built in the test, hostile ones
@@ -565,7 +556,7 @@ Run them on the build host whenever `sandboxfs.rs` or `image.rs` changes.
 
 ### The VM images: built and checked in CI, booted by the live runs
 
-The sandbox VM image ([ADR-0023](../adr/0023-sandbox-vm-image-kairos-derivative.md)) is a
+The sandbox VM image (more details [here](../adr/0023-sandbox-vm-image-kairos-derivative.md)) is a
 Kairos derivative that CI builds on every pull request and checks with `image/check.sh`:
 the binaries at the paths the units and `agent.conf` name, the plugin's checksum, the
 packages, the `spire` user, the four units enabled, the x509pop node-cert units
@@ -573,16 +564,14 @@ installed and not enabled with the no-vTPM pool's example layer beside them (a
 cloud-config `kairos-agent validate` accepts, its `agent.conf` one `spire-agent validate`
 accepts and naming the `x509pop` attestor, its drop-in the image's own, the guest told
 `MEDIATORE_NODE_ATTESTATION=x509pop`; ADR-0049), the host table script rendering
-from a pool's files and refusing a name with the agent and the guest requiring its unit
-(ADR-0029), the sysctl that raises Yama's `ptrace_scope`, no `sshd` and no other listener,
+from a pool's files and refusing a name with the agent and the guest requiring its unit (more details [here](../adr/0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md)), the sysctl that raises Yama's `ptrace_scope`, no `sshd` and no other listener,
 the distribution's `nftables` unit masked, no private key. The same on the build host:
 
 ```sh
 make dist && make guest-image BINARY_FROM=host CONTAINER_CLI=podman && make guest-image-check CONTAINER_CLI=podman
 ```
 
-The egress gateway image ([ADR-0028](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md)
-decision 10, `image/gateway/`) is built and checked the same way, `image/gateway/check.sh`:
+The egress gateway image ([more details here](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md), `image/gateway/`) is built and checked the same way, `image/gateway/check.sh`:
 Envoy at the pinned version and running, the authorizer, the agent and the plugin, the
 render script and the templates, the example env files filling every template and the
 three rendered bootstraps (data plane, relay, inject) accepted by `envoy --mode validate`,
@@ -630,7 +619,7 @@ volume and run the shipped binary's `guest` and `token` roles against `mediatore
 | `node` | `spiffe://<td>/banlieue/node/<fixture EK hash>` | `mediatore guest` logs `node registered`: `POST /v1/nodes` accepted because the peer ID matches the EK hash it claims |
 | `intruder` | `spiffe://<td>/intruder` | refused in the handshake, no HTTP answer; the broker logs `peer authenticated but not authorized here` |
 | `impersonator` | `spiffe://<td>/mediatore` | the same: the broker's own identity is not a client identity, even when a real agent issued it |
-| `lookalike` | none | a pod with the broker's label, a ServiceAccount named `mediatore` and a container named `mediatore`, in the tier's namespace: the `ClusterSPIFFEID` in `deploy/base` selects `mediatore-system`, so the SPIRE server holds no entry that selects this pod's UID (it holds one for the `claim` pod, read the same way), the `ClusterSPIFFEID`'s status counts one namespace, and the pod is still waiting on the Workload API, with no answer from the listener, after the four others have finished (ADR-0056 decision 2) |
+| `lookalike` | none | a pod with the broker's label, a ServiceAccount named `mediatore` and a container named `mediatore`, in the tier's namespace: the `ClusterSPIFFEID` in `deploy/base` selects `mediatore-system`, so the SPIRE server holds no entry that selects this pod's UID (it holds one for the `claim` pod, read the same way), the `ClusterSPIFFEID`'s status counts one namespace, and the pod is still waiting on the Workload API, with no answer from the listener, after the four others have finished (more details [here](../adr/0056-the-broker-in-a-namespace-of-its-own.md)) |
 
 The script also reads the broker's log: the claim connection negotiated X25519MLKEM768
 and AES-256-GCM-SHA384, the node connected, both refusals were logged by the authorizer.
@@ -683,8 +672,8 @@ restarted so its controllers start against existing CRDs, then
 | the reconciler sees `sb-e2e` | a finalizer `mediatore.io/sandbox`; a `VirtualMachineClaim` `sb-e2e` with a controller `ownerReference` to the sandbox, the managed-by label and the sandbox's `subject`, `poolRef` and `ttlSeconds`; the broker logs `record created` with the claim's UID; status `Pending` with `claimUid` |
 | the claim is patched `Bound` with the fixture certificate and a `virtualMachineRef` | `ClusterStaticEntry` `mediatore-claim-<uid>` appears; the sandbox's status mirrors the member and `expiresAt`, `entrySet` and `ready` turn true; the `node` pod logs `subject fetched` for `octocat` and that claim UID (`GET /v1/me` over the node SVID) |
 | the broker ServiceAccount creates `sb-bad` with audience `nope` | status `Failed`, reason `audience nope is not configured`, no claim |
-| the broker ServiceAccount creates `sb-trip`; `status.tripwires` is written through `v1alpha1` and read back through `v1beta1`; an entry with an effect the schema lacks is patched; `status.record.tripped` is written as the API writes it ([ADR-0069](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)) | the entry read back whole; the bad effect refused by the schema's enum; the sandbox `Failed`, reason `tripped: credential`, exactly one `Tripped=True` with reason `credential`, the record revoked with `tripped` kept, `status.tripwires` kept, its claim deleted, the broker's `sandbox tripped` line; no second claim ever, and the sandbox swept at the retention with its audit line |
-| the broker ServiceAccount creates `sb-held`; once its claim and record exist, a `status.quarantine` `{since, until}` (`until` 75 s ahead, `MEDIATORE_KIND_HOLD_SECS`) and a contained `tripped` are written through `v1alpha1` as the reconciler and the API write them ([ADR-0079](../adr/0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md)); a hold whose `since` is not a date-time is patched; then the owner deletes the sandbox | the hold read back whole through `v1beta1`; the bad `since` refused by the schema; the sandbox `Failed`, reason `tripped: port`, one `Tripped=True` and one `Quarantined=True` with reason `Held`, the record released while the claim stays; after the delete it stays `Terminating`, not swept at the resync, its claim kept; at `until` the claim is deleted (never before), the broker logs `quarantine ended`, and the sandbox goes. No banlieue binds a claim in kind, so no deadline exists and the reconciler's own decision to hold is not exercised: the step proves what it does with a hold, the schema and the sweep |
+| the broker ServiceAccount creates `sb-trip`; `status.tripwires` is written through `v1alpha1` and read back through `v1beta1`; an entry with an effect the schema lacks is patched; `status.record.tripped` is written as the API writes it (more details [here](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)) | the entry read back whole; the bad effect refused by the schema's enum; the sandbox `Failed`, reason `tripped: credential`, exactly one `Tripped=True` with reason `credential`, the record revoked with `tripped` kept, `status.tripwires` kept, its claim deleted, the broker's `sandbox tripped` line; no second claim ever, and the sandbox swept at the retention with its audit line |
+| the broker ServiceAccount creates `sb-held`; once its claim and record exist, a `status.quarantine` `{since, until}` (`until` 75 s ahead, `MEDIATORE_KIND_HOLD_SECS`) and a contained `tripped` are written through `v1alpha1` as the reconciler and the API write them (more details [here](../adr/0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md)); a hold whose `since` is not a date-time is patched; then the owner deletes the sandbox | the hold read back whole through `v1beta1`; the bad `since` refused by the schema; the sandbox `Failed`, reason `tripped: port`, one `Tripped=True` and one `Quarantined=True` with reason `Held`, the record released while the claim stays; after the delete it stays `Terminating`, not swept at the resync, its claim kept; at `until` the claim is deleted (never before), the broker logs `quarantine ended`, and the sandbox goes. No banlieue binds a claim in kind, so no deadline exists and the reconciler's own decision to hold is not exercised: the step proves what it does with a hold, the schema and the sweep |
 | `kubectl delete agentsandbox sb-e2e` | the claim entry is retracted, the claim deleted, the sandbox gone, the broker logs `sandbox released`; no claim entry remains |
 
 No banlieue controller runs, so the bind is the script's patch; everything else (the
@@ -742,7 +731,7 @@ cache alone, and after a broker restart on the Kubernetes store the same replay 
 again, because the floor came back from the store.
 
 Every broker configuration the tier writes sets `policy.eligibility: shadow`
-([ADR-0066](../adr/0066-eligibility-by-group-from-the-signed-bundle.md), built in shadow only),
+([more details here](../adr/0066-eligibility-by-group-from-the-signed-bundle.md), built in shadow only),
 and the tier asserts one eligibility line per sandbox, read by the sandbox's name: `not_judged`
 with `reason="v3_bundle"` for the two naming the policy, `no_policy_ref` and `policy_not_resolved`
 for the other two, never `eligible` or `not_eligible` (each sandbox is created through the
@@ -761,8 +750,7 @@ this tier has none of: they are proven over real listeners in `crates/mediatore/
 
 ### TPM attestation with a vTPM behind the node
 
-`make kind-e2e-tpm` (`dev/kind/tpm-e2e.sh`) runs the attestation path a pool VM takes
-([ADR-0018](../adr/0018-tpm-attestation-with-the-spiffe-plugin.md)), with a vTPM in
+`make kind-e2e-tpm` (`dev/kind/tpm-e2e.sh`) runs the attestation path a pool VM takes (more details [here](../adr/0018-tpm-attestation-with-the-spiffe-plugin.md)), with a vTPM in
 place of libvirt's, and since
 [ADR-0031](../adr/0031-a-trust-anchor-that-outlives-the-servers-ca.md) with the trust
 bundle a layer would carry: the OpenBao PKI root `make kind-openbao` read from the `spire`
@@ -789,7 +777,7 @@ PID namespace (the `unix` workload attestor reads its `/proc` entry, as on a VM)
 | ConfigMap `spire-tpm-ek-cas` replaced with a CA that never signed this EK, the server restarted, the agent started | the agent is refused (`could not verify cert`); `spire-server agent list` has no `tpm` agent |
 | the ConfigMap replaced with the vTPM's local CA (its issuing certificate), the server restarted, the agent started again | `Node attestation was successful`; the server lists exactly one `tpm` agent, `spiffe://<td>/spire/agent/tpm/<hash>`, where the hash is what `vtpm.sh` computed from the EK certificate (sha256 of the DER `SubjectPublicKeyInfo`): the plugin's hash and mediatore's agree |
 | `VirtualMachine` `member-1` patched with both EK certificates, as a vTPM carries them | `ClusterStaticEntry` `mediatore-node-<hash>` with `parentID` the attested agent; the guest logs `SVID from the Workload API` for `spiffe://<td>/banlieue/node/<hash>` and `node registered`: the entry reached the agent that attested |
-| the same guest log, read for order (ADR-0019) | `GuestReady announced` with `file=announced` appears after `node registered`, never before: the pool hears a member only once it is attested and registered. In the pod the marker file is the one channel (a tmpfs at `/run/banlieue`, as a VM's `/run` is; without it the guest logs the write failing on the read-only root and stays out of the pool, which is decision 5 observed); the unit tests in `crates/mediatore-guest/src/ready.rs` pin the three payloads |
+| the same guest log, read for order (more details [here](../adr/0019-guestready-after-attestation-and-registration.md)) | `GuestReady announced` with `file=announced` appears after `node registered`, never before: the pool hears a member only once it is attested and registered. In the pod the marker file is the one channel (a tmpfs at `/run/banlieue`, as a VM's `/run` is; without it the guest logs the write failing on the read-only root and stays out of the pool, which is decision 5 observed); the unit tests in `crates/mediatore-guest/src/ready.rs` pin the three payloads |
 | the Deployment restarted (a new pod, empty agent state: a VM that lost its disk) | the new agent re-attests as the same ID (the plugin answers `CanReattest`), the server still lists one `tpm` agent, the new guest registers again and announces again, no clone reported |
 
 What it found the first time it ran: the certificate that signs a vTPM's EK is the local
@@ -810,7 +798,7 @@ after). `make kind-vtpm` says so and stops when the module is missing.
 ### x509pop attestation for a guest with no vTPM
 
 `make kind-e2e-x509pop` (`dev/kind/x509pop-e2e.sh`) runs the path a pool guest without a
-vTPM takes ([ADR-0049](../adr/0049-a-guest-without-a-vtpm-attests-with-x509pop-and-a-certificate-its-host-signs.md)),
+vTPM takes (more details [here](../adr/0049-a-guest-without-a-vtpm-attests-with-x509pop-and-a-certificate-its-host-signs.md)),
 against the same server as every tier: `make kind-spire` applies `deploy/spire-x509pop`
 beside the TPM component and asserts `Plugin loaded ... plugin_name=x509pop` from the
 server's log. The component's ConfigMap ships a placeholder that is no certificate, and a
@@ -843,7 +831,7 @@ the `Provider`s and patches the machines' statuses.
 | the member's agent started, its certificate signed by the host CA | `Node attestation was successful`; the server lists `spiffe://<td>/spire/agent/x509pop/kind-host/<machine UID>` once, the ID the script computed before the pod existed: the server's `agent_path_template` and mediatore agree |
 | a `Provider` with the host CA in `spec.attestation.hostCa.inline`; `VirtualMachine` `member-1` in the listed pool patched with `status.scheduled.providerName` and `status.attestationSubject` | `ClusterStaticEntry` `mediatore-node-<key>` with `spiffeID` `spiffe://<td>/banlieue/node/<key>` and `parentID` the attested agent, where `<key>` is the SHA-256 of the agent ID as the script computes it with `openssl dgst` (decision 7) |
 | `member-nosubject`, listed, with an EK certificate and no subject; `member-loose`, listed, whose Provider's CA is CA:TRUE with no path length | no entry for either after two resyncs, and no entry with a `tpm` parent (no fallback to the EK, decision 9); the broker's log names `loose-host` and `path length constraint must be 0` |
-| the guest's log | `SVID from the Workload API` for `spiffe://<td>/banlieue/node/<key>`, `node registered`, then `GuestReady announced` with `file=announced`, in that order (ADR-0019); one `SandboxNode` whose `nodeId` is the x509pop agent ID, and none carrying a `tpm` ID made from that key (decision 8) |
+| the guest's log | `SVID from the Workload API` for `spiffe://<td>/banlieue/node/<key>`, `node registered`, then `GuestReady announced` with `file=announced`, in that order (more details [here](../adr/0019-guestready-after-attestation-and-registration.md)); one `SandboxNode` whose `nodeId` is the x509pop agent ID, and none carrying a `tpm` ID made from that key (decision 8) |
 | the Deployment restarted (a new pod, empty agent state, the same key and certificate) | the new agent re-attests as the same ID, listed once; the new guest registers and announces again, no clone reported |
 | `elsewhere-1` in pool `e2e`, which is not listed, with the same subject, the same Provider and the fixture EK certificate | `mediatore-node-<EK hash>` under `spiffe://<td>/spire/agent/tpm/<EK hash>`, as in the watcher tier; still exactly one `x509pop` entry: the TPM path is untouched |
 | an `AgentSandbox` `sb-x509pop` created as the broker's ServiceAccount for the listed pool; its claim patched `Bound` with `virtualMachineRef` `member-1`, the subject and, as banlieue would mirror it, the EK certificate too | `ClusterStaticEntry` `mediatore-claim-<claim UID>` whose `parentID` is the x509pop agent, never a `tpm` one (the EK counts for nothing in a listed pool); the sandbox `Bound`, entry set, `Ready`; the guest logs `subject fetched` with the claim's UID over its node SVID; the entry retracted when the sandbox is deleted |
@@ -996,8 +984,7 @@ prints RFC 3339, `2026-11-15T16:46:49Z`, and the CLI `expires 2026-11-16T00:36:3
 The environment, for all four runs: one cluster (banlieue v0.5.0, then v0.5.1 the same
 evening; SPIRE 1.15.3 under the OpenBao upstream authority of ADR-0031), the broker
 `mediatore` in `banlieue-system` from the homelab overlay, three gateway VMs
-`gateway-01..03` on the hypervisor (ADR-0028, each attested through its own TPM), a pool `sandbox-pool` of one warm member on a routeless segment
-(ADR-0029), the workload images from a pull-through mirror on that segment
+`gateway-01..03` on the hypervisor (ADR-0028, each attested through its own TPM), a pool `sandbox-pool` of one warm member on a routeless segment (more details [here](../adr/0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md)), the workload images from a pull-through mirror on that segment
 (`registry.internal:5000`: `linuxcontainers/alpine`, the curl project's image, and since
 the evening the example `ghcr.io/firestoned/research-agent` from `examples/research-agent`,
 `make example-image`), notaio v0.5.1 publishing the bundles of two policies from the
@@ -1325,7 +1312,7 @@ $ kubectl -n banlieue-system get secret mediatore-session-<sandbox uid> -o jsonp
 `PolicyConformant=True` ("the broker allows nothing bundle v1 of claude-agent does not").
 The member that ran it was recycled by the pool as a consumed member, and a fresh one
 registered in its place (the third `SandboxNode` above). An hour and a resync after the
-exit, the leader swept it (ADR-0034 decision 4): the audit line below, then the resource
+exit, the leader swept it (more details [here](../adr/0034-the-kubernetes-api-as-the-brokers-store.md)): the audit line below, then the resource
 and its Secret were gone (`agentsandboxes.mediatore.io "sandbox-57d995da" not found`,
 `secrets "mediatore-session-<sandbox uid>" not found`).
 
@@ -1483,4 +1470,4 @@ Run on the dev cluster with broker, gateways and pool on v0.2.9 (hostnames and i
 
 **Offline, in `make check` (563 tests):** the max-TTL rule (a parked credential never outlives the claim's TTL; the 15-second sweep of expired envelopes; a released claim's envelope deleted, not blanked), the Keychain item's claim-TTL limit, the placed-registry pull (no credential, a `401` is an error, a redirect is refused), the pull listener (one host, placed routes only, loopback), and the admission refusal of an image on a placed registry that does not name its audience.
 
-**Not proven live, and so not claimed:** the placed-registry pull (ADR-0043) end to end, which needs v0.2.10 or later deployed, the registry as an audience, its host as the gateways' inject upstream (`INJECT_HOST`, `INJECT_DOMAIN`) with the firewall allowance, and a pool image with the new guest; a connect attempt from the jail to the pull port (so far only the absence of a rule shows it); the streaming of a large layer through the inject listener's timeouts; SSH-key authentication for git (needs its own ADR); and the exact-expiry spike (roadmap 14: today the sweep is every 15 seconds).
+**Not proven live, and so not claimed:** the placed-registry pull (more details [here](../adr/0043-a-persons-registry-credential-is-placed-at-the-gateway-the-vm-never-sees-it.md)) end to end, which needs v0.2.10 or later deployed, the registry as an audience, its host as the gateways' inject upstream (`INJECT_HOST`, `INJECT_DOMAIN`) with the firewall allowance, and a pool image with the new guest; a connect attempt from the jail to the pull port (so far only the absence of a rule shows it); the streaming of a large layer through the inject listener's timeouts; SSH-key authentication for git (needs its own ADR); and the exact-expiry spike (roadmap 14: today the sweep is every 15 seconds).

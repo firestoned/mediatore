@@ -75,14 +75,14 @@ and read exactly as its v3 twin: the same grants, the same egress, the same comp
 the groups that may use the policy (`subjects.groups`); the broker reads them only under
 `policy.eligibility: shadow`, to record who would be eligible, and refuses nothing on their account
 (see "Who may use a policy, in shadow" below,
-[ADR-0066](../adr/0066-eligibility-by-group-from-the-signed-bundle.md)), and v4 is not required. Any other schema or payload type is refused (`Schema` or
+[more details here](../adr/0066-eligibility-by-group-from-the-signed-bundle.md)), and v4 is not required. Any other schema or payload type is refused (`Schema` or
 `PayloadType`), with nothing cached and no floor moved. Turn v4 on in notaio only once every
 broker runs this pin: an older broker refuses every v4 bundle.
 
 ## The keys the broker trusts
 
 The broker trusts exactly the keys in its own configuration, never a key read from the
-cluster (ADR-0026 decision 2): whoever could write a ConfigMap could otherwise choose the
+cluster (more details [here](../adr/0026-notaio-bundles-verified-in-shadow.md)): whoever could write a ConfigMap could otherwise choose the
 policy. notaio's key id is `notaio:v<N>`, the version of its transit key, and the public
 key is what OpenBao reports for that version, standard base64:
 
@@ -117,8 +117,7 @@ listed, one below the floor, one copied from another namespace are all logged an
 
 Every bundle carries a version that notaio bumps when the content changes. The broker
 keeps, per policy, the highest version it admitted, with the policy's incarnation (its
-`uid`) and the bundle's `issuedAt`, as a `PolicyFloor` resource in the broker's namespace
-(ADR-0034), written before the bundle is used (decision 5). A bundle below the floor is refused as a
+`uid`) and the bundle's `issuedAt`, as a `PolicyFloor` resource in the broker's namespace (more details [here](../adr/0034-the-kubernetes-api-as-the-brokers-store.md)), written before the bundle is used (decision 5). A bundle below the floor is refused as a
 `Downgrade`, one from an earlier incarnation of a recreated policy as `StaleIncarnation`,
 and both stay refused after a restart because the floor came back from the store. The
 rule is notaio's (`next_floor`); the store's part is a compare-and-set, so two replicas
@@ -141,7 +140,7 @@ gateway's answer shrinks to the audience endpoints on its next ask). Keep both o
 namespaces the sandbox's own namespace draws its policies from: its own namespace alone,
 unless the operator wrote a `policy.sources` entry for it
 ([which policies a namespace may name](#which-policies-a-namespace-may-name),
-[ADR-0054](../adr/0054-which-policies-a-namespace-may-name.md)). A build before ADR-0054
+[more details here](../adr/0054-which-policies-a-namespace-may-name.md)). A build before ADR-0054
 also looked in every namespace of `policy.namespaces`; that is gone. It is optional in this
 release and, like the rest of the spec, immutable after creation.
 
@@ -173,8 +172,7 @@ under `enforce` it is refused (below). The record is never rewritten by a later 
 ## Which policies a namespace may name
 
 `policy.namespaces` says where the broker reads bundles, and nothing else. Which of those
-namespaces a sandbox may take its policy from is a second, separate statement
-([ADR-0054](../adr/0054-which-policies-a-namespace-may-name.md)):
+namespaces a sandbox may take its policy from is a second, separate statement (more details [here](../adr/0054-which-policies-a-namespace-may-name.md)):
 
 - with nothing written, a sandbox finds a policy in **its own namespace only**;
 - `policy.sources` gives a sandbox namespace the list of policy namespaces it draws from.
@@ -305,8 +303,7 @@ the request itself, is looser than the reviewed policy; each becomes a refusal o
 when the bundle is enforced, so the fix is in the configuration or the policy, now, while
 nothing breaks. `P006` is a policy that expects direct egress while the broker is in
 `shadow`; under `enforce` the exact `host:port` entries are served to the gateway and the
-proxy gets a route for each with no credential ([ADR-0030](../adr/0030-policy-egress-enforced-at-the-gateway.md),
-[ADR-0025](../adr/0025-phantom-token-egress-proxy.md) decision 8), and what cannot be
+proxy gets a route for each with no credential (more details [here](../adr/0030-policy-egress-enforced-at-the-gateway.md) and [here](../adr/0025-phantom-token-egress-proxy.md)), and what cannot be
 served (rules, a wildcard, an IP literal) is `P007`. `P010` says the sandbox is
 outside the policy altogether; `P011` that it names one notaio has not published a bundle
 for, one the broker does not trust, or one in a namespace the sandbox's namespace does not
@@ -378,8 +375,7 @@ read the `WouldRefuse` conditions, then `enforce`.
 
 An audience's definition (its backend, where its credential is placed, its endpoints, the widest
 rules and token any grant may have) can come from notaio as a signed audience bundle instead of
-from `audiences[]` in `mediatore.yaml` ([ADR-0055](../adr/0055-audiences-from-signed-sandboxaudience-bundles.md),
-notaio ADR-0020). notaio publishes one `<audience>-audience` ConfigMap per `SandboxAudience`, the
+from `audiences[]` in `mediatore.yaml` (more details [here](../adr/0055-audiences-from-signed-sandboxaudience-bundles.md)). notaio publishes one `<audience>-audience` ConfigMap per `SandboxAudience`, the
 envelope under `audience.dsse.json`, once `NOTAIO_AUDIENCE_PLATFORM_NAMESPACE` is set on its side.
 
 ```yaml
@@ -418,8 +414,7 @@ that can see both, and nowhere else.
 **A registry audience.** Since notaio v0.9.1 (its ADR-0022) a `SandboxAudience` may carry
 `role: registry`, and notaio signs it under `sandbox.firestoned.io/audience-bundle/v2` (an API
 audience, the field absent, stays `v1`, byte for byte). The broker reads the role from the signed
-definition and serves it as it serves a file audience of `role: registry`
-([ADR-0063](../adr/0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md)):
+definition and serves it as it serves a file audience of `role: registry` (more details [here](../adr/0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md)):
 with `gateways`, a claim may pull only from a registry one of its own registry audiences serves
 (`registry_not_granted` otherwise, at `POST /v1/claims` and in the watcher), the audience's routes
 are the puller's alone (`404 pull_only` to the workload, absent from the jail's egress), and a
@@ -443,8 +438,7 @@ spec:
   maxTtlSeconds: 300
 ```
 
-**A mirror with no credential, and a registry that challenges anyway**
-([ADR-0082](../adr/0082-a-registry-audience-with-no-credential-answers-a-bearer-challenge-anonymously-at-the-proxy.md)).
+**A mirror with no credential, and a registry that challenges anyway** (more details [here](../adr/0082-a-registry-audience-with-no-credential-answers-a-bearer-challenge-anonymously-at-the-proxy.md)).
 A pull from a registry audience with no credential (`backend: none`) is sent with no `Authorization`
 header, as it always was. Some registries answer even an anonymous pull with `401` and a
 `WWW-Authenticate: Bearer realm=...` challenge: their anonymous mode is a token that anyone can ask
@@ -498,7 +492,7 @@ and neither the section nor `P017` is asked of notaio.
 
 The catalogue is an object of its own, read by the broker alone, and each claim's guest is handed
 a slice of it, never the whole: see
-[Tripwires, the deployment's catalogue](tripwires.md#the-deployments-catalogue-adr-0080). Today it
+[Tripwires, the deployment's catalogue](tripwires.md#the-deployments-catalogue). Today it
 comes from a file the operator mounts from a Secret of the broker's namespace
 (`tripwires.catalogue.source: file`); a catalogue signed by notaio, as a kind of its own, is
 decided and waits on notaio.
@@ -513,8 +507,7 @@ What else holds:
 - `policy.traps` itself lives in this file's `policy` section, so it needs `trusted_keys` even
   though no bundle carries a trap.
 
-## Who may use a policy, in shadow (ADR-0066)
-
+## Who may use a policy, in shadow
 A schema v4 bundle lists the identity provider groups whose members may claim a sandbox under the
 policy (`subjects.groups`, notaio's ADR-0024; `[]` means nobody). ADR-0066 makes that list a rule
 the broker applies at the front door. It is **built in shadow only**: the broker judges every claim
@@ -551,7 +544,7 @@ the same list the issuer's gate and `sandboxes.namespaces` read. The `subject_pr
 added or stripped (ADR-0073 qualifies groups in minted tokens only). A policy that lists
 `dex:platform` does not admit a Dex token's `platform`: list the spelling the issuer sends, and
 both spellings where two connectors send different ones. Under a namespace map the token's issuer is
-one the namespace entry lists (ADR-0074); under the single-namespace form a name is read from every
+one the namespace entry lists (more details [here](../adr/0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md)); under the single-namespace form a name is read from every
 issuer the broker trusts, and the line's `issuer` says which one matched.
 
 **The declarative path is not covered.** A sandbox created through the Kubernetes API carries no

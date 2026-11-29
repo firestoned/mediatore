@@ -148,6 +148,7 @@ nav:
       - The research agent, front to back: guides/research-agent-walkthrough.md
       - Claude from the sandbox, end to end: guides/claude-end-to-end.md
       - Requesting a sandbox: guides/requesting-a-sandbox.md
+      - Locking down a sandbox VM's network: guides/sandbox-network-lockdown.md
       - The policy bundle, in shadow: guides/the-policy-bundle.md
       - Issuers: guides/issuers.md
       - Multi-tenant authorization: guides/multi-tenant-authorization.md
@@ -257,6 +258,7 @@ nav:
       - "ADR-0079: A tripped VM held for its operator, running and cut, for a bounded time": adr/0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md
       - "ADR-0080: The deployment's trap catalogue read by the broker alone, each claim handed a slice": adr/0080-the-deployments-trap-catalogue-read-by-the-broker-alone-each-claim-handed-a-slice.md
       - "ADR-0081: A trip names the executable that took the bait": adr/0081-a-trip-names-the-executable-that-took-the-bait.md
+      - "ADR-0082: A registry audience with no credential answers a bearer challenge anonymously at the proxy": adr/0082-a-registry-audience-with-no-credential-answers-a-bearer-challenge-anonymously-at-the-proxy.md
   - Security:
       - Threat model: security/threat-model.md
       - NIST AI 800-1 crosswalk: security/nist-ai-800-1.md

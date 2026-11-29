@@ -4,10 +4,10 @@
 # The Entra path
 
 At work the issuer is Entra ID and the downstream APIs want Entra tokens. mediatore gets
-them On-Behalf-Of the user ([ADR-0016](../adr/0016-entra-on-behalf-of.md)): the access
+them On-Behalf-Of the user (more details [here](../adr/0016-entra-on-behalf-of.md)): the access
 token a caller presents to `POST /v1/claims` is exchanged once for a refresh token issued
 to mediatore for that user, that session is sealed into the sandbox's session Secret like
-a Dex session ([ADR-0013](../adr/0013-dex-session-delegation.md)), and every `POST /v1/token`
+a Dex session (more details [here](../adr/0013-dex-session-delegation.md)), and every `POST /v1/token`
 refreshes it for the audience's resource before anything is handed out. This page is the
 operator's side: the app registration, the broker's credential, the configuration, and
 the proof against a tenant.
@@ -112,13 +112,12 @@ audiences:
       - { method: POST, path: "/v1/messages/count_tokens" }
 ```
 
-`via: none` is an audience reached without a credential ([ADR-0025](../adr/0025-phantom-token-egress-proxy.md)
-decision 8): the proxy drops the phantom and forwards bare, `POST /v1/token` refuses it,
+`via: none` is an audience reached without a credential (more details [here](../adr/0025-phantom-token-egress-proxy.md)): the proxy drops the phantom and forwards bare, `POST /v1/token` refuses it,
 and `egress`, `rules` and `ca_file` apply as for any other. Its `max_ttl` still enters the
 shadow comparison with a policy bundle (`P002`), so keep it at or below the bundle
 audience's `ttlSeconds`.
 
-`via: secret` is an operator-held credential ([ADR-0032](../adr/0032-operator-held-credentials-as-an-audience-backend.md)):
+`via: secret` is an operator-held credential (more details [here](../adr/0032-operator-held-credentials-as-an-audience-backend.md)):
 the broker reads `secret_file` once at start (a Secret mounted read-only, as the STS key
 is; missing or empty refuses the start) and hands it to the proxy from `POST /v1/token`
 with the header it goes in. `secret_header` defaults to `authorization`, a bearer; a name
@@ -130,8 +129,7 @@ rotated Secret (edit it, restart the broker) is everywhere within that bound. Th
 sees one key for every subject; who acted is in the broker's log, so use a key the upstream
 lets you scope and cap, and keep the `rules` to the calls the agent needs.
 
-`via: delegated` is the requester's own credential for the audience
-([ADR-0035](../adr/0035-a-requesters-own-session-delegated-at-claim-time.md)): nothing is
+`via: delegated` is the requester's own credential for the audience (more details [here](../adr/0035-a-requesters-own-session-delegated-at-claim-time.md)): nothing is
 held between claims; the caller sends it with the claim (`mediatore sandbox create
 --delegate anthropic=claude-code`, which reads Claude Code's own session; `env:<NAME>` for a
 `claude setup-token`; `file:<path>`), the broker seals it with the sandbox's UID into a
@@ -159,10 +157,10 @@ audiences:
       - { method: POST, path: "/v1/messages/count_tokens" }
 ```
 
-`egress` is where the workload reaches the audience's API from the jail ([ADR-0020](../adr/0020-jail-network-nftables-keyed-by-sandbox-uid.md)): the
+`egress` is where the workload reaches the audience's API from the jail (more details [here](../adr/0020-jail-network-nftables-keyed-by-sandbox-uid.md)): the
 guest admits those `host:port` pairs for the sandbox uid (directly, or through the
 gateways when `gateways` is set) and nothing else; the jail itself reaches only the
-egress proxy, which carries the request ([ADR-0025](../adr/0025-phantom-token-egress-proxy.md)).
+egress proxy, which carries the request (more details [here](../adr/0025-phantom-token-egress-proxy.md)).
 Without it the audience's tokens can be spent nowhere.
 
 An `entra-obo` audience is the downstream app's id URI (or client id); the token

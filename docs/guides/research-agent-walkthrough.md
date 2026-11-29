@@ -15,11 +15,10 @@ broker pins).
 > [testing](testing.md)) with the guest in a pod, and was run live on a libvirt member on
 > 2026-10-31 (roadmap 06); what is still open there is a tier that boots the Kairos VM
 > itself on the build host. notaio's side runs as notaio v0.6.0 ships it: the lint, the
-> controller, the signed bundle in a ConfigMap. Since
-> [ADR-0026](../adr/0026-notaio-bundles-verified-in-shadow.md) mediatore reads and verifies
-> that bundle and compares the sandbox with it in shadow (`make kind-e2e-policy`); under
+> controller, the signed bundle in a ConfigMap. mediatore reads and verifies
+> that bundle (more details [here](../adr/0026-notaio-bundles-verified-in-shadow.md)) and compares the sandbox with it in shadow (`make kind-e2e-policy`); under
 > `policy.egress: enforce` the bundle's direct egress is served to the gateway
-> ([ADR-0030](../adr/0030-policy-egress-enforced-at-the-gateway.md)). The rest of the bundle
+> (more details [here](../adr/0030-policy-egress-enforced-at-the-gateway.md)). The rest of the bundle
 > is still compared only, and the guest rendering the jail from it is design. Section 5
 > says what enforces each line of the policy today, and what the comparison reports.
 
@@ -47,16 +46,16 @@ platform, and all three are absences.
 - **No credential in it.** The agent never holds one: the jail's environment carries a
   phantom token and the address of the egress proxy on the VM's loopback, and the proxy
   swaps the phantom for the real token on the way out
-  ([ADR-0025](../adr/0025-phantom-token-egress-proxy.md)). The image ships no client, no
+  (more details [here](../adr/0025-phantom-token-egress-proxy.md)). The image ships no client, no
   token file and nothing at `/usr/bin/mediatore`, where the guest mounts the one binary.
-- **No listener.** Nothing inbound ever reaches a sandbox ([ADR-0010](../adr/0010-no-inbound-to-sandboxes.md)). The agent
+- **No listener.** Nothing inbound ever reaches a sandbox (more details [here](../adr/0010-no-inbound-to-sandboxes.md)). The agent
   takes its question from its arguments and delivers its answer by writing to the audience.
 - **No reliance on devices or setuid.** The jail mounts no `/dev` and strips setuid; its
   `/proc` shows the workload's own processes and nothing else
-  ([ADR-0036](../adr/0036-proc-inside-the-jail-the-workloads-own-processes-only.md)), enough
+  (more details [here](../adr/0036-proc-inside-the-jail-the-workloads-own-processes-only.md)), enough
   for Node, Go and the JVM to find their own cwd and limits. The rootfs is root-owned and
   read-only, `/work` is the writable directory and `$HOME` a tmpfs
-  ([ADR-0021](../adr/0021-sandbox-filesystem-tmpfs-and-rootfs-from-the-registry.md)).
+  (more details [here](../adr/0021-sandbox-filesystem-tmpfs-and-rootfs-from-the-registry.md)).
 
 ```dockerfile
 # examples/research-agent/Dockerfile (abridged; the file in the repository is the one built)
@@ -74,8 +73,7 @@ This image exists: `examples/research-agent/` in the repository is the Dockerfil
 agent, `make example-image` builds it, and it is published as
 `ghcr.io/firestoned/research-agent` for the live proofs ([testing](testing.md)). The agent
 reads a repository through the proxy with the GitHub audience and asks Claude about it
-through an `anthropic` audience the operator serves from their own key
-([ADR-0032](../adr/0032-operator-held-credentials-as-an-audience-backend.md)); the SDK
+through an `anthropic` audience the operator serves from their own key (more details [here](../adr/0032-operator-held-credentials-as-an-audience-backend.md)); the SDK
 reads `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY`, which the agent points at the proxy and
 the phantom. `/usr/local/bin/python3 /usr/local/bin/research-agent --hello` makes one call
 to Claude and nothing else (absolute paths: the jail sets no `PATH` and applies nothing of
@@ -86,8 +84,7 @@ proxy, writes its findings, and pushes. It holds no token: every request carries
 phantom from `MEDIATORE_TOKEN`, and the proxy, a process of the same sandbox user outside
 the jail, replaces it with a token for `internal-git` that it fetches over the claim's SVID
 and keeps to itself. A token lives 15 minutes and the broker refreshes `octocat`'s session
-before every one it mints, so a login revoked at Dex ends the agent at its next request
-([ADR-0013](../adr/0013-dex-session-delegation.md), [ADR-0025](../adr/0025-phantom-token-egress-proxy.md)).
+before every one it mints, so a login revoked at Dex ends the agent at its next request (more details [here](../adr/0013-dex-session-delegation.md) and [here](../adr/0025-phantom-token-egress-proxy.md)).
 
 ```python
 #!/usr/bin/env python3
@@ -252,11 +249,10 @@ kubectl -n mediatore-system create secret generic mediatore-registry --from-file
 `git.home.example` validates the `sts` tokens against the broker's JWKS
 (`https://mediatore.home.example/.well-known/jwks.json`): `aud` is `internal-git`, `sub` is
 `octocat`, and the RFC 8693 `act` claim names the sandbox's SPIFFE ID, so the git host can
-tell a sandbox acting for `octocat` from `octocat` at a keyboard, and from any other sandbox
-([ADR-0003](../adr/0003-token-backends.md)).
+tell a sandbox acting for `octocat` from `octocat` at a keyboard, and from any other sandbox (more details [here](../adr/0003-token-backends.md)).
 
 The pool is a `VirtualMachinePool` of `GuestReady` members ([requesting a sandbox](requesting-a-sandbox.md#the-pool-must-use-guestready))
-booting the VM image of [ADR-0023](../adr/0023-sandbox-vm-image-kairos-derivative.md):
+booting the VM image (more details [here](../adr/0023-sandbox-vm-image-kairos-derivative.md)):
 Kairos, the SPIRE agent attesting the member's vTPM, the one `mediatore` binary, `nsjail`
 and `nftables`. One VM image serves every workload image.
 
@@ -282,7 +278,7 @@ mediatore sandbox create --mediatore https://mediatore.home.example \
 ```
 
 The first line is on stderr: a broker with one namespace answers it, and `--namespace`
-names another on a broker with a namespace map (ADR-0046, since v0.3.0).
+names another on a broker with a namespace map (since v0.3.0).
 
 The broker validates the login (issuer, signature, audience, the group), parses the image
 reference (one it cannot parse is refused with `400 invalid_workload_image`), checks the
@@ -294,7 +290,7 @@ diagram):
 1. mediatore creates the `VirtualMachineClaim`; banlieue binds a member that attested its
    vTPM at boot and registered with the broker over mTLS; the claim's SPIFFE entry is
    declared as a `ClusterStaticEntry` with the member as parent and the sandbox user as
-   selector ([ADR-0006](../adr/0006-registration-entries-as-clusterstaticentry.md)).
+   selector (more details [here](../adr/0006-registration-entries-as-clusterstaticentry.md)).
 2. The guest on that member fetches the claim over mTLS with its node SVID: the subject,
    the deadline, `workload`, the `egress` of the claim's audiences and the proxy's routes
    for them (the audience, the endpoint, its rules), and the GHCR credential for this pull.
@@ -305,12 +301,11 @@ diagram):
    resolvers, nothing else), starts `mediatore egress-proxy` as that user with the routes,
    the environment's gateways (none here, so the proxy dials the endpoint directly;
    with them it tunnels through one as the claim,
-   [ADR-0028](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md)) and a fresh
+   [more details here](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md)) and a fresh
    phantom token, and starts the argv under `nsjail` as that user with the
    phantom in its environment; inside, the binary applies Landlock to its own process
    before the argv runs, so writes stay in `/work`, `/tmp` and the home and TCP reaches
-   the proxy's port only ([ADR-0024](../adr/0024-landlock-inside-the-jail.md),
-   [ADR-0025](../adr/0025-phantom-token-egress-proxy.md)).
+   the proxy's port only (more details [here](../adr/0024-landlock-inside-the-jail.md) and [here](../adr/0025-phantom-token-egress-proxy.md)).
 
    ```
    INFO mediatore_guest::guest: node registered node_id=…
@@ -335,7 +330,7 @@ diagram):
    ```
 5. The report lands on `research/2026-10-28` at `git.home.example`. The agent exits 0;
    under `--restart on-failure` that ends the claim and the member is recycled
-   ([ADR-0033](../adr/0033-a-one-shot-workload-the-restart-policy-and-the-claim-released-when-it-is-done.md)).
+   (more details [here](../adr/0033-a-one-shot-workload-the-restart-policy-and-the-claim-released-when-it-is-done.md)).
    A non-zero exit is restarted until the deadline, which is why the agent is idempotent:
    a branch that exists is a no-op.
 
@@ -373,21 +368,20 @@ banlieue destroys the member. Nothing of the run survives on it.
 
 ## 5. What enforces each line today, what the comparison reports, and what M3 changes
 
-| In the policy | Enforced today by | Reported in shadow (ADR-0026) | Under notaio M3 |
+| In the policy | Enforced today by | Reported in shadow (more details [here](../adr/0026-notaio-bundles-verified-in-shadow.md)) | Under notaio M3 |
 | --- | --- | --- | --- |
 | `profileRef: standard` | nothing in mediatore: the profile is notaio's, applied at lint and compile | nothing: the knobs are not compared | the bundle's knobs, verified by mediatore at every mint and by the guest before it renders the jail |
-| `subjects.groups` | the issuer's `required_group`, one for the broker (or, since v0.3.0, `required_groups` and the namespace-to-groups map of ADR-0046) | nothing: eligibility is the enforcing step's | the policy's groups, per policy, at the claim |
+| `subjects.groups` | the issuer's `required_group`, one for the broker (or, since v0.3.0, `required_groups` and the namespace-to-groups map) | nothing: eligibility is the enforcing step's | the policy's groups, per policy, at the claim |
 | `audiences[].name` | `audiences[]` in the broker's config; a claim naming one not there is refused before any VM exists | `P001`, an audience on the sandbox the bundle does not list | the same, with the policy's set as the ceiling and the version stamped into the token |
 | `audiences[].access: Write`, `scopes` | not expressed: a token carries `aud`, `sub` and `act`; what it may do is the git host's authorization of `octocat` | nothing: the broker has no setting to compare | the bundle's access and scopes, carried in the token |
 | `ttlSeconds: 900` | the audience's `max_ttl` and the broker's 15-minute cap | `P002`, a `max_ttl` above the bundle's `ttlSeconds` | the bundle's value |
-| `egress: []` and the audience's host | the audience's `egress` in the broker's config, rendered by the guest into nftables keyed by the sandbox uid and into the egress proxy's routes; the audience's `rules` bound the methods and paths the proxy forwards ([ADR-0025](../adr/0025-phantom-token-egress-proxy.md)) | `P003`, an endpoint the bundle audience does not list; `P004`, a rule no bundle rule covers; `P006`, direct egress in the bundle the broker cannot provide | rendered from the bundle, with the direct hosts the policy allows and the endpoint rules it names |
+| `egress: []` and the audience's host | the audience's `egress` in the broker's config, rendered by the guest into nftables keyed by the sandbox uid and into the egress proxy's routes; the audience's `rules` bound the methods and paths the proxy forwards (more details [here](../adr/0025-phantom-token-egress-proxy.md)) | `P003`, an endpoint the bundle audience does not list; `P004`, a rule no bundle rule covers; `P006`, direct egress in the bundle the broker cannot provide | rendered from the bundle, with the direct hosts the policy allows and the endpoint rules it names |
 | the image (K8.1) | `workload.image` on the claim, pulled by the guest, verified by digest | nothing | the step's meaning, from the register |
 | `lease.maxDurationSeconds` | the claim's `ttl_seconds`, the member destroyed at the deadline | `P005`, a sandbox `ttlSeconds` above it | the bundle's value as the ceiling |
 | the `ExposureCeiling` | notaio: no ceiling, no bundle | `P011`, a policy with no verified bundle | unchanged |
 
 The honest summary: today the broker's configuration is the policy and the operator who
-edits it is the policy owner. notaio's bundle is published beside it, signed, and since
-ADR-0026 the broker verifies it and reports, on every sandbox that names the policy, where
+edits it is the policy owner. notaio's bundle is published beside it, signed, and the broker verifies it and reports, on every sandbox that names the policy, where
 the configuration allows more than the bundle: the `PolicyConformant` condition, `True` on
 a conformant sandbox, `False` with the codes above otherwise
 ([the policy bundle, in shadow](the-policy-bundle.md)). A sandbox with every code is still

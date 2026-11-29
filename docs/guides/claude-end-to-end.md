@@ -47,7 +47,7 @@ step 3). What the flow needs from it:
 | GitHub OAuth App | callback `https://dex.<tailnet>/callback` | Dex's connector |
 | Dex issuer | `https://dex.<tailnet>` (Tailscale Ingress, TLS by the operator) | the `iss` the broker and banlieue validate |
 | Connector `github` | `useLoginAsID: true`, `orgs: [{ name: <org>, teams: [sandbox-users] }]` | `preferred_username` is the GitHub login; the `groups` claim carries `<org>:sandbox-users`, which the policies' `subjects.groups` and the broker's `required_group` name. Without `orgs` (or `loadAllGroups`) Dex emits no groups at all |
-| Static client `mediatore` | `public: true`, no secret, any loopback redirect | the CLI's PKCE login (ADR-0013 decision 3) |
+| Static client `mediatore` | `public: true`, no secret, any loopback redirect | the CLI's PKCE login (more details [here](../adr/0013-dex-session-delegation.md)) |
 | Storage | `kubernetes`, in-cluster CRDs | refresh tokens survive a Dex restart |
 | Refresh tokens | Dex's defaults (`expiry.refreshTokens` unset) | one refresh token per claim is delegated to the broker and spent per issue |
 
@@ -94,8 +94,7 @@ refresh fails and token minting with it: log in right before a claim. A claim un
 ## B. SPIRE: one trust domain, three kinds of node
 
 [Homelab walkthrough](homelab-walkthrough.md) steps 2 and 8,
-[deploying](deploying.md) steps 6 and 7, ADR-0005, ADR-0006, ADR-0018,
-ADR-0028, ADR-0031.
+[deploying](deploying.md) steps 6 and 7.
 
 | Piece | Value |
 | --- | --- |
@@ -103,12 +102,12 @@ ADR-0028, ADR-0031.
 | Server | the hardened chart rendered once (`spire` 0.30.2, server 1.15.3), two replicas, the controller manager with `className: spire-server-spire`, `watchClassless: false`; datastore PostgreSQL over `verify-full` |
 | In-cluster attestation | `k8s_psat` for the agents on the nodes; the CSI driver gives the broker pod its socket |
 | The broker's identity | `ClusterSPIFFEID` `mediatore` from `deploy/base`: `spiffe://sandbox.home.example/mediatore` for the Deployment's pods |
-| VM attestation | the `deploy/spire-tpm` component: the `spiffe/spire-tpm-plugin` server binary (v1.11.3, pinned by digest, `plugin_checksum` in `server.conf`), `ca_path: /tpm/cas` with one PEM per swtpm local CA (the issuing certificate; libvirt's per host, and the Cloud Hypervisor provider's own beside it on a host that runs both); no hash allowlist (decision 2 of ADR-0018) |
-| Upstream authority | the `deploy/spire-upstream` component (ADR-0031): OpenBao's PKI mount `spire`, Kubernetes auth role `spire-server`, the CA the server chains to in ConfigMap `spire-upstream-ca`; the guests' bundle is the root alone |
-| CA TTL | 24 h; the agent fetches its bundle at every boot through the relay's bundle leg (`3131`, ADR-0037), so nothing in the image goes stale. Only an image without a bundle endpoint bakes a bundle, and then it is the OpenBao root alone (ADR-0031), not the CA of the day |
+| VM attestation | the `deploy/spire-tpm` component: the `spiffe/spire-tpm-plugin` server binary (v1.11.3, pinned by digest, `plugin_checksum` in `server.conf`), `ca_path: /tpm/cas` with one PEM per swtpm local CA (the issuing certificate; libvirt's per host, and the Cloud Hypervisor provider's own beside it on a host that runs both); no hash allowlist |
+| Upstream authority | the `deploy/spire-upstream` component (more details [here](../adr/0031-a-trust-anchor-that-outlives-the-servers-ca.md)): OpenBao's PKI mount `spire`, Kubernetes auth role `spire-server`, the CA the server chains to in ConfigMap `spire-upstream-ca`; the guests' bundle is the root alone |
+| CA TTL | 24 h; the agent fetches its bundle at every boot through the relay's bundle leg (`3131`), so nothing in the image goes stale. Only an image without a bundle endpoint bakes a bundle, and then it is the OpenBao root alone (more details [here](../adr/0031-a-trust-anchor-that-outlives-the-servers-ca.md)), not the CA of the day |
 | Server reach for VMs | a LoadBalancer address on the LAN for port 8081, reached by pool members only through a gateway's relay (`3129`) |
-| Bundle endpoint | the SPIRE server's `bundle_endpoint` (https_web, a certificate from a CA the image trusts), reached by pool members only through the relay's bundle leg (`3131`, ADR-0037) |
-| Registry for the image pull | an audience of `role: registry` (ADR-0063), granted to the namespaces that pull from it and named by the claim: the pull goes through the claim's egress proxy and a gateway like any egress, so the gateways' egress side must reach the registry; images named by digest. Before ADR-0063 this was a mirror on the segment (`reach: segment`) or the relay's registry leg (`3132`, ADR-0038), both removed |
+| Bundle endpoint | the SPIRE server's `bundle_endpoint` (https_web, a certificate from a CA the image trusts), reached by pool members only through the relay's bundle leg (`3131`) |
+| Registry for the image pull | an audience of `role: registry` (more details [here](../adr/0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md)), granted to the namespaces that pull from it and named by the claim: the pull goes through the claim's egress proxy and a gateway like any egress, so the gateways' egress side must reach the registry; images named by digest. This used to be a mirror on the segment (`reach: segment`) or the relay's registry leg (`3132`), both removed |
 
 Agent configuration in the pool image's deployment layer (and the gateways', with their own
 addresses):
@@ -138,7 +137,7 @@ The identities the flow uses, and who declares them:
 | `spiffe://<td>/banlieue/node/<ek-hash>` | the broker, as a `ClusterStaticEntry` when banlieue publishes the member's certificates | the agent above as parent, `unix:uid:0` and `unix:path:/usr/bin/mediatore` on the member |
 | `spiffe://<td>/banlieue/claim/<claim uid>` | the broker, when the claim binds | the member's agent as parent, the sandbox user `sb-<hash>` |
 | `spiffe://<td>/gateway` | the operator, one `ClusterStaticEntry` per listener per gateway VM, `gateway-NN-envoy` and, where an audience is gateway-placed, `gateway-NN-envoy-inject` (`deploy/gateway/clusterstaticentries.yaml`), regenerated whenever a gateway VM is recreated (a new vTPM is a new agent ID) | `unix:user:envoy`, and `unix:user:envoy-inject`, under the gateway's agent |
-| `spiffe://<td>/gateway/authorizer` ([ADR-0053](../adr/0053-the-gateways-authorizer-has-an-identity-of-its-own.md)) | the operator, one `ClusterStaticEntry` per gateway VM, `gateway-NN-authorizer`, in the same file and regenerated with the others | `unix:user:mediatore-gateway` under the gateway's agent |
+| `spiffe://<td>/gateway/authorizer` (more details [here](../adr/0053-the-gateways-authorizer-has-an-identity-of-its-own.md)) | the operator, one `ClusterStaticEntry` per gateway VM, `gateway-NN-authorizer`, in the same file and regenerated with the others | `unix:user:mediatore-gateway` under the gateway's agent |
 | `spiffe://<td>/mediatore` | `deploy/base/clusterspiffeid.yaml` | the broker's pods |
 
 The admission policy `mediatore-clusterstaticentry` constrains what the broker's
@@ -147,7 +146,7 @@ hand because of it. A second policy, `mediatore-clusterstaticentry-gateway`, in 
 and applied with the broker's overlay, judges those hand-applied entries whoever applies them:
 it admits the listeners' ID for `unix:user:envoy` or `unix:user:envoy-inject` and the
 authorizer's ID for `unix:user:mediatore-gateway`, one selector each, and nothing else under
-`/gateway`. The authorizer's entry from before ADR-0053 (the listeners' ID with the selector
+`/gateway`. An authorizer entry from before the authorizer had its own identity (the listeners' ID with the selector
 `unix:user:mediatore-gateway`) is refused by it, and a broker without
 `accept_plain_gateway_identity` refuses an authorizer that still holds that ID: the order of
 the move is in [deploying](deploying.md). The TPM path is proven by `make kind-e2e-tpm` on the build host before
@@ -155,7 +154,7 @@ any change to it merges (`.claude/rules/testing.md`).
 
 ## C. notaio: the policy certified
 
-[The policy bundle](the-policy-bundle.md), ADR-0026, ADR-0030, notaio's
+[The policy bundle](the-policy-bundle.md), notaio's
 own install guide and `dev/kind/notaio-install.sh` as the reference.
 
 | Piece | Value |
@@ -165,7 +164,7 @@ own install guide and `dev/kind/notaio-install.sh` as the reference.
 | What consumers trust | the key's public half, read from OpenBao once (`notaio:v1 <base64>`), never from the cluster: `policy.trusted_keys` on the broker |
 | Per policy namespace | Role `notaio-bundles` (ConfigMaps `get`, `create`, `patch`) for notaio; Role `mediatore-policy-bundles` (`deploy/policy-bundles`, `get`, `list`, `watch`) for the broker |
 | The bundle | ConfigMap `<policy>-bundle` beside the policy, key `bundle.dsse.json`, annotations `sandbox.firestoned.io/bundle-version` and `bundle-digest`; payload type `application/vnd.firestoned.sandboxpolicy.bundle.v3+json` (schema v3, notaio's default), or `...bundle.v4+json` once notaio signs schema v4; the broker admits both |
-| Profiles that matter | `standard`: K5.3 at R1, one audience, write allowed, tokens of at most 900 s. `lab`: K5.3 at R2, several audiences, but `LabOnly` data scope, so every audience it names must carry `dataScope: LabOnly` on its ceiling (notaio ADR-0017) |
+| Profiles that matter | `standard`: K5.3 at R1, one audience, write allowed, tokens of at most 900 s. `lab`: K5.3 at R2, several audiences, but `LabOnly` data scope, so every audience it names must carry `dataScope: LabOnly` on its ceiling |
 | Lints that bite here | `L005` the audience set does not fit K5.3; `L006` write without K5.2 or TTL over K5.1; `L014` the policy's exposure exceeds its approved ceiling |
 
 On the broker:
@@ -186,7 +185,7 @@ under `enforce` a claim naming one is `400 policy_not_resolved`
 ([the policy bundle](the-policy-bundle.md#which-policies-a-namespace-may-name)).
 
 What the broker does with it: verifies every bundle under those keys, keeps the version
-floor as a `PolicyFloor` (ADR-0034), records on each claim the policy incarnation and the
+floor as a `PolicyFloor` (more details [here](../adr/0034-the-kubernetes-api-as-the-brokers-store.md)), records on each claim the policy incarnation and the
 bundle version it was created under, compares each sandbox with the bundle and reports
 `PolicyConformant` with the `P00n` gaps; under `enforce` a bundle's direct `egress[]` is
 served to the gateway. A sandbox names its policy with `spec.policyRef` (the CLI's
@@ -300,12 +299,11 @@ Secrets in `mediatore-system`, each a file read once at start:
 Mounted `0440` with `fsGroup: 65532`. The deployment facts that bit on 2026-11-09: the
 sandbox Service carries `externalTrafficPolicy: Local` (in `deploy/base` since PR #99), the
 `NetworkPolicy` admits `8443` from the gateways' masqueraded addresses alone, `8080` from
-the ingress namespace, egress to DNS, the control plane and Dex's address; nothing pins the
-pod to a node since ADR-0034.
+the ingress namespace, egress to DNS, the control plane and Dex's address; nothing pins the pod to a node.
 
 ## F. The gateways, the pool, the mirror
 
-[Deploying](deploying.md) step 7, ADR-0027, ADR-0028, ADR-0029.
+[Deploying](deploying.md) step 7.
 
 | Piece | Value |
 | --- | --- |
@@ -315,9 +313,9 @@ pod to a node since ADR-0034.
 | Gateway attestation | each gateway's agent attests with its vTPM against the EK CAs of section B; `envoy-gateway.service` requires the agent, so an agent the server refuses (`Nodeattestor(tpm): could not verify cert`) takes the data plane down with it every few seconds: `8443` open for about 27 s, refused for about 16 s, the relay ports steady. The CA that issued the gateway's EK is missing from the ConfigMap, or the gateway was recreated and its entries name the old agent |
 | Admission | banlieue's `ValidatingAdmissionPolicy` on `VirtualMachineClaim` lets a claim name a subject other than its creator only for a listed broker: ConfigMap `banlieue-claim-subject-policy` in banlieue's namespace carries `brokers:` with `system:serviceaccount:mediatore-system:mediatore` and `issuers:` with the Dex issuer URL. Without both, every claim the broker creates is forbidden and the sandbox retries every five seconds, never binding |
 | Pool | `VirtualMachinePool` `sandbox-pool`: `readiness: GuestReady`, `recycleOnImageChange: true`, one warm member, `VMClass` with one NIC on the segment, addresses from the pool's `addressing` and a `userData` stage writing the static network file |
-| Pool image | `VMImage` `mediatore-guest` on the ISO built from `ghcr.io/firestoned/mediatore-guest` at the release's digest (`auroraboot`), three cloud-config layers: the image's base, banlieue's EK layer, the deployment layer (section B's `agent.conf`, `/etc/mediatore-guest/env` with `MEDIATORE_URL=https://<gateway sandbox address>:3130` and the `SPIRE_BUNDLE_*` lines, `/etc/mediatore/bundle-ca.pem` for the bundle endpoint's CA, `/etc/mediatore/gateways`; no registry setting since ADR-0063) |
-| Mirror | `registry:2` in proxy mode to `ghcr.io`, reachable from the gateways' egress side; on the broker an audience of `role: registry` the claim names (ADR-0063). Before ADR-0063 it listened on the segment and was declared with `reach: segment` and in `/etc/mediatore/registries`, both now refused |
-| Host table | `inet mediatore_host` on every member: output to the gateways' data port and the relay ports alone; `host-quiet` masks the base's units that would dial out (ADR-0063) |
+| Pool image | `VMImage` `mediatore-guest` on the ISO built from `ghcr.io/firestoned/mediatore-guest` at the release's digest (`auroraboot`), three cloud-config layers: the image's base, banlieue's EK layer, the deployment layer (section B's `agent.conf`, `/etc/mediatore-guest/env` with `MEDIATORE_URL=https://<gateway sandbox address>:3130` and the `SPIRE_BUNDLE_*` lines, `/etc/mediatore/bundle-ca.pem` for the bundle endpoint's CA, `/etc/mediatore/gateways`; no registry setting) |
+| Mirror | `registry:2` in proxy mode to `ghcr.io`, reachable from the gateways' egress side; on the broker an audience of `role: registry` the claim names (more details [here](../adr/0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md)). It used to listen on the segment and was declared with `reach: segment` and in `/etc/mediatore/registries`, both now refused |
+| Host table | `inet mediatore_host` on every member: output to the gateways' data port and the relay ports alone; `host-quiet` masks the base's units that would dial out (more details [here](../adr/0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md)) |
 
 The example image, mirrored by digest: `198.51.100.10:5000/firestoned/research-agent@sha256:<digest>`
 (`examples/research-agent`, `make example-image`).
@@ -326,7 +324,7 @@ The example image, mirrored by digest: `198.51.100.10:5000/firestoned/research-a
 
 | Piece | Value |
 | --- | --- |
-| The key | an API key from a dedicated workspace with a spend limit: the upstream sees one key for every subject, attribution is the broker's log (ADR-0032 decision 5); the workspace's cap is the bound, and when it bites the agent sees `400 invalid_request_error: Your credit balance is too low` (run 5 saw it) |
+| The key | an API key from a dedicated workspace with a spend limit: the upstream sees one key for every subject, attribution is the broker's log (more details [here](../adr/0032-operator-held-credentials-as-an-audience-backend.md)); the workspace's cap is the bound, and when it bites the agent sees `400 invalid_request_error: Your credit balance is too low` (run 5 saw it) |
 | Where it goes | `x-api-key` on every request, `anthropic-version: 2023-06-01` beside it; the proxy recognises the phantom in `x-api-key` too, so a tool reading `ANTHROPIC_API_KEY` works unchanged |
 | What the jail sees | `MEDIATORE_TOKEN` (the phantom) and nothing else from the broker; the example agent sets `ANTHROPIC_BASE_URL=http://127.0.0.1:3128/api.anthropic.com` and `ANTHROPIC_API_KEY=<phantom>` for the SDK itself, so its requests leave through the proxy, which swaps the phantom for the key and tunnels through a gateway |
 | Rotation | edit the Secret, restart the broker; every proxy holds the old value for at most `max_ttl` (900 s) |
@@ -359,8 +357,7 @@ jail sets no `PATH` and applies nothing of the image's `ENTRYPOINT` or `ENV`.
 
 ## H. The person's own session instead of the operator's key
 
-[ADR-0035](../adr/0035-a-requesters-own-session-delegated-at-claim-time.md): Claude Code in
-the jail under the requester's subscription. The audience becomes `via: delegated` (no
+Claude Code in the jail under the requester's subscription (more details [here](../adr/0035-a-requesters-own-session-delegated-at-claim-time.md)). The audience becomes `via: delegated` (no
 `secret_file`, no key on the broker), the policy's rules stay the two Messages calls, and the
 claim carries the session:
 
@@ -383,7 +380,7 @@ mediatore sandbox create --mediatore https://mediatore.<tailnet> --pool sandbox-
 
 ## I. The credential placed at the gateway instead of the pool VM
 
-[ADR-0040](../adr/0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md): section H puts the requester's session in the proxy, on the pool VM. For an audience that must not put it there, the broker keeps `via: delegated` and adds `inject: gateway`, with `max_ttl: 300`. The proxy sends `api.anthropic.com` requests to a gateway's inject port with no credential; the gateway's third Envoy, `envoy-inject`, terminates the claim's mutual TLS and originates TLS to the host, and the authorizer sets the bearer header from the credential it asked the broker for. Root on the pool VM then yields no credential for this audience.
+Section H puts the requester's session in the proxy, on the pool VM (more details [here](../adr/0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)). For an audience that must not put it there, the broker keeps `via: delegated` and adds `inject: gateway`, with `max_ttl: 300`. The proxy sends `api.anthropic.com` requests to a gateway's inject port with no credential; the gateway's third Envoy, `envoy-inject`, terminates the claim's mutual TLS and originates TLS to the host, and the authorizer sets the bearer header from the credential it asked the broker for. Root on the pool VM then yields no credential for this audience.
 
 ```yaml
   - name: anthropic
@@ -396,4 +393,4 @@ mediatore sandbox create --mediatore https://mediatore.<tailnet> --pool sandbox-
       - { method: POST, path: "/v1/messages/count_tokens" }
 ```
 
-Beyond sections A to H it needs `gateways` and `gateway_inject_port` on the broker, the third Envoy running on each gateway, and the three operator prerequisites, all in the deploying guide ("Placing an audience's credential at the gateway"). The jail sees no credential for this audience; how the gateway knows which claim a connection belongs to, and which credential to place, is in the deploying guide ("How the gateway knows which credential goes into which connection"). A refusal by the gateway reaches the workload as `502 gateway_refused` and no reachable gateway as `502 gateway_unreachable`. Whether Anthropic accepts a subscription session placed from a gateway address, and whether refreshing it invalidates the person's own login, is the operator's to answer before this is used (ADR-0035, ADR-0040 open question 1). The inject path itself is proven live: a `Basic` credential placed by a gateway for a git host on 2026-11-16 (ADR-0041, [testing](testing.md)); a subscription bearer for `anthropic` placed from a gateway is not.
+Beyond sections A to H it needs `gateways` and `gateway_inject_port` on the broker, the third Envoy running on each gateway, and the three operator prerequisites, all in the deploying guide ("Placing an audience's credential at the gateway"). The jail sees no credential for this audience; how the gateway knows which claim a connection belongs to, and which credential to place, is in the deploying guide ("How the gateway knows which credential goes into which connection"). A refusal by the gateway reaches the workload as `502 gateway_refused` and no reachable gateway as `502 gateway_unreachable`. Whether Anthropic accepts a subscription session placed from a gateway address, and whether refreshing it invalidates the person's own login, is the operator's to answer before this is used (more details [here](../adr/0035-a-requesters-own-session-delegated-at-claim-time.md) and [here](../adr/0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)). The inject path itself is proven live: a `Basic` credential placed by a gateway for a git host on 2026-11-16 ([testing](testing.md)); a subscription bearer for `anthropic` placed from a gateway is not.

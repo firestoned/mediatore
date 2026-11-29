@@ -43,9 +43,9 @@ gh attestation verify mediatore-<version>.yaml --repo firestoned/mediatore \
 
 | Piece | Where it comes from | How mediatore uses it |
 | --- | --- | --- |
-| SPIRE server, agents and the SPIFFE CSI driver | SPIRE's distribution rendered once into manifests ([the walkthrough](homelab-walkthrough.md), step 2), `watchClassless: false`, class name `<namespace>-<release name>` | the broker's SVID over the CSI socket (ADR-0007); entries as `ClusterStaticEntry` (ADR-0006) |
+| SPIRE server, agents and the SPIFFE CSI driver | SPIRE's distribution rendered once into manifests ([the walkthrough](homelab-walkthrough.md), step 2), `watchClassless: false`, class name `<namespace>-<release name>` | the broker's SVID over the CSI socket (more details [here](../adr/0007-broker-identity-and-spiffe-mtls.md)); entries as `ClusterStaticEntry` (more details [here](../adr/0006-registration-entries-as-clusterstaticentry.md)) |
 | SPIRE Controller Manager | the same manifests | renders the entries the broker declares |
-| banlieue with `VirtualMachinePool` and `VirtualMachineClaim` | banlieue's release | the claims mediatore creates (ADR-0008, ADR-0011) |
+| banlieue with `VirtualMachinePool` and `VirtualMachineClaim` | banlieue's release | the claims mediatore creates (more details [here](../adr/0008-agentsandbox-crd-owned-by-mediatore.md) and [here](../adr/0011-claim-watcher.md)) |
 | banlieue's claim subject policy listing mediatore as a broker | ConfigMap `banlieue-claim-subject-policy`, `brokers:` line `system:serviceaccount:mediatore-system:mediatore`, `issuers:` listing yours | every claim mediatore creates names someone else's subject ([requesting a sandbox](requesting-a-sandbox.md)) |
 | An issuer with a public client for mediatore | Dex, Google, Auth0 or Entra ([issuers](issuers.md)) | `mediatore login` and the refresh before every issue |
 | An ingress for the user API, a LoadBalancer for the sandbox listener | the Tailscale operator's ingress class and MetalLB in the example | `:8080` to people; `:443` on the LoadBalancer (the pod's 8443) to pool VMs, so `MEDIATORE_URL` in the members' env file names the address alone |
@@ -63,9 +63,9 @@ URL, your CIDRs. Edit:
 
 - `mediatore.yaml`: `trust_domain`, `issuers` (from the [issuers guide](issuers.md)),
   `audiences`, each with the `egress` the jail may reach for it (`host:port` pairs; an
-  audience without one yields tokens the workload can spend nowhere, [ADR-0020](../adr/0020-jail-network-nftables-keyed-by-sandbox-uid.md);
+  audience without one yields tokens the workload can spend nowhere, [more details here](../adr/0020-jail-network-nftables-keyed-by-sandbox-uid.md);
   an endpoint belongs to one audience only), optionally the `rules` the egress proxy
-  enforces for it (`{ method, path }` globs, [ADR-0025](../adr/0025-phantom-token-egress-proxy.md);
+  enforces for it (`{ method, path }` globs, [more details here](../adr/0025-phantom-token-egress-proxy.md);
   none means every method and path) and, for an audience on a private PKI, the `ca_file`
   the proxy trusts for its endpoints instead of the Mozilla roots (a PEM from a Secret
   volume mounted like the STS key, read at start; the example overlay leaves the key
@@ -75,7 +75,7 @@ URL, your CIDRs. Edit:
   name (the class is `<namespace>-<release name>`, `spire-server-spire` in the example),
   and, with notaio installed, the `policy` section: notaio's signing public keys and the
   namespaces whose bundles to read and compare with each sandbox, which refuses nothing
-  yet ([ADR-0026](../adr/0026-notaio-bundles-verified-in-shadow.md)). A key that is not a
+  yet (more details [here](../adr/0026-notaio-bundles-verified-in-shadow.md)). A key that is not a
   32-byte Ed25519 key, or an id listed twice, stops the start. The broker reads bundles
   with a Role per listed namespace, `get`, `list` and `watch` on ConfigMaps and nothing
   else: `kubectl apply -k deploy/policy-bundles` grants it in `sandboxes`, and another
@@ -83,15 +83,13 @@ URL, your CIDRs. Edit:
   ([the policy bundle, in shadow](the-policy-bundle.md)), and, once the environment has
   its egress gateways, `gateways`: their `sandbox` addresses and data-plane port as
   `host:port` pairs, addresses not names, in the order every guest receives them on
-  `GET /v1/me` ([ADR-0028](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md)
-  decision 6; one listed twice stops the start). With it set, every guest's egress proxy
+  `GET /v1/me` ([more details here](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md); one listed twice stops the start). With it set, every guest's egress proxy
   tunnels its upstreams through one of them as the claim (the forwarder, decisions 3 and
   7) and the sandbox ruleset takes its gateway shape: the relay, the gateways and the
   proxy by address, no DNS, no audience endpoint ([step 7](#7-the-egress-gateways)).
   Leave it out until then: the proxy then dials the audiences' `egress` directly, as
   before, and says so once at start. `spire.entries.claim_svid_ttl` is at most `15m`
-  (the default; [ADR-0027](../adr/0027-control-plane-relay-on-the-egress-gateway.md)
-  decision 7: a claim's identity ends within that of its release or of losing the
+  (the default; [more details here](../adr/0027-control-plane-relay-on-the-egress-gateway.md): a claim's identity ends within that of its release or of losing the
   gateways, and never outlives the claim). `sandboxes.max_ttl_seconds` is the longest
   lifetime a claim may ask for, `86400` (one day) unless you write another: a request above
   it is refused (`400 ttl_exceeds_maximum`, or a declarative `AgentSandbox` marked `Failed`
@@ -100,7 +98,7 @@ URL, your CIDRs. Edit:
   its default is the gateways' `TUNNEL_MAX_SECS` default (`image/gateway/env.example`):
   no tunnel outlives that cap, so raise the two together. Lowering it does not release a
   claim that is already bound; that claim runs to the TTL it was admitted with
-  ([ADR-0008](../adr/0008-agentsandbox-crd-owned-by-mediatore.md) decision 9, amended
+  ([more details here](../adr/0008-agentsandbox-crd-owned-by-mediatore.md), amended
   2026-11-26). **Upgrading:** before this key existed a claim without a policy could ask
   for any lifetime, so a caller that asks for more than a day is now refused until the
   key is raised;
@@ -118,8 +116,7 @@ URL, your CIDRs. Edit:
 ### The broker's own namespace
 
 The base deploys into `mediatore-system` and ships that `Namespace`, labelled
-`pod-security.kubernetes.io/enforce: restricted`
-([ADR-0056](../adr/0056-the-broker-in-a-namespace-of-its-own.md)). It holds the broker and
+`pod-security.kubernetes.io/enforce: restricted` (more details [here](../adr/0056-the-broker-in-a-namespace-of-its-own.md)). It holds the broker and
 what is the broker's and nothing else: its `ServiceAccount`, its keys, the session, delegation
 and log Secrets the store writes, the `SandboxNode` and `PolicyFloor` resources, the watcher's
 Lease, and the ConfigMap that names the broker to the admission policies. The broker's `Role`
@@ -133,8 +130,8 @@ namespace is its bound: keep it to the broker.
   still works.
 - **Tenants hold no `delete` on `virtualmachineclaims`** in the namespaces where their
   sandboxes' claims live. A VM held after a trip is ended by deleting its claim, the
-  operator's act alone ([ADR-0079](../adr/0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md),
-  [Tripwires](tripwires.md#quarantine-a-tripped-vm-held-for-its-operator-adr-0079)), and the
+  operator's act alone ([more details here](../adr/0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md),
+  [Tripwires](tripwires.md#quarantine-a-tripped-vm-held-for-its-operator)), and the
   same verb lets a tenant destroy a running claim's VM behind mediatore.
 - **The home namespace is not configuration.** It is the namespace of the pod's
   `ServiceAccount`; the start-up line `store: the Kubernetes API (ADR-0034)
@@ -175,7 +172,7 @@ The broker trusts SPIFFE IDs by their path, and the SPIRE controller manager mak
 registration entries from two kinds: `ClusterStaticEntry`, which the two entries policies
 judge, and `ClusterSPIFFEID`, a template rendered per pod. The base's fifth policy,
 `mediatore-clusterspiffeid` (`deploy/base/admission/clusterspiffeid.yaml`,
-[ADR-0075](../adr/0075-a-clusterspiffeid-renders-none-of-the-identities-the-broker-trusts.md)),
+[more details here](../adr/0075-a-clusterspiffeid-renders-none-of-the-identities-the-broker-trusts.md)),
 judges every create and every spec-changing update of a `ClusterSPIFFEID`, from anyone:
 
 | A `spiffeIDTemplate` whose path | is |
@@ -223,7 +220,7 @@ Delete the local files afterwards. With the transit sealer ([the store](the-stor
 the sealing Secret is not needed; with Entra ([the Entra path](the-entra-path.md)) a
 third Secret holds the client credential.
 
-An audience served from a credential you hold (`via: secret`, [ADR-0032](../adr/0032-operator-held-credentials-as-an-audience-backend.md):
+An audience served from a credential you hold (`via: secret`, [more details here](../adr/0032-operator-held-credentials-as-an-audience-backend.md):
 an API key the upstream issued you, Anthropic's for Claude from inside the sandbox) is one
 more Secret, one key per file, mounted read-only where `audiences[].secret_file` points,
 `defaultMode: 0440` with the `fsGroup` the overlay already sets:
@@ -238,10 +235,9 @@ The broker reads each file once at start and refuses to start on an empty one; i
 writes the value anywhere. Rotate by editing the Secret and restarting the broker: every
 proxy holds the old value for at most that audience's `max_ttl`.
 
-### The deployment's trap catalogue (ADR-0080)
-
+### The deployment's trap catalogue
 Optional, and only with tripwires on the VM armed (`policy.traps: shadow` or `enforce`,
-[Tripwires](tripwires.md#the-deployments-catalogue-adr-0080)): your own decoy entries, which
+[Tripwires](tripwires.md#the-deployments-catalogue)): your own decoy entries, which
 the broker alone reads and hands each claim's guest a slice of. Two more Secrets in
 `mediatore-system`, never ConfigMaps and never in a tenant namespace:
 
@@ -316,8 +312,7 @@ one step, old replicas at zero before the new ones start. A broker from before t
 cannot open an envelope the new one sealed, and if it rewrites the Secret it leaves it
 unopenable, so the two never run side by side.
 
-The start also says what the tripwires are ([ADR-0069](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md),
-[ADR-0070](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)): `tripwires on the VM are off`
+The start also says what the tripwires are (more details [here](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) and [here](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)): `tripwires on the VM are off`
 by default, one line per class set to `trip`, and, at a `store.retention_secs` of 900 or less, that `no_record` is not
 judged. The example overlay lists every key, commented out at its default. An upgrade to a build with tripwires applies
 the CRDs first (the record gains `tripped` and the status `tripwires`), then the broker, and the guest images before
@@ -346,8 +341,7 @@ skips when a variable is missing. [Testing tiers](testing.md) has the rest of th
 suites.
 
 The broker makes the same proof for itself at every start, and the replica that holds the
-Lease repeats it at every resync
-([ADR-0056](../adr/0056-the-broker-in-a-namespace-of-its-own.md) decision 5): a dry-run create
+Lease repeats it at every resync (more details [here](../adr/0056-the-broker-in-a-namespace-of-its-own.md)): a dry-run create
 of an entry the policy must refuse, and it does not serve unless the refusal is the policy's.
 What it says when it is not:
 
@@ -382,7 +376,7 @@ whose members do not attest (no TPM attestor on the server, or an image without 
 guest), a claim binds and nothing registers, so `ready` stays false and the claim
 fails after `watcher.resolve_timeout_secs`; the API, the issuer, the store, the
 entries and the policies are nonetheless live at that point. With the image of step 6
-the pool's `GuestReady` is the guest's own announcement after it registered ([ADR-0019](../adr/0019-guestready-after-attestation-and-registration.md)),
+the pool's `GuestReady` is the guest's own announcement after it registered (more details [here](../adr/0019-guestready-after-attestation-and-registration.md)),
 so a `GuestReady` pool binds only members that can take the claim.
 
 ## 6. Let the VMs attest
@@ -394,7 +388,7 @@ the *workload image*, an ordinary OCI container image the requester names on eac
 and the guest pulls at bind ([what "the workload" is](running-workloads.md#what-the-workload-is)).
 One VM image serves every workload image.
 
-The VM image is built from this repository ([ADR-0023](../adr/0023-sandbox-vm-image-kairos-derivative.md)): `image/Dockerfile` is a
+The VM image is built from this repository (more details [here](../adr/0023-sandbox-vm-image-kairos-derivative.md)): `image/Dockerfile` is a
 Kairos Debian 13 derivative with the guest software in the immutable rootfs (`/usr/bin`,
 never `/usr/local`, which Kairos mounts the persistent partition over), every listener the
 base shipped removed, the `spire` user created, the four units (the agent, the guest, the host table, the bundle fetch) enabled and Yama's `ptrace_scope` raised to 1 (`image/sysctl/`). The Build workflow
@@ -403,7 +397,7 @@ image, on every push and release; `make guest-image` builds it locally and
 `make guest-image-check` proves what it carries. The image holds no trust bundle, no trust
 domain and no key: the deployment's cloud-config layer writes the agent's configuration at
 every boot, and the agent's key is generated on each member's first boot onto the sealed
-persistent partition (banlieue ADR-0108). `deploy/overlays/homelab-example/vmimage.yaml`
+persistent partition. `deploy/overlays/homelab-example/vmimage.yaml`
 is the `VMImage` (a libvirt `Url` source pinned by digest, three cloud-config layers:
 `image/cloud-config.yaml`, banlieue's EK-certificate layer, your copy of
 `image/cloud-config-deployment.example.yaml`) and the `VMClass` with a vTPM; it runs
@@ -425,7 +419,7 @@ and declare `sources: [{providerClass: libvirt, kind: BackingFile, ref: <name>.i
 `installMode: deferred`: the member installs from the CD-ROM, which is ejected when the
 guest reports its phase. Two things to know for either route. The bundle in the deployment
 layer is what a member trusts on its first boot: with the server under the OpenBao upstream
-authority ([ADR-0031](../adr/0031-a-trust-anchor-that-outlives-the-servers-ca.md), the
+authority ([more details here](../adr/0031-a-trust-anchor-that-outlives-the-servers-ca.md), the
 `deploy/spire-upstream` block below) it is the PKI root and a layer stays good for the
 root's ten years; on a server signing with its own CA it is that CA and the layer admits a
 first boot only for its `ca_ttl` (24 h in a default Helm render: the pool churns a day
@@ -451,7 +445,7 @@ gateway image of step 7 (`ghcr.io/firestoned/mediatore-gateway`). An image built
 merge to `main` rather than a release verifies with `--source-ref refs/heads/main` and
 `@refs/heads/main$`.
 
-Pool VMs become SPIRE agents with their vTPM ([ADR-0018](../adr/0018-tpm-attestation-with-the-spiffe-plugin.md)).
+Pool VMs become SPIRE agents with their vTPM (more details [here](../adr/0018-tpm-attestation-with-the-spiffe-plugin.md)).
 On the server side it is a kustomize component, `deploy/spire-tpm`, that your SPIRE
 kustomization includes: an init container puts the attestor plugin (pinned by digest)
 into the server pod together with the EK trust anchors it copies out of a ConfigMap,
@@ -489,13 +483,12 @@ over, while the relay ports hold. Add the CA, restart the servers, and check tha
 certificate you added is the one that issued the VM's EK (`VirtualMachine`
 `.status.tpmEndorsementCertificates`, `openssl verify -CAfile`).
 
-The trust domain's root lives in OpenBao's PKI engine, not on the server
-([ADR-0031](../adr/0031-a-trust-anchor-that-outlives-the-servers-ca.md)): the second
+The trust domain's root lives in OpenBao's PKI engine, not on the server (more details [here](../adr/0031-a-trust-anchor-that-outlives-the-servers-ca.md)): the second
 component, `deploy/spire-upstream`, makes the server's CA an intermediate OpenBao signs
 every `ca_ttl`, and the bundle every layer carries becomes the root. The OpenBao side is
 a PKI mount, a root, a policy that allows signing intermediates and nothing else, and a
 Kubernetes auth role for the server's ServiceAccount (the same OpenBao as the transit
-sealer, [ADR-0015](../adr/0015-transit-sealer.md); `dev/kind/openbao-setup.sh` is the
+sealer, [more details here](../adr/0015-transit-sealer.md); `dev/kind/openbao-setup.sh` is the
 reference, with the kind names):
 
 ```sh
@@ -568,8 +561,7 @@ The hash allowlist is not configured, because a VM's EK is created with the VM a
 CA route is what admits new members. On the VM side, the image carries the agent and the
 plugin (the same release the server runs, pinned by digest in `image/Dockerfile`, the
 plugin's checksum verified in the build against `image/spire/agent.conf`), and your
-deployment layer writes `/etc/spire/agent.conf` and the bundle at every boot
-([ADR-0023](../adr/0023-sandbox-vm-image-kairos-derivative.md)). `make dist-tpm-plugin` still extracts both plugin binaries into
+deployment layer writes `/etc/spire/agent.conf` and the bundle at every boot (more details [here](../adr/0023-sandbox-vm-image-kairos-derivative.md)). `make dist-tpm-plugin` still extracts both plugin binaries into
 `dist/`, for the record. A VM whose EK certificate chains to no configured host CA never
 becomes an agent, and so never a node.
 
@@ -578,19 +570,19 @@ All four units (`image/systemd/spire-agent.service`, `mediatore-guest.service`,
 when Kairos's installed-disk sentinel exists (`/run/cos/active_mode` or
 `passive_mode`), so the live installer, which boots the same image with the same
 enabled units, never attests with the member's vTPM, registers or announces
-`GuestReady` mid-install ([ADR-0019](../adr/0019-guestready-after-attestation-and-registration.md)).
+`GuestReady` mid-install (more details [here](../adr/0019-guestready-after-attestation-and-registration.md)).
 The image carries no phase stage of banlieue's: the guest announces after it registered.
 On a non-Kairos image, drop the two `ConditionPathExists` lines from each unit or provide
 the sentinel, and take the installer case on yourself.
 
 When a claim binds, the guest loads a ruleset keyed
 by the sandbox user's uid before it starts the jail, and refuses to start the jail
-without it ([ADR-0020](../adr/0020-jail-network-nftables-keyed-by-sandbox-uid.md)). Its
+without it (more details [here](../adr/0020-jail-network-nftables-keyed-by-sandbox-uid.md)). Its
 shape follows the environment. With egress gateways (the broker's `gateways`, or the
 pool's `/etc/mediatore/gateways` when the broker lists none): TCP to the broker, which is
 the control relay at a gateway's `sandbox` address, to the three gateways' data port and
 to the egress proxy on loopback, every one an address, and nothing else, no DNS rule at
-all ([ADR-0028](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md) decision 6); a
+all (more details [here](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md)); a
 broker or a gateway given by name refuses the claim, since the segment has no resolver.
 Without a gateway: TCP to the broker, to the audiences' `egress` resolved at load and to
 the proxy, DNS to the VM's resolvers. In both, the rest is logged under
@@ -602,20 +594,18 @@ mediatore_host`, below), loaded when `/etc/mediatore/gateways` is present.
 
 The guest then starts `mediatore egress-proxy` as the sandbox user, outside the jail, on
 `127.0.0.1:3128` (`--egress-proxy-port`, or `MEDIATORE_EGRESS_PROXY_PORT`, on the guest's
-unit; a claim whose broker or `egress` uses that port is refused), and only then the jail
-([ADR-0025](../adr/0025-phantom-token-egress-proxy.md)). The jail has no Workload API
+unit; a claim whose broker or `egress` uses that port is refused), and only then the jail (more details [here](../adr/0025-phantom-token-egress-proxy.md)). The jail has no Workload API
 socket and no route to the broker: it reaches the proxy, the proxy reaches the broker (for
 tokens, over the claim's SVID) and the audiences' endpoints over TLS 1.3 to the Mozilla
 roots, or to the CA named by the audience's `ca_file`, which travels to the guest on the
 route. In an environment with `gateways`, that upstream connection is a tunnel through one
 of them, opened as the claim with its SVID and `CONNECT host:port`, the upstream's TLS
-inside it ([ADR-0028](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md) decision
-3); the list is walked from a random start, a gateway that is down or answering with its
+inside it (more details [here](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md)); the list is walked from a random start, a gateway that is down or answering with its
 own `5xx` is skipped, and a gateway's refusal (`4xx`, the authorizer's `403`) is `502` with
 `gateway_refused` at the workload and the authorizer's code in the proxy's log. The proxy's log names the audience, the host, the method, the path, the
 gateway and the status of every request it forwards or refuses, never a token.
 
-The guest pulls each claim's `workload.image` itself ([ADR-0021](../adr/0021-sandbox-filesystem-tmpfs-and-rootfs-from-the-registry.md)): over HTTPS with the
+The guest pulls each claim's `workload.image` itself (more details [here](../adr/0021-sandbox-filesystem-tmpfs-and-rootfs-from-the-registry.md)): over HTTPS with the
 Mozilla roots, anonymously, into a tmpfs it mounts at `/mnt/sandbox` for that claim
 (`nosuid,nodev`, mode 0711). Two things follow for the deployment. The segment's
 firewall must let members reach the registries the images live on, beside the broker
@@ -626,8 +616,7 @@ default, when unset). A registry on the segment without TLS is named in
 `MEDIATORE_PLAIN_HTTP_REGISTRIES` (`--plain-http-registry`, `host:port`, comma-separated);
 pin images from it by digest, since nothing else vouches for the bytes.
 
-A private registry gets its credential from the broker, not from the image
-([ADR-0022](../adr/0022-registry-pull-credentials-from-the-broker.md)): list it under `registries` in `mediatore.yaml`, with
+A private registry gets its credential from the broker, not from the image (more details [here](../adr/0022-registry-pull-credentials-from-the-broker.md)): list it under `registries` in `mediatore.yaml`, with
 the login and a file holding the token, mounted from a Secret like the STS key, and the
 broker hands the guest that credential with the claim whose image names the registry.
 The token should be read-only and scoped to the pool's images; it is one credential for
@@ -657,7 +646,7 @@ volumes:
 
 A guest with no vTPM (banlieue's `firecracker` class, or a Cloud Hypervisor host that opted
 in to its attestation CA) has no EK to attest with. Its agent attests with SPIRE's built-in
-`x509pop` attestor instead ([ADR-0049](../adr/0049-a-guest-without-a-vtpm-attests-with-x509pop-and-a-certificate-its-host-signs.md)):
+`x509pop` attestor instead (more details [here](../adr/0049-a-guest-without-a-vtpm-attests-with-x509pop-and-a-certificate-its-host-signs.md)):
 the guest makes a key at each boot, its host signs a short-lived certificate for that key
 over vsock, and the agent proves possession of it to the server. The agent ID is
 `spiffe://<td>/spire/agent/x509pop/<host CA common name>/<machine UID>`, two things the
@@ -894,7 +883,7 @@ before a rotation as before a retirement.
 
 Every VM that registers leaves a `SandboxNode`, and a pool that recycles its members (one-shot
 claims end their VM) would add one per VM for ever. The broker removes the node of a VM that no
-longer exists ([ADR-0039](../adr/0039-a-node-leaves-the-register-when-its-vm-is-gone.md)): at
+longer exists (more details [here](../adr/0039-a-node-leaves-the-register-when-its-vm-is-gone.md)): at
 each resync, on the replica holding the watcher's Lease, when no pool member `VirtualMachine`
 gives its node key (its EK hash, or for a pool listed as `x509pop` the key of its agent ID). Two settings matter. `watcher.resync_secs` (five minutes) is how often it
 looks; `store.node_grace_secs` (ten minutes, zero refused) is how old a registration must be
@@ -928,8 +917,7 @@ With the pool attesting, the environment's egress goes through the three gateway
 banlieue ADR-0109 and [ADR-0028](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md):
 Envoy with the identity `spiffe://<td>/gateway`, authorizing every tunnel on the caller's
 claim against the broker through the authorizer beside it, which holds an identity of its
-own, `spiffe://<td>/gateway/authorizer`
-([ADR-0053](../adr/0053-the-gateways-authorizer-has-an-identity-of-its-own.md)), and beside
+own, `spiffe://<td>/gateway/authorizer` (more details [here](../adr/0053-the-gateways-authorizer-has-an-identity-of-its-own.md)), and beside
 those the control relay of
 [ADR-0027](../adr/0027-control-plane-relay-on-the-egress-gateway.md), through which a pool
 VM reaches the SPIRE server and the broker at all (the segment has no route and no
@@ -937,7 +925,7 @@ resolver). Everything is image content and ordinary banlieue objects; banlieue g
 kind.
 
 **The image.** `image/gateway/Dockerfile` is an overlay on the same VM base as the sandbox
-image ([ADR-0067](../adr/0067-the-vm-images-are-overlays-on-a-replaceable-base.md)) with Envoy copied from its official image at the digest the kind tier runs
+image (more details [here](../adr/0067-the-vm-images-are-overlays-on-a-replaceable-base.md)) with Envoy copied from its official image at the digest the kind tier runs
 (`dev/kind/gateway/kustomization.yaml`), the authorizer (`mediatore gateway`, the one
 binary), the agent and the plugin, `nftables`, and four service users. The Build workflow
 publishes it as `ghcr.io/firestoned/mediatore-gateway`, signed and attested; `make
@@ -962,10 +950,9 @@ with the subnet's gateway and resolver, so it carries the static address and the
 route; `sandbox` second, on the segment, with no address from banlieue), and the three
 `VirtualMachine`s: the egress address of each in `networkOverrides`, its sandbox address in
 a ConfigMap as `userData`, a required anti-affinity across the `host` key so no two share
-a failure domain (banlieue ADR-0098). The same `userData` carries a networkd file for the
+a failure domain. The same `userData` carries a networkd file for the
 egress NIC written from banlieue's placeholders (`${IP}`, `${PREFIX}`, `${GATEWAY}`,
-`${DNS}`): a Kairos guest reads no `network-config` from the seed (banlieue ADR-0114
-decision 4), so `networkOverrides` reaches it through that stage and nothing else. Its
+`${DNS}`): a Kairos guest reads no `network-config` from the seed, so `networkOverrides` reaches it through that stage and nothing else. Its
 `Name=` is the first NIC's name on your machine type (`ens2` on libvirt's pc-i440fx,
 `enp1s0` on q35); the sandbox NIC is `SANDBOX_IF` in the deployment layer's env. On one
 host, drop the anti-affinity or set it `preferred`.
@@ -1096,7 +1083,7 @@ deployment that renders its own copy of the table has none of this until its cop
 
 **Telling the gateways apart.** Each gateway reports its decisions and its probes to the broker
 under a name of its own (`gateway decision ... gateway=<name>`, `gateway probe ... gateway=<name>`,
-[ADR-0062](../adr/0062-the-gateway-reports-its-decisions-to-the-broker.md) decision 3). Every
+[more details here](../adr/0062-the-gateway-reports-its-decisions-to-the-broker.md)). Every
 gateway of a deployment shares one cloud-config, so the image needs no setting for it: the name is
 the VM's SMBIOS system UUID, which the hypervisor sets per VM and the authorizer's unit copies
 from `/sys/class/dmi/id/product_uuid` at every start. Map it back to a VM with
@@ -1151,11 +1138,10 @@ ports from the segment, or `nft list table inet mediatore_gateway` on its consol
 (`image/cloud-config-deployment.example.yaml` shows them): the agent's `server_address`
 is a gateway's sandbox address with port `3129`, `MEDIATORE_URL` is
 `https://<the same address>:3130`, `/etc/mediatore/gateways` lists the three sandbox
-addresses with the data port, the list the guest uses until the broker's `gateways` arrives
-(ADR-0027 decision 4). It names no registry: the image is pulled through the claim's egress
+addresses with the data port, the list the guest uses until the broker's `gateways` arrives (more details [here](../adr/0027-control-plane-relay-on-the-egress-gateway.md)). It names no registry: the image is pulled through the claim's egress
 proxy and a gateway (below). Where the
 SPIRE servers publish a bundle endpoint with a certificate from a CA the image trusts, a fourth
-place replaces the baked bundle ([ADR-0037](../adr/0037-the-pool-fetches-its-spire-bundle-at-boot-through-the-relay.md)):
+place replaces the baked bundle (more details [here](../adr/0037-the-pool-fetches-its-spire-bundle-at-boot-through-the-relay.md)):
 the gateways' env names the endpoint (`RELAY_BUNDLE_PORT=3131`, `SPIRE_BUNDLE_ADDRESS`,
 `SPIRE_BUNDLE_PORT=8443`), the pool's `/etc/mediatore-guest/env` names `SPIRE_BUNDLE_HOST` (the
 endpoint's hostname, as its certificate names it), `SPIRE_BUNDLE_PORT=3131`,
@@ -1171,11 +1157,11 @@ stage on the pool's template writing `/etc/systemd/network/10-static.network` wi
 `Address=${IP}/${PREFIX}`, which banlieue renders per member; without that stage a member
 boots with no address at all, since the segment has no DHCP.
 
-**The image pull, through the gateway** ([ADR-0063](../adr/0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md)).
+**The image pull, through the gateway** (more details [here](../adr/0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md)).
 A pool VM on the segment reaches the gateways and nothing else, and no workload path goes
 around them, the pull included: the guest starts the claim's egress proxy first and pulls
 through its pull listener, and the proxy sends each request to a gateway, in a tunnel on the
-data port or, for a registry the gateway places a credential for (ADR-0043), to the inject
+data port or, for a registry the gateway places a credential for (more details [here](../adr/0043-a-persons-registry-credential-is-placed-at-the-gateway-the-vm-never-sees-it.md)), to the inject
 port. The gateway decides the pull like any other request of the claim, against its
 allowlist. So a registry is an audience, marked `role: registry`, and a namespace pulls only
 from the registries it was granted:
@@ -1210,7 +1196,7 @@ needs that host in the audience's `egress`. Name images by digest: a tag is the 
 word. A pull is bounded (`MEDIATORE_PULL_IDLE_SECS`, 60, and `MEDIATORE_PULL_DEADLINE_SECS`,
 900, in the guest's env): a registry that stalls fails the attempt before the jail, the
 registry named. The pull is attempted at most three times, 5 s and then 15 s apart, all inside
-the deadline (ADR-0076); a gateway that refuses a pull request or cannot carry it is followed
+the deadline (more details [here](../adr/0076-a-failed-image-pull-is-retried-shown-to-the-owner-and-ends-the-claim-with-a-reason.md)); a gateway that refuses a pull request or cannot carry it is followed
 by the next gateway before the attempt counts as failed. Each failed attempt is one line on the
 claim's output for its owner (with `workload.logs`), giving the attempt, the registry and the
 kind of failure (`unreachable`, `timeout`, `refused`, `not_found`, `unavailable`, `invalid`,
@@ -1235,18 +1221,18 @@ three gateways' data port, the relay's two ports (read from `MEDIATORE_URL` and 
 `server_address`), the bundle leg and, for a pool with a placed audience, the inject port,
 forward dropped, every entry an IPv4 address and a port or the table refuses to load and the
 VM stays down. No registry address, for any uid: a registries file that names one, or
-`MEDIATORE_RELAY_REGISTRIES`, refuses the table (ADR-0063 decision 4). It loads before
+`MEDIATORE_RELAY_REGISTRIES`, refuses the table (more details [here](../adr/0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md)). It loads before
 `network-pre.target`, and `host-quiet` then masks, for that boot, the units the Kairos base
 enables that would dial out on their own (`systemd-timesyncd`, `systemd-resolved`, the apt
 timers) or that the image never uses (iSCSI, VMware tools), and removes the base's DHCP
-catch-all before `systemd-networkd` reads it (ADR-0063 decision 8). A direct pool runs
+catch-all before `systemd-networkd` reads it (more details [here](../adr/0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md)). A direct pool runs
 neither, and keeps its resolver and DHCP. That is the bound on root
 and every other uid; the sandbox uid's per-claim table sits beside it. Without the
 gateways file the unit is skipped and the pool runs as before. `nft list table inet
 mediatore_host` on a member shows it; `make host-table-test` pins the text.
 
 **What the network must do**, outside this repository: the segment's VLAN trunked on every
-host of the zone (banlieue ADR-0109 decision 3), the three gateways' `egress` addresses
+host of the zone, the three gateways' `egress` addresses
 allowed to reach the SPIRE server's attestation port, the broker's sandbox listener and the
 audiences' endpoints, and the SPIRE server and the broker admitting those three addresses
 and nothing from the sandbox range (ADR-0027's consequences). Add an ingress row to the
@@ -1263,8 +1249,7 @@ them, roadmap 06's libvirt proof extended with the gateways, happened on 2026-11
 against v0.2.0-rc.4: the whole path held, and what it found (the three image defects,
 the mirror behind a port mapping, the Kairos stages above) is fixed or written here.
 
-### Placing an audience's credential at the gateway (ADR-0040)
-
+### Placing an audience's credential at the gateway
 By default the pool VM's proxy fetches an audience's credential and swaps it in as the request leaves (`inject: proxy`, the default). For an audience that must never put its credential on a pool VM, set `inject: gateway`: the proxy then sends the request, with no credential, to a gateway's inject listener over the claim's mutual TLS, and the gateway's third Envoy originates TLS to the audience's host with the credential the authorizer obtained from the broker.
 
 ```yaml
@@ -1286,8 +1271,8 @@ The broker refuses at start an audience with `inject: gateway` that has no `gate
 
 Identity decides it, not an address or a header the sandbox sends. The pool VM's workload has no credential for a placed audience and no way to name one; what it has is a claim SVID, and everything below keys on that.
 
-1. **One identity per claim.** SPIRE gives each sandbox claim its own SPIFFE identity, through the registration entries the `spire.entries` class reconciles (ADR-0028). The gateway's three processes have identities too: `envoy-inject` takes the gateway SVID from its own SPIRE entry (`unix:user:envoy-inject`, ADR-0040 decision 3), and the authorizer has its own, `spiffe://<trust_domain>/gateway/authorizer` (ADR-0053).
-2. **Mutual TLS carries the claim to the gateway.** The proxy on the pool VM sends the request, with no credential, to the gateway's inject port over mutual TLS 1.3 using the claim SVID. `envoy-inject` accepts only a peer whose SAN has the claim prefix (ADR-0028 decision 4). No SVID, no connection. Retracting a claim's SVID makes the listener refuse that claim at once.
+1. **One identity per claim.** SPIRE gives each sandbox claim its own SPIFFE identity, through the registration entries the `spire.entries` class reconciles (more details [here](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md)). The gateway's three processes have identities too: `envoy-inject` takes the gateway SVID from its own SPIRE entry (`unix:user:envoy-inject`, ADR-0040 decision 3), and the authorizer has its own, `spiffe://<trust_domain>/gateway/authorizer` (ADR-0053).
+2. **Mutual TLS carries the claim to the gateway.** The proxy on the pool VM sends the request, with no credential, to the gateway's inject port over mutual TLS 1.3 using the claim SVID. `envoy-inject` accepts only a peer whose SAN has the claim prefix (more details [here](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md)). No SVID, no connection. Retracting a claim's SVID makes the listener refuse that claim at once.
 3. **The identity is read from the connection.** Envoy hands the authorizer `source.principal` (the verified peer), the method, the host and the path of the request. The authorizer never reads the claim from anything the client sent. It looks up the claim's gateway-placed routes (`GET /v1/gateway/claims/{uid}`, answered only to the gateway), requires the request's authority to equal an entry of that audience's own `egress` and a rule to match the method and the path without its query, and refuses `CONNECT`.
 4. **The broker issues the credential to the authorizer only.** The authorizer calls `POST /v1/gateway/claims/{uid}/credential` with the audience. The broker accepts that call only from the peer `spiffe://<trust_domain>/gateway/authorizer` (any other peer is `403`), and checks in order that the claim is live, that the claim names the audience, that the audience is gateway-placed, that the claim's policy bundle admits it (under `policy.egress: enforce`, no verified bundle is `403`) and that the per-claim rate limit allows it. It opens the credential sealed for that claim (the delegated envelope, which only that claim's uid can open) and answers with a credential that expires within 300 seconds. Nothing is stored, and every issue is one log line (`gateway credential issued`) with the claim, audience and subject, never the credential.
 5. **The authorizer alone writes the header.** The response sets the credential header and removes any other credential-bearing header the client sent, so a sandbox cannot smuggle its own. `envoy-inject` then originates TLS to the audience's fixed host. The pool VM's own SVID cannot fetch the credential: `POST /v1/token` for a placed audience is `403 placed_at_gateway`.
@@ -1323,8 +1308,7 @@ A second claim on the same pool VM gets its own SVID, so it can neither obtain n
 
 **Rollout order and rollback.** Release the broker and authorizer first and confirm the running broker is the new one before editing the config: a broker that predates ADR-0040 (before v0.2.7) did not reject unknown fields, so it ignores `inject: gateway` without a word and keeps the audience in the proxy, which would put the credential on the pool VM; a current broker refuses an unknown key at start. Then roll the gateways, then the pool image, then set `inject: gateway`. To roll back, set the audience back to `inject: proxy` (or remove the line) and restart the broker; the proxy then fetches the credential as before. Stopping `envoy-inject.service` alone fails the placed path closed.
 
-### A person's user name and secret, and a placed registry (ADR-0041, ADR-0043)
-
+### A person's user name and secret, and a placed registry
 An audience for an upstream that wants a person's own user name and secret is `via: delegated` with `credential: basic` and `inject: gateway`; the broker refuses `basic` on anything else, on a header other than `authorization`, or with a `refresh`. The gateway places `Authorization: Basic`, and the audience's `rules` are matched segment by segment (`*` is one segment, `**` zero or more, anything else literal).
 
 ```yaml
@@ -1340,7 +1324,7 @@ audiences:
       - { method: POST, path: "/*/*/git-upload-pack" }
 ```
 
-**A registry as a placed audience.** To pull a person's image with their credential, make the registry's host an audience of this shape (rules `GET` and `HEAD` on `/v2/**`) and mark it `role: registry` (ADR-0063). With `gateways` set, every registry needs a `reach`, and a clean start does not show that: a missing one refuses every claim whose image is on a registry, so **run one claim after any change to the file**. Beyond the broker:
+**A registry as a placed audience.** To pull a person's image with their credential, make the registry's host an audience of this shape (rules `GET` and `HEAD` on `/v2/**`) and mark it `role: registry` (more details [here](../adr/0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md)). With `gateways` set, every registry needs a `reach`, and a clean start does not show that: a missing one refuses every claim whose image is on a registry, so **run one claim after any change to the file**. Beyond the broker:
 
 - the registry's host is each gateway's inject upstream (`INJECT_HOST` and `INJECT_DOMAIN` in `/etc/mediatore-gateway/env`, or your own inject template when you place several audiences) and the datacenter firewall lets the gateways reach it (without the allowance the pull fails closed with a connect timeout);
 - the pool image carries a guest that has the pull listener (a second loopback port on the claim's egress proxy, `MEDIATORE_EGRESS_PULL_PORT`, default 18129; it must not equal the proxy's own port, and no jail rule lists it, so the workload cannot reach it);
@@ -1353,7 +1337,7 @@ audiences:
 ## Moving a running broker from `banlieue-system` to `mediatore-system`
 
 Until v0.4.0 the base put the broker in banlieue's namespace. The base now deploys into
-`mediatore-system` ([ADR-0056](../adr/0056-the-broker-in-a-namespace-of-its-own.md)), and
+`mediatore-system` (more details [here](../adr/0056-the-broker-in-a-namespace-of-its-own.md)), and
 **applying it over a running environment without this procedure gets you a second, empty
 broker beside the first**: its own Lease, none of the keys, and the admission parameter
 pointing at it, so the first one is refused its entries. Read the whole section first. The
@@ -1510,7 +1494,7 @@ enforcing CNI lets nobody reach the broker.
 | Direction | Peer | Port | Why |
 | --- | --- | --- | --- |
 | ingress | the sandbox segment | 8443 | the guest and the egress proxy, over SPIFFE mTLS (TB-6); with the control relay in place ([step 7](#7-the-egress-gateways)) this row narrows to the gateways' `egress` addresses below, since no sandbox reaches the listener directly any more |
-| ingress | the gateways' `egress` addresses | 8443 | a row to add (the example overlay does not carry it): the gateway's authorizer asking what a claim may reach, over SPIFFE mTLS with the gateway SVID ([ADR-0028](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md) decision 4), and the control relay carrying the pool VMs' own node and claim sessions to the listener ([ADR-0027](../adr/0027-control-plane-relay-on-the-egress-gateway.md) decision 3) |
+| ingress | the gateways' `egress` addresses | 8443 | a row to add (the example overlay does not carry it): the gateway's authorizer asking what a claim may reach, over SPIFFE mTLS with the gateway SVID (more details [here](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md)), and the control relay carrying the pool VMs' own node and claim sessions to the listener (more details [here](../adr/0027-control-plane-relay-on-the-egress-gateway.md)) |
 | ingress | the ingress controller's namespace | 8080 | people and their tools, bearer over the ingress's TLS (TB-1) |
 | ingress | the node CIDR | 8080 | the kubelet's readiness probe, where the CNI does not exempt it |
 | egress | kube-dns | 53 | names |

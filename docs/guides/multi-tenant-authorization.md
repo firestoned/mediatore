@@ -6,12 +6,12 @@
 Several teams share one mediatore and one pool platform. This guide says who may do what at each
 step, what you can configure, how a service (not a person) claims programmatically, and how
 per-team namespaces work since v0.3.0
-([ADR-0046](../adr/0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md),
+([more details here](../adr/0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md),
 accepted and released 2026-11-17). Nothing in [section 5](#5-groups-per-namespace-v030) works
 on a broker before v0.3.0 (v0.2.10 or earlier). Do not put the new keys in the configuration of
 such a broker: its issuer and `sandboxes` blocks ignore a key they do not know (only the
 `audiences` entries reject one,
-[ADR-0040](../adr/0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)),
+[more details here](../adr/0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)),
 so on such a broker a `required_groups` would be silently dropped, and an issuer with no
 `required_group` gates nothing. [Upgrading](#upgrading) says the order.
 
@@ -29,7 +29,7 @@ weakest of them, so know which one you are configuring.
 | --- | --- | --- | --- |
 | Issuer gate | the broker, `issuers[].required_group` or `required_groups` ([`crates/mediatore-entra/src/lib.rs`](https://github.com/firestoned/mediatore/blob/main/crates/mediatore-entra/src/lib.rs)) | whether this login may use the broker at all | `mediatore.yaml` |
 | Namespace groups (v0.3.0) | the broker, `sandboxes.namespaces` ([`crates/mediatore/src/config.rs`](https://github.com/firestoned/mediatore/blob/main/crates/mediatore/src/config.rs)) | in which namespace this login may create, read and delete sandboxes through the API | `mediatore.yaml` ([section 5](#5-groups-per-namespace-v030)) |
-| Policy | the broker: `policy.sources` picks the namespaces a sandbox's namespace may take its policy from ([ADR-0054](../adr/0054-which-policies-a-namespace-may-name.md)), and the signed bundle of the `policyRef` sets what the claim gets ([ADR-0026](../adr/0026-notaio-bundles-verified-in-shadow.md), [ADR-0053](../adr/0053-an-audience-scoped-to-namespaces-each-with-its-own-rules.md)) | which policies a sandbox may name, and the audiences, egress and lease they grant. **Not** which groups may use a policy: see below | `mediatore.yaml` for the sources, the policy repository (by pull request) for the bundle |
+| Policy | the broker: `policy.sources` picks the namespaces a sandbox's namespace may take its policy from (more details [here](../adr/0054-which-policies-a-namespace-may-name.md)), and the signed bundle of the `policyRef` sets what the claim gets (more details [here](../adr/0026-notaio-bundles-verified-in-shadow.md) and [here](../adr/0053-an-audience-scoped-to-namespaces-each-with-its-own-rules.md)) | which policies a sandbox may name, and the audiences, egress and lease they grant. **Not** which groups may use a policy: see below | `mediatore.yaml` for the sources, the policy repository (by pull request) for the bundle |
 | Claim subject | banlieue's admission policy `banlieue-virtualmachineclaim-subject-authorization` | that a `VirtualMachineClaim` names its own creator, except for listed brokers | ConfigMap `banlieue-claim-subject-policy` (`brokers`, `issuers`, `usernamePrefix`) |
 | Kubernetes RBAC | the API server | who may create an `AgentSandbox` directly, in which namespace (the declarative path) | a RoleBinding per namespace, for example to a role that grants `create` and `delete` on `agentsandboxes` |
 
@@ -43,7 +43,7 @@ check on the declarative path (a team applying an `AgentSandbox` with `kubectl`)
 **A policy's own group list is not checked anywhere.** `SandboxPolicy` has `spec.subjects.groups`,
 the groups the policy is written for, but notaio does not put it in the signed bundle, so the
 broker never sees it, in `shadow` or under `enforce`
-([ADR-0054](../adr/0054-which-policies-a-namespace-may-name.md) decision 7, accepted risk R-54 in
+([more details here](../adr/0054-which-policies-a-namespace-may-name.md), accepted risk R-54 in
 the [threat model](../security/threat-model.md)). Who may claim is decided by the issuer gate and
 the namespace groups. Anyone who passes both for a namespace may name every policy that namespace
 draws from. Carrying the list in the bundle and checking it is a proposal, not built:
@@ -113,7 +113,7 @@ The response carries an `id_token` and, because of `offline_access`, a `refresh_
 `mediatore` is a public client at Dex, so no client secret is sent.
 
 Then claim over the API with both, because an issuer that has a `session` block requires the
-refresh token to be delegated with the claim ([ADR-0013](../adr/0013-dex-session-delegation.md)):
+refresh token to be delegated with the claim (more details [here](../adr/0013-dex-session-delegation.md)):
 
 ```sh
 curl -s --cacert "$CA_BUNDLE" https://mediatore.example.com/v1/claims \
@@ -159,7 +159,7 @@ path of [section 5](#5-groups-per-namespace-v030) comes on top of this):
 2. **A pool the platform owns in that namespace.** The team gets read-only access to
    `virtualmachinepools`; the platform keeps the `VirtualMachinePool`. A pool and its sandboxes are
    same-namespace, and a pool schedules only onto `Provider` objects in its own namespace, so a
-   tenant namespace needs its own `Provider` (banlieue ADR-0130 and ADR-0131). Copying the
+   tenant namespace needs its own `Provider`. Copying the
    platform's Provider and its credential into a tenant namespace exposes the infrastructure
    credential to anyone who can read Secrets there; use a per-tenant, least-privilege account.
 3. **Team RBAC for sandboxes only.** `create`, `get`, `list`, `watch` and `delete` on
@@ -170,7 +170,7 @@ path of [section 5](#5-groups-per-namespace-v030) comes on top of this):
    broker looks the name up in the namespaces that sandbox's namespace draws from: its own alone,
    unless `policy.sources` lists others for it
    ([the policy bundle](the-policy-bundle.md#which-policies-a-namespace-may-name),
-   [ADR-0054](../adr/0054-which-policies-a-namespace-may-name.md)). To keep `SandboxPolicy`,
+   [more details here](../adr/0054-which-policies-a-namespace-may-name.md)). To keep `SandboxPolicy`,
    `ExposureCeiling` and the published bundles in one platform namespace, list that namespace under
    `policy.namespaces` and give each tenant namespace a `policy.sources` entry naming it. Under
    `policy.egress: enforce` or `policy.audiences: enforce`, every tenant that draws from a namespace
@@ -187,9 +187,7 @@ earlier this section is all there is.
 
 ## 5. Groups per namespace (v0.3.0)
 
-This section describes
-[ADR-0046](../adr/0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)
-(Accepted; released in v0.3.0, 2026-11-17). The keys below do not exist in a broker before
+This section describes the group map per namespace (more details [here](../adr/0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md); released in v0.3.0, 2026-11-17). The keys below do not exist in a broker before
 v0.3.0, and such a broker ignores them without a warning (see the note at the top).
 
 The two limits above (one `required_group` string, one claim namespace) are the same problem seen
@@ -231,17 +229,15 @@ twice: the gate cannot say "this group may claim here". The decision:
   still needs its own pool and its own `Provider` ([section 4](#4-onboarding-a-tenant-namespace-with-one-claim-namespace)).
   The map does not widen `policy.namespaces`, and no per-tenant policy `Role` is added by it. Which
   policy namespaces a tenant's sandboxes draw from is `policy.sources`, its own namespace alone when
-  nothing is written ([ADR-0054](../adr/0054-which-policies-a-namespace-may-name.md)); a build
+  nothing is written (more details [here](../adr/0054-which-policies-a-namespace-may-name.md)); a build
   before that ADR looked in every listed policy namespace. **With the map set, an empty `policy.namespaces` is a start
   error** telling you to list the policy namespaces: it no longer defaults to the claims' namespace,
   because there is none. Without the map the old default stands.
 - **The declarative path is not governed by the map.** A person with `create agentsandboxes` in a
   namespace holds a Kubernetes grant; the map is a control on the broker's front door only. What
-  such a sandbox may say about its subject's issuer is
-  [ADR-0072](../adr/0072-a-hand-created-sandbox-names-only-an-issuer-its-creator-can-come-from.md)'s:
-  with two or more issuers, only the ones `sandboxes.declarative_issuers` lists, none by default.
+  such a sandbox may say about its subject's issuer is bounded (more details [here](../adr/0072-a-hand-created-sandbox-names-only-an-issuer-its-creator-can-come-from.md)): with two or more issuers, only the ones `sandboxes.declarative_issuers` lists, none by default.
 - **An entry's groups are read from the issuers it names**
-  ([ADR-0074](../adr/0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md)). A group
+  (more details [here](../adr/0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md)). A group
   name is unique only inside the issuer that gave it: `platform-admins` at one directory and at
   another are two sets of people. Each entry takes `issuers`, a list of `issuers[].url` values, and
   a token qualifies only when its issuer is listed and its groups intersect. With two or more
@@ -273,7 +269,7 @@ sandboxes:
     team-a: { groups: [APP_EXAMPLE_TEAM_A_USER] }
 ```
 
-With a second issuer, each entry names the issuers its groups are read from (ADR-0074); the
+With a second issuer, each entry names the issuers its groups are read from (more details [here](../adr/0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md)); the
 start refuses an entry that does not:
 
 ```yaml
@@ -344,7 +340,7 @@ on an older broker, is the fail-open case: that broker drops the keys silently a
 no `required_group` gates nothing. To roll back to v0.2.10, remove the new keys first. v0.3.0 is
 the floor.
 
-## 6. Which audiences a namespace may use (ADR-0053)
+## 6. Which audiences a namespace may use
 
 Section 5 decides where a person may claim. This decides what a claim in that namespace may reach. By
 default an audience is usable from every namespace with its `rules`. Scope it with `namespaces`, each
@@ -383,7 +379,7 @@ audiences:
 - The configuration is read at start, so adding or removing a namespace is a rollout, and a bound claim loses a
   removed audience at its next token or gateway ask.
 - **Grants from the policy bundle.** With `policy.audiences: enforce` the per-namespace grants come from the verified
-  `SandboxPolicy` bundle the claim names instead (phase 2 of ADR-0053, see [the policy bundle](the-policy-bundle.md)): the platform
+  `SandboxPolicy` bundle the claim names instead (see [the policy bundle](the-policy-bundle.md)): the platform
   writes a policy per tenant namespace, the tenant can read it and cannot change it, and nothing restarts. The audience's own
   `rules` stay as the ceiling, and a `namespaces` entry, if you keep one, intersects with the bundle.
 

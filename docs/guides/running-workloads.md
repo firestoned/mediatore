@@ -14,7 +14,7 @@ How code actually ends up executing inside a sandbox, for each kind of caller:
 All three converge on the same call, `POST /v1/claims` with a bearer token whose
 audience is mediatore, and everything after that call is identical. The differences
 are only in how the token was obtained and who the sandbox's *subject* ends up being.
-The call creates an `AgentSandbox` resource with that subject (ADR-0008); a caller with
+The call creates an `AgentSandbox` resource with that subject (more details [here](../adr/0008-agentsandbox-crd-owned-by-mediatore.md)); a caller with
 RBAC on the cluster can create the same resource directly, see
 [Requesting a sandbox](requesting-a-sandbox.md).
 
@@ -24,7 +24,7 @@ RBAC on the cluster can create the same resource directly, see
 channel from mediatore. The workload is declared *at claim time* (`workload.image` +
 `workload.args`), started by the in-guest agent, and speaks to the world only through
 its allowed egress: the claim's downstream audiences, reached through the egress proxy
-on the VM's loopback ([ADR-0025](../adr/0025-phantom-token-egress-proxy.md)). If you
+on the VM's loopback (more details [here](../adr/0025-phantom-token-egress-proxy.md)). If you
 need interactivity, the workload dials **out** (see
 [Interaction patterns](#interaction-patterns)).
 
@@ -61,16 +61,16 @@ need interactivity, the workload dials **out** (see
    step delegates to mediatore: an issuer configured with a `session` requires it, and
    mediatore refreshes the session before every token it mints for the sandbox, so a
    login revoked at Dex, or removed from the required group, stops the sandbox at its
-   next token ([ADR-0013](../adr/0013-dex-session-delegation.md)). The CLI forgets the
+   next token (more details [here](../adr/0013-dex-session-delegation.md)). The CLI forgets the
    refresh token once delegated (Dex rotates it); a second claim is a second login.
 
 2. Claim, naming the workload (an argument that starts with a dash goes in the `--arg=-p`
    form, or the CLI reads it as a flag of its own). `--pool` is optional: with neither it nor
    `--pool-selector key=value`, the claim is made across every pool in the sandbox namespace
-   ([ADR-0044](../adr/0044-a-sandbox-selects-its-pool-by-label.md)). `--strategy spread` asks
+   (more details [here](../adr/0044-a-sandbox-selects-its-pool-by-label.md)). `--strategy spread` asks
    banlieue for a member on a host where you hold the fewest sandboxes, `--strategy
    most-available` for the host with the most Ready members; without the flag the member Ready
-   longest is taken ([ADR-0047](../adr/0047-a-sandbox-chooses-its-member-by-strategy.md)):
+   longest is taken (more details [here](../adr/0047-a-sandbox-chooses-its-member-by-strategy.md)):
 
    ```bash
    # Dex: the CLI posts the claim with the session delegated
@@ -100,7 +100,7 @@ need interactivity, the workload dials **out** (see
    GitHub login via Dex), and creates the `VirtualMachineClaim`. banlieue binds a
    warm, already-attested pool member; mediatore declares the claim's SPIFFE entry as
    a `ClusterStaticEntry` and the SPIRE Controller Manager creates it (no entry ever
-   exists any other way, ADR-0006); the in-guest agent fetches the subject over mTLS,
+   exists any other way); the in-guest agent fetches the subject over mTLS,
    creates your `sb-` user, mounts a fresh tmpfs, pulls your image into it as the
    rootfs, loads the ruleset, starts the egress proxy as that user and starts your
    command under nsjail with a phantom token in its environment.
@@ -196,8 +196,7 @@ cross-client flow: the agent's Dex client lists `mediatore` in its audience requ
 (`audience:server:client_id:mediatore` scope), producing an ID token with
 `aud: [agent, mediatore]` and the user's login as subject. Same shape, weaker
 attestation of the agent; acceptable at homelab trust levels. Such a token logs in,
-but a session issuer also needs a refresh token issued to mediatore's own client
-(ADR-0013 decision 3), which an agent gets by running the same PKCE flow as the CLI
+but a session issuer also needs a refresh token issued to mediatore's own client (more details [here](../adr/0013-dex-session-delegation.md)), which an agent gets by running the same PKCE flow as the CLI
 against the `mediatore` client.
 
 ## Path C: a service with an app-only JWT (another Entra app)
@@ -221,7 +220,7 @@ not a person.
 
 > The `required_group` gate reads `roles` as it reads `groups`, so an app role gates an
 > app-only login. What an app-only principal cannot do is the On-Behalf-Of exchange,
-> which Entra reserves for user principals (ADR-0016): a claim from one gets `sts`
+> which Entra reserves for user principals (more details [here](../adr/0016-entra-on-behalf-of.md)): a claim from one gets `sts`
 > tokens, and an `entra-obo` audience for it is refused at the exchange.
 
 ## What "the workload" is
@@ -233,28 +232,26 @@ Two images are involved, and they are not the same thing:
 | What | The pool member's disk: Kairos, the SPIRE agent and its TPM plugin, the one `mediatore` binary, `nsjail`, `nftables` | An ordinary OCI container image: the runtime, the agent framework, the tools, your code |
 | Who chooses it | The operator, once, when the pool is baked ([deploying](deploying.md) step 6) | The requester, per claim: `workload.image` on the claim or the `AgentSandbox` |
 | Who runs in it | `mediatore guest`, as root, outside the jail | Your `workload.args`, as the `sb-` user, inside the jail |
-| How it gets there | Built from `image/Dockerfile`, a Kairos derivative published as `ghcr.io/firestoned/mediatore-guest` ([ADR-0023](../adr/0023-sandbox-vm-image-kairos-derivative.md)); every member boots it | Pulled by the guest at bind into the per-claim tmpfs, as a rootfs for `nsjail`; no container runtime is involved |
+| How it gets there | Built from `image/Dockerfile`, a Kairos derivative published as `ghcr.io/firestoned/mediatore-guest` (more details [here](../adr/0023-sandbox-vm-image-kairos-derivative.md)); every member boots it | Pulled by the guest at bind into the per-claim tmpfs, as a rootfs for `nsjail`; no container runtime is involved |
 
 So "the workload" is your agent packaged as a container image, and the VM is what
-mediatore runs it on. One VM image serves every workload image; the pull credential of
-[ADR-0022](../adr/0022-registry-pull-credentials-from-the-broker.md) is the operator's
+mediatore runs it on. One VM image serves every workload image; the pull credential (more details [here](../adr/0022-registry-pull-credentials-from-the-broker.md)) is the operator's
 because the registry it opens is where the organisation publishes its sanctioned agent
 images, not anything of the user's. Nothing of mediatore's is in your image either: the
-guest bind-mounts the one binary into the jail for the confinement step
-([ADR-0014](../adr/0014-one-binary-roles-as-subcommands.md), [ADR-0024](../adr/0024-landlock-inside-the-jail.md)),
-and the credential never enters the jail at all ([ADR-0025](../adr/0025-phantom-token-egress-proxy.md)).
+guest bind-mounts the one binary into the jail for the confinement step (more details [here](../adr/0014-one-binary-roles-as-subcommands.md) and [here](../adr/0024-landlock-inside-the-jail.md)),
+and the credential never enters the jail at all (more details [here](../adr/0025-phantom-token-egress-proxy.md)).
 [The research agent, front to back](research-agent-walkthrough.md) follows one workload
 image from the team that publishes it to the report it pushes, with the policy notaio
 certifies for it.
 
 `workload.image` is an OCI reference the in-guest agent pulls itself and unpacks into
 `/mnt/sandbox/rootfs`, on a tmpfs mounted for that claim (`nosuid,nodev`, size-bounded;
-[ADR-0021](../adr/0021-sandbox-filesystem-tmpfs-and-rootfs-from-the-registry.md)): every layer is verified against its digest and the
+[more details here](../adr/0021-sandbox-filesystem-tmpfs-and-rootfs-from-the-registry.md)): every layer is verified against its digest and the
 manifest digest is logged with the claim, so a reference pinned by digest
 (`name@sha256:…`) is what makes the record reproducible; a tag is whatever the registry
 says it is at bind time. The registry is reached over HTTPS (Docker Hub, `ghcr.io`,
 your own), anonymously unless the operator configured a credential for it
-(`registries[]` in the broker's config, [ADR-0022](../adr/0022-registry-pull-credentials-from-the-broker.md)): the
+(`registries[]` in the broker's config, [more details here](../adr/0022-registry-pull-credentials-from-the-broker.md)): the
 guest gets that credential with the claim and uses it for the pull; nothing in the jail
 sees it. A reference the broker cannot parse is refused at `POST /v1/claims`
 (`invalid_workload_image`). `tar` and `tar+gzip` layers are accepted, zstd is not yet. `workload.args` is the argv executed
@@ -262,22 +259,22 @@ under nsjail as the per-subject user. The jail gives it:
 
 | Inside the jail | Purpose |
 | --- | --- |
-| `MEDIATORE_EGRESS_PROXY` env (`http://127.0.0.1:3128`) | The **only** way out: a reverse proxy on the VM's loopback, run by the guest as your `sb-` user outside the jail. Call `$MEDIATORE_EGRESS_PROXY/<host>[:<port>]/<path>` and the proxy forwards to `https://<host>:<port>/<path>`, for the `egress` endpoints of the claim's audiences, plus, where the operator has turned `policy.egress` to `enforce`, the direct `egress[]` hosts of the claim's policy bundle, and no other host, trusting the Mozilla roots or the CA the operator named for that audience ([ADR-0025](../adr/0025-phantom-token-egress-proxy.md), [ADR-0030](../adr/0030-policy-egress-enforced-at-the-gateway.md)); in an environment with egress gateways the connection is a tunnel through one of them, opened as your claim, and a gateway's refusal is `502` with `gateway_refused` ([ADR-0028](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md)) |
+| `MEDIATORE_EGRESS_PROXY` env (`http://127.0.0.1:3128`) | The **only** way out: a reverse proxy on the VM's loopback, run by the guest as your `sb-` user outside the jail. Call `$MEDIATORE_EGRESS_PROXY/<host>[:<port>]/<path>` and the proxy forwards to `https://<host>:<port>/<path>`, for the `egress` endpoints of the claim's audiences, plus, where the operator has turned `policy.egress` to `enforce`, the direct `egress[]` hosts of the claim's policy bundle, and no other host, trusting the Mozilla roots or the CA the operator named for that audience (more details [here](../adr/0025-phantom-token-egress-proxy.md) and [here](../adr/0030-policy-egress-enforced-at-the-gateway.md)); in an environment with egress gateways the connection is a tunnel through one of them, opened as your claim, and a gateway's refusal is `502` with `gateway_refused` (more details [here](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md)) |
 | `MEDIATORE_TOKEN` env | A **phantom** token: send it as `Authorization: Bearer $MEDIATORE_TOKEN` and the proxy replaces it with a real token for the host's audience on the way out. The real token lives in the proxy and never enters the jail. On a route without a credential (a policy bundle's direct egress host, or an audience the operator declared `via: none`) the phantom is dropped and the request leaves bare, so a tool that sends it to every host works there too. Any other `Authorization` value is refused (`401`) on every route; no header at all is forwarded bare |
 | The audience's rules | The operator may bound an audience to methods and paths (`audiences[].rules`, nono's `endpoint_rules` shape: `{ method, path }`, `*` one segment, `**` any). A request outside them is refused (`403`) before anything is forwarded; no rules means every method and path |
-| The rootfs (read-only) | Your image's filesystem as pulled: root-owned, setuid bits dropped, no device nodes of its own ([ADR-0021](../adr/0021-sandbox-filesystem-tmpfs-and-rootfs-from-the-registry.md)) |
+| The rootfs (read-only) | Your image's filesystem as pulled: root-owned, setuid bits dropped, no device nodes of its own (more details [here](../adr/0021-sandbox-filesystem-tmpfs-and-rootfs-from-the-registry.md)) |
 | `/dev/null`, `/dev/zero`, `/dev/urandom` | The only device nodes, bind-mounted read-only from the VM (a read-only bind still opens for writing on a device node). Landlock lets the workload write `/dev/null` alone, as a single file; the other two are read-only to it. There is no `/dev` tree, no terminal, no kernel memory. Tools such as `git` fail without `/dev/null` (`could not open '/dev/null'`) |
 | `/work` (writable), tmpfs `/tmp` + `$HOME` | Scratch space; `/work` is your `sb-` user's on the per-claim tmpfs, gone with the unmount at teardown |
-| `/usr/bin/mediatore` (read-only, the same file the guest runs from) | What `nsjail` execs before your argv, for the confinement below; the rootfs ships nothing of mediatore's ([ADR-0014](../adr/0014-one-binary-roles-as-subcommands.md)). `mediatore token` is still in it, with no socket and no route to the broker: inside the jail it does nothing |
-| What ran, on the record | After the pull and the tables, before your command runs, the guest reports the image's manifest digest, the sandbox ruleset's hash and the host table's hash (or that it was missing) to the broker over the node SVID; `mediatore sandbox get <name>` prints the report once it is there ([ADR-0029](../adr/0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md) decision 5), so the record says which bytes and which rules ran |
-| The VM's network, for every uid (with egress gateways) | TCP to the three gateways' data and relay ports, loopback and established traffic, nothing else out and nothing in: the image's host table, loaded before the network ([ADR-0029](../adr/0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md), [ADR-0063](../adr/0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md)). Your image is pulled through the claim's egress proxy and a gateway, so it must live in a registry your namespace was granted, an audience of `role: registry` your claim names (`--audience <registry>`), or the claim is refused with `registry_not_granted`; your workload cannot reach that registry itself (`404 pull_only`) |
-| The VM's network, filtered by the sandbox uid | TCP to the proxy on loopback, and for the proxy's own sockets (the same uid) either the environment's gateways and the broker through their control relay, by address and with no DNS at all, or, in an environment without gateways, the broker, the `egress` endpoints and DNS to the VM's resolvers; everything else the uid sends is logged (`mediatore-sandbox drop:`) and dropped, and a packet to the proxy's port from any other uid is dropped ([ADR-0020](../adr/0020-jail-network-nftables-keyed-by-sandbox-uid.md), [ADR-0025](../adr/0025-phantom-token-egress-proxy.md), [ADR-0028](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md) decision 6) |
-| Landlock, applied before your argv runs | What `nsjail` execs is `mediatore jail-exec`, which confines its own process and then execs your command: writes only to `/work`, `/tmp` and `$HOME` whatever your image's file modes say, TCP `connect()` only to the proxy's port, no `bind()`, signals and abstract sockets scoped to the jail; inherited by every process you start. A write elsewhere fails with `EACCES`, a listener fails at `bind()`, a direct connection to anything fails too ([ADR-0024](../adr/0024-landlock-inside-the-jail.md)). A client tool that binds before it connects (busybox `nc`) fails in the jail too, since Landlock refuses every bind; `wget` and `curl` do not bind |
-| A seccomp filter, applied after Landlock | Your process may open `AF_UNIX` sockets and TCP (stream) sockets over IPv4 and IPv6 and nothing else: `socket(AF_VSOCK)`, `AF_NETLINK` and `AF_PACKET` fail with `EAFNOSUPPORT`, a UDP or raw socket fails with `EPERM` (so the libc resolver cannot resolve a name: use numeric addresses or `/etc/hosts`; the proxy resolves for you), and `io_uring_setup` fails with `EPERM`, so a runtime that probes for `io_uring` falls back to `epoll` ([ADR-0051](../adr/0051-socket-families-and-io-uring-denied-to-the-workload-by-seccomp.md)). Inherited by every process you start |
+| `/usr/bin/mediatore` (read-only, the same file the guest runs from) | What `nsjail` execs before your argv, for the confinement below; the rootfs ships nothing of mediatore's (more details [here](../adr/0014-one-binary-roles-as-subcommands.md)). `mediatore token` is still in it, with no socket and no route to the broker: inside the jail it does nothing |
+| What ran, on the record | After the pull and the tables, before your command runs, the guest reports the image's manifest digest, the sandbox ruleset's hash and the host table's hash (or that it was missing) to the broker over the node SVID; `mediatore sandbox get <name>` prints the report once it is there (more details [here](../adr/0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md)), so the record says which bytes and which rules ran |
+| The VM's network, for every uid (with egress gateways) | TCP to the three gateways' data and relay ports, loopback and established traffic, nothing else out and nothing in: the image's host table, loaded before the network (more details [here](../adr/0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md) and [here](../adr/0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md)). Your image is pulled through the claim's egress proxy and a gateway, so it must live in a registry your namespace was granted, an audience of `role: registry` your claim names (`--audience <registry>`), or the claim is refused with `registry_not_granted`; your workload cannot reach that registry itself (`404 pull_only`) |
+| The VM's network, filtered by the sandbox uid | TCP to the proxy on loopback, and for the proxy's own sockets (the same uid) either the environment's gateways and the broker through their control relay, by address and with no DNS at all, or, in an environment without gateways, the broker, the `egress` endpoints and DNS to the VM's resolvers; everything else the uid sends is logged (`mediatore-sandbox drop:`) and dropped, and a packet to the proxy's port from any other uid is dropped (more details [here](../adr/0020-jail-network-nftables-keyed-by-sandbox-uid.md), [here](../adr/0025-phantom-token-egress-proxy.md) and [here](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md)) |
+| Landlock, applied before your argv runs | What `nsjail` execs is `mediatore jail-exec`, which confines its own process and then execs your command: writes only to `/work`, `/tmp` and `$HOME` whatever your image's file modes say, TCP `connect()` only to the proxy's port, no `bind()`, signals and abstract sockets scoped to the jail; inherited by every process you start. A write elsewhere fails with `EACCES`, a listener fails at `bind()`, a direct connection to anything fails too (more details [here](../adr/0024-landlock-inside-the-jail.md)). A client tool that binds before it connects (busybox `nc`) fails in the jail too, since Landlock refuses every bind; `wget` and `curl` do not bind |
+| A seccomp filter, applied after Landlock | Your process may open `AF_UNIX` sockets and TCP (stream) sockets over IPv4 and IPv6 and nothing else: `socket(AF_VSOCK)`, `AF_NETLINK` and `AF_PACKET` fail with `EAFNOSUPPORT`, a UDP or raw socket fails with `EPERM` (so the libc resolver cannot resolve a name: use numeric addresses or `/etc/hosts`; the proxy resolves for you), and `io_uring_setup` fails with `EPERM`, so a runtime that probes for `io_uring` falls back to `epoll` (more details [here](../adr/0051-socket-families-and-io-uring-denied-to-the-workload-by-seccomp.md)). Inherited by every process you start |
 
 No socket, no token files, no baked-in secrets, and no network beyond the proxy and,
 through it, the endpoints the claim's audiences declare (`audiences[].egress` in the
-broker's config, [ADR-0020](../adr/0020-jail-network-nftables-keyed-by-sandbox-uid.md)):
+broker's config, [more details here](../adr/0020-jail-network-nftables-keyed-by-sandbox-uid.md)):
 an audience with none gives nowhere to go, which is the default until the operator says
 where. A public API your tools reach as themselves, with no token of mediatore's, is an
 audience the operator declares `via: none`: same `egress`, same rules, the phantom dropped
@@ -285,7 +282,7 @@ on the way out. Tools that take a base URL and a bearer from the environment wor
 `ANTHROPIC_BASE_URL=$MEDIATORE_EGRESS_PROXY/api.anthropic.com ANTHROPIC_AUTH_TOKEN=$MEDIATORE_TOKEN`
 for the Anthropic SDKs and Claude Code (or `ANTHROPIC_API_KEY=$MEDIATORE_TOKEN`: the proxy
 recognises the phantom in `x-api-key` when the operator declared that audience `via: secret`
-with that header, [ADR-0032](../adr/0032-operator-held-credentials-as-an-audience-backend.md));
+with that header, [more details here](../adr/0032-operator-held-credentials-as-an-audience-backend.md));
 `OPENAI_BASE_URL=$MEDIATORE_EGRESS_PROXY/api.openai.com/v1 OPENAI_API_KEY=$MEDIATORE_TOKEN`;
 `git clone -c http.extraheader="Authorization: Bearer $MEDIATORE_TOKEN" $MEDIATORE_EGRESS_PROXY/git.home.example/platform/services.git`.
 Nothing in the jail mints, refreshes or caches a token: the proxy does, over the claim's
@@ -295,15 +292,14 @@ The jail sets no `PATH` and reads nothing of the image's configuration (`ENTRYPO
 `ENV`, `WORKDIR`): `workload.args` is the whole argv, so name the interpreter and the
 program by absolute path (`/usr/local/bin/python3 /usr/local/bin/research-agent …`), and
 expect a `127` from the supervisor when a bare name is not under `/bin` or `/usr/bin`.
-What happens when your command exits before the deadline is the claim's `workload.restart`
-([ADR-0033](../adr/0033-a-one-shot-workload-the-restart-policy-and-the-claim-released-when-it-is-done.md)):
+What happens when your command exits before the deadline is the claim's `workload.restart` (more details [here](../adr/0033-a-one-shot-workload-the-restart-policy-and-the-claim-released-when-it-is-done.md)):
 `always` restarts it (the default: an agent that runs until told), `on-failure` restarts a
 non-zero exit and ends the claim on `0` (an agent that runs once), `never` ends the claim
 on any exit. The exit goes on the claim's record and the member is recycled.
 
 What your command prints is, by default, visible on the VM console and nowhere else. Opt the
 claim in with `--logs` (`workload.logs: true`;
-[ADR-0045](../adr/0045-a-sandbox-workloads-output-streamed-to-its-owner.md)) and the guest
+[more details here](../adr/0045-a-sandbox-workloads-output-streamed-to-its-owner.md)) and the guest
 tees stdout and stderr, redacts each line before it leaves the VM (the phantom and every
 secret-bearing value it placed in the jail, literally and in their base64 and percent-encoded
 forms; JWTs, `Authorization` values and private-key PEM blocks by shape), and ships them to the
@@ -315,8 +311,7 @@ oldest lines, which the reader sees as an explicit gap, never silence. Redaction
 and the broker keeps the newest `logs.max_bytes` (1 MiB by default) per claim; the exit code
 stays on `sandbox get`. The broker needs `logs.enabled: true`, or the claim is refused, and
 it stores the output sealed: each batch is encrypted with the broker's OpenBao transit key
-before it is written, so a copy of etcd or a `get secrets` shows ciphertext
-([ADR-0052](../adr/0052-a-sandbox-workloads-stored-output-sealed-per-batch-with-the-transit-key.md)).
+before it is written, so a copy of etcd or a `get secrets` shows ciphertext (more details [here](../adr/0052-a-sandbox-workloads-stored-output-sealed-per-batch-with-the-transit-key.md)).
 If OpenBao is unreachable a read answers `503`; retry it.
 
 Output reaches a follower as it is written, not in bursts. A line is shipped when it ends,
@@ -334,13 +329,13 @@ can ship what the workload has not written yet. The usual remedies are the workl
 
 ### When a socket or `io_uring` call fails in the jail
 
-The seccomp filter ([ADR-0051](../adr/0051-socket-families-and-io-uring-denied-to-the-workload-by-seccomp.md))
+The seccomp filter (more details [here](../adr/0051-socket-families-and-io-uring-denied-to-the-workload-by-seccomp.md))
 is on for every claim and has no setting: no flag, environment variable or claim field relaxes it.
 What it looks like from inside, and what to do:
 
 | You see | Cause | What to do |
 | --- | --- | --- |
-| `socket: Address family not supported by protocol` (`EAFNOSUPPORT`) | A family other than `AF_UNIX`, `AF_INET` or `AF_INET6`: `AF_VSOCK`, `AF_NETLINK`, `AF_PACKET`, `AF_ALG` and the rest | Nothing in the workload needs these. If a runtime enumerates interfaces with `getifaddrs` (some Go and Java runtimes), that is `AF_NETLINK`: it is denied outright today (ADR-0051 open question 2), so avoid the call or tell the operator |
+| `socket: Address family not supported by protocol` (`EAFNOSUPPORT`) | A family other than `AF_UNIX`, `AF_INET` or `AF_INET6`: `AF_VSOCK`, `AF_NETLINK`, `AF_PACKET`, `AF_ALG` and the rest | Nothing in the workload needs these. If a runtime enumerates interfaces with `getifaddrs` (some Go and Java runtimes), that is `AF_NETLINK`: it is denied outright today (more details [here](../adr/0051-socket-families-and-io-uring-denied-to-the-workload-by-seccomp.md)), so avoid the call or tell the operator |
 | `Operation not permitted` (`EPERM`) opening a UDP or raw socket, or a name that will not resolve (`getaddrinfo`, `Temporary failure in name resolution`) | The jail refuses every inet socket that is not a stream, so the libc resolver, which speaks UDP to port 53, cannot run | Use numeric addresses or `/etc/hosts`. Name the proxy by its loopback address (`$MEDIATORE_EGRESS_PROXY`); the proxy resolves hosts for you, outside the jail |
 | `io_uring_setup: Operation not permitted` | `io_uring` is refused | Runtimes that probe for it (libuv, tokio, recent Node and Python event loops) fall back to `epoll` by themselves; one that requires `io_uring` cannot run here |
 | `mount`, `unshare`, `setns`, `bpf`, `perf_event_open` or `userfaultfd` fail with `EPERM` | Refused; already out of reach without capabilities, now independently of them | Not available to a workload |
@@ -422,27 +417,27 @@ Because nothing inbound reaches the VM, pick one of:
 3. **Poll-the-broker.** The caller polls `GET /v1/claims/{name}` for phase and
    deadline; that endpoint mirrors state but never carries workload output. With `--logs`
    the caller can also read what the workload printed, `GET /v1/claims/{name}/logs`
-   (`mediatore sandbox logs`, [ADR-0045](../adr/0045-a-sandbox-workloads-output-streamed-to-its-owner.md)):
+   (`mediatore sandbox logs`, [more details here](../adr/0045-a-sandbox-workloads-output-streamed-to-its-owner.md)):
    the answer of a one-shot agent, redacted in the VM and bounded in size and time, for the
    owner alone. Structured results still travel via pattern 1 or 2.
 
 ## Status and caveats
 
 - Implemented today: path A end to end on any session issuer (Dex with GitHub, Google, Auth0; [issuers](issuers.md)), with the session
-  delegated and refreshed before every issue (ADR-0013, `make check` runs it against
+  delegated and refreshed before every issue (`make check` runs it against
   the fake issuer's real grants); paths A and B on Entra, with the caller's token
-  exchanged On-Behalf-Of and every issue refreshed at Entra (ADR-0016, against the fake
+  exchanged On-Behalf-Of and every issue refreshed at Entra (against the fake
   issuer playing Entra; [the Entra path](the-entra-path.md) has the live run); the SVID
   legs over SPIFFE mTLS (roadmap 01); the claim as a real `VirtualMachineClaim` behind
   an `AgentSandbox` (roadmaps 03 and 08); the persistent store (roadmap 05); the
-  transit sealer (ADR-0015).
+  transit sealer (more details [here](../adr/0015-transit-sealer.md)).
 - Still to come: roadmap 04's live run against a tenant; 02's SPIRE manifests rendered
   into a tracked overlay and `make live-admission-test` against the cluster; 06's tier
   that boots the guest under the image's own units on a Kairos VM; 07's remaining proxy
   items; 11's rollout of `enforce` across the tiers; 12's repository run against Claude.
   See [`ROADMAPS.md`](https://github.com/firestoned/mediatore/blob/main/ROADMAPS.md).
 - Threat model: the workload holds no token since the egress proxy
-  ([ADR-0025](../adr/0025-phantom-token-egress-proxy.md), roadmap 07): what a
+  ([more details here](../adr/0025-phantom-token-egress-proxy.md), roadmap 07): what a
   prompt-injected workload can do is drive requests through the proxy, within the
   audience's rules, while the claim lives (R-3, rewritten). The dial-out pattern narrows
   that to one audience.
