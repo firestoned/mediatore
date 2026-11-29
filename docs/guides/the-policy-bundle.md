@@ -443,6 +443,19 @@ spec:
   maxTtlSeconds: 300
 ```
 
+**A mirror with no credential, and a registry that challenges anyway**
+([ADR-0082](../adr/0082-a-registry-audience-with-no-credential-answers-a-bearer-challenge-anonymously-at-the-proxy.md)).
+A pull from a registry audience with no credential (`backend: none`) is sent with no `Authorization`
+header, as it always was. Some registries answer even an anonymous pull with `401` and a
+`WWW-Authenticate: Bearer realm=...` challenge: their anonymous mode is a token that anyone can ask
+for. Then, and only then, the claim's egress proxy fetches that token itself from the challenge's
+realm (a `GET`, no credential, one request per repository, kept at most five minutes) and sends the
+request again with it; the puller never sees the challenge or the token. The realm is a second host,
+so it must be in the claim's allowlist: list its `host:port` in the policy's direct `egress` (and in
+its ceiling's `egressHosts`). A realm the claim does not list is never contacted; the pull ends
+`pull_failed` and the proxy's log says which host to add. A registry that serves a header-less pull
+needs none of this.
+
 The broker needs the bundle `Role` of `deploy/policy-bundles` in the platform namespace and in each
 sandbox namespace it does not already read policies in. At start it logs `policy.audience_definitions
 (ADR-0055)` with the mode, the platform namespace and the namespaces read, then `audience definition

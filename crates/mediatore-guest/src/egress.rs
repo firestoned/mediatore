@@ -58,7 +58,7 @@ use std::sync::Arc;
 use http::header::{self, HeaderName, HeaderValue};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper_util::rt::TokioIo;
 use jiff::{SignedDuration, Timestamp};
@@ -67,7 +67,7 @@ use mediatore_proto::trip::{
     ClassAction, GuestToProxy, ProxyToGuest, ProxyTraps, ProxyTrip, TRAP_FRAME_MAX, TrapsBody,
     TripClass, TripKind, TripMode,
 };
-use mediatore_proto::{Endpoint, Route, TokenRequest, TokenResponse};
+use mediatore_proto::{Credential, Endpoint, Route, Secret, TokenRequest, TokenResponse};
 use rustls::pki_types::ServerName;
 use tokio::io::AsyncBufReadExt as _;
 use tokio::net::TcpListener;
@@ -710,6 +710,8 @@ pub struct Proxy {
     tls_by_endpoint: HashMap<Endpoint, Arc<rustls::ClientConfig>>,
     /// The claim's traps (ADR-0069), when the guest armed the proxy; `None` under `off`.
     traps: Option<Arc<Traps>>,
+    /// The anonymous tokens a registry with no credential has asked for (ADR-0082), per claim.
+    anon: AnonPulls,
 }
 
 type Body = BoxBody<Bytes, hyper::Error>;
@@ -1235,6 +1237,7 @@ impl Proxy {
             tls: http1_only(tls),
             tls_by_endpoint,
             traps: None,
+            anon: AnonPulls::default(),
         })
     }
 
@@ -1571,18 +1574,45 @@ impl Proxy {
         B: hyper::body::Body<Data = Bytes> + Send + 'static,
         B::Error: Into<BodyError>,
     {
+        self.handle_tunnelled_as(dialer, req, forward, guard, None)
+            .await
+    }
+
+    /// [`Self::handle_tunnelled`] with a credential the caller already holds: `over` goes in as it is, and the token
+    /// source is not asked (the anonymous token of a registry with no credential, ADR-0082).
+    async fn handle_tunnelled_as<B>(
+        &self,
+        dialer: &Dialer,
+        req: Request<B>,
+        forward: Forward<'_>,
+        guard: &Guard,
+        over: Option<Placement>,
+    ) -> Response<Body>
+    where
+        B: hyper::body::Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<BodyError>,
+    {
         let method = req.method().clone();
         let route = forward.route.clone();
-        let placed = match (forward.inject, route.audience.as_deref()) {
-            (true, Some(audience)) => match self.cache.placement(&*self.tokens, audience).await {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    tracing::error!(audience, error = %e, "no token for the proxy");
-                    return refuse(&Refusal::new(StatusCode::BAD_GATEWAY, "token_unavailable"));
+        let placed = if over.is_some() {
+            over
+        } else {
+            match (forward.inject, route.audience.as_deref()) {
+                (true, Some(audience)) => {
+                    match self.cache.placement(&*self.tokens, audience).await {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            tracing::error!(audience, error = %e, "no token for the proxy");
+                            return refuse(&Refusal::new(
+                                StatusCode::BAD_GATEWAY,
+                                "token_unavailable",
+                            ));
+                        }
+                    }
                 }
-            },
-            // `Routes::new` refused a route that injects with no audience; nothing goes in.
-            _ => None,
+                // `Routes::new` refused a route that injects with no audience; nothing goes in.
+                _ => None,
+            }
         };
         let upstream = rewrite(req, &forward, placed.as_ref(), self.routes.owned_headers());
         match connect_and_send(dialer, &route.endpoint, self.tls_for(&route), upstream).await {
@@ -1732,14 +1762,14 @@ impl Proxy {
         let dialers = self.dialer.one_by_one();
         let last = dialers.len().saturating_sub(1);
         for (i, dialer) in dialers.iter().enumerate() {
-            let mut again = Request::new(Full::new(Bytes::new()));
-            *again.method_mut() = parts.method.clone();
-            *again.uri_mut() = parts.uri.clone();
-            *again.version_mut() = parts.version;
-            *again.headers_mut() = parts.headers.clone();
+            let again = pull_request_from(&parts);
             let resp = if placed {
                 self.handle_at_gateway(dialer, again, &forward, &Guard::default())
                     .await
+            } else if forward.route.credential == Credential::None {
+                // A registry audience with no credential: header-less first, the anonymous token flow only when the
+                // registry challenges (ADR-0082).
+                self.pull_anonymous(dialer, &parts, &forward).await
             } else {
                 self.handle_tunnelled(dialer, again, forward.clone(), &Guard::default())
                     .await
@@ -2309,6 +2339,423 @@ pub async fn run(args: EgressArgs) -> anyhow::Result<()> {
     tokio::select! {
         r = serve => r,
         () = link.closed() => anyhow::bail!("the trap socket closed: the proxy ends, and the claim with it (ADR-0069 decision 7)"),
+    }
+}
+
+// The anonymous pull of a registry audience with no credential (ADR-0082): a header-less request first, and the
+// proxy's own token flow only when the registry answers it with a Bearer challenge.
+
+/// The longest a token host's answer may be.
+const ANON_REALM_MAX_BODY: usize = 16 * 1024;
+/// How long one request to a token host may take, whole.
+const ANON_REALM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// How long a token is kept when the token host names no lifetime.
+const ANON_TOKEN_DEFAULT_TTL_SECS: u64 = 60;
+/// The longest a token is kept, whatever the token host says.
+const ANON_TOKEN_MAX_TTL_SECS: u64 = 300;
+
+/// The anonymous tokens a registry route with no credential has asked for: per route (its endpoint), the token the
+/// registry accepted for each repository. Held in this proxy's memory only, and the proxy is per claim.
+#[derive(Default)]
+struct AnonPulls {
+    tokens: std::sync::Mutex<HashMap<Endpoint, HashMap<String, AnonToken>>>,
+}
+
+struct AnonToken {
+    value: Secret,
+    until: std::time::Instant,
+}
+
+impl AnonPulls {
+    /// The token kept for `repository` on `endpoint`, while it is valid.
+    fn fresh(&self, endpoint: &Endpoint, repository: &str) -> Option<Secret> {
+        let tokens = self
+            .tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tokens
+            .get(endpoint)?
+            .get(repository)
+            .filter(|t| t.until > std::time::Instant::now())
+            .map(|t| t.value.clone())
+    }
+
+    fn keep(
+        &self,
+        endpoint: Endpoint,
+        repository: String,
+        value: Secret,
+        ttl: std::time::Duration,
+    ) {
+        let mut tokens = self
+            .tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tokens.entry(endpoint).or_default().insert(
+            repository,
+            AnonToken {
+                value,
+                until: std::time::Instant::now() + ttl,
+            },
+        );
+    }
+
+    fn forget(&self, endpoint: &Endpoint, repository: &str) {
+        let mut tokens = self
+            .tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(by_repository) = tokens.get_mut(endpoint) {
+            by_repository.remove(repository);
+        }
+    }
+}
+
+/// `Bearer realm="…",service="…",scope="…"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BearerChallenge {
+    realm: String,
+    service: Option<String>,
+    scope: Option<String>,
+}
+
+/// The first `Bearer` challenge among a response's `WWW-Authenticate` headers that names a realm. A `Basic` challenge,
+/// or a `Bearer` one with no realm, is `None`: the proxy answers neither.
+fn bearer_challenge(headers: &http::HeaderMap) -> Option<BearerChallenge> {
+    for value in headers.get_all(header::WWW_AUTHENTICATE) {
+        let Ok(value) = value.to_str() else { continue };
+        let value = value.trim();
+        let Some(rest) = value
+            .get(..7)
+            .filter(|scheme| scheme.eq_ignore_ascii_case("bearer "))
+            .map(|_| &value[7..])
+        else {
+            continue;
+        };
+        let (mut realm, mut service, mut scope) = (None, None, None);
+        for (key, val) in challenge_params(rest) {
+            match key.to_ascii_lowercase().as_str() {
+                "realm" => realm = Some(val),
+                "service" => service = Some(val),
+                "scope" => scope = Some(val),
+                _ => {}
+            }
+        }
+        if let Some(realm) = realm {
+            return Some(BearerChallenge {
+                realm,
+                service,
+                scope,
+            });
+        }
+    }
+    None
+}
+
+/// The `key=value` and `key="quoted value"` parameters of a challenge, in order. A quoted value may hold commas and
+/// backslash escapes (a scope lists actions with commas).
+fn challenge_params(s: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut chars = s.chars().peekable();
+    loop {
+        while chars.next_if(|c| c.is_whitespace() || *c == ',').is_some() {}
+        let mut key = String::new();
+        while let Some(c) = chars.next_if(|c| *c != '=' && *c != ',') {
+            key.push(c);
+        }
+        if chars.next_if_eq(&'=').is_none() {
+            if key.trim().is_empty() {
+                return out;
+            }
+            continue;
+        }
+        let mut value = String::new();
+        if chars.next_if_eq(&'"').is_some() {
+            while let Some(c) = chars.next() {
+                match c {
+                    '"' => break,
+                    '\\' => value.extend(chars.next()),
+                    c => value.push(c),
+                }
+            }
+        } else {
+            while let Some(c) = chars.next_if(|c| *c != ',') {
+                value.push(c);
+            }
+        }
+        out.push((key.trim().to_owned(), value.trim().to_owned()));
+    }
+}
+
+/// The repository a registry API path names (`/v2/<name>/manifests/…`, `blobs`, `tags`, `referrers`), or the empty
+/// string for a path that names none (the `/v2/` ping): the key a token is kept under.
+fn repository_of(path_and_query: &str) -> String {
+    let path = path_and_query.split('?').next().unwrap_or_default();
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    if segments.first() != Some(&"v2") {
+        return String::new();
+    }
+    match segments
+        .iter()
+        .position(|s| matches!(*s, "manifests" | "blobs" | "tags" | "referrers"))
+    {
+        Some(end) if end > 1 => segments[1..end].join("/"),
+        _ => String::new(),
+    }
+}
+
+/// Why a challenge's realm is not contacted.
+#[derive(Debug, PartialEq, Eq)]
+enum RealmRefusal {
+    /// Not a URL with an authority.
+    Malformed,
+    /// Not `https`.
+    NotHttps,
+    /// Its host and port are not a route of the claim with no credential.
+    NotARoute,
+}
+
+impl RealmRefusal {
+    const fn reason(&self) -> &'static str {
+        match self {
+            Self::Malformed => "the realm is not a URL the proxy can use",
+            Self::NotHttps => "the realm is not https",
+            Self::NotARoute => {
+                "the realm's host is not a route of this claim with no credential: list it in the policy's egress"
+            }
+        }
+    }
+}
+
+/// The route a challenge's realm names, when the proxy may contact it: `https`, and a host and port that are the
+/// endpoint of a route of this claim with no credential (the registry's own, or a policy's direct egress). Any other
+/// realm is never opened, whatever the registry says.
+fn realm_route<'a>(routes: &'a Routes, realm: &str) -> Result<&'a Route, RealmRefusal> {
+    let uri: http::Uri = realm.parse().map_err(|_| RealmRefusal::Malformed)?;
+    let host = uri.host().ok_or(RealmRefusal::Malformed)?;
+    if uri.scheme_str() != Some("https") {
+        return Err(RealmRefusal::NotHttps);
+    }
+    let endpoint: Endpoint = format!("{host}:{}", uri.port_u16().unwrap_or(443))
+        .parse()
+        .map_err(|_| RealmRefusal::Malformed)?;
+    routes
+        .by_endpoint
+        .get(&endpoint)
+        .filter(|r| r.credential == Credential::None)
+        .ok_or(RealmRefusal::NotARoute)
+}
+
+/// Percent-encoded for a query value: everything but the unreserved characters.
+fn query_encode(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// The token a token host's answer holds (`token`, or `access_token`) and the lifetime it names, if any.
+fn anonymous_token(body: &[u8]) -> Option<(Secret, Option<u64>)> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let token = ["token", "access_token"]
+        .iter()
+        .find_map(|k| v.get(k).and_then(serde_json::Value::as_str))
+        .filter(|t| !t.is_empty())?;
+    Some((
+        Secret(token.to_owned()),
+        v.get("expires_in").and_then(serde_json::Value::as_u64),
+    ))
+}
+
+/// How long a token is kept: what its host says, at most [`ANON_TOKEN_MAX_TTL_SECS`], and
+/// [`ANON_TOKEN_DEFAULT_TTL_SECS`] when it says nothing.
+fn anonymous_token_ttl(expires_in: Option<u64>) -> std::time::Duration {
+    std::time::Duration::from_secs(
+        expires_in
+            .unwrap_or(ANON_TOKEN_DEFAULT_TTL_SECS)
+            .min(ANON_TOKEN_MAX_TTL_SECS),
+    )
+}
+
+/// `Authorization: Bearer <token>`, as the proxy places it. `None` for a token that is not a header value.
+fn bearer_placement(token: &Secret) -> Option<Placement> {
+    let mut value = HeaderValue::from_str(&format!("Bearer {}", token.0)).ok()?;
+    value.set_sensitive(true);
+    Some(Placement {
+        header: header::AUTHORIZATION,
+        value,
+        extra: Vec::new(),
+    })
+}
+
+/// The puller's request again, with no body (a pull request has none), to be sent once more.
+fn pull_request_from(parts: &http::request::Parts) -> Request<Full<Bytes>> {
+    let mut again = Request::new(Full::new(Bytes::new()));
+    *again.method_mut() = parts.method.clone();
+    *again.uri_mut() = parts.uri.clone();
+    *again.version_mut() = parts.version;
+    *again.headers_mut() = parts.headers.clone();
+    again
+}
+
+impl Proxy {
+    /// A pull request on a registry route with no credential (ADR-0082): sent with no header, as such a route always
+    /// was. A registry that answers it with anything but `401` is open and no token is fetched. A `401` with a Bearer
+    /// challenge starts the anonymous token flow ([`Self::challenge_and_retry`]); a token kept from an earlier
+    /// challenge for the same repository goes first, so a pull of many blobs is not a `401` each.
+    async fn pull_anonymous(
+        &self,
+        dialer: &Dialer,
+        parts: &http::request::Parts,
+        forward: &Forward<'_>,
+    ) -> Response<Body> {
+        let endpoint = &forward.route.endpoint;
+        let repository = repository_of(&forward.path_and_query);
+        if let Some(placement) = self
+            .anon
+            .fresh(endpoint, &repository)
+            .and_then(|t| bearer_placement(&t))
+        {
+            let resp = self
+                .handle_tunnelled_as(
+                    dialer,
+                    pull_request_from(parts),
+                    forward.clone(),
+                    &Guard::default(),
+                    Some(placement),
+                )
+                .await;
+            if resp.status() != StatusCode::UNAUTHORIZED {
+                return resp;
+            }
+            // The registry stopped accepting it: forget it and ask again through the challenge.
+            self.anon.forget(endpoint, &repository);
+            return self
+                .challenge_and_retry(dialer, parts, forward, &repository, resp)
+                .await;
+        }
+        let resp = self
+            .handle_tunnelled(
+                dialer,
+                pull_request_from(parts),
+                forward.clone(),
+                &Guard::default(),
+            )
+            .await;
+        if resp.status() != StatusCode::UNAUTHORIZED {
+            return resp;
+        }
+        self.challenge_and_retry(dialer, parts, forward, &repository, resp)
+            .await
+    }
+
+    /// `first` was a `401`. With a Bearer challenge whose realm the proxy may contact, fetch an anonymous token from it
+    /// and send the request once more with it; the answer to that is final. Any other `401` is returned as it came, and
+    /// a refused or failed token fetch leaves it standing, with the reason in the proxy's log.
+    async fn challenge_and_retry(
+        &self,
+        dialer: &Dialer,
+        parts: &http::request::Parts,
+        forward: &Forward<'_>,
+        repository: &str,
+        first: Response<Body>,
+    ) -> Response<Body> {
+        let Some(challenge) = bearer_challenge(first.headers()) else {
+            return first;
+        };
+        let route = forward.route;
+        let (token, ttl) = match self.anonymous_realm_token(dialer, &challenge).await {
+            Ok(t) => t,
+            Err(why) => {
+                tracing::warn!(registry = %route.endpoint, reason = why, "the registry asked for a token and none was fetched; its 401 stands");
+                return first;
+            }
+        };
+        let Some(placement) = bearer_placement(&token) else {
+            tracing::warn!(registry = %route.endpoint, "the token the realm gave is not a header value; the registry's 401 stands");
+            return first;
+        };
+        self.anon
+            .keep(route.endpoint.clone(), repository.to_owned(), token, ttl);
+        self.handle_tunnelled_as(
+            dialer,
+            pull_request_from(parts),
+            forward.clone(),
+            &Guard::default(),
+            Some(placement),
+        )
+        .await
+    }
+
+    /// One anonymous token from `challenge`'s realm (ADR-0082 decisions 3 and 4): a `GET` of the realm with the
+    /// challenge's service and scope, no credential header, through the same dialer as any request of this claim (so
+    /// the gateway's authorizer decides it), no redirect followed, the answer capped.
+    async fn anonymous_realm_token(
+        &self,
+        dialer: &Dialer,
+        challenge: &BearerChallenge,
+    ) -> Result<(Secret, std::time::Duration), &'static str> {
+        let realm = realm_route(&self.routes, &challenge.realm).map_err(|e| e.reason())?;
+        let uri: http::Uri = challenge
+            .realm
+            .parse()
+            .map_err(|_| "the realm is not a URL")?;
+        let mut query = uri.query().map(str::to_owned).unwrap_or_default();
+        for (name, value) in [("service", &challenge.service), ("scope", &challenge.scope)] {
+            if let Some(value) = value {
+                if !query.is_empty() {
+                    query.push('&');
+                }
+                query.push_str(name);
+                query.push('=');
+                query.push_str(&query_encode(value));
+            }
+        }
+        let target = if query.is_empty() {
+            uri.path().to_owned()
+        } else {
+            format!("{}?{query}", uri.path())
+        };
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(target)
+            .header(header::HOST, host_header(&realm.endpoint))
+            .header(header::ACCEPT, "application/json")
+            .header(
+                header::USER_AGENT,
+                concat!("mediatore-egress-proxy/", env!("CARGO_PKG_VERSION")),
+            )
+            .body(Full::new(Bytes::new()))
+            .map_err(|_| "the realm request could not be built")?;
+        let sent = tokio::time::timeout(
+            ANON_REALM_TIMEOUT,
+            connect_and_send(dialer, &realm.endpoint, self.tls_for(realm), req),
+        )
+        .await;
+        let Ok(Ok((resp, _via))) = sent else {
+            return Err("the token host could not be reached");
+        };
+        // A redirect is not followed: it would leave the hosts the claim's allowlist names.
+        if resp.status() != StatusCode::OK {
+            return Err("the token host did not answer 200");
+        }
+        let body = tokio::time::timeout(
+            ANON_REALM_TIMEOUT,
+            Limited::new(resp.into_body(), ANON_REALM_MAX_BODY).collect(),
+        )
+        .await;
+        let Ok(Ok(body)) = body else {
+            return Err("the token host's answer was too large or could not be read");
+        };
+        let (token, expires_in) =
+            anonymous_token(&body.to_bytes()).ok_or("the token host's answer holds no token")?;
+        Ok((token, anonymous_token_ttl(expires_in)))
     }
 }
 
@@ -5707,5 +6154,582 @@ mod tests {
             "the proxy stays up: the kill ends it, not the word"
         );
         guest.abort();
+    }
+
+    // ADR-0082: a registry route with no credential is pulled header-less first, and only a Bearer challenge starts the
+    // proxy's anonymous token flow. The registry and the token host are real TLS servers (the test kit's), reached
+    // directly, so the proxy's own requests and the headers on them are what the tests read.
+
+    /// How the fake registry answers.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RegistryMode {
+        /// `200` to anything.
+        Open,
+        /// `200` to `Bearer tok-1`, a Bearer challenge to everything else.
+        Challenge,
+        /// A Bearer challenge even to `Bearer tok-1`.
+        Always401,
+        /// A `Basic` challenge.
+        Basic,
+    }
+
+    /// How the fake token host answers.
+    #[derive(Clone)]
+    enum RealmMode {
+        Token,
+        Oversize,
+        Redirect(String),
+    }
+
+    struct RegistryState {
+        mode: std::sync::Mutex<RegistryMode>,
+        realm: std::sync::Mutex<String>,
+        /// The `Authorization` of each request, in order.
+        seen: std::sync::Mutex<Vec<(String, Option<String>)>>,
+    }
+
+    impl RegistryState {
+        fn answer(&self, req: &axum::extract::Request) -> axum::response::Response {
+            let auth = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            self.seen
+                .lock()
+                .unwrap()
+                .push((req.uri().path().to_owned(), auth.clone()));
+            let ok = || {
+                axum::response::Response::builder()
+                    .status(200)
+                    .body(axum::body::Body::from("manifest"))
+                    .unwrap()
+            };
+            let challenge = |value: String| {
+                axum::response::Response::builder()
+                    .status(401)
+                    .header("www-authenticate", value)
+                    .body(axum::body::Body::empty())
+                    .unwrap()
+            };
+            let bearer = || {
+                format!(
+                    "Bearer realm=\"{}\",service=\"reg\",scope=\"repository:team/tool:pull\"",
+                    self.realm.lock().unwrap()
+                )
+            };
+            match *self.mode.lock().unwrap() {
+                RegistryMode::Open => ok(),
+                RegistryMode::Challenge => {
+                    if auth.as_deref() == Some("Bearer tok-1") {
+                        ok()
+                    } else {
+                        challenge(bearer())
+                    }
+                }
+                RegistryMode::Always401 => challenge(bearer()),
+                RegistryMode::Basic => challenge("Basic realm=\"reg\"".into()),
+            }
+        }
+
+        fn authorizations(&self) -> Vec<Option<String>> {
+            self.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, a)| a.clone())
+                .collect()
+        }
+    }
+
+    struct RealmState {
+        mode: RealmMode,
+        /// The target and whether an `Authorization` came with it, per request.
+        seen: std::sync::Mutex<Vec<(String, bool)>>,
+    }
+
+    impl RealmState {
+        fn answer(&self, req: &axum::extract::Request) -> axum::response::Response {
+            self.seen.lock().unwrap().push((
+                req.uri().to_string(),
+                req.headers().contains_key("authorization"),
+            ));
+            let builder = axum::response::Response::builder();
+            match &self.mode {
+                RealmMode::Token => builder
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        r#"{"token":"tok-1","expires_in":300}"#,
+                    )),
+                RealmMode::Oversize => builder.status(200).body(axum::body::Body::from(format!(
+                    "{{\"token\":\"{}\"}}",
+                    "a".repeat(40_000)
+                ))),
+                RealmMode::Redirect(to) => builder
+                    .status(302)
+                    .header("location", to.as_str())
+                    .body(axum::body::Body::empty()),
+            }
+            .unwrap()
+        }
+
+        fn hits(&self) -> usize {
+            self.seen.lock().unwrap().len()
+        }
+    }
+
+    struct AnonHarness {
+        pull: String,
+        host: String,
+        registry: Arc<RegistryState>,
+        realm: Arc<RealmState>,
+        _servers: (TlsUpstream, TlsUpstream),
+        _task: tokio::task::JoinHandle<()>,
+    }
+
+    use mediatore_testkit::TlsUpstream;
+
+    async fn upstream_of<S: Send + Sync + 'static>(
+        state: Arc<S>,
+        answer: fn(&S, &axum::extract::Request) -> axum::response::Response,
+    ) -> TlsUpstream {
+        TlsUpstream::start(
+            axum::Router::new().fallback(move |req: axum::extract::Request| {
+                let state = state.clone();
+                async move { answer(&state, &req) }
+            }),
+        )
+        .await
+    }
+
+    /// The realm the registry's challenge names: `Named` is the token host that is a route of the claim, `Stray` a TLS
+    /// host that is not, `PlainHttp` the right host over `http`.
+    #[derive(Clone, Copy)]
+    enum Names {
+        Named,
+        Stray,
+        PlainHttp,
+    }
+
+    async fn anon_harness(mode: RegistryMode, realm_mode: RealmMode, names: Names) -> AnonHarness {
+        let realm = Arc::new(RealmState {
+            mode: realm_mode,
+            seen: std::sync::Mutex::default(),
+        });
+        let realm_server = upstream_of(realm.clone(), RealmState::answer).await;
+        let stray = Arc::new(RealmState {
+            mode: RealmMode::Token,
+            seen: std::sync::Mutex::default(),
+        });
+        let stray_server = upstream_of(stray.clone(), RealmState::answer).await;
+        let realm_url = match names {
+            Names::Named => format!("https://127.0.0.1:{}/token", realm_server.addr.port()),
+            Names::Stray => format!("https://127.0.0.1:{}/token", stray_server.addr.port()),
+            Names::PlainHttp => format!("http://127.0.0.1:{}/token", realm_server.addr.port()),
+        };
+        let registry = Arc::new(RegistryState {
+            mode: std::sync::Mutex::new(mode),
+            realm: std::sync::Mutex::new(realm_url),
+            seen: std::sync::Mutex::default(),
+        });
+        let registry_server = upstream_of(registry.clone(), RegistryState::answer).await;
+        let host = format!("127.0.0.1:{}", registry_server.addr.port());
+        let routes = vec![
+            // The registry audience with no credential (`via: none`, `role: registry`): pull-only.
+            Route {
+                credential: Credential::None,
+                pull_only: true,
+                ca_pem: Some(registry_server.ca_pem()),
+                ..route("mirror", &host, &[("GET", "/v2/**"), ("HEAD", "/v2/**")])
+            },
+            // The token host, as a policy's direct egress renders it: no audience, no credential.
+            Route {
+                audience: None,
+                credential: Credential::None,
+                ca_pem: Some(realm_server.ca_pem()),
+                ..route("-", &format!("127.0.0.1:{}", realm_server.addr.port()), &[])
+            },
+        ];
+        let proxy = Arc::new(
+            Proxy::with_webpki_roots(
+                Routes::new(routes).unwrap(),
+                phantom(),
+                Arc::new(NoTokens),
+                Dialer::Direct,
+            )
+            .unwrap(),
+        );
+        let pull = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pull_base = format!("http://{}", pull.local_addr().unwrap());
+        let serve_host = host.clone();
+        let task = tokio::spawn(async move {
+            let _ = proxy.serve_pull(pull, serve_host).await;
+        });
+        AnonHarness {
+            pull: pull_base,
+            host,
+            registry,
+            realm,
+            _servers: (registry_server, realm_server),
+            _task: task,
+        }
+    }
+
+    impl AnonHarness {
+        async fn get(&self, path: &str) -> reqwest::Response {
+            workload()
+                .get(format!("{}/{}{path}", self.pull, self.host))
+                .send()
+                .await
+                .unwrap()
+        }
+    }
+
+    const MANIFEST: &str = "/v2/team/tool/manifests/v1";
+    const BLOB: &str = "/v2/team/tool/blobs/sha256:abc";
+
+    #[tokio::test]
+    async fn a_registry_that_serves_a_header_less_pull_gets_no_token_request() {
+        let h = anon_harness(RegistryMode::Open, RealmMode::Token, Names::Named).await;
+        let resp = h.get(MANIFEST).await;
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.text().await.unwrap(), "manifest");
+        assert_eq!(
+            h.registry.authorizations(),
+            vec![None],
+            "no header went out"
+        );
+        assert_eq!(h.realm.hits(), 0, "no realm was contacted");
+    }
+
+    #[tokio::test]
+    async fn a_challenge_is_answered_with_one_anonymous_token_and_one_retry() {
+        let h = anon_harness(RegistryMode::Challenge, RealmMode::Token, Names::Named).await;
+        let resp = h.get(MANIFEST).await;
+        assert_eq!(
+            resp.status(),
+            200,
+            "the puller sees the answer, not the challenge"
+        );
+        assert!(resp.headers().get("www-authenticate").is_none());
+        for (name, value) in resp.headers() {
+            assert!(
+                !value.to_str().unwrap_or_default().contains("tok-1"),
+                "{name} must not carry the token to the puller"
+            );
+        }
+        assert_eq!(resp.text().await.unwrap(), "manifest");
+        assert_eq!(
+            h.registry.authorizations(),
+            vec![None, Some("Bearer tok-1".to_owned())],
+            "the header-less request first, then one retry with the token"
+        );
+        let seen = h.realm.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "one realm request");
+        assert!(
+            seen[0].0.contains("service=reg") && seen[0].0.contains("scope=repository"),
+            "the challenge's service and scope: {}",
+            seen[0].0
+        );
+        assert!(
+            !seen[0].1,
+            "the realm request carries no credential of any kind"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_token_is_kept_per_repository_and_sent_first_on_the_next_request() {
+        let h = anon_harness(RegistryMode::Challenge, RealmMode::Token, Names::Named).await;
+        assert_eq!(h.get(MANIFEST).await.status(), 200);
+        assert_eq!(h.get(BLOB).await.status(), 200);
+        assert_eq!(
+            h.registry.authorizations(),
+            vec![
+                None,
+                Some("Bearer tok-1".to_owned()),
+                Some("Bearer tok-1".to_owned())
+            ],
+            "the second request carries the token at once: no second 401"
+        );
+        assert_eq!(h.realm.hits(), 1, "and no second token request");
+    }
+
+    #[tokio::test]
+    async fn a_realm_that_is_not_a_route_of_the_claim_is_not_contacted() {
+        let h = anon_harness(RegistryMode::Challenge, RealmMode::Token, Names::Stray).await;
+        let resp = h.get(MANIFEST).await;
+        assert_eq!(resp.status(), 401, "the registry's refusal stands");
+        assert_eq!(
+            h.registry.authorizations(),
+            vec![None],
+            "and nothing is retried"
+        );
+        assert_eq!(h.realm.hits(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_realm_over_plain_http_is_not_contacted() {
+        let h = anon_harness(RegistryMode::Challenge, RealmMode::Token, Names::PlainHttp).await;
+        assert_eq!(h.get(MANIFEST).await.status(), 401);
+        assert_eq!(h.registry.authorizations(), vec![None]);
+        assert_eq!(h.realm.hits(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_basic_challenge_is_not_answered() {
+        let h = anon_harness(RegistryMode::Basic, RealmMode::Token, Names::Named).await;
+        assert_eq!(h.get(MANIFEST).await.status(), 401);
+        assert_eq!(h.registry.authorizations(), vec![None]);
+        assert_eq!(h.realm.hits(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_second_401_after_the_token_is_the_pulls_refusal() {
+        let h = anon_harness(RegistryMode::Always401, RealmMode::Token, Names::Named).await;
+        assert_eq!(h.get(MANIFEST).await.status(), 401);
+        assert_eq!(
+            h.registry.authorizations(),
+            vec![None, Some("Bearer tok-1".to_owned())],
+            "one retry and no more"
+        );
+        assert_eq!(h.realm.hits(), 1, "one token request, not a loop");
+    }
+
+    #[tokio::test]
+    async fn an_oversize_realm_answer_is_refused() {
+        let h = anon_harness(RegistryMode::Challenge, RealmMode::Oversize, Names::Named).await;
+        assert_eq!(h.get(MANIFEST).await.status(), 401);
+        assert_eq!(
+            h.registry.authorizations(),
+            vec![None],
+            "no retry on a refused token"
+        );
+        assert_eq!(h.realm.hits(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_from_the_realm_is_not_followed() {
+        let h = anon_harness(
+            RegistryMode::Challenge,
+            RealmMode::Redirect("https://127.0.0.1:1/elsewhere".into()),
+            Names::Named,
+        )
+        .await;
+        assert_eq!(h.get(MANIFEST).await.status(), 401);
+        assert_eq!(h.registry.authorizations(), vec![None]);
+        assert_eq!(h.realm.hits(), 1, "asked once, the redirect not followed");
+    }
+
+    #[tokio::test]
+    async fn a_registry_that_was_open_and_starts_challenging_is_still_served() {
+        let h = anon_harness(RegistryMode::Open, RealmMode::Token, Names::Named).await;
+        assert_eq!(h.get(MANIFEST).await.status(), 200);
+        *h.registry.mode.lock().unwrap() = RegistryMode::Challenge;
+        assert_eq!(
+            h.get(BLOB).await.status(),
+            200,
+            "the 401 is answered through the token flow"
+        );
+        assert_eq!(
+            h.registry.authorizations(),
+            vec![None, None, Some("Bearer tok-1".to_owned())]
+        );
+        assert_eq!(h.realm.hits(), 1);
+    }
+
+    #[test]
+    fn a_bearer_challenge_is_read_with_quoted_commas_and_any_case() {
+        let mut h = http::HeaderMap::new();
+        h.append(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Basic realm=\"reg\""),
+        );
+        h.append(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static(
+                "bEaReR realm=\"https://auth.home.example/token\", service=\"reg\" ,scope=\"repository:a/b:pull,push\"",
+            ),
+        );
+        assert_eq!(
+            bearer_challenge(&h),
+            Some(BearerChallenge {
+                realm: "https://auth.home.example/token".into(),
+                service: Some("reg".into()),
+                scope: Some("repository:a/b:pull,push".into()),
+            }),
+            "the Bearer one among several, a comma inside quotes kept"
+        );
+        let mut unquoted = http::HeaderMap::new();
+        unquoted.insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer realm=https://auth.home.example/t,service=reg"),
+        );
+        assert_eq!(
+            bearer_challenge(&unquoted).map(|c| (c.realm, c.service, c.scope)),
+            Some((
+                "https://auth.home.example/t".into(),
+                Some("reg".into()),
+                None
+            ))
+        );
+        for no_realm in ["Bearer service=\"reg\"", "Bearer", "Basic realm=\"x\"", ""] {
+            let mut none = http::HeaderMap::new();
+            none.insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_str(no_realm).unwrap(),
+            );
+            assert_eq!(
+                bearer_challenge(&none),
+                None,
+                "{no_realm:?} names no realm to answer"
+            );
+        }
+        assert_eq!(bearer_challenge(&http::HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn the_repository_a_token_is_kept_under_is_the_name_in_the_registry_path() {
+        for (path, repository) in [
+            ("/v2/team/tool/manifests/v1", "team/tool"),
+            ("/v2/tool/blobs/sha256:abc?x=1", "tool"),
+            ("/v2/a/b/c/tags/list", "a/b/c"),
+            ("/v2/", ""),
+            ("/v2", ""),
+            ("/other/manifests/x", ""),
+        ] {
+            assert_eq!(repository_of(path), repository, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_realm_is_contacted_only_over_https_and_only_on_a_route_with_no_credential() {
+        let none = |audience: Option<&str>, endpoint: &str| Route {
+            audience: audience.map(Into::into),
+            credential: Credential::None,
+            ..route("x", endpoint, &[])
+        };
+        let routes = Routes::new(vec![
+            none(None, "auth.home.example:443"),
+            none(Some("mirror"), "mirror.home.example:8443"),
+            route("token", "tokens.home.example:443", &[]),
+            placed("placed.home.example:443", Some(3133), &[]),
+        ])
+        .unwrap();
+        let ok = |realm: &str| realm_route(&routes, realm).map(|r| r.endpoint.to_string());
+        assert_eq!(
+            ok("https://auth.home.example/token"),
+            Ok("auth.home.example:443".into())
+        );
+        assert_eq!(
+            ok("https://mirror.home.example:8443/v2/token?x=1"),
+            Ok("mirror.home.example:8443".into()),
+            "the registry's own route is a realm too, on its own port"
+        );
+        assert_eq!(
+            ok("http://auth.home.example/token"),
+            Err(RealmRefusal::NotHttps)
+        );
+        assert_eq!(
+            ok("https://elsewhere.home.example/token"),
+            Err(RealmRefusal::NotARoute)
+        );
+        assert_eq!(
+            ok("https://auth.home.example:8443/token"),
+            Err(RealmRefusal::NotARoute),
+            "the port is part of the endpoint"
+        );
+        assert_eq!(
+            ok("https://tokens.home.example/token"),
+            Err(RealmRefusal::NotARoute),
+            "a token route is never a realm: nothing of the audience's goes there"
+        );
+        assert_eq!(
+            ok("https://placed.home.example/token"),
+            Err(RealmRefusal::NotARoute)
+        );
+        assert_eq!(ok("not a url"), Err(RealmRefusal::Malformed));
+    }
+
+    #[test]
+    fn the_token_answer_the_lifetime_and_the_query_are_read_strictly() {
+        let (token, expires) = anonymous_token(br#"{"token":"t1","expires_in":120}"#).unwrap();
+        assert_eq!((token.0.as_str(), expires), ("t1", Some(120)));
+        assert_eq!(
+            anonymous_token(br#"{"access_token":"t2"}"#).map(|(t, e)| (t.0, e)),
+            Some(("t2".into(), None))
+        );
+        for bad in [
+            &br#"{"token":""}"#[..],
+            br#"{"token":5}"#,
+            b"not json",
+            b"{}",
+        ] {
+            assert!(
+                anonymous_token(bad).is_none(),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        let secs = |e| anonymous_token_ttl(e).as_secs();
+        assert_eq!(secs(None), 60, "no lifetime named: a minute");
+        assert_eq!(secs(Some(120)), 120);
+        assert_eq!(
+            secs(Some(9000)),
+            300,
+            "never longer than five minutes, whatever the host says"
+        );
+        assert_eq!(
+            secs(Some(0)),
+            0,
+            "a token that is already expired is kept for no time"
+        );
+        assert_eq!(
+            query_encode("repository:team/tool:pull,push"),
+            "repository%3Ateam%2Ftool%3Apull%2Cpush"
+        );
+        assert_eq!(query_encode("reg.home-1_~"), "reg.home-1_~");
+    }
+
+    #[test]
+    fn a_kept_token_expires_is_replaced_and_never_prints() {
+        let anon = AnonPulls::default();
+        let e: Endpoint = "mirror.home.example:443".parse().unwrap();
+        anon.keep(
+            e.clone(),
+            "team/tool".into(),
+            Secret("tok-secret".into()),
+            std::time::Duration::from_secs(60),
+        );
+        assert_eq!(
+            anon.fresh(&e, "team/tool").map(|t| t.0),
+            Some("tok-secret".into())
+        );
+        assert!(anon.fresh(&e, "other/repo").is_none(), "per repository");
+        anon.forget(&e, "team/tool");
+        assert!(anon.fresh(&e, "team/tool").is_none());
+        anon.keep(
+            e.clone(),
+            "team/tool".into(),
+            Secret("tok-secret".into()),
+            std::time::Duration::ZERO,
+        );
+        assert!(
+            anon.fresh(&e, "team/tool").is_none(),
+            "an expired token is not served"
+        );
+        let placement = bearer_placement(&Secret("tok-secret".into())).unwrap();
+        assert!(
+            placement.value.is_sensitive(),
+            "the header value is marked sensitive"
+        );
+        assert!(
+            !format!("{:?}", Secret("tok-secret".into())).contains("tok-secret"),
+            "a Secret prints nothing"
+        );
+        assert!(
+            bearer_placement(&Secret("a\nb".into())).is_none(),
+            "not a header value"
+        );
     }
 }
