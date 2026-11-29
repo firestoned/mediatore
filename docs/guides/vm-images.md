@@ -8,10 +8,10 @@ mediatore ships two VM images, both Kairos OCI images that banlieue turns into d
 | Image | Dockerfile | Published as | What boots it |
 | --- | --- | --- | --- |
 | VM base | `image/base/Dockerfile` | `ghcr.io/firestoned/mediatore-vm-base` | nothing directly: the two below are built `FROM` it |
-| Sandbox (guest) | `image/Dockerfile` | `ghcr.io/firestoned/mediatore-guest` | every pool member ([ADR-0023](../adr/0023-sandbox-vm-image-kairos-derivative.md)) |
-| Egress gateway | `image/gateway/Dockerfile` | `ghcr.io/firestoned/mediatore-gateway` | the three gateway VMs ([ADR-0028](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md) decision 10) |
+| Sandbox (guest) | `image/Dockerfile` | `ghcr.io/firestoned/mediatore-guest` | every pool member (more details [here](../adr/0023-sandbox-vm-image-kairos-derivative.md)) |
+| Egress gateway | `image/gateway/Dockerfile` | `ghcr.io/firestoned/mediatore-gateway` | the three gateway VMs (more details [here](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md)) |
 
-The split is [ADR-0067](../adr/0067-the-vm-images-are-overlays-on-a-replaceable-base.md).
+More details on the split [here](../adr/0067-the-vm-images-are-overlays-on-a-replaceable-base.md).
 
 ## The layering
 
@@ -54,7 +54,7 @@ must carry the same drop-in.
 
 ## What the images carry for tripwires
 
-[ADR-0070](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md) counts what the host tables drop
+Tripwires (more details [here](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)) count what the host tables drop
 and no honest machine sends; nothing new is accepted in either image.
 
 - **The gateway** gains a fifth service user, `mediatore-probes`, in no group but its own, and two units:
@@ -121,7 +121,7 @@ proves your base did not bring back a listener, a binary under `/usr/local` or a
 banlieue takes a Kairos OCI image as a `kind: Url` source: its image builder (the
 kairos-operator's `OSArtifact`) builds a disk from `importFrom`, a raw disk for
 `cloud-hypervisor` and `libvirt`, and for `azure` it also publishes that disk to an Azure
-Compute Gallery (banlieue ADR-0162). Pin the image by digest; `ref` is required by the
+Compute Gallery. Pin the image by digest; `ref` is required by the
 schema and ignored for `Url` sources. One `VMImage` can carry a source per provider class:
 
 ```yaml
@@ -163,15 +163,15 @@ The cloud-config layers, the class and the gateway's equivalent are
 
 ## On Azure
 
-An image banlieue boots on Azure must meet banlieue ADR-0163 decision 3. **Neither
+An image banlieue boots on Azure must meet banlieue's requirements for Azure images. **Neither
 mediatore image does today**, and the base is where that work belongs:
 
 - **customData from the provisioning disk.** The image must read `ovf-env.xml` from the
   provisioning disk (UDF) and decode `<CustomData>` early enough that its stages run in this
   boot. The sandbox image's datasource stage reads `cdrom`, `config-drive` and `vmware`
-  only (`image/oem/00_datasource.yaml`, ADR-0063 decision 8). The gateway image keeps the
+  only (`image/oem/00_datasource.yaml`). The gateway image keeps the
   Kairos default list, which names an `azure` provider, but that one is the metadata-service
-  path, read too late in the boot (banlieue ADR-0163 finding 4), not the provisioning disk.
+  path, read too late in the boot, not the provisioning disk.
 - **Report ready to WireServer**, retrying until a 2xx once a route exists, and only after
   user data is applied (for the sandbox image, after the agent has attested). Nothing in
   either image does this.

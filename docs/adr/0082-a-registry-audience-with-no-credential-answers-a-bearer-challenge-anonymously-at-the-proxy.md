@@ -12,9 +12,9 @@ decisions 3 and 5 (what the pull listener does for a registry route that carries
 and [ADR-0043](0043-a-persons-registry-credential-is-placed-at-the-gateway-the-vm-never-sees-it.md)
 decision 3 (a placed registry still answers no challenge; that stays true for a gateway-placed
 route, and is changed only for a route with no credential). Builds on
-[ADR-0022](0022-a-registry-audience-marked-by-role.md) (`role: registry`),
-[ADR-0025](0025-egress-proxy-credential-placement.md) decision 3 (the proxy owns `Authorization`),
-[ADR-0030](0030-the-claims-allowlist-at-the-gateway.md) (a policy's direct egress) and
+[notaio ADR-0022](https://github.com/firestoned/notaio/blob/main/docs/adr/0022-a-registry-audience-marked-by-role.md) (`role: registry`),
+[ADR-0025](0025-phantom-token-egress-proxy.md) decision 3 (the proxy owns `Authorization`),
+[ADR-0030](0030-policy-egress-enforced-at-the-gateway.md) (a policy's direct egress) and
 [ADR-0076](0076-a-failed-image-pull-is-retried-shown-to-the-owner-and-ends-the-claim-with-a-reason.md)
 (a refused pull ends the claim with a reason).
 

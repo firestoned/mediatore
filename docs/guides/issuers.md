@@ -5,15 +5,11 @@
 
 mediatore trusts whatever OIDC issuers its configuration names, and banlieue's claim
 subject policy does the same on its side. Which backend mints a token is a property of
-the audience (`sts` or `entra-obo`, [ADR-0003](../adr/0003-token-backends.md); `none`,
-`secret` or `delegated` since [ADR-0025](../adr/0025-phantom-token-egress-proxy.md),
-[ADR-0032](../adr/0032-operator-held-credentials-as-an-audience-backend.md) and
-[ADR-0035](../adr/0035-a-requesters-own-session-delegated-at-claim-time.md)); which
-issuer a person logs in at is a property of the issuer block
-([ADR-0017](../adr/0017-issuer-profiles.md)). Every issuer but Entra works the same way:
+the audience (`sts` or `entra-obo`; `none`, `secret` or `delegated`; more details [here](../adr/0003-token-backends.md), [here](../adr/0025-phantom-token-egress-proxy.md), [here](../adr/0032-operator-held-credentials-as-an-audience-backend.md) and [here](../adr/0035-a-requesters-own-session-delegated-at-claim-time.md)); which
+issuer a person logs in at is a property of the issuer block (more details [here](../adr/0017-issuer-profiles.md)). Every issuer but Entra works the same way:
 `mediatore login` runs the authorization-code flow with PKCE as mediatore's public
 client, hands the refresh token over with the claim, and the broker refreshes it before
-every token it mints ([ADR-0013](../adr/0013-dex-session-delegation.md)). Entra adds the
+every token it mints (more details [here](../adr/0013-dex-session-delegation.md)). Entra adds the
 On-Behalf-Of exchange ([the Entra path](the-entra-path.md)).
 
 The same four providers banlieue's developer guide covers, and what each needs:
@@ -104,9 +100,7 @@ gate on. Who may log in is decided at Google (a Workspace domain, which the toke
 as `hd`); a deployment that needs a group gate puts Dex in front of Google and uses its
 Google connector's group support instead. The key is required, not optional: an issuer
 that writes none of `required_group`, `required_groups` and `allow_any_authenticated`
-refuses to start, so a lost or misspelled gate can never read as "no gate"
-([ADR-0046](../adr/0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)
-decision 19). An existing Google configuration that has no gate key needs this one line
+refuses to start, so a lost or misspelled gate can never read as "no gate" (more details [here](../adr/0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)). An existing Google configuration that has no gate key needs this one line
 added before v0.3.0 or later will start it.
 
 ## Auth0
@@ -178,8 +172,7 @@ issuers:
     session: { client_id: abc }
 ```
 
-The rules, each a start error that names `issuers[<url>].subject_prefix`
-([ADR-0071](../adr/0071-sub-qualified-by-issuer-when-the-broker-trusts-several.md)):
+The rules, each a start error that names `issuers[<url>].subject_prefix` (more details [here](../adr/0071-sub-qualified-by-issuer-when-the-broker-trusts-several.md)):
 
 - A prefix is 1 to 31 characters of `a-z`, `0-9`, `.`, `_` and `-`, the first a letter or
   a digit, followed by one `:`. Lower case only, so a resource server that folds case
@@ -206,8 +199,7 @@ What to know before adding a second issuer to a running deployment:
 - A resource server that wants the two halves reads `sub` up to the first `:` as the
   prefix and the rest as the id, or reads `upstream_iss`.
 
-The same prefix qualifies the token's `groups`
-([ADR-0073](../adr/0073-groups-qualified-by-issuer-when-the-broker-trusts-several.md)): a group
+The same prefix qualifies the token's `groups` (more details [here](../adr/0073-groups-qualified-by-issuer-when-the-broker-trusts-several.md)): a group
 name is unique only inside the issuer that gave it, so with `subject_prefix: "dex:"` the
 upstream's `platform-admins` is minted `dex:platform-admins`, beside `sub: dex:octocat`.
 Every element is qualified, in the upstream's order and spelling; a group that holds a `:`
@@ -223,13 +215,13 @@ Two more settings follow from a second issuer:
 
 - **The namespace map names its issuers.** With `sandboxes.namespaces` set, each entry lists
   the issuers its groups are read from, or the broker does not start
-  ([ADR-0074](../adr/0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md);
+  ([more details here](../adr/0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md);
   [multi-tenant authorization](multi-tenant-authorization.md#5-groups-per-namespace-v030)).
 - **A sandbox created with `kubectl` names only a declared issuer.** The API server cannot
   tell which issuer authenticated its caller, so with two or more issuers an `AgentSandbox`
   created through the Kubernetes API (not `POST /v1/claims`) is refused by the broker unless
   its issuer is in `sandboxes.declarative_issuers`, which is empty until you write it
-  ([ADR-0072](../adr/0072-a-hand-created-sandbox-names-only-an-issuer-its-creator-can-come-from.md)).
+  (more details [here](../adr/0072-a-hand-created-sandbox-names-only-an-issuer-its-creator-can-come-from.md)).
   List the issuers your API server's users come from, and give each of them its own prefix in
   the admission policy's `issuerPrefixes`
   ([requesting a sandbox](requesting-a-sandbox.md#who-may-name-which-subject)). The start

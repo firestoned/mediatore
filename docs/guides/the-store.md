@@ -4,8 +4,7 @@
 # The store
 
 mediatore keeps what it remembers about a claim in the Kubernetes API, and nowhere else
-([ADR-0034](../adr/0034-the-kubernetes-api-as-the-brokers-store.md), superseding the
-database of [ADR-0012](../adr/0012-persistent-store.md)): the resource is the record.
+([more details here](../adr/0034-the-kubernetes-api-as-the-brokers-store.md), superseding the database of earlier versions; more details [here](../adr/0012-persistent-store.md)): the resource is the record.
 There is no database to run, no URL to configure and no SQLite in the binary. Under
 `dev_mode`, where there is no cluster, an in-memory store stands in and nothing survives
 a restart.
@@ -14,12 +13,12 @@ a restart.
 
 | What | Where | Found by |
 | --- | --- | --- |
-| The claim record: the SPIRE entry id, the bound node, the bind deadline, the revocation, the policy incarnation and bundle version the claim was created under, the guest's report, the workload's exit, and `tripped`, the tripwire event that ended the claim ([ADR-0069](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)) | `AgentSandbox.status.record`, written by the store alone (the reconciler's mirroring leaves it out of its patches) | the label `mediatore.io/claim-uid` (the claim's UID, the record's key) and `mediatore.io/node` (a digest of the bound node's SPIFFE ID) |
+| The claim record: the SPIRE entry id, the bound node, the bind deadline, the revocation, the policy incarnation and bundle version the claim was created under, the guest's report, the workload's exit, and `tripped`, the tripwire event that ended the claim (more details [here](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)) | `AgentSandbox.status.record`, written by the store alone (the reconciler's mirroring leaves it out of its patches) | the label `mediatore.io/claim-uid` (the claim's UID, the record's key) and `mediatore.io/node` (a digest of the bound node's SPIFFE ID) |
 | The sealed session: the delegated refresh token, sealed with the sandbox's UID | Secret `mediatore-session-<sandbox uid>` in the broker's own namespace, owned by the `AgentSandbox` when the sandboxes live there too (an owner reference cannot cross a namespace), deleted by the retention sweep otherwise; parked by `POST /v1/claims`, claimed by the reconciler when it writes the record, rotated in place at every mint, deleted on revocation | its name; the labels `mediatore.io/sandbox-uid` and `mediatore.io/session` (`parked` or `claimed`) |
 | The attested nodes: node key (a TPM node's EK hash, an x509pop node's SHA-256 of its agent ID; the field is still `ekHash`), the agent's SPIFFE ID, DMI UUID, hostname, provider, banned | `SandboxNode` in the broker's namespace, named by the node key | its name; the label `mediatore.io/dmi-uuid` for the clone check |
-| The workload's output, when the requester opted in with `workload.logs` ([ADR-0045](../adr/0045-a-sandbox-workloads-output-streamed-to-its-owner.md)): the redacted stdout and stderr lines, with their sequence numbers, and the gaps where the guest's queue overflowed | Secrets `mediatore-logs-<claim uid>-<segment>` in the broker's own namespace, 64 KiB of text each, sealed per batch ([ADR-0052](../adr/0052-a-sandbox-workloads-stored-output-sealed-per-batch-with-the-transit-key.md)), owned by the `AgentSandbox` when it lives there too, the oldest deleted beyond `logs.max_bytes`; swept `logs.retention_secs` after the claim ended, or with the claim's audit sweep, or at once when the record is gone | the labels `mediatore.io/logs=segment`, `mediatore.io/claim-uid` and `mediatore.io/sandbox-uid` |
-| The claim's trip summary: every tripwire event the broker accepted, folded per effect, kind, trap or class, target and source address, at most 16 entries and an overflow count ([ADR-0069](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 9, [ADR-0070](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)) | `AgentSandbox.status.tripwires`, written by the store alone, apart from the record, by compare-and-set on `resourceVersion` in a patch that names nothing else; the mirror never names it and the controller's watch ignores a change there | with the sandbox, like the record |
-| The version floor of each notaio policy ([ADR-0026](../adr/0026-notaio-bundles-verified-in-shadow.md) decision 5) | `PolicyFloor` in the broker's namespace, named `<policy namespace>.<policy name>` | its name; moved by compare-and-set on `resourceVersion`, so two replicas cannot move a floor down |
+| The workload's output, when the requester opted in with `workload.logs` (more details [here](../adr/0045-a-sandbox-workloads-output-streamed-to-its-owner.md)): the redacted stdout and stderr lines, with their sequence numbers, and the gaps where the guest's queue overflowed | Secrets `mediatore-logs-<claim uid>-<segment>` in the broker's own namespace, 64 KiB of text each, sealed per batch (more details [here](../adr/0052-a-sandbox-workloads-stored-output-sealed-per-batch-with-the-transit-key.md)), owned by the `AgentSandbox` when it lives there too, the oldest deleted beyond `logs.max_bytes`; swept `logs.retention_secs` after the claim ended, or with the claim's audit sweep, or at once when the record is gone | the labels `mediatore.io/logs=segment`, `mediatore.io/claim-uid` and `mediatore.io/sandbox-uid` |
+| The claim's trip summary: every tripwire event the broker accepted, folded per effect, kind, trap or class, target and source address, at most 16 entries and an overflow count (more details [here](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) and [here](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)) | `AgentSandbox.status.tripwires`, written by the store alone, apart from the record, by compare-and-set on `resourceVersion` in a patch that names nothing else; the mirror never names it and the controller's watch ignores a change there | with the sandbox, like the record |
+| The version floor of each notaio policy (more details [here](../adr/0026-notaio-bundles-verified-in-shadow.md)) | `PolicyFloor` in the broker's namespace, named `<policy namespace>.<policy name>` | its name; moved by compare-and-set on `resourceVersion`, so two replicas cannot move a floor down |
 
 The request fields (subject, audiences, workload, TTL, policy) are the `AgentSandbox`'s
 spec, frozen at admission; the record keeps no copy. `kubectl get agentsandboxes
@@ -56,8 +55,7 @@ ciphertext either way (below).
 
 ## Writes of a record
 
-Since [ADR-0057](../adr/0057-a-claims-record-written-by-compare-and-set-and-bound-to-its-sandbox.md)
-a write of an existing record is a compare-and-set. The store hands out a record with the
+A write of an existing record is a compare-and-set (more details [here](../adr/0057-a-claims-record-written-by-compare-and-set-and-bound-to-its-sandbox.md)). The store hands out a record with the
 version it was read at (the `AgentSandbox`'s `resourceVersion`), an update is accepted only
 if the object is still at that version, and a caller that loses reads again and decides again,
 four times at most. A release is the one write with no precondition: it lands over any state,
@@ -119,8 +117,7 @@ The broker's ServiceAccount patches `agentsandboxes/status` and the resource's l
 finalizers (as before), and holds two Roles in its own namespace alone: every verb on
 `sandboxnodes` and `policyfloors` (`mediatore-store`), and `get`, `list`, `create`,
 `update`, `patch` and `delete` on Secrets (`mediatore-sessions`): `deploy/base/rbac.yaml`.
-Its ClusterRole holds neither. That namespace is `mediatore-system`, the broker's own
-([ADR-0056](../adr/0056-the-broker-in-a-namespace-of-its-own.md)): it holds the broker's
+Its ClusterRole holds neither. That namespace is `mediatore-system`, the broker's own (more details [here](../adr/0056-the-broker-in-a-namespace-of-its-own.md)): it holds the broker's
 Secrets and nothing of banlieue's or a tenant's, so the grant on Secrets, which cannot be
 narrowed by name, is bounded by the namespace. The broker reads no Secret
 elsewhere, but for the audience credentials a team grants it by name
@@ -129,15 +126,14 @@ ServiceAccount's in a pod, so nothing names it in the configuration, and the bro
 refuses to start when it is `default`. The sandboxes may live anywhere the
 controller watches: `sandboxes.namespace` is where `POST /v1/claims` creates them (or, since
 v0.3.0, the namespace the request names, one of `sandboxes.namespaces`,
-[ADR-0046](../adr/0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)),
+[more details here](../adr/0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)),
 and a sandbox applied in another namespace gets its record where it is.
 
 ## Refresh material
 
 A claim holds refresh material only as a sealed envelope: the id of the key that sealed
 it, a fresh nonce, and the AES-256-GCM ciphertext, bound to the sandbox and to its slot.
-Since [ADR-0057](../adr/0057-a-claims-record-written-by-compare-and-set-and-bound-to-its-sandbox.md)
-the associated data is a label, the sandbox's UID and the slot (the issuer's session, or a
+The associated data is a label (more details [here](../adr/0057-a-claims-record-written-by-compare-and-set-and-bound-to-its-sandbox.md)), the sandbox's UID and the slot (the issuer's session, or a
 delegated credential with its audience), so an envelope copied onto another sandbox's Secret
 does not open, and neither does one sandbox's delegation presented as another audience's or as
 the issuer's session. A Secret sealed this way carries the data key `format` with the value
@@ -162,7 +158,7 @@ Secret. The broker reads it at start, logs the key id (the first 16 hex characte
 the key's SHA-256, never the key), and fails the start on a missing or malformed file.
 The wrapping key is in the broker's memory for as long as it runs.
 
-The transit sealer ([ADR-0015](../adr/0015-transit-sealer.md)) leaves the key in
+The transit sealer (more details [here](../adr/0015-transit-sealer.md)) leaves the key in
 OpenBao (the work shape):
 
 ```yaml
@@ -199,20 +195,19 @@ kind fixture (`dev/kind/openbao-setup.sh`) is the reference for the role and the
 With no `sealing` section nothing can be persisted: a backend that needs to store
 refresh material fails that claim rather than store plaintext.
 
-A session issuer ([ADR-0013](../adr/0013-dex-session-delegation.md)) is where envelopes
+A session issuer (more details [here](../adr/0013-dex-session-delegation.md)) is where envelopes
 come from today: the refresh token `POST /v1/claims` receives is sealed with the
 `AgentSandbox` UID (the associated data, so the envelope opens only for that sandbox's
 record) and parked in the sandbox's Secret until the reconciler creates the record and
 claims it; from then on the Secret is the claim's envelope. (`status.record.policyUid` and
 `bundleVersion` beside it hold the notaio policy a sandbox named and the verified bundle
-current when its claim was created, [ADR-0026](../adr/0026-notaio-bundles-verified-in-shadow.md)
-decision 6; both absent for a sandbox naming none.) Every `POST /v1/token` opens the
+current when its claim was created, [more details here](../adr/0026-notaio-bundles-verified-in-shadow.md); both absent for a sandbox naming none.) Every `POST /v1/token` opens the
 envelope, refreshes upstream, and re-seals the rotated token. A session no record ever
 claimed (a refused or deleted sandbox) is removed by the reconciler, and a parked one older
 than an hour is swept at resync. An issuer with a `session` block and no `sealing` section
 refuses to start.
 
-An Entra issuer ([ADR-0016](../adr/0016-entra-on-behalf-of.md), [the Entra
+An Entra issuer ([more details here](../adr/0016-entra-on-behalf-of.md), [the Entra
 path](the-entra-path.md)) fills the same envelope from the other direction: nothing is
 delegated by the caller, the bearer is exchanged On-Behalf-Of at claim creation and the
 refresh token Entra issues to mediatore is what gets sealed. Every issue refreshes it for
@@ -236,14 +231,13 @@ nothing for mediatore to delete from.
 ## Workload output
 
 A sandbox created with `workload.logs: true` (`--logs`;
-[ADR-0045](../adr/0045-a-sandbox-workloads-output-streamed-to-its-owner.md)) has what it
+[more details here](../adr/0045-a-sandbox-workloads-output-streamed-to-its-owner.md)) has what it
 prints shipped by the guest, already redacted, to `POST /v1/me/logs`, and the broker keeps it
 in a ring of Secrets in its own namespace: `mediatore-logs-<claim uid>-<segment>`, 64 KiB of
 record text per segment, the oldest segment deleted once the claim's total passes
 `logs.max_bytes` (default 1 MiB, ceiling 4 MiB, floor one segment; a value outside refuses to
 start). The reader is told how many bytes went that way. Secrets, not ConfigMaps, because the
-output may hold what redaction missed, and sealed besides
-([ADR-0052](../adr/0052-a-sandbox-workloads-stored-output-sealed-per-batch-with-the-transit-key.md)):
+output may hold what redaction missed, and sealed besides (more details [here](../adr/0052-a-sandbox-workloads-stored-output-sealed-per-batch-with-the-transit-key.md)):
 the broker seals each accepted batch with the same OpenBao transit key as the sessions (one
 `encrypt` per batch, a separate derivation context so a session ciphertext and an output blob
 never open as each other), and a segment's `entries` are those sealed blobs, one per line, with
@@ -270,9 +264,7 @@ the same ring with the same cap and sweep rules (it is memory, not a store at re
 ## Nodes
 
 A node registers once, when its guest starts, as a `SandboxNode` named by its node key (the EK
-hash, or for an x509pop node the SHA-256 of its agent ID, ADR-0049). Since
-[ADR-0039](../adr/0039-a-node-leaves-the-register-when-its-vm-is-gone.md) the leader
-removes it when its VM is gone: at each resync it lists the pool member `VirtualMachine`s,
+hash, or for an x509pop node the SHA-256 of its agent ID). The leader removes it when its VM is gone (more details [here](../adr/0039-a-node-leaves-the-register-when-its-vm-is-gone.md)): at each resync it lists the pool member `VirtualMachine`s,
 computes the node key each gives the way the claim binding does, and deletes a
 `SandboxNode` whose key no VM gives. It never deletes a banned node (an operator removes a ban),
 a node younger than `store.node_grace_secs` (default 600; zero is refused), a node a claim
@@ -285,7 +277,7 @@ already holds `delete` on `sandboxnodes`.
 
 `retention_secs: 0` means an ended claim is swept at the next resync, which is how the
 kind tiers run. At a `retention_secs` of 900 or less (the claim SVID's longest lifetime) the `no_record`
-class of [ADR-0070](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md) is not judged: a claim
+class of the tripwires (more details [here](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)) is not judged: a claim
 released a moment ago would have no record while its SVID is still valid. The start log says so.
 
 ## Health

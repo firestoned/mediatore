@@ -15,11 +15,11 @@ What the stack is, and who owns each part:
 | Layer | Owner | Reference |
 | --- | --- | --- |
 | k0s, storage, MetalLB, the Tailscale operator | the cluster | this page, step 1 |
-| SPIRE (server, controller manager, agents, CSI driver) | SPIRE's distribution, rendered once into manifests | step 2, [ADR-0005](../adr/0005-spire-topology.md), [ADR-0007](../adr/0007-broker-identity-and-spiffe-mtls.md) |
+| SPIRE (server, controller manager, agents, CSI driver) | SPIRE's distribution, rendered once into manifests | step 2, more details [here](../adr/0005-spire-topology.md) and [here](../adr/0007-broker-identity-and-spiffe-mtls.md) |
 | The issuer (Dex over GitHub) | the `dex` chart | step 3, [issuers](issuers.md) |
 | banlieue (pools, claims, the subject policy) | banlieue's release | step 4, [requesting a sandbox](requesting-a-sandbox.md) |
 | mediatore (the broker, its entries and policies) | this repository | steps 5 to 7, [deploying](deploying.md) |
-| VMs attesting with a TPM | `deploy/spire-tpm`, the VM image | step 8, [ADR-0018](../adr/0018-tpm-attestation-with-the-spiffe-plugin.md) |
+| VMs attesting with a TPM | `deploy/spire-tpm`, the VM image | step 8, more details [here](../adr/0018-tpm-attestation-with-the-spiffe-plugin.md) |
 
 ## 1. The cluster
 
@@ -38,7 +38,7 @@ kubectl get ingressclass                      # tailscale
 
 ## 2. SPIRE from its distribution, rendered once
 
-One trust domain for the whole homelab, the single-server collapse of ADR-0005: one
+One trust domain for the whole homelab, the single-server collapse of [the enterprise SPIRE topology](enterprise-spire-topology.md): one
 server plays the downstream role, its controller manager renders the
 `ClusterStaticEntry` resources mediatore declares, its agents and CSI driver give the
 broker pod its SVID over a socket. The datastore is the same PostgreSQL the cluster
@@ -221,7 +221,7 @@ objects are mediatore's concern:
   API server;
 - a `VirtualMachinePool` with `readiness: GuestReady`, which is what a sandbox is
   claimed from ([requesting a sandbox](requesting-a-sandbox.md)); on the sandbox image
-  the guest announces it after attesting and registering (ADR-0019), so the image
+  the guest announces it after attesting and registering (more details [here](../adr/0019-guestready-after-attestation-and-registration.md)), so the image
   carries no phase stage of its own.
 
 ```sh
@@ -248,7 +248,7 @@ data:
 
 From this repository, with nothing yours in them: the broker's own namespace
 (`mediatore-system`, Pod Security `restricted`,
-[ADR-0056](../adr/0056-the-broker-in-a-namespace-of-its-own.md)), the CRDs (`AgentSandbox`,
+[more details here](../adr/0056-the-broker-in-a-namespace-of-its-own.md)), the CRDs (`AgentSandbox`,
 `PolicyFloor`, `SandboxNode`), the broker's
 ServiceAccount and RBAC, its `ClusterSPIFFEID`, and the admission policies (what
 may be declared as one of the broker's entries and by whom; who may name which subject on a
@@ -271,8 +271,7 @@ make live-admission-test
 ```
 
 The test runs as the ServiceAccount (impersonated), declares the two entry shapes,
-sees the controller manager set them, proves admission refuses the shapes ADR-0006
-forbids, and retracts everything.
+sees the controller manager set them, proves admission refuses the shapes the entry rules forbid, and retracts everything.
 
 ## 6. The broker
 
@@ -306,14 +305,14 @@ mediatore sandbox get --mediatore https://mediatore.<tailnet> <name>
 
 The CLI logs in as the `mediatore` public client (PKCE, a loopback redirect), delegates
 the refresh token with the request, and the broker parks it sealed under the sandbox's
-UID; the reconciler creates the claim and the record ([ADR-0013](../adr/0013-dex-session-delegation.md)).
+UID; the reconciler creates the claim and the record (more details [here](../adr/0013-dex-session-delegation.md)).
 Until step 8 is done, the claim binds to a pool member and nothing registers a node, so
 `ready` stays false and the watcher fails the claim after `resolve_timeout_secs`. That
 is the expected state of a cluster at this step.
 
 ## 8. VMs attest with their vTPM
 
-[ADR-0018](../adr/0018-tpm-attestation-with-the-spiffe-plugin.md). The server side is the
+More details [here](../adr/0018-tpm-attestation-with-the-spiffe-plugin.md). The server side is the
 kustomize component `deploy/spire-tpm`, included by the SPIRE kustomization of step 2:
 an init container copies the `spiffe/spire-tpm-plugin` server binary (pinned by digest)
 into the server pod with the EK trust anchors it copies out of a ConfigMap (one PEM per
@@ -339,15 +338,14 @@ kubectl -n spire-server rollout status statefulset/spire-server
 kubectl -n spire-server exec spire-server-0 -c spire-server -- spire-server bundle show > bundle.pem   # only without a bundle endpoint (ADR-0037)
 ```
 
-The VM side is the image of [ADR-0023](../adr/0023-sandbox-vm-image-kairos-derivative.md):
+The VM side is the VM image (more details [here](../adr/0023-sandbox-vm-image-kairos-derivative.md)):
 the SPIRE agent, the plugin and the one binary in the immutable rootfs, built from
 `image/Dockerfile` and published as `ghcr.io/firestoned/mediatore-guest`; the agent's
 configuration, the `SPIRE_BUNDLE_*` lines of `/etc/mediatore-guest/env` and the bundle
 endpoint's CA (`/etc/mediatore/bundle-ca.pem`) go into your copy of
 `image/cloud-config-deployment.example.yaml`, the third cloud-config layer of the `VMImage`
 in `deploy/overlays/homelab-example/vmimage.yaml` ([deploying](deploying.md), step 6). The
-agent fetches its bundle at every boot through a gateway's bundle leg
-([ADR-0037](../adr/0037-the-pool-fetches-its-spire-bundle-at-boot-through-the-relay.md));
+agent fetches its bundle at every boot through a gateway's bundle leg (more details [here](../adr/0037-the-pool-fetches-its-spire-bundle-at-boot-through-the-relay.md));
 only a deployment with no bundle endpoint writes the bundle just exported into the layer
 instead.
 

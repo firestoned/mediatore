@@ -4,9 +4,9 @@
 # Requesting a sandbox
 
 A sandbox request is an `AgentSandbox` resource (`mediatore.io/v1beta1`,
-[ADR-0048](../adr/0048-agentsandbox-served-as-v1beta1.md); `mediatore.io/v1alpha1` is still
-served as the same object, deprecated, [ADR-0049](../adr/0049-agentsandbox-served-as-v1alpha1-and-v1beta1.md);
-[ADR-0008](../adr/0008-agentsandbox-crd-owned-by-mediatore.md)). There are two ways to
+[more details here](../adr/0048-agentsandbox-served-as-v1beta1.md); `mediatore.io/v1alpha1` is still
+served as the same object, deprecated, [more details here](../adr/0049-agentsandbox-served-as-v1alpha1-and-v1beta1.md);
+[more details here](../adr/0008-agentsandbox-crd-owned-by-mediatore.md)). There are two ways to
 create one, and everything after creation is the same: mediatore creates and owns one
 `VirtualMachineClaim` for it, banlieue binds a warm pool member, mediatore declares the
 claim's SPIFFE identity, and the sandbox is `Ready`.
@@ -17,7 +17,7 @@ claim's SPIFFE identity, and the sandbox is `Ready`.
 with `spec.subject` taken from the validated token, in the namespace `sandboxes.namespace`
 names in `mediatore.yaml` (or, since v0.3.0, the one the request names with
 `namespace`, `--namespace` on the CLI, among `sandboxes.namespaces`,
-[ADR-0046](../adr/0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md);
+[more details here](../adr/0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md);
 the answer then carries it). The caller never touches the cluster and needs no Kubernetes
 RBAC. [Running workloads on a claimed VM](running-workloads.md) has the three ways to get
 that token.
@@ -41,8 +41,7 @@ declarative `AgentSandbox` with such a `ttlSeconds` is `Failed` with the same se
 (`400 ttl_exceeds_policy`).
 
 `pool_ref` names one `VirtualMachinePool` in that namespace. To let banlieue pick among
-several, send `pool_selector` instead, a Kubernetes label selector over the namespace's pools
-([ADR-0044](../adr/0044-a-sandbox-selects-its-pool-by-label.md), banlieue ADR-0132): `{}`
+several, send `pool_selector` instead, a Kubernetes label selector over the namespace's pools (more details [here](../adr/0044-a-sandbox-selects-its-pool-by-label.md)): `{}`
 means every pool in the namespace, and `"pool_selector": { "match_labels": { "sandbox.example.com/image": "agent" } }`
 the pools so labelled. Exactly one of the two: a body with neither or both is refused with
 `400 invalid_pool`, never read as "any pool". The response's `pool` is the pool the member
@@ -52,7 +51,7 @@ plain `sandbox create` claims across all the namespace's pools.
 
 Among the Ready members of the matched pools, banlieue picks one: current image revision
 first, then a healthy host, then the one Ready longest. `selection` says how to rank inside
-that order ([ADR-0047](../adr/0047-a-sandbox-chooses-its-member-by-strategy.md), banlieue ADR-0135):
+that order (more details [here](../adr/0047-a-sandbox-chooses-its-member-by-strategy.md)):
 `"selection": { "strategy": "Spread" }` takes the member from the failure domain where you
 hold the fewest sandboxes, so yours do not share a host; `MostAvailable` takes from the domain
 with the most Ready members, so warm capacity drains evenly; `LongestReady` is the default and
@@ -63,14 +62,14 @@ strategy chose the member, and from which domain, is on the claim's `Bound` cond
 (`kubectl get vmclaim <name> -o jsonpath='{.status.conditions[?(@.type=="Bound")].message}'`).
 
 An audience served from your own credential (`via: delegated`,
-[ADR-0035](../adr/0035-a-requesters-own-session-delegated-at-claim-time.md)) takes it in
+[more details here](../adr/0035-a-requesters-own-session-delegated-at-claim-time.md)) takes it in
 the same request, `"delegations": [{ "audience": "anthropic", "token": "...", "expires_at":
 "..." }]`, sealed by the broker and never returned; the CLI fills it from a source you name
 (`--delegate anthropic=claude-code`, `env:CLAUDE_CODE_OAUTH_TOKEN`, `file:<path>`) and
 prints one line saying so. A claim naming such an audience without it is refused.
 
 An audience can also want **your user name and a secret**, not an OAuth bearer
-([ADR-0041](../adr/0041-a-requesters-own-username-and-password-or-token-from-the-os-credential-store.md),
+([more details here](../adr/0041-a-requesters-own-username-and-password-or-token-from-the-os-credential-store.md),
 `credential: basic`): the delegation's `token` is then `user:secret` (no colon in the user
 name), and the gateway places it as `Authorization: Basic`, so the pool VM and the sandbox
 never see it. `--delegate <audience>=prompt` asks at the terminal for the user name and then the
@@ -87,8 +86,7 @@ longer than six hours; the offer names the duration, default no), and `--delegat
 <audience>=store` reads it back. A saved item older than that limit is deleted and refused.
 `mediatore logout --audience <name>` deletes it at once. Nothing is stored in the cluster beyond
 the sealed envelope below, and the broker deletes that envelope when the claim ends or at the
-credential's expiry, whichever comes first, never later than the claim's TTL
-([ADR-0043](../adr/0043-a-persons-registry-credential-is-placed-at-the-gateway-the-vm-never-sees-it.md)).
+credential's expiry, whichever comes first, never later than the claim's TTL (more details [here](../adr/0043-a-persons-registry-credential-is-placed-at-the-gateway-the-vm-never-sees-it.md)).
 
 The image's registry can be such an audience too: when it is, name it with `--audience
 <registry-host>` and `--delegate <registry-host>=prompt`, and the pull is made with your
@@ -102,7 +100,7 @@ is](running-workloads.md#what-the-workload-is)). Pin it by digest when the recor
 say exactly which bytes ran.
 
 For an issuer configured with a `session` (Dex in the homelab,
-[ADR-0013](../adr/0013-dex-session-delegation.md)) the body also carries the caller's
+[more details here](../adr/0013-dex-session-delegation.md)) the body also carries the caller's
 `refresh_token`, which mediatore seals and keeps in its store, never on the resource, and
 refreshes before every token it mints for the sandbox; `mediatore sandbox create` does this
 for you (see [Running workloads](running-workloads.md)). A claim without it is refused with
@@ -122,8 +120,7 @@ Anything with `create` on `agentsandboxes` in a namespace can request a sandbox 
 GitOps repository, a CI job, an app-only service. The pool must live in the same
 namespace, named with `poolRef` or selected with `poolSelector` (a `LabelSelector` over the
 namespace's pools, `{}` for all of them; exactly one of the two, enforced by CEL on the
-resource). `selection: { strategy: Spread }` says how banlieue ranks the members it may take
-([ADR-0047](../adr/0047-a-sandbox-chooses-its-member-by-strategy.md)); it is optional, and a value outside
+resource). `selection: { strategy: Spread }` says how banlieue ranks the members it may take (more details [here](../adr/0047-a-sandbox-chooses-its-member-by-strategy.md)); it is optional, and a value outside
 `LongestReady`, `MostAvailable` and `Spread` is refused by the schema.
 
 ```yaml
@@ -158,11 +155,8 @@ the same for a named pool and a selected one, and is empty while the sandbox is 
 
 `spec.policyRef` (`policy_ref` on `POST /v1/claims`, `--policy` on `mediatore sandbox
 create`) names the notaio `SandboxPolicy` the sandbox is under, in the sandbox's own
-namespace, or in the policy namespaces the operator mapped that namespace to
-([ADR-0026](../adr/0026-notaio-bundles-verified-in-shadow.md) decision 6,
-[ADR-0054](../adr/0054-which-policies-a-namespace-may-name.md)). It is
-optional. Under `policy.egress: enforce`
-([ADR-0030](../adr/0030-policy-egress-enforced-at-the-gateway.md)) the bundle's direct
+namespace, or in the policy namespaces the operator mapped that namespace to (more details [here](../adr/0026-notaio-bundles-verified-in-shadow.md) and [here](../adr/0054-which-policies-a-namespace-may-name.md)). It is
+optional. Under `policy.egress: enforce` (more details [here](../adr/0030-policy-egress-enforced-at-the-gateway.md)) the bundle's direct
 egress entries are opened at the gateway; under `shadow`, the default, it grants nothing
 beyond the broker's configuration, and the bundle notaio signs for the named policy is
 read in shadow. What
@@ -178,7 +172,7 @@ use, so ask the operator which policies your namespace draws from. Like
 the rest of the spec, the field is immutable.
 
 `spec.workload.restart` (`restart` in `workload` on `POST /v1/claims`, `--restart` on
-`mediatore sandbox create`; [ADR-0033](../adr/0033-a-one-shot-workload-the-restart-policy-and-the-claim-released-when-it-is-done.md))
+`mediatore sandbox create`; [more details here](../adr/0033-a-one-shot-workload-the-restart-policy-and-the-claim-released-when-it-is-done.md))
 says what the guest does when the workload exits before the deadline: `always` (the
 default) restarts it whatever the status, `on-failure` restarts a non-zero exit and ends the
 claim on `0`, `never` ends the claim on any exit. When the policy ends the claim, the guest
@@ -187,7 +181,7 @@ shows it, and the claim is released as a delete releases it: the member recycled
 tokens cut off. A one-shot agent is `--restart on-failure`.
 
 `spec.workload.logs` (`logs: true` in `workload` on `POST /v1/claims`, `--logs` on
-`mediatore sandbox create`; [ADR-0045](../adr/0045-a-sandbox-workloads-output-streamed-to-its-owner.md))
+`mediatore sandbox create`; [more details here](../adr/0045-a-sandbox-workloads-output-streamed-to-its-owner.md))
 is the opt-in to output capture: the guest tees what the workload prints to stdout and
 stderr, redacts it in the VM and ships it to the broker, and `mediatore sandbox logs <name>`
 (`-f` to follow, `--tail`, `--since`, `--timestamps`, `--raw` to print control characters as the
@@ -230,7 +224,7 @@ Two principals may name somebody else:
   validated bearer tokens for, and that validation is the control. The policy knows it by
   the key `broker` of the same ConfigMap,
   `system:serviceaccount:mediatore-system:mediatore` as shipped
-  ([ADR-0056](../adr/0056-the-broker-in-a-namespace-of-its-own.md) decision 4);
+  (more details [here](../adr/0056-the-broker-in-a-namespace-of-its-own.md));
 - the usernames listed under `brokers` in that ConfigMap, which ships empty. A listed
   broker can attribute a sandbox, and the tokens it mints, to anyone, so list one only
   when something really does hand sandboxes to other people, and audit changes to the
@@ -241,8 +235,7 @@ authorized then; the rest because mediatore reads it once, when it creates the c
 Change of mind means a new resource.
 
 `spec.subject.issuer` is a statement of the creator's: the API server cannot tell which
-issuer minted the caller's token. Two things bound it
-([ADR-0072](../adr/0072-a-hand-created-sandbox-names-only-an-issuer-its-creator-can-come-from.md)):
+issuer minted the caller's token. Two things bound it (more details [here](../adr/0072-a-hand-created-sandbox-names-only-an-issuer-its-creator-can-come-from.md)):
 
 - **At admission, once `issuerPrefixes` lists anything.** With the key empty the policy
   checks the id against `usernamePrefix` whatever issuer the sandbox names, the one-issuer
@@ -324,7 +317,7 @@ still mint tokens for it, exists.
 
 A sandbox is only as ready as the pool's readiness signal. `spec.readiness` on a
 `VirtualMachinePool` is required and has two values: `InfrastructureReady`, which fires
-when the hypervisor reports the VM up, and `GuestReady` (banlieue ADR-0043), which fires
+when the hypervisor reports the VM up, and `GuestReady`, which fires
 when the installed guest has booted and said so. Pools that serve sandboxes must use
 `GuestReady`: `mediatore guest` needs the vTPM attested and the Workload API up before it
 can register the node, and with `InfrastructureReady` a deferred-install image is handed
@@ -332,14 +325,13 @@ out while the install is still running. The claim then binds, the sandbox turns 
 and `ready` waits on a node registration that comes late or never, until the watcher's
 `resolve_timeout_secs` fails the claim.
 
-On a sandbox member the announcement is the guest's, not a boot stage's
-([ADR-0019](../adr/0019-guestready-after-attestation-and-registration.md)): `mediatore
+On a sandbox member the announcement is the guest's, not a boot stage's (more details [here](../adr/0019-guestready-after-attestation-and-registration.md)): `mediatore
 guest` writes it right after `POST /v1/nodes` is accepted, on the channel the hypervisor
 reads (the `/run/banlieue/phase` marker for libvirt, `guestinfo.banlieue.phase` for
 vSphere, a line over vsock for Cloud Hypervisor). So `GuestReady` on such a pool means
 booted from the installed disk, attested as a SPIRE agent and registered with mediatore,
 and the pool's `Warm` count is the number of members a claim can bind to now. A member
 refused as a clone, or one that cannot reach the broker, announces nothing and stays out
-of the pool. The signal is still liveness, not integrity (banlieue ADR-0043 decision 9):
+of the pool. The signal is still liveness, not integrity:
 mediatore reads it nowhere, and a bind resolves through the published EK and the node the
 guest registered over its SVID.

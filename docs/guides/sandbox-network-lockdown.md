@@ -106,7 +106,7 @@ rpcbind.socket`. The base image's own `sshd` stays masked.
 
 ### On a cloud platform: the host's own addresses
 
-[ADR-0068](../adr/0068-the-cloud-platforms-host-addresses-root-alone-on-azure-the-metadata-service-for-nobody.md). Two host-local addresses sit beside every cloud VM, and the image keeps them to the one user that
+More details [here](../adr/0068-the-cloud-platforms-host-addresses-root-alone-on-azure-the-metadata-service-for-nobody.md). Two host-local addresses sit beside every cloud VM, and the image keeps them to the one user that
 needs each:
 
 - **The instance metadata service, `169.254.169.254`, is nobody's**, root included, on every platform. On the pool VM the policy drops
@@ -129,8 +129,7 @@ journalctl -u mediatore-host-nft            # "... on Azure: IMDS dropped, WireS
 
 ### Tripwires: what the tables gain
 
-[ADR-0069](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) and
-[ADR-0070](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md) add to two layers above and accept
+Tripwires (more details [here](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) and [here](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)) add to two layers above and accept
 nothing new in either. The [tripwires guide](tripwires.md) is the operator's view.
 
 **The claim's table (layer 4), under `policy.traps` `shadow` or `enforce` only.** The guest renders it with the claim's
@@ -170,19 +169,17 @@ chain nat_out {
 - **The `denied` sets** keep each new TCP connection the chain's end drops, by destination, for the guest to read every
   250 ms: loopback is the class `loopback_port`, private and link-local addresses `private_range`, anything else no class.
   The `update` comes before the log, so with a set full the chain's last rule still drops and logs.
-- **The metadata redirect** sends the sandbox uid's `169.254.169.254:80` to the same trap listener; every other uid
-  still meets ADR-0068's drop. It is drawn only where a route to that address exists (with none, a connect fails before any hook).
+- **The metadata redirect** sends the sandbox uid's `169.254.169.254:80` to the same trap listener; every other uid still meets the metadata drop above. It is drawn only where a route to that address exists (with none, a connect fails before any hook).
   The chain's priority is the number `-100`: `nft` takes the name `dstnat` on the prerouting hook only.
 - **The hash the guest reports** (`report.sandbox_ruleset_sha256`) is the public one, of the table with everything above
-  left out, so it equals the hash the claim would have under `off` and gives no drawn port away. ADR-0029's comparison
-  does not cover those lines.
+  left out, so it equals the hash the claim would have under `off` and gives no drawn port away. The pool VM's ruleset comparison does not cover those lines.
 - **The cut.** On a trip under `enforce` the guest replaces the whole table, in one `nft` transaction, with one rule:
   `meta skuid <uid> counter drop` in an output chain. Nothing of the uid leaves, loopback included; root's own path to
   the broker is untouched. After a trip the teardown keeps this table and the user.
 
 **The pool VM's host table (layer 1), on a pool with gateways.** Two rules, each in front of its chain's last drop,
 which would have dropped the same packet; their named counters and sets are what the guest reads and reports as
-`segment` events (ADR-0070):
+`segment` events (more details [here](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)):
 
 ```
 meta nfproto ipv4 meta l4proto tcp ct state new counter name "pool_inbound" update @inbound_sources { ip saddr . tcp dport } log prefix "mediatore-host input: " drop
@@ -195,7 +192,7 @@ byte. The gateway's table gains the same kind of counters (the [gateway design](
 
 ## Check it
 
-On a VM, as root (the table has no exception for root: since ADR-0063 no registry is reached but through a claim's proxy):
+On a VM, as root (the table has no exception for root: no registry is reached but through a claim's proxy):
 
 ```
 nft list table inet mediatore_host     # input, forward, output: policy drop
