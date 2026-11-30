@@ -34,29 +34,29 @@ or who pulls (the guest, as root, before the jail: ADR-0021 decision 5).
 ## Context
 
 Roadmap 10 built the exits of the sandbox segment and, in doing so, showed one path that
-has none. Since banlieue ADR-0109 the segment is layer 2 only: a pool VM reaches its
-neighbours and the three gateways' `sandbox` addresses, nothing else. ADR-0027 gave the
-identity plane a way through (the control relay, two fixed upstreams), ADR-0028 gave the
+has none. Since a banlieue decision the segment is layer 2 only: a pool VM reaches its
+neighbours and the three gateways' `sandbox` addresses, nothing else. [the control relay](0027-control-plane-relay-on-the-egress-gateway.md) gave the
+identity plane a way through (the control relay, two fixed upstreams), [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) gave the
 claim's traffic a way through (the data plane, claim SVIDs only, `CONNECT` to the claim's
-allowlist). The workload image pull has neither. ADR-0021 decision 5 has the guest, as
+allowlist). The workload image pull has neither. [the sandbox filesystem](0021-sandbox-filesystem-tmpfs-and-rootfs-from-the-registry.md) decision 5 has the guest, as
 root, fetch `workload.image` over HTTPS with the Mozilla roots before the claim's proxy
 exists, and its consequences assumed "the segment's firewall" would admit the registry,
-which was true of the segment ADR-0010 sketched and is not true of the one ADR-0109
+which was true of the segment [no inbound to sandboxes](0010-no-inbound-to-sandboxes.md) sketched and is not true of the one ADR-0109
 built. On a gateway-era pool the pull hangs on a SYN that goes nowhere, and no claim
 starts.
 
 Two facts bound the answer. The data plane admits claim identities only, and the claim
-SVID is issued to the `sb-` user (ADR-0006), which the guest is not; ADR-0027 rejected
+SVID is issued to the `sb-` user ([the registration entries](0006-registration-entries-as-clusterstaticentry.md)), which the guest is not; [the control relay](0027-control-plane-relay-on-the-egress-gateway.md) rejected
 admitting the node SVID there, since the claim-only check is what gives the gateway its
 meaning. And a public registry does not serve its blobs itself: `ghcr.io` and `docker.io`
 answer a blob request with a redirect to a content host that changes, so a tunnel or a
 relay fixed to the registry's own address carries the manifest and loses the layers.
 
-The same roadmap item carries the other half of ADR-0010's outline: the rules for every
-uid on the VM, root's included, which ADR-0020 decision 3 deferred "with the image, once
-its system users are known" and ADR-0027 decision 6 shaped for the segment interface
+The same roadmap item carries the other half of [no inbound to sandboxes](0010-no-inbound-to-sandboxes.md)'s outline: the rules for every
+uid on the VM, root's included, which [the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md) decision 3 deferred "with the image, once
+its system users are known" and [the control relay](0027-control-plane-relay-on-the-egress-gateway.md) decision 6 shaped for the segment interface
 (output to the gateways' data and control ports and to the segment's neighbours' none,
-for every uid). The sandbox uid's table (ADR-0020, in its two shapes since ADR-0028
+for every uid). The sandbox uid's table ([the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md), in its two shapes since [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md)
 decision 6) bounds the workload; nothing in the guest bounds root or the agent yet, and
 the input hook is open (threat model R-13). Those rules cannot be written without knowing
 where root is allowed to go, which is the pull.
@@ -68,13 +68,13 @@ where root is allowed to go, which is the pull.
    default:
    - **On the segment.** A registry or pull-through mirror with an address on the sandbox
      segment, reached at layer 2 like a neighbour. Plain HTTP as `MEDIATORE_PLAIN_HTTP_REGISTRIES`
-     already allows (pin by digest, no credential crosses it: ADR-0022), or HTTPS under a
+     already allows (pin by digest, no credential crosses it: [the registry pull credentials](0022-registry-pull-credentials-from-the-broker.md)), or HTTPS under a
      certificate authority the pool is told about (`MEDIATORE_REGISTRY_CA`, a PEM beside
      the Mozilla roots for the registries the operator names, the same shape as
      `audiences[].ca_file` and `issuers[].ca_file`).
    - **Through the control relay** (recorded, not built). A third kind of listener on the
      gateway, one per operator registry, a fixed upstream by address like the SPIRE
-     server's and the broker's (ADR-0027 decision 2), the guest's HTTP client pinning the
+     server's and the broker's ([the control relay](0027-control-plane-relay-on-the-egress-gateway.md) decision 2), the guest's HTTP client pinning the
      registry's host name to the gateway's `sandbox` address and that port so the TLS
      inside is the registry's, end to end. Only a registry that serves its blobs itself
      fits it. The homelab runs a mirror on the segment instead; this reach is built when
@@ -91,15 +91,15 @@ where root is allowed to go, which is the pull.
    An environment without `gateways` keeps today's behaviour.
 
    *Amended 2026-11-15 by
-   [ADR-0038](0038-the-pull-reaches-the-operators-registry-through-a-fourth-relay-leg.md):
+   [the registry leg](0038-the-pull-reaches-the-operators-registry-through-a-fourth-relay-leg.md):
    the relay reach is built, a fourth fixed leg of the control relay on
    `RELAY_REGISTRY_PORT`, for root only. Amended 2026-11-16 by
-   [ADR-0043](0043-a-persons-registry-credential-is-placed-at-the-gateway-the-vm-never-sees-it.md):
+   [the person registry credential](0043-a-persons-registry-credential-is-placed-at-the-gateway-the-vm-never-sees-it.md):
    a registry that is a placed audience is pulled through the claim's egress proxy on
    loopback and the gateway's inject port, the credential placed at the gateway.*
 
 2. **The broker's `registries[]` gains `reach`,** `segment` for now, so that one
-   configuration says both who may pull (ADR-0022) and from where; the credential becomes
+   configuration says both who may pull ([the registry pull credentials](0022-registry-pull-credentials-from-the-broker.md)) and from where; the credential becomes
    optional on an entry, so an anonymous mirror is declared by its host and its reach
    alone (`username` and `password_file` still come together). With `gateways` set, every
    registry entry needs a `reach` and the broker refuses to start otherwise: a pull nobody
@@ -108,26 +108,26 @@ where root is allowed to go, which is the pull.
    so a pull the broker should have refused is dropped and logged on the VM.
 
 3. **The pool VM's root rules are image content, rendered from the pool's env, loaded
-   before anything listens or connects.** A second table beside ADR-0020's, `inet
+   before anything listens or connects.** A second table beside [the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md)'s, `inet
    mediatore_host`, owned by the image like the gateway's (`image/gateway/nftables.conf.in`),
    rendered by the same `render` script from the pool's env files and loaded by a oneshot
    unit that the agent and the guest `Require`:
    - input: policy drop; loopback and established accepted; nothing else. A pool VM
-     listens for nobody (ADR-0010 decision 1; the guest's `GuestReady` leaves on the
+     listens for nobody ([no inbound to sandboxes](0010-no-inbound-to-sandboxes.md) decision 1; the guest's `GuestReady` leaves on the
      hypervisor's channel, not the network).
    - output on the segment interface, for every uid: the three gateways' `sandbox`
      addresses on the data port and the two relay ports (and the registry relay ports of
      decision 1), the segment registries' addresses and ports, the proxy on loopback as
      today; established accepted; the rest logged `mediatore-host drop:` and dropped. No
-     neighbour, no broadcast but what DHCP needs if the pool uses it (banlieue ADR-0109
+     neighbour, no broadcast but what DHCP needs if the pool uses it (a banlieue decision
      does not), no DNS, no NTP on the segment (the gateway is the clock's path if one is
      wanted, a later listener).
    - forward: policy drop.
-   The sandbox uid's per-claim table stays as it is (ADR-0020): the workload's bound is
+   The sandbox uid's per-claim table stays as it is ([the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md)): the workload's bound is
    the uid's, root's is the host's, and a flush of either is visible in the other's log.
 
    *Amended 2026-11-15 by
-   [ADR-0040](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)
+   [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)
    (decision 13): the table also admits the gateways' inject port, for every uid.*
 
 4. **Direct environments load no host table.** Without gateways the exits are the
@@ -138,7 +138,7 @@ where root is allowed to go, which is the pull.
 
 5. **The ruleset hashes and the image digest reach the broker.** The guest reports, with
    the claim, the SHA-256 of the host table it found loaded and of the sandbox table it
-   loaded, and the manifest digest it pulled (ADR-0020 decision 5's follow-up; roadmap
+   loaded, and the manifest digest it pulled ([the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md) decision 5's follow-up; roadmap
    06). A broker-side comparison is a later roadmap; the record saying which rules and
    which bytes ran is this one.
 
@@ -157,16 +157,16 @@ where root is allowed to go, which is the pull.
   in the deployment layer. CALM: the segment and the VM; the threat model: R-13 revised,
   TB-11 rewritten for the segment reach.
 - **Rejected:**
-  - the node SVID on the data plane for the pull (ADR-0027 rejected it; the claim-only
+  - the node SVID on the data plane for the pull ([the control relay](0027-control-plane-relay-on-the-egress-gateway.md) rejected it; the claim-only
     check is the gateway's meaning);
   - the pull as the `sb-` user through the claim's own tunnel (the rootfs must be root's
-    and read-only to the workload, ADR-0021; and the proxy does not exist until the pull
-    is done, by ADR-0025's order);
+    and read-only to the workload, [the sandbox filesystem](0021-sandbox-filesystem-tmpfs-and-rootfs-from-the-registry.md); and the proxy does not exist until the pull
+    is done, by [the egress proxy](0025-phantom-token-egress-proxy.md)'s order);
   - the pull through the data plane with a `CONNECT` allowlist of the registry's content
     hosts (unknowable for a public registry, changing without notice, and a tunnel the
     gateway could not attribute to a claim);
   - a registry on the gateway VMs (a fourth service on the most exposed VM);
-  - a route from the segment to the registry (banlieue ADR-0109 decision 1).
+  - a route from the segment to the registry (a banlieue decision decision 1).
 
 ## Implementation notes
 
@@ -180,13 +180,13 @@ What roadmap 06 fixed within the decisions above, as it is built (2026-11-04):
   no table is loaded, or `not_loaded` where none is expected (`crates/mediatore-guest/src/report.rs`).
   The broker validates the shapes, logs one line (a missing table at `warn`), stamps
   `reported_at` and keeps it on the record (`claims.report`, migration `0005`, swept into
-  the audit row with the claim; since ADR-0034, `RecordStatus::report` in `status.record`,
+  the audit row with the claim; since [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md), `RecordStatus::report` in `status.record`,
   `crates/mediatore-claims/src/kubestore.rs`); `GET /v1/claims/{name}` shows it to the subject and
   `mediatore sandbox get` prints it. The guest sends it once, after the tables are loaded
   and before the jail starts, bounded at fifteen seconds; a broker unreachable then is
   said at `warn` and the claim goes on: the report is the record's, not the jail's gate,
   and a record with no report is itself visible. The `AgentSandbox` status does not carry
-  it yet; the resource says the claim's phase, the record says what ran. (Since ADR-0034,
+  it yet; the resource says the claim's phase, the record says what ran. (Since [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md),
   2026-11-09, it does: the record is `status.record` on the resource.)
 - **Proven live on 2026-11-05** (the gateway run of roadmap 06, v0.2.0-rc.4): a pool
   member on the routeless segment with a static address from the pool's range (through a
@@ -206,11 +206,11 @@ What roadmap 06 fixed within the decisions above, as it is built (2026-11-04):
 - ~~Whether `reach: relay` is ever worth its listener: the homelab runs a mirror on the
   segment (decided 2026-11-04); an environment that cannot host one reopens it.~~ Answered
   2026-11-15: an environment with no mirror on the segment needed it, and
-  [ADR-0038](0038-the-pull-reaches-the-operators-registry-through-a-fourth-relay-leg.md)
+  [the registry leg](0038-the-pull-reaches-the-operators-registry-through-a-fourth-relay-leg.md)
   built it.
 - ~~Whether the report belongs on the `AgentSandbox` status too, for a requester who reads
   the resource and not the API;~~ answered 2026-11-09 by
-  [ADR-0034](0034-the-kubernetes-api-as-the-brokers-store.md) (the record, report included,
+  [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md) (the record, report included,
   is `status.record`); whether the guest re-reports on a change (today once) stays open.
 - A broker-side comparison: the host table's expected hash per pool image, so a flushed
   or altered table is refused rather than recorded.

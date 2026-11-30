@@ -23,13 +23,13 @@ of it, with the claim SVID, like the workload was.
 
 ## Context
 
-Since ADR-0014 the workload inside the jail runs `mediatore token --audience <a>`, which
+Since [the one binary](0014-one-binary-roles-as-subcommands.md) the workload inside the jail runs `mediatore token --audience <a>`, which
 fetches the claim SVID from the Workload API socket mounted into the jail, opens a
 mutual-TLS session to the broker and prints a bearer token for that audience. The
 workload then calls the downstream API with it. The design is honest about what that
 means: a prompt-injected workload holds a token it can send anywhere its egress reaches
 for as long as the token lives, 15 minutes for the STS's, the tenant's lifetime for an
-Entra-minted one (R-3). ADR-0020 bounded where the packets go and ADR-0024 bounded what
+Entra-minted one (R-3). [the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md) bounded where the packets go and [the jail sandboxing](0024-landlock-inside-the-jail.md) bounded what
 the process may touch, and neither changes the fact that the credential is in the
 hostile process.
 
@@ -38,7 +38,7 @@ the audience is chosen per request. What replaces `mediatore token`. Whether the
 intercepts TLS. What R-3 becomes.
 
 nono ([always-further/nono](https://github.com/always-further/nono), whose library crate
-ADR-0024 put inside the jail) answers them for a laptop, and its answers transfer. Its
+[the jail sandboxing](0024-landlock-inside-the-jail.md) put inside the jail) answers them for a laptop, and its answers transfer. Its
 proxy does not intercept TLS for credentials: credential injection is a reverse proxy
 on loopback, the sandboxed process is given `http://127.0.0.1:<port>/<route>` as the base
 URL of each API and a phantom token in the environment variable the tool reads, and the
@@ -47,11 +47,11 @@ against per-route `endpoint_rules` of method and path glob first. A request with
 phantom gets `401`, one outside the rules `403`. Its NEP-0007 moves the decisions and the
 credentials to the host and keeps enforcement in the guest, which is where mediatore's
 broker already is. `nono-proxy` itself pulls `ring` and cannot enter this workspace
-(`deny.toml`, ADR-0007); the shape is what is borrowed, on this workspace's TLS stack.
+(`deny.toml`, [the broker identity and mutual TLS](0007-broker-identity-and-spiffe-mtls.md)); the shape is what is borrowed, on this workspace's TLS stack.
 
 What makes the shape fit here is that the claim already knows its routes: `audiences[]`
 in the broker's config names, per audience, the `egress` endpoints the workload reaches
-it at (ADR-0020). Every endpoint is an audience's, so the host of a request chooses the
+it at ([the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md)). Every endpoint is an audience's, so the host of a request chooses the
 audience, and the audience chooses the token.
 
 ## Decision
@@ -60,13 +60,13 @@ audience, and the audience chooses the token.
    guest starts `mediatore egress-proxy` for every claim before it starts the jail, as
    the `sb-` uid and gid, in the VM's network namespace and filesystem, not in the
    chroot. It fetches the claim SVID from the Workload API as the workload used to (the
-   claim entry's selector is `unix:user:<sb-user>`, ADR-0006, unchanged) and it is now
+   claim entry's selector is `unix:user:<sb-user>`, [the registration entries](0006-registration-entries-as-clusterstaticentry.md), unchanged) and it is now
    the only process that ever holds a downstream token: it calls `POST /v1/token` over
    the claim SVID when a request needs one and keeps the answer in memory until shortly
    before its `expires_at`. It listens on `127.0.0.1:3128` (`--egress-proxy-port` on the
    guest). The guest supervises it with the jail: a proxy that exits ends the claim, since
    nothing may run with no way out (fail closed, like a ruleset that does not load,
-   ADR-0020 decision 5). A role of the one binary, as ADR-0014 says every piece of the
+   [the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md) decision 5). A role of the one binary, as [the one binary](0014-one-binary-roles-as-subcommands.md) says every piece of the
    guest is; nothing new enters the image.
 
 2. **A reverse proxy on loopback; the destination host is the first path segment.** The
@@ -93,10 +93,10 @@ audience, and the audience chooses the token.
    but at this proxy, from this uid, during this claim.
 
    *Amended 2026-11-08 by
-   [ADR-0032](0032-operator-held-credentials-as-an-audience-backend.md) (decision 3): the
+   [the operator-held credential](0032-operator-held-credentials-as-an-audience-backend.md) (decision 3): the
    phantom may be presented in whichever header the audience's credential will go, not only
    `Authorization`. Amended 2026-11-15 by
-   [ADR-0040](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)
+   [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)
    (decisions 1 to 3): for an audience with `inject: gateway`, the proxy forwards the phantom
    to the gateway and the gateway's authorizer makes the swap; the guest's proxy still never
    lets a non-phantom credential through.*
@@ -114,9 +114,9 @@ audience, and the audience chooses the token.
    endpoint belongs to two audiences, since the host must choose the token.
 
 5. **The jail reaches the proxy and nothing else; the socket leaves the jail.** The
-   workload's Landlock plan (ADR-0024) grants TCP connect to the proxy's port only, and
+   workload's Landlock plan ([the jail sandboxing](0024-landlock-inside-the-jail.md)) grants TCP connect to the proxy's port only, and
    the guest refuses a claim whose broker or egress uses that port, so the one allowed
-   port names one destination. The uid-keyed table of ADR-0020 admits `127.0.0.1:3128`
+   port names one destination. The uid-keyed table of [the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md) admits `127.0.0.1:3128`
    for the sandbox uid, keeps the broker, the egress addresses and DNS for the same uid
    (the proxy's sockets carry it), and gains one rule in its base chain: a packet to the
    proxy's loopback port from any other uid is dropped, so no system daemon and no other
@@ -149,7 +149,7 @@ audience, and the audience chooses the token.
 8. **A route without a credential.** (Amendment, 2026-11-08.) Two things the jail may be
    allowed to reach carry no token of mediatore's: a direct `egress[]` entry of the claim's
    policy bundle, which the gateway admits under `policy.egress: enforce`
-   ([ADR-0030](0030-policy-egress-enforced-at-the-gateway.md)) but which until now had no
+   ([the policy egress](0030-policy-egress-enforced-at-the-gateway.md)) but which until now had no
    route at the proxy, since `GET /v1/me` rendered routes from the claim's audiences alone
    (the live tier of 2026-11-08 wrote that route by hand); and an audience whose upstream
    has no use for a minted bearer (a public API reached as the subject's own, or
@@ -157,7 +157,7 @@ audience, and the audience chooses the token.
    route written before this amendment keeps its meaning, and its `audience` becomes
    optional. Three rules:
    - *Where a credential-less route comes from.* In `enforce`, `GET /v1/me` renders one
-     route per direct egress entry the broker serves for the claim (ADR-0030 decision 3:
+     route per direct egress entry the broker serves for the claim ([the policy egress](0030-policy-egress-enforced-at-the-gateway.md) decision 3:
      exact `host:port`, no rules, the same list the gateway is given, decision 5 there),
      with no audience, no rules, no CA (the Mozilla roots) and `credential: none`; an entry
      whose endpoint is already an audience's gets no second route, the audience's stands,
@@ -225,17 +225,17 @@ audience, and the audience chooses the token.
   TTL bound it, and per-request approval is the next instrument. R-12 is unchanged.
 - The proxy shares the sandbox uid with the workload. What keeps the workload out of
   the proxy's memory is not the uid: the jail is a PID namespace of its own with no
-  `/proc` (`nsjail`, ADR-0020; since ADR-0036 a `/proc` of the jail's own processes,
+  `/proc` (`nsjail`, [the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md); since [the jail process view](0036-proc-inside-the-jail-the-workloads-own-processes-only.md) a `/proc` of the jail's own processes,
   which changes nothing here), so the proxy's process has no pid the workload can name
   for `ptrace` or `process_vm_readv`, and Landlock scopes its signals and abstract Unix
-  sockets to the jail (ADR-0024). Yama's `ptrace_scope` is 0 on Debian 13 and is not
+  sockets to the jail ([the jail sandboxing](0024-landlock-inside-the-jail.md)). Yama's `ptrace_scope` is 0 on Debian 13 and is not
   relied on; setting it to 1 on the image is a cheap second line and a roadmap 06 item.
   A dedicated uid for the proxy would need a second SPIRE entry per claim or a
   node-issued token; recorded as an accepted risk, revisited if either becomes cheap.
 - Rejected: terminating TLS in the proxy with a per-claim CA installed in the jail
   (every tool trusts the CA differently and Go binaries ignore `SSL_CERT_FILE`; nono does
   not do it for credentials either); running the proxy as root inside `mediatore guest`
-  (root could request tokens for the claim only by a change to ADR-0003's issuance rule,
+  (root could request tokens for the claim only by a change to [the two token backends](0003-token-backends.md)'s issuance rule,
   and a compromise of the guest process would then hold every claim's tokens as well);
   `nono-proxy` itself (`ring`); keeping the direct path beside the proxy (the token would
   still be in the workload, and this ADR would have changed nothing against R-3).

@@ -28,22 +28,22 @@ below, a dated amendment at the decision says what the code does and why.
 
 ## Context
 
-**Naming a policy was harmless when it was decided, and is not any more.** ADR-0026 decision 6
+**Naming a policy was harmless when it was decided, and is not any more.** [the policy bundles](0026-notaio-bundles-verified-in-shadow.md) decision 6
 lets a sandbox name its policy (`spec.policyRef`, or `policy_ref` on `POST /v1/claims`) and
 closes with: "Who may name which policy (eligibility by group, notaio's K7.2) is the enforcing
-ADR's: in shadow, naming a policy grants nothing." That was true of the whole of ADR-0026. Two
+ADR's: in shadow, naming a policy grants nothing." That was true of the whole of [the policy bundles](0026-notaio-bundles-verified-in-shadow.md). Two
 later decisions made the name load-bearing wherever `policy.egress` is `enforce`:
 
-- ADR-0030: the direct `egress[]` of the claim's bundle joins what the gateway admits for that
+- [the policy egress](0030-policy-egress-enforced-at-the-gateway.md): the direct `egress[]` of the claim's bundle joins what the gateway admits for that
   claim (`served_direct_egress`, `crates/mediatore-api/src/lib.rs`).
-- ADR-0040 decision 2: a gateway-placed credential is issued only when the claim's bundle lists
+- [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md) decision 2: a gateway-placed credential is issued only when the claim's bundle lists
   the audience (`policy_admits`, same file).
 
 Both find the bundle from the `policy_uid` on the claim's record, and the record gets that uid
 from one lookup, made once, when the reconciler first sees the claim (`bundle_of` and
 `record_for`, `crates/mediatore-claims/src/sandbox.rs`). So under `enforce` the policy a
-sandbox names decides part of what it can reach, and the eligibility question ADR-0026 deferred
-is no longer a question about a report. Neither ADR-0030 nor ADR-0040 answered it. This ADR
+sandbox names decides part of what it can reach, and the eligibility question [the policy bundles](0026-notaio-bundles-verified-in-shadow.md) deferred
+is no longer a question about a report. Neither [the policy egress](0030-policy-egress-enforced-at-the-gateway.md) nor [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md) answered it. This ADR
 does, for the part the broker can answer today.
 
 **Where the name is looked up is wider than who asked.** `BundleCache::resolve`
@@ -51,7 +51,7 @@ does, for the part the broker can answer today.
 namespace of `policy.namespaces`, in the listed order. The amendment of 2026-11-05 added that
 fallback for a real deployment: the pool and its sandboxes in the controller's namespace,
 notaio's policies in another, and a lookup bound to the sandbox's namespace finding nothing. It
-was written while every use of the result was a comparison. ADR-0046 then made namespaces the
+was written while every use of the result was a comparison. [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) then made namespaces the
 unit of tenancy (`sandboxes.namespaces`, a namespace to the groups that may claim there) and
 kept the fallback as it was (decision 8: "the sandbox's own namespace first, then
 `policy.namespaces` in order"), with the maintainer choosing one policy namespace for all
@@ -60,7 +60,7 @@ for the policy half. Read together under `enforce`: a name is resolved in namesp
 requester's own namespace has no stated relation to, and what it resolves to grants reach.
 
 **What a watched namespace means today is two things at once.** `policy.namespaces` says where
-the reflector reads bundles (ADR-0026 decision 3, a `Role` per namespace,
+the reflector reads bundles ([the policy bundles](0026-notaio-bundles-verified-in-shadow.md) decision 3, a `Role` per namespace,
 `deploy/policy-bundles/`). Through the fallback it also says, implicitly, that every sandbox
 may draw from every one of them. The first is a statement about the broker's RBAC. The second
 is an authorization nobody wrote down. This ADR separates them.
@@ -72,7 +72,7 @@ tag, `v0.6.0`):
   the broker refuses a bundle whose ConfigMap is in another namespace (`Misplaced`,
   `crates/mediatore-policy/src/lib.rs`). A cached bundle's namespace is therefore as
   trustworthy as its signature.
-- The record carries the sandbox's namespace (ADR-0046 decision 9) and the policy's `uid`.
+- The record carries the sandbox's namespace ([the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) decision 9) and the policy's `uid`.
   Nothing else is needed to ask, at any later time, "may this namespace draw from that one".
 - notaio's `SandboxPolicy` has `spec.subjects.groups` ("identity provider group ids allowed to
   claim a sandbox under this policy"; its lint warns on an empty list, `L010`). **The bundle
@@ -81,7 +81,7 @@ tag, `v0.6.0`):
   plan for eligibility (its roadmap 00, D3) is a ValidatingAdmissionPolicy on `AgentSandbox`
   with the named `SandboxPolicy` as parameter.
 - On the broker's front door the API server sees the broker's `ServiceAccount`, not the person
-  (ADR-0046 decision 8 says so for pools). An admission policy on the requester's groups cannot
+  ([the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) decision 8 says so for pools). An admission policy on the requester's groups cannot
   see the person who asked through the broker.
 - The declarative path has no token: `spec.subject` is written by a requester the subject
   admission policy admits (A-9). The broker has no groups to check there, only a namespace.
@@ -99,7 +99,7 @@ the signed bundle already states. That is what this ADR builds on.
    (`Found(bundle)`, `NotFound`, `Ambiguous`, `NotRead`) instead of an `Option`. `bundle_of`
    in `crates/mediatore-claims/src/sandbox.rs` is its only caller on the creation side. There
    is one function for the rule so the reconciler, the front door and the gateway answer
-   cannot disagree about it, as `groups_intersect` does for ADR-0046. `policy.namespaces`
+   cannot disagree about it, as `groups_intersect` does for [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md). `policy.namespaces`
    keeps exactly one meaning: where the reflector reads.
 
    *Amended 2026-11-19 at implementation: built as written, with these particulars.
@@ -133,9 +133,9 @@ the signed bundle already states. That is what this ADR builds on.
    - The mapping lives under `policy`, not under `sandboxes.namespaces`, because it must
      cover the single-namespace form (the deployment the 2026-11-05 amendment was written
      for has no map) and the declarative path, whose sandboxes may sit in a namespace the
-     claim map does not list (ADR-0046 decision 11).
+     claim map does not list ([the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) decision 11).
    - It is the broker's configuration, reviewed with its deployment, never cluster state: the
-     standing of the trusted keys (ADR-0026 decision 2) and of the namespace map (A-26). A
+     standing of the trusted keys ([the policy bundles](0026-notaio-bundles-verified-in-shadow.md) decision 2) and of the namespace map (A-26). A
      label or annotation on a namespace or a ConfigMap would let whoever can write that
      object choose which policies a tenant may run under.
    - The entry is a struct (`#[serde(deny_unknown_fields)]`), not a bare list, so a typo is a
@@ -189,7 +189,7 @@ the signed bundle already states. That is what this ADR builds on.
      deleted and the sandbox refused, the shape of `refuse_without_delegation`.
    - **The front door answers early when it can.** `create_claim`
      (`crates/mediatore-api/src/lib.rs`) applies the same function to the resolved namespace
-     of ADR-0046 decision 4, before the session is parked: `400 policy_not_resolved`, with the
+     of [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) decision 4, before the session is parked: `400 policy_not_resolved`, with the
      same message. When its replica has not read the sources it does not guess: it creates
      the sandbox and the reconciler holds it.
    - A sandbox that names **no** policy is unchanged: created, audience endpoints only,
@@ -240,13 +240,13 @@ the signed bundle already states. That is what this ADR builds on.
 6. **What is served is checked against the sources again, at the time it is served.**
    `served_direct_egress` and `policy_admits` (`crates/mediatore-api/src/lib.rs`) find the
    bundle by `uid` as now, then require the bundle's signed namespace to be one of the sources
-   of the record's namespace. A bundle that fails is treated as ADR-0030 decision 1's
+   of the record's namespace. A bundle that fails is treated as [the policy egress](0030-policy-egress-enforced-at-the-gateway.md) decision 1's
    "missing": audience endpoints only, a placed credential refused under `enforce`, one `warn`
    line naming the claim UID, the policy uid and the two namespaces. `PolicyEgress` gains the
    `PolicySources`. Three reasons: records written before this ADR, or by an older replica
    during a rollout, may hold a uid found by the fallback; removing a source from the mapping
    then takes effect on running sandboxes within the gateway's bound, as a tightened policy
-   does (ADR-0030 decision 2); and the creation rule stops being the only place the boundary
+   does ([the policy egress](0030-policy-egress-enforced-at-the-gateway.md) decision 2); and the creation rule stops being the only place the boundary
    is held.
 
    *Amended 2026-11-19 at implementation: the check is one function, `claims_bundle(pe, rec)`
@@ -261,21 +261,21 @@ the signed bundle already states. That is what this ADR builds on.
    with notaio's signed bundle, in an ADR of its own.** The reasons, in order of weight:
    - The data is notaio's and is reviewed where the policy is: `spec.subjects.groups`, in the
      policy repository, under its lint. A second list of policy names and groups in
-     `mediatore.yaml` would be the two-documents problem ADR-0026 was written to end.
+     `mediatore.yaml` would be the two-documents problem [the policy bundles](0026-notaio-bundles-verified-in-shadow.md) was written to end.
    - The broker must not read it from the `SandboxPolicy` resource: that is unsigned cluster
-     state, a new RBAC grant, and the argument of ADR-0026 decision 2 against keys from the
+     state, a new RBAC grant, and the argument of [the policy bundles](0026-notaio-bundles-verified-in-shadow.md) decision 2 against keys from the
      cluster applies word for word. It has to arrive inside the signed bundle, which today it
      does not: a notaio schema change, then a tag bump here.
    - notaio's planned admission policy covers the declarative path, where the API server sees
      the requester. It cannot cover the broker's front door (Context). So the check has two
      homes whatever is decided, and the broker's half (`create_claim`, `Validated.groups`,
      `groups_intersect`) needs the bundle to carry the groups.
-   - Group spelling is the connector's (ADR-0046 decision 2). A policy's `subjects.groups`
+   - Group spelling is the connector's ([the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) decision 2). A policy's `subjects.groups`
      written for one connector does not match another's, and deciding that is not a detail.
 
    Until then the namespace is the unit of eligibility: **whoever may place a sandbox in a
    namespace may name every policy that namespace draws from.** That is the honest statement
-   of what this ADR gives, and it is why resolved question 5 of ADR-0046 (one policy namespace
+   of what this ADR gives, and it is why resolved question 5 of [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) (one policy namespace
    for all tenants) is reopened: under `enforce`, mapping two tenants to one policy namespace
    gives both tenants every policy in it. An operator who needs the tenants apart keeps each
    tenant's policies in a namespace only that tenant draws from. A shared policy namespace
@@ -285,7 +285,7 @@ the signed bundle already states. That is what this ADR builds on.
    caller's groups against a policy exists at the front door, at the reconciler or at serving
    time. It waits on two things outside this repository's code: notaio compiling
    `spec.subjects.groups` into the signed bundle (a schema change there, then a tag bump
-   here), and the group spelling question of ADR-0046 decision 2 settled for that list. The
+   here), and the group spelling question of [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) decision 2 settled for that list. The
    ADR of its own is not written. Until then the statement in bold above is the whole of the
    eligibility rule, and it is an accepted risk in the threat model.*
 
@@ -294,7 +294,7 @@ the signed bundle already states. That is what this ADR builds on.
    - a `sources` entry naming a namespace that `policy.namespaces` does not list (the broker
      reads nothing there, so the entry could never resolve: a typo, or a missing `Role`);
    - a key or a listed namespace that is not an RFC 1123 label; a duplicate key (checked on
-     the YAML parse, as ADR-0046 decision 14); an entry with no `namespaces` key, an empty
+     the YAML parse, as [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) decision 14); an entry with no `namespaces` key, an empty
      list, or a namespace listed twice in one entry; an unknown field;
    - `sources` present and empty. No mapping is spelled by leaving the key out.
 
@@ -323,7 +323,7 @@ the signed bundle already states. That is what this ADR builds on.
      newer broker without the key applies the own-namespace default. So for a deployment that
      relies on the fallback, the image and the configuration change in the same rollout, and
      a rollback removes the key with the image. A deployment that does not rely on it
-     upgrades the broker first, as ADR-0046 decision 18.
+     upgrades the broker first, as [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) decision 18.
    - *Check before `enforce`.* One week of `shadow` on the new build with no `P011`, `P012` or
      "outside this sandbox's sources" line that was not expected, added to roadmap 11's
      rollout checklist and `docs/guides/the-policy-bundle.md`.
@@ -332,7 +332,7 @@ the signed bundle already states. That is what this ADR builds on.
     here exists. Under `dev_mode` no bundle is read (`policy_egress` is `None`) and the rule
     has nothing to apply to. `policy.namespaces`, the per-namespace `Role`
     (`deploy/policy-bundles/`), the trusted keys, the version floor, `by_uid` taking the
-    current bundle, and every ADR-0030 serving rule stand. A `Resolution` the code does not
+    current bundle, and every [the policy egress](0030-policy-egress-enforced-at-the-gateway.md) serving rule stand. A `Resolution` the code does not
     handle is a refusal, never a lookup somewhere else.
 
 ### STRIDE: TB-2 (the broker and the Kubernetes API), with the rows that land in TB-1 and TB-14
@@ -356,7 +356,7 @@ amendment).
 | The refusal used to learn which policies exist in other tenants' namespaces | I | One reason and one code for "elsewhere" and "nowhere" (`sandbox.rs`, `lib.rs`); the distinguishing line is in the broker's log only (not yet built) |
 | Two policies of one name in two sources, the list order choosing between them | T/E | `Resolution::Ambiguous`, refused or reported as `P012`: `policy.rs`, `crates/mediatore-claims/src/shadow.rs` (not yet built) |
 | The mapping set by someone other than the operator, or a misspelling read as permissive | T/E | `policy.sources` is the broker's configuration only; `check_policy` in `crates/mediatore/src/config.rs` refuses an unwatched namespace, an empty list, an unknown field and a duplicate key (not yet built). Whoever edits the file already chooses the signing keys (A-19) |
-| A replica whose cache has not read a source answers "not found" for a policy that exists, refusing or unpolicing a sandbox | D/T | `Resolution::NotRead` holds the sandbox, per source namespace: `policy.rs`, `sandbox.rs` (not yet built). At the gateway an unread cache already serves audience endpoints only (ADR-0030) |
+| A replica whose cache has not read a source answers "not found" for a policy that exists, refusing or unpolicing a sandbox | D/T | `Resolution::NotRead` holds the sandbox, per source namespace: `policy.rs`, `sandbox.rs` (not yet built). At the gateway an unread cache already serves audience endpoints only ([the policy egress](0030-policy-egress-enforced-at-the-gateway.md)) |
 | A mapping mistake: a tenant mapped to a policy namespace holding more than it was meant to have | E | Residual, to be accepted in §8 beside R-34: the mapping is a security configuration reviewed by hand, and within one policy namespace every mapped tenant may name every policy until the bundle carries subjects (decision 7). Bounded by the start log of decision 8 and the audit line of the create (not yet built) |
 
 ## Consequences
@@ -375,7 +375,7 @@ amendment).
 - **Within a policy namespace nothing separates tenants** (decision 7). An operator on
   `enforce` with several tenants either splits the policy namespaces per tenant (a `Role`
   overlay and a `policy.namespaces` line each) or accepts that the shared namespace is shared.
-  ADR-0046's resolved question 5 was right for `shadow` and needs the maintainer's answer
+  [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)'s resolved question 5 was right for `shadow` and needs the maintainer's answer
   again for `enforce` (open question 1).
 - **A requester gets a refusal at creation instead of a refused connection later,** under
   `enforce`. Clients that named a policy loosely will see `400` or a `Failed` sandbox where
@@ -384,7 +384,7 @@ amendment).
   first list of its sources takes. It waits on fewer namespaces than the comparison does
   today.
 - **Threat model, the full pass after implementation** (`rules/threat-modeling.md`): the TB-2
-  row for ADR-0046 decision 8 is split, the pool half standing and the policy half replaced;
+  row for [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) decision 8 is split, the pool half standing and the policy half replaced;
   TB-2 gains the rows above, TB-1 the front-door refusal and what it does not disclose, TB-14
   the serving check; a new asset (the `policy.sources` mapping, the standing of A-19 and
   A-26); R-17 notes that naming a policy is bounded by namespace; a new accepted risk for the
@@ -394,7 +394,7 @@ amendment).
   broker and the TB-2 decision point; no new node. `make calm-validate` and
   `make calm-diagrams` before implementation.
 - **Docs:** `docs/guides/the-policy-bundle.md`, `docs/guides/multi-tenant-authorization.md`,
-  `docs/guides/requesting-a-sandbox.md` (the refusal), ADR-0026, ADR-0030 and ADR-0046 gain an
+  `docs/guides/requesting-a-sandbox.md` (the refusal), [the policy bundles](0026-notaio-bundles-verified-in-shadow.md), [the policy egress](0030-policy-egress-enforced-at-the-gateway.md) and [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) gain an
   "Amended" note pointing here, roadmap 11's detail doc and the board row.
 - **The TPM attestation path is not touched** (`rules/testing.md`), so `make kind-e2e-tpm` is
   not required.
@@ -422,12 +422,12 @@ amendment).
 - **Carry the policy's namespace in the request** (`policyRef: { namespace, name }`). The
   requester would then choose the namespace as well as the name; the question is who may,
   not how it is spelled. It also changes the CRD and the claim request for no gain.
-- **A ValidatingAdmissionPolicy alone.** It cannot verify a signature (ADR-0026) and does not
+- **A ValidatingAdmissionPolicy alone.** It cannot verify a signature ([the policy bundles](0026-notaio-bundles-verified-in-shadow.md)) and does not
   see the person behind the broker's `ServiceAccount`. It remains notaio's answer for the
   declarative path and is complementary.
 - **A label on the policy namespace naming the tenants that may use it.** Cluster state
   again: whoever can label a namespace would grant its policies.
-- **One broker per tenant.** The strongest separation, at the cost ADR-0046 already weighed.
+- **One broker per tenant.** The strongest separation, at the cost [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) already weighed.
   It stays the answer for a tenant that needs more than a namespace rule.
 
 ## What must be proven
@@ -478,7 +478,7 @@ Unit and end to end over real HTTP, `crates/mediatore-api/src/lib.rs` and
 - `removing_a_source_withdraws_the_direct_egress_on_the_next_ask`
 - `a_mapped_policy_namespace_serves_its_direct_egress_under_enforce` (the positive case)
 - `under_shadow_nothing_is_refused_and_the_log_says_what_enforce_would_refuse`
-- the existing ADR-0030 tests unchanged where sandbox and policy share a namespace.
+- the existing [the policy egress](0030-policy-egress-enforced-at-the-gateway.md) tests unchanged where sandbox and policy share a namespace.
 
 Live, in kind, on the build host:
 
@@ -530,7 +530,7 @@ Proven on 2026-11-19, on the build host:
     the broker's line that the claim's bundle is outside its namespace's sources, while the
     first sandbox, whose namespace holds the policy, kept the port (`200`) and never drew that
     line. The audience's own destination answered both.
-- **With the audience-scoping ADR-0053 (2026-11-20).** That ADR's phase 2, merged while this
+- **With the audience-scoping [the namespace-scoped audience](0053-an-audience-scoped-to-namespaces-each-with-its-own-rules.md) (2026-11-20).** That ADR's phase 2, merged while this
   one was in review, takes a claim's grants from its bundle under `policy.audiences: enforce`.
   On the rebase its lookups were brought under this ADR: the front door's `admit_under_policy`
   and the reconciler's `refuse_under_policy` resolve in the namespace's sources (an unread
@@ -550,7 +550,7 @@ Not proven:
   `sources` entry and a restart. `dev/kind/gateway-e2e.sh` runs two sandboxes in two
   namespaces side by side, as this ADR asked; the withdrawal it shows comes from a `sources`
   entry removed across a restart, the one way a record comes to hold a uid outside its
-  sources on a build that carries ADR-0054 (a record written before ADR-0054 is not
+  sources on a build that carries [the policy namespaces](0054-which-policies-a-namespace-may-name.md) (a record written before [the policy namespaces](0054-which-policies-a-namespace-may-name.md) is not
   reproduced). In both tiers the existing steps keep sandboxes and policies in one
   namespace, as before.
 - **Ambiguity at the front door has no API test.** `Resolution::Ambiguous` is covered in
@@ -568,7 +568,7 @@ Not proven:
 each question.*
 
 1. **One policy namespace for several tenants under `enforce`.** Resolved question 5 of
-   ADR-0046 chose it; decision 7 says it then shares every policy in it. Three ways out: split
+   [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) chose it; decision 7 says it then shares every policy in it. Three ways out: split
    the policy namespaces per tenant; add an optional `names: [...]` to a `sources` entry; wait
    for the bundle to carry subjects and keep such environments on `shadow`.
    *Recommendation:* split per tenant now and add no `names` list. It uses what exists, it is
@@ -579,7 +579,7 @@ each question.*
    shares every policy in it, which the threat model records as an accepted risk.)
 2. **Ask notaio to compile `subjects.groups` into the bundle, and plan the follow-on ADR
    here?** *Recommendation:* yes, as a request on notaio's roadmap 00 (D3), with the group
-   spelling question of ADR-0046 decision 2 settled there first. The broker's check is small
+   spelling question of [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) decision 2 settled there first. The broker's check is small
    once the signed data exists. (Answered 2026-11-19: yes. The follow-on ADR is not written
    and the check is not built: decision 7.)
 3. **The key's name and place.** `policy.sources.<namespace>.namespaces` reads well beside
@@ -589,7 +589,7 @@ each question.*
 4. **Should a claimable namespace with no watched source refuse the start under `enforce`?**
    *Recommendation:* no, a `warn` line (decision 8). A tenant with audiences and no policy is
    legitimate, and its `policyRef`s are already refused one by one. Refuse at start only if
-   the maintainer wants ADR-0046's stricter reading. (Answered 2026-11-19: no, a `warn` line,
+   the maintainer wants [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)'s stricter reading. (Answered 2026-11-19: no, a `warn` line,
    `Config::log_policy_sources`.)
 5. **`400` at the front door, or only the `Failed` sandbox?** The early answer is kinder to a
    person at a terminal; it is also a second call site for the rule. *Recommendation:* keep
@@ -604,6 +604,6 @@ each question.*
 7. **Is one release of warning wanted before the fallback goes?** A build that keeps the
    fallback in `shadow` and logs each use would let the one affected shape find its `sources`
    entry from its own log. *Recommendation:* no. The `warn` line at start and the unchanged
-   behaviour of `shadow` (nothing refused) already give that, and ADR-0046 resolved question 7
+   behaviour of `shadow` (nothing refused) already give that, and [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) resolved question 7
    set the precedent of no warn-only release. (Answered 2026-11-19: no. The fallback is gone
    in the build that carries this ADR.)

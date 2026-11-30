@@ -21,10 +21,10 @@ encrypted and never returned).
 
 ## Context
 
-`crates/mediatore-store` has had one implementation, `MemoryStore`, since ADR-0002. Every
+`crates/mediatore-store` has had one implementation, `MemoryStore`, since [the separate project](0002-separate-project-from-banlieue.md). Every
 restart of the broker lost the node registry, every revocation and, once roadmap 04 produces
 it, every piece of refresh material. The threat model carried that as accepted risk R-5,
-narrowed by ADR-0008 (records are rebuilt from the resource) but still real: a revocation
+narrowed by [the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md) (records are rebuilt from the resource) but still real: a revocation
 that does not survive a restart is a weak revocation, and a member that has to register
 again before its claim can be rebound leaves a `Bound` sandbox not `ready` for as long as
 the guest takes to notice.
@@ -41,7 +41,7 @@ copies of every query and two conformance runs. Its `Any` driver runs one query 
 either engine but supports only the primitive column types, and the DDL still differs.
 
 **What the store may hold in the clear.** The record carries the token backend's refresh
-material (Entra OBO refresh tokens, the Dex refresh token). ADR-0003 says ciphertext
+material (Entra OBO refresh tokens, the Dex refresh token). [the two token backends](0003-token-backends.md) says ciphertext
 only; nothing said what the ciphertext is, what key seals it, or who holds that key.
 
 **What happens to a row after the claim is gone.** A row per claim ever brokered grows
@@ -72,7 +72,7 @@ The URL carries a password for PostgreSQL, so it comes from the environment
 config file; it is never logged, only its scheme and host. PostgreSQL is reached only
 over TLS: outside `dev_mode` the URL must say `sslmode=verify-full`, and the client is
 rustls on aws-lc-rs through sqlx's `tls-rustls-aws-lc-rs` feature, so the key exchange
-is the same post-quantum-first offer as every other client in the binary (ADR-0007; the
+is the same post-quantum-first offer as every other client in the binary ([the broker identity and mutual TLS](0007-broker-identity-and-spiffe-mtls.md); the
 homelab datastore already accepts only X25519MLKEM768). SQLite is for one replica: two
 pods with two files are two stores, and the API on one would not see what the watcher
 wrote on the other. The SQLite pool runs in WAL mode with a busy timeout; the
@@ -111,20 +111,20 @@ a swept claim leaves an audit row and no claim row. R-5 is deleted. The fake is 
 the real thing: any behaviour the SQL store has that `MemoryStore` lacks is added to
 `MemoryStore` in the same change (`.claude/rules/testing.md`).
 
-**6. The record is still a copy.** ADR-0008 moved the request fields to the resource. The
+**6. The record is still a copy.** [the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md) moved the request fields to the resource. The
 row keeps a copy of subject, audiences, workload and TTL so that `/v1/me` and `/v1/token`
 answer from the store without a Kubernetes round trip on the sandbox path. The resource
 is the source of truth: the reconciler writes the row from it and never the other way.
 
 ## Consequences
 
-*Superseded 2026-11-09 by [ADR-0034](0034-the-kubernetes-api-as-the-brokers-store.md):*
+*Superseded 2026-11-09 by [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md):*
 none of the SQL artifacts below exist any more. `crates/mediatore-store/src` holds `lib.rs`
 (the trait and the memory store), `seal.rs` and `conformance.rs`; sqlx is not in the
 tree; the `store` section is `retention_secs`, `node_grace_secs` and `sealing`
 (`crates/mediatore/src/config.rs`); the Deployment reads no `MEDIATORE_STORE_URL` and the
 kind tiers run no PostgreSQL. The sealing, retention and restart-recovery consequences
-hold as ADR-0034 restates them.
+hold as [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md) restates them.
 
 - `crates/mediatore-store` gains `SqlStore` (`src/sql.rs`), the migrations
   (`migrations/sqlite/`, `migrations/postgres/`), the `Sealed` envelope and `Sealer`
@@ -144,7 +144,7 @@ hold as ADR-0034 restates them.
   TLS `verify-full`, no plaintext refresh material at rest).
 - Roadmap 04 implements the transit sealer and the first caller of `Sealer`; until then
   `LocalKeySealer` is tested and wired at startup but seals nothing. (Done: the first
-  sealed plaintext is the delegated session of ADR-0013, 2026-10-14, and the transit
-  sealer is `TransitSealer`, ADR-0015, 2026-10-15.)
+  sealed plaintext is the delegated session of [the Dex path](0013-dex-session-delegation.md), 2026-10-14, and the transit
+  sealer is `TransitSealer`, [the transit sealer](0015-transit-sealer.md), 2026-10-15.)
 - A second migration set is the price of one query set. A query that works on SQLite
   and not PostgreSQL is caught by the kind tier, not by `make check`.

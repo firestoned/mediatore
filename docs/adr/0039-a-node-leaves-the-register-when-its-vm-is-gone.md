@@ -13,12 +13,12 @@ already holds (`deploy/base/rbac.yaml` grants every verb on `sandboxnodes`).
 
 ## Context
 
-A guest registers its node once, at its first start (`POST /v1/nodes`, ADR-0018 and
-ADR-0019). The record is named by the EK hash, so a VM replaced by another, a pool
+A guest registers its node once, at its first start (`POST /v1/nodes`, [TPM node attestation](0018-tpm-attestation-with-the-spiffe-plugin.md) and
+[the guest ready signal](0019-guestready-after-attestation-and-registration.md)). The record is named by the EK hash, so a VM replaced by another, a pool
 recreated, or a one-shot claim whose VM the pool discards, each leaves a record behind and
 adds another when its successor registers. Nothing deleted one: the store interface had
 `put_node`, `get_node`, `get_node_by_dmi`, `ban_node` and `list_nodes`, a `SandboxNode` has
-no owner reference and no finalizer, and ADR-0034 decision 3 says only that it "holds what
+no owner reference and no finalizer, and [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md) decision 3 says only that it "holds what
 `nodes` held", a table that was never pruned either. A homelab pool recreated a few times
 and used for a handful of claims held twenty-five records for three VMs after five hours
 (the deployment's testing log, T-54, F-36). With one-shot claims, which end their VM, the register grows by
@@ -88,8 +88,8 @@ built so that does not happen to a node whose VM exists.
 7. *Amended 2026-11-23.* **A TPM node entry is retracted when no VM publishes its hash.**
    Decisions 1 to 6 collected the `SandboxNode` and left its SPIRE node entry
    (`mediatore-node-<ek hash>`, a `ClusterStaticEntry`) where it was: the claim entry sweep
-   (ADR-0006 decision 9) skips node entries, and nothing else removes one. Since the entry is
-   declared from the VM's published endorsement certificate (ADR-0011 decision 5), not from
+   ([the registration entries](0006-registration-entries-as-clusterstaticentry.md) decision 9) skips node entries, and nothing else removes one. Since the entry is
+   declared from the VM's published endorsement certificate ([the claim watcher](0011-claim-watcher.md) decision 5), not from
    the registration, it outlived both the VM and the node; a homelab cluster held 364 node
    entries for 4 VMs on 2026-11-23, every one of a recycled pool member. Each gives an agent
    that can no longer exist the bootstrap identity of a node.
@@ -98,8 +98,8 @@ built so that does not happen to a node whose VM exists.
      after the node collection (`Watcher::collect_node_entries`).
    - **Only TPM node entries.** An entry is this rule's when its name carries an EK hash and
      its `parentID` is the TPM agent of that same hash (`nodegc::tpm_node_entry_ek`; the
-     entry list now carries `parent_id`). Claim entries stay with ADR-0006 decision 9, and an
-     x509pop node entry (ADR-0049), whose name is a hash of something else, is never touched.
+     entry list now carries `parent_id`). Claim entries stay with [the registration entries](0006-registration-entries-as-clusterstaticentry.md) decision 9, and an
+     x509pop node entry ([the x509pop attestation](0049-a-guest-without-a-vtpm-attests-with-x509pop-and-a-certificate-its-host-signs.md)), whose name is a hash of something else, is never touched.
    - **The same guards as a node:** never an entry an unended claim's node is under, never
      one whose node registered inside the grace, an empty VM list believed only as decision 2
      believes it, at most `MAX_DELETIONS_PER_PASS` (20) per pass in name order, a failed

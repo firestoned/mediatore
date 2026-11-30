@@ -23,21 +23,21 @@ about what the broker admits or mints: every decision here is observation, and t
 
 The broker's configuration is the sandbox policy today. Per audience it holds the backend, a
 `max_ttl`, the `egress` endpoints the guest admits and the `rules` the egress proxy enforces
-([ADR-0025](0025-phantom-token-egress-proxy.md)). Changing any of it is a change to the broker's
+([the egress proxy](0025-phantom-token-egress-proxy.md)). Changing any of it is a change to the broker's
 deployment, reviewed as such and checked by nothing.
 
 notaio compiles a `SandboxPolicy` into a signed bundle and publishes it, per policy, in a
 ConfigMap `<policy>-bundle` (key `bundle.dsse.json`, label
 `app.kubernetes.io/managed-by=notaio`) in the policy's namespace. The bundle is a DSSE envelope
 over the effective policy: per audience its access, scopes, `ttlSeconds`, `endpoints` and
-`rules` (bundle schema v3, in the broker's own `{ method, path }` rule shape, notaio ADR-0013);
+`rules` (bundle schema v3, in the broker's own `{ method, path }` rule shape, a notaio decision);
 direct `egress[]`; the lease's `maxDurationSeconds`; the policy's namespace, name and `uid`; a
 version that only goes up; and a `notAfter`. It is signed by a key in OpenBao transit that notaio
 holds no copy of, and the policy behind it was reviewed in a policy repository, linted against a
 Security-approved ceiling and applied only by GitOps. notaio ships the verifier,
-`sandboxpolicy-bundle`, for consumers to link (notaio ADR-0014: a git dependency on a release
+`sandboxpolicy-bundle`, for consumers to link (a notaio decision: a git dependency on a release
 tag), with conformance vectors every consumer's verifier must agree with, and a version floor
-(notaio ADR-0008) that stops a consumer accepting an older, looser bundle after a newer one.
+(a notaio decision) that stops a consumer accepting an older, looser bundle after a newer one.
 
 Nothing reads the bundle. The research agent walkthrough says so in its section 5: the policy
 someone reviewed and the policy the broker applies are two documents, and nothing tells when
@@ -56,19 +56,19 @@ where they disagree is from refused sandboxes. This ADR reads the bundle first a
    so the broker is shown to reach notaio's verdict on every vector, at the pinned tag.
 
    *Amended 2026-11-28: the pin is notaio v0.9.0, the release that verifies bundle schema v3
-   and v4 (notaio ADR-0026, release N of its rollout). Both are admitted through the same
+   and v4 (a notaio decision, release N of its rollout). Both are admitted through the same
    `admit`, each under its own payload type; `min_schema` stays at notaio's default, v3, so v4
    is not required, and a v4 bundle is read exactly as its v3 twin (the `subjects` it adds are
-   carried, not enforced: that is [ADR-0066](0066-eligibility-by-group-from-the-signed-bundle.md)).
+   carried, not enforced: that is [the eligibility by group](0066-eligibility-by-group-from-the-signed-bundle.md)).
    Any other schema or payload type is refused. The conformance tests run notaio's v3 and v4
    vectors separately and check every accepted vector against the kit's schema of its version
    (`crates/mediatore-policy/src/lib.rs`).*
 
    *Amended 2026-11-28, later the same day: the pin is notaio v0.9.1. The policy bundle is
    unchanged; the release adds `role: api | registry` on an audience definition and the
-   `audience-bundle/v2` schema a registry definition is signed under (notaio ADR-0022), which the
-   broker reads under [ADR-0055](0055-audiences-from-signed-sandboxaudience-bundles.md) and
-   [ADR-0063](0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md)
+   `audience-bundle/v2` schema a registry definition is signed under (a notaio decision), which the
+   broker reads under [the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md) and
+   [the image pull through the proxy](0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md)
    as amended that day.*
 
 2. **The trusted keys are configuration, never cluster state.** A new `policy` section:
@@ -109,34 +109,33 @@ where they disagree is from refused sandboxes. This ADR reads the bundle first a
    `accept` uses it. The store applies it inside one transaction that reads the held row and
    writes the next one, so two replicas racing on the same bundle cannot move the floor down.
 
-5. **The floor lives in the store** (amends ADR-0012). A `policy_floors` table keyed by
+5. **The floor lives in the store** (amends [the sealed store](0012-persistent-store.md)). A `policy_floors` table keyed by
    (`namespace`, `name`), holding `uid`, `version` and `issued_at`, in the SQLite and PostgreSQL
    migrations and in the store conformance suite. It survives broker restarts with the claims,
    which is the point: a broker that forgot its floor could be handed an older bundle that is
-   still signed and inside its validity. Rows are not deleted with their policy (notaio
-   ADR-0008, consequences); they are a few dozen bytes each. `dev_mode`'s memory store keeps
+   still signed and inside its validity. Rows are not deleted with their policy (a notaio decision, consequences); they are a few dozen bytes each. `dev_mode`'s memory store keeps
    them in memory, as it keeps the claims.
 
-   *Amended 2026-11-09 by [ADR-0034](0034-the-kubernetes-api-as-the-brokers-store.md): there
+   *Amended 2026-11-09 by [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md): there
    is no table. The floor is a `PolicyFloor` resource in the Kubernetes API, one per
    (namespace, name), and decision 4's compare-and-set is an update conditioned on its
    `resourceVersion` (`crates/mediatore-claims/src/kubestore.rs`); a replica that lost the race
    gets the API server's `409`.*
 
-6. **A sandbox names its policy with `spec.policyRef`** (amends ADR-0008; notaio's D3). The name
+6. **A sandbox names its policy with `spec.policyRef`** (amends [the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md); notaio's D3). The name
    of a `SandboxPolicy`, resolved in the sandbox's own namespace first and then across
    `policy.namespaces` in their listed order (amended 2026-11-05: the first live run had the pool
    and its sandboxes in the controller's namespace and notaio's policies in `sandboxes`, as the
    section's default already suggests, and a lookup bound to the sandbox's namespace found
    nothing; the bundle names its policy's namespace and `uid`, so the record stays exact).
    Immutable, as the whole spec already is
-   under the ADR-0008 admission policy. Optional in this ADR: a sandbox without one is reported
+   under the [the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md) admission policy. Optional in this ADR: a sandbox without one is reported
    (decision 7), never refused, so no existing sandbox or client breaks. The claim record gains
    the policy's `uid` and the bundle version current when the claim was created, for the audit
    and for the enforcing ADR. Who may name which policy (eligibility by group, notaio's K7.2) is
    the enforcing ADR's: in shadow, naming a policy grants nothing.
 
-   *Amended 2026-11-19 by [ADR-0054](0054-which-policies-a-namespace-may-name.md): the
+   *Amended 2026-11-19 by [the policy namespaces](0054-which-policies-a-namespace-may-name.md): the
    resolution across `policy.namespaces` that the 2026-11-05 amendment introduced is
    withdrawn. A `policyRef` is resolved in the namespaces the sandbox's own namespace draws
    from: itself alone by default, or the list the operator writes for it under
@@ -146,7 +145,7 @@ where they disagree is from refused sandboxes. This ADR reads the bundle first a
    `policy.namespaces` says where bundles are read and nothing else. The question the last
    sentence deferred is answered at the level of the namespace: whoever may place a sandbox
    in a namespace may name every policy that namespace draws from. Eligibility by group is
-   still not decided and not built (ADR-0054 decision 7). And "naming a policy grants
+   still not decided and not built ([the policy namespaces](0054-which-policies-a-namespace-may-name.md) decision 7). And "naming a policy grants
    nothing" holds in shadow only: under `policy.egress: enforce` the name decides the direct
    egress and the placed audiences a claim gets, and a name that does not resolve is refused
    at creation.*
@@ -187,7 +186,7 @@ What roadmap 09 fixed within the decisions above, so a reader of the code finds 
   row is still exactly what was read: an `INSERT` when there was none, an `UPDATE` matching
   `uid`, `version` and `issued_at` otherwise. A replica that lost a race gets `Conflict`,
   reads again and decides again. This gives decision 4's guarantee with no row lock, which
-  sqlx's `Any` driver cannot express on SQLite. (Historical since ADR-0034, 2026-11-09: the
+  sqlx's `Any` driver cannot express on SQLite. (Historical since [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md), 2026-11-09: the
   compare-and-set is now the `resourceVersion` precondition on the `PolicyFloor` resource,
   and the lost race is the API server's `409`.)
 - **The crate is `mediatore-policy`,** shared with the guest when it verifies too (notaio
@@ -228,7 +227,7 @@ What roadmap 09 fixed within the decisions above, so a reader of the code finds 
   `object.spec == oldObject.spec` already freezes it. When the reconciler creates the claim
   record it looks the named policy up in the reflector's cache, on the replica holding the
   Lease, and writes `policy_uid` and `bundle_version` (migration 4, both engines; since
-  ADR-0034 the two fields of `RecordStatus` in `status.record`) from the
+  [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md) the two fields of `RecordStatus` in `status.record`) from the
   verified bundle valid at that moment, or nothing when there is none. The record is never
   rewritten by a later bundle: it says what was current when the claim was created, and a
   later bundle is the comparison's business. `POST /v1/claims` carries the name as

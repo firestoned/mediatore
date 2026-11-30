@@ -29,7 +29,7 @@ build isolation as much as to agents, and banlieue
 An agent sandbox still needs a request object above the claim. Two designs of that object
 existed, and neither was built:
 
-| | banlieue ADR-0055 | mediatore today |
+| | A banlieue decision | mediatore today |
 | --- | --- | --- |
 | Shape | `AgentSandbox` CR, `agent.banlieue.io/v1alpha1` | `POST /v1/claims` body (`ClaimRequest`) and a `ClaimRecord` row |
 | Carries | pool, issuer/audience policy, runtime image, TTL | `pool_ref`, `audiences`, `workload`, `ttl_seconds`, subject |
@@ -37,9 +37,9 @@ existed, and neither was built:
 | Creates | one `VirtualMachineClaim`, owned | one `VirtualMachineClaim` (planned, roadmap 03) |
 | Requestable by | anything with RBAC on the CR | only a caller of mediatore's user API |
 
-They are the same object. ADR-0055 left its largest question open on purpose (its decision 9:
+They are the same object. [the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md) left its largest question open on purpose (its decision 9:
 is the broker the agent controller, or a separate service?). mediatore is the broker, and the
-only reader of the one field ADR-0055 added that a claim does not already carry: which
+only reader of the one field [the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md) added that a claim does not already carry: which
 issuers and audiences a sandbox's tokens may come from. Keeping the CRD in banlieue would
 leave an agent-specific API in an infrastructure project whose only consumer lives here.
 
@@ -51,22 +51,21 @@ pipeline or an app-only service has no declarative way to ask for one.
 
 **1. `AgentSandbox` is a namespaced CRD in mediatore's API group, `mediatore.io/v1alpha1`,
 served by mediatore.** *(`mediatore.io/v1beta1` since 2026-11-18,
-[ADR-0048](0048-agentsandbox-served-as-v1beta1.md): the stored version, the schema
+[the v1beta1 API](0048-agentsandbox-served-as-v1beta1.md): the stored version, the schema
 unchanged; `v1alpha1` served beside it as the same object, deprecated, since
-[ADR-0049](0049-agentsandbox-served-as-v1alpha1-and-v1beta1.md).)* The group matches the `mediatore.io/` label prefix already in use
-(ADR-0006). The type lives in `mediatore-claims`, beside the watcher that reconciles it, and
+[the CRD versions](0049-agentsandbox-served-as-v1alpha1-and-v1beta1.md).)* The group matches the `mediatore.io/` label prefix already in use
+([the registration entries](0006-registration-entries-as-clusterstaticentry.md)). The type lives in `mediatore-claims`, beside the watcher that reconciles it, and
 is generated to `deploy/base/crds/` under the same code-first rule banlieue uses: the Rust
 type is the source of truth and the YAML is never edited by hand.
 
-**2. mediatore is both the broker and the AgentSandbox controller.** This answers banlieue
-ADR-0055 decision 9. The reconciler runs in the existing binary, on the same leader-elected
+**2. mediatore is both the broker and the AgentSandbox controller.** This answers a banlieue decision decision 9. The reconciler runs in the existing binary, on the same leader-elected
 loop that roadmap 03 adds for the claim watcher. There is no second controller and no second
 deployment. The user API stays stateless.
 
 **3. Composition, not duplication: an `AgentSandbox` creates and owns exactly one
-`VirtualMachineClaim`.** Carried over unchanged from ADR-0055 decision 2. mediatore never
+`VirtualMachineClaim`.** Carried over unchanged from [the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md) decision 2. mediatore never
 patches a pool member, never writes banlieue's claim label and never reads a member's
-`resourceVersion` for a bind. banlieue's bind-once invariant (banlieue ADR-0047 decision 1)
+`resourceVersion` for a bind. banlieue's bind-once invariant (a banlieue decision decision 1)
 stays in exactly one controller, banlieue's, and mediatore cannot violate it structurally.
 The claim is created in the `AgentSandbox`'s namespace with an `ownerReference` back to it.
 
@@ -80,14 +79,14 @@ diverge.
 declarative path depends on. A `ValidatingAdmissionPolicy`
 (`deploy/base/admission/agentsandbox-subject.yaml`) requires `spec.subject.id` and
 `spec.subject.issuer` to match the requesting user, with the same `usernamePrefix` mapping
-banlieue's claim-subject policy uses (banlieue ADR-0047 decision 10). The exceptions are
+banlieue's claim-subject policy uses (a banlieue decision decision 10). The exceptions are
 mediatore's own ServiceAccount, which acts for the subjects it has validated tokens for, and
 an explicit, empty-by-default list of broker principals. Without this policy, anyone with
 `create` on `agentsandboxes` could attribute a sandbox, and the tokens it mints, to anyone.
 mediatore's ServiceAccount is then the only principal that creates the
 `VirtualMachineClaim`, and banlieue's policy already has to allow it as a broker.
 
-*Corrected by [ADR-0072](0072-a-hand-created-sandbox-names-only-an-issuer-its-creator-can-come-from.md)
+*Corrected by [the declarative issuers](0072-a-hand-created-sandbox-names-only-an-issuer-its-creator-can-come-from.md)
 (2026-11-27):* the policy never matched `spec.subject.issuer` to the requesting user; the API
 server cannot tell which issuer minted a caller's token, and the sentence above described an
 intent. What holds now: admission pins the id to the username, and pins the issuer to the
@@ -99,7 +98,7 @@ the broker's username alone and makes immutable), an issuer outside
 `sandboxes.declarative_issuers`, which is none by default once the broker trusts two or more
 issuers; and with one issuer and nothing listed, the issuer is the only one there is.
 
-**6. `AgentSandbox` never carries a credential.** Carried over from ADR-0055 decision 3.
+**6. `AgentSandbox` never carries a credential.** Carried over from [the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md) decision 3.
 Policy by value, credentials by reference. A custom resource is readable by anyone with
 namespace read and lands in the API server audit log, so a token field would be a token
 disclosure. Refresh material stays in the store, encrypted (roadmap 05), and never appears
@@ -115,25 +114,25 @@ on the object.
 | `audiences` | downstream audiences the sandbox may request tokens for; must be a subset of mediatore's configured audiences, rejected otherwise | `ClaimRequest.audiences` |
 | `workload` | OCI rootfs and args for the jail | `ClaimRequest.workload` |
 
-Issuer policy (ADR-0055 decision 4) is not a per-object field in this version: the issuers
+Issuer policy ([the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md) decision 4) is not a per-object field in this version: the issuers
 mediatore accepts are its configuration, and the subject's issuer must be one of them. A
 per-sandbox issuer allowlist is added only when a deployment needs one.
 
 **8. The agent runtime comes from the VM image; the workload comes from `spec.workload`.**
-This refines ADR-0055 decision 5, which only covered the first half. `mediatore-guest`, the
+This refines [the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md) decision 5, which only covered the first half. `mediatore-guest`, the
 jail and their dependencies are baked into the pool's `VMImage`, so a warm member has nothing
 to install at bind. What the jail runs is an OCI rootfs that `mediatore-guest` unpacks after
-the subject is known ([ADR-0021](0021-sandbox-filesystem-tmpfs-and-rootfs-from-the-registry.md)). That is a pull on the bind path, and it is the workload's,
+the subject is known ([the sandbox filesystem](0021-sandbox-filesystem-tmpfs-and-rootfs-from-the-registry.md)). That is a pull on the bind path, and it is the workload's,
 not the platform's.
 
-**9. One TTL, enforced by the claim.** Carried over from ADR-0055 decision 6.
+**9. One TTL, enforced by the claim.** Carried over from [the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md) decision 6.
 `spec.ttlSeconds` is copied to the claim, and expiry is banlieue's job: only the claim can
 destroy the VM. mediatore observes the claim leaving `Bound` and cuts off issuance then, as
 it already does.
 
 *Amended 2026-11-26:* the TTL has a ceiling the broker sets. Until now the only refusal was
 `ttlSeconds: 0`: a sandbox under a policy was bounded by the bundle's lease
-([ADR-0053](0053-an-audience-scoped-to-namespaces-each-with-its-own-rules.md) decision 10), but
+([the namespace-scoped audience](0053-an-audience-scoped-to-namespaces-each-with-its-own-rules.md) decision 10), but
 `policyRef` is optional, and a sandbox without one could ask for any `u32` of seconds, decades.
 `sandboxes.max_ttl_seconds` in `mediatore.yaml` is now the longest lifetime a sandbox may ask
 for, through either front door and with or without a policy. Its default is `86400`, one day,
@@ -154,16 +153,16 @@ claim destroys the VM at the deadline, and the broker only refuses to ask for on
 than the ceiling.
 
 **10. A finalizer holds the `AgentSandbox` until its claim and its entry are gone.**
-Extends ADR-0055 decision 7 with mediatore's own state. On deletion mediatore deletes the
-claim's `ClusterStaticEntry` (ADR-0006), revokes the store row, deletes the claim, and
+Extends [the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md) decision 7 with mediatore's own state. On deletion mediatore deletes the
+claim's `ClusterStaticEntry` ([the registration entries](0006-registration-entries-as-clusterstaticentry.md)), revokes the store row, deletes the claim, and
 removes the finalizer only when the claim no longer exists. A caller watching the object it
 created never sees success while the VM, or an identity that can still mint tokens for it,
-remains. The ADR-0006 orphan sweep stays as the backstop.
+remains. The [the registration entries](0006-registration-entries-as-clusterstaticentry.md) orphan sweep stays as the backstop.
 
 **11. Status mirrors the claim and mediatore's own state; it is never derived
-independently.** Carried over from ADR-0055 decision 8. Phase, addresses, expiry and the
+independently.** Carried over from [the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md) decision 8. Phase, addresses, expiry and the
 bound VM come from the claim's status. mediatore adds one fact it alone knows: whether the
-claim's registration entry is set (ADR-0006 decision 5). An `AgentSandbox` is `Ready` only
+claim's registration entry is set ([the registration entries](0006-registration-entries-as-clusterstaticentry.md) decision 5). An `AgentSandbox` is `Ready` only
 when the claim is `Bound` **and** the entry is set. `GET /v1/claims/{name}` answers from this
 status.
 
@@ -178,16 +177,16 @@ revocations still survive a restart.
   decision 5 keeps that from becoming a way to impersonate a subject.
 - mediatore grows from broker to broker plus controller: one CRD, one reconciler, one
   admission policy, RBAC on `agentsandboxes` and on `virtualmachineclaims` (`create`,
-  `delete`, `get`, `list`, `watch`). ADR-0002's dependency direction is unchanged:
+  `delete`, `get`, `list`, `watch`). [the separate project](0002-separate-project-from-banlieue.md)'s dependency direction is unchanged:
   mediatore depends on `banlieue-api`, banlieue never imports mediatore.
-- banlieue's surface shrinks. `agent.banlieue.io` is never created, ADR-0055 is marked
+- banlieue's surface shrinks. `agent.banlieue.io` is never created, [the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md) is marked
   superseded there, and banlieue's threat model keeps treating the broker as an external
   claim consumer, which is what mediatore is.
-- Two objects exist per sandbox, as ADR-0055 accepted. The cost buys a bind-once invariant
+- Two objects exist per sandbox, as [the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md) accepted. The cost buys a bind-once invariant
   that only banlieue can violate.
-- The readiness caveat from ADR-0055 still applies: a sandbox is only as ready as the pool's
-  readiness signal. Pools that serve sandboxes must use `GuestReady` (banlieue ADR-0043),
-  and mediatore's AgentSandbox user guide says so. [ADR-0019](0019-guestready-after-attestation-and-registration.md)
+- The readiness caveat from [the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md) still applies: a sandbox is only as ready as the pool's
+  readiness signal. Pools that serve sandboxes must use `GuestReady` (a banlieue decision),
+  and mediatore's AgentSandbox user guide says so. [the guest ready signal](0019-guestready-after-attestation-and-registration.md)
   has the guest announce it after the node is registered, so the signal means what the
   sandbox needs it to mean.
 - Built in roadmap 08 (2026-10-14), after roadmap 03; the threat-model pass
@@ -208,7 +207,7 @@ What roadmap 08 fixed within the decisions above, so a reader of the code finds 
   TTL, or the watcher failed it) turns the sandbox `Failed`; it is never recreated. A new
   VM is a new request.
 - **The store record follows the claim's UID.** The reconciler creates the claim, then
-  writes the `ClaimRecord` keyed by the claim's `metadata.uid` (decision 12; ADR-0011
+  writes the `ClaimRecord` keyed by the claim's `metadata.uid` (decision 12; [the claim watcher](0011-claim-watcher.md)
   decision 1). The claim watcher requeues a `Bound` claim it has no record for, so a
   record written late, after a restart between the two steps, is still picked up.
 - **Fail closed at reconcile, before any claim exists.** A sandbox naming an audience
@@ -222,12 +221,12 @@ What roadmap 08 fixed within the decisions above, so a reader of the code finds 
   `Failed`), `claimRef`, `claimUid`, `virtualMachineRef`, `addresses`, `boundAt`,
   `expiresAt`, `entrySet`, `ready` (decision 11), `reason` and `observedGeneration`. The
   user API's `ClaimResponse` gains `ready`. (Since then: `record`, the claim record the
-  store writes, ADR-0034 decision 1, 2026-11-09; and `conditions`, `PolicyConformant` from
-  ADR-0026 decision 7 and `DelegationsPending` from ADR-0035;
+  store writes, [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md) decision 1, 2026-11-09; and `conditions`, `PolicyConformant` from
+  [the policy bundles](0026-notaio-bundles-verified-in-shadow.md) decision 7 and `DelegationsPending` from [the delegated session](0035-a-requesters-own-session-delegated-at-claim-time.md);
   `crates/mediatore-claims/src/sandbox.rs`.)
 - **Namespace.** `POST /v1/claims` creates the resource in `sandboxes.namespace` from
   `mediatore.yaml`; the pool it names must live there, since `poolRef` is a same-namespace
-  reference on the claim. *Amended by [ADR-0046](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) (2026-11-17):* with `sandboxes.namespaces` set,
+  reference on the claim. *Amended by [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) (2026-11-17):* with `sandboxes.namespaces` set,
   the resource is created in the namespace the caller names and is in the groups of, there is no
   default namespace, and `sandboxes.namespace` stays only for the single-namespace form (the two
   are exclusive).

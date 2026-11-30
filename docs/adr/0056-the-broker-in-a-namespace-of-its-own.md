@@ -30,7 +30,7 @@ of the first deployment and nothing since asked the question. What that means, r
 - **The broker holds every verb on every Secret in that namespace.** The `mediatore-sessions`
   `Role` in `deploy/base/rbac.yaml` grants `get`, `list`, `create`, `update`, `patch` and
   `delete` on `secrets` with no `resourceNames`, because a Role cannot name Secrets that do not
-  exist yet and the store makes one per sandbox (ADR-0034 decision 2). The grant is right in
+  exist yet and the store makes one per sandbox ([the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md) decision 2). The grant is right in
   shape and wrong in place: it covers whatever else is kept in banlieue's namespace.
 - **The reverse holds too.** The STS signing key (`mediatore-sts`), the local sealer's key
   (`mediatore-sealing`), the operator-held audience credentials and the registry tokens are
@@ -66,7 +66,7 @@ the cluster's administrators are trusted. Its revisit condition is this move.
 1. **mediatore runs in `mediatore-system`.** `deploy/base/kustomization.yaml` sets
    `namespace: mediatore-system` and the base gains `deploy/base/namespace.yaml`, the
    `Namespace` itself, labelled `pod-security.kubernetes.io/enforce: restricted` (the pod is
-   already written for it, ADR-0007). The `mediatore-sessions` `Role` keeps its rules byte for
+   already written for it, [the broker identity and mutual TLS](0007-broker-identity-and-spiffe-mtls.md)). The `mediatore-sessions` `Role` keeps its rules byte for
    byte and moves with the namespace: the same verbs on `secrets`, now over a namespace that
    holds only the broker's. The name follows banlieue's (`<project>-system`). The `Role` still
    cannot be narrowed by name, for the reason in Context; the namespace is the bound, which is
@@ -76,7 +76,7 @@ the cluster's administrators are trusted. Its revisit condition is this move.
    *Built 2026-11-27, as written.* `deploy/base/kustomization.yaml` sets the namespace and
    lists `namespace.yaml` first; the `Role`'s rules are unchanged. One correction to the
    sentence above: "the broker reads no Secret elsewhere" was already untrue of the grants
-   in one respect and still is, since ADR-0055 lets a team bind the broker to `get` on
+   in one respect and still is, since [the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md) lets a team bind the broker to `get` on
    Secrets it names one by one in its own namespace (`deploy/audience-credentials`). That
    grant is the team's, by name, and not the base's. Controls:
    `the_base_deploys_into_mediatore_system_and_ships_the_namespace` and
@@ -95,7 +95,7 @@ the cluster's administrators are trusted. Its revisit condition is this move.
      sealer, `mediatore-audience-secrets`, `mediatore-registry`, any CA bundle mounted from
      one) and the Secrets the store writes (`mediatore-session-<sandbox uid>`, its
      per-audience delegation Secrets, `mediatore-logs-<claim uid>-<segment>`);
-   - the store's two namespaced kinds, `SandboxNode` and `PolicyFloor` (ADR-0034 decision 3),
+   - the store's two namespaced kinds, `SandboxNode` and `PolicyFloor` ([the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md) decision 3),
      and the Lease `mediatore-watcher`;
    - `deploy/base/clusterspiffeid.yaml`: `namespaceSelector` on
      `kubernetes.io/metadata.name: mediatore-system`;
@@ -130,7 +130,7 @@ the cluster's administrators are trusted. Its revisit condition is this move.
      `paramRef.namespace` and the `ClusterSPIFFEID`'s `namespaceSelector`. Found when the
      rehearsal's overlay (`dev/kind/migration`) rendered the old subjects; the table is in
      `docs/guides/deploying.md`, and every omission fails closed.
-   - `deploy/audience-credentials/rbac.yaml` (ADR-0055, after this ADR was written) binds
+   - `deploy/audience-credentials/rbac.yaml` ([the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md), after this ADR was written) binds
      the broker's `ServiceAccount` too and moved with `deploy/policy-bundles/rbac.yaml`.
    - `deploy/gateway/kustomization.yaml` keeps `namespace: banlieue-system`: its objects
      are banlieue's kinds and stay with the pools (decision 3).
@@ -150,8 +150,8 @@ the cluster's administrators are trusted. Its revisit condition is this move.
    Three things outside the repository name the same username and move in the same change
    window, listed so the migration does not find them by failing: the `brokers:` line of
    banlieue's `banlieue-claim-subject-policy` ConfigMap, the OpenBao Kubernetes auth role of
-   the transit sealer (ADR-0015, bound to the `ServiceAccount`'s name and namespace), and an
-   Entra federated credential's subject where ADR-0016's keyless form is used.
+   the transit sealer ([the transit sealer](0015-transit-sealer.md), bound to the `ServiceAccount`'s name and namespace), and an
+   Entra federated credential's subject where [the Entra path](0016-entra-on-behalf-of.md)'s keyless form is used.
 
 3. **What stays in banlieue's namespace, and how the broker reaches it.** banlieue's
    controller, its own Secrets and ConfigMaps (the claim subject policy among them) stay where
@@ -357,23 +357,23 @@ the cluster's administrators are trusted. Its revisit condition is this move.
       their SVIDs and the tokens their proxies hold. Two brokers must never run at once: the
       Lease is per namespace, so two namespaces would mean two leaders.
    5. Copy the store's objects that must survive: every `PolicyFloor` (the replay floor of
-      ADR-0026; without it an older signed bundle would be admitted again) and every banned
-      `SandboxNode` (a ban is a security record, ADR-0039). Unbanned nodes need no copy: an
-      idle guest is refused once, restarts and registers again (ADR-0039 decision 5).
+      [the policy bundles](0026-notaio-bundles-verified-in-shadow.md); without it an older signed bundle would be admitted again) and every banned
+      `SandboxNode` (a ban is a security record, [the node collection](0039-a-node-leaves-the-register-when-its-vm-is-gone.md)). Unbanned nodes need no copy: an
+      idle guest is refused once, restarts and registers again ([the node collection](0039-a-node-leaves-the-register-when-its-vm-is-gone.md) decision 5).
    6. Only if claims were not drained: copy their session, delegation and log Secrets and the
       `SandboxNode`s they are bound to. **The copies carry no `ownerReferences`, no `uid` and
       no `resourceVersion`.** An owner reference cannot cross a namespace, and the garbage
       collector deletes an object whose owner it cannot find in the object's own namespace;
       the broker itself writes none for a sandbox outside its home (`owner_refs`,
       `crates/mediatore-claims/src/kubestore.rs`), and release and the sweep remove them
-      (ADR-0046 decision 9).
+      ([the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) decision 9).
    7. Apply the base in `mediatore-system` with the parameter's `broker` set to the new
       username: the `ServiceAccount`, the `Role`s and bindings, the `ClusterRoleBinding`'s
       subject, the `ClusterSPIFFEID`'s selector, the `Deployment` and the Services. The
       sandbox Service keeps the address the pool's members and the gateways' relay dial
       (released from the old Service first); the user API keeps its host. The new broker
       starts only if its self-check passes, rebuilds its records from the `AgentSandbox`
-      resources (ADR-0034 decision 1) and opens the copied envelopes.
+      resources ([the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md) decision 1) and opens the copied envelopes.
    8. Verify (a login, a claim, a token; the `store:` line naming `mediatore-system`), then
       remove from banlieue's namespace the `mediatore-sessions` and Lease `Role`s and bindings,
       the old `ServiceAccount`, the old Lease, the store's leftovers and, last, the key
@@ -385,7 +385,7 @@ the cluster's administrators are trusted. Its revisit condition is this move.
    UID for stored output, used as the AEAD's associated data locally and as the derivation
    context at transit, and the UID is the sandbox's (`ClaimRecord::seal_binding`). Neither the
    namespace nor the Secret's name is in the binding, and a sandbox keeps its UID because the
-   sandbox does not move. The recommended path is still the drain (ADR-0034 decision 6: claims
+   sandbox does not move. The recommended path is still the drain ([the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md) decision 6: claims
    are ephemeral, the cutover is at a release boundary, no migration tool); step 6 is for an
    environment that cannot drain. Control: the procedure in `docs/guides/deploying.md`.
 
@@ -440,7 +440,7 @@ deployment's and is not shipped.
 - **R-45 narrows to what remains.** A compromised broker still reads and rewrites its own
   Secrets (R-4 is unchanged: the broker is a single trust point), and with the local sealer the
   sealing key is still a Secret beside the envelopes, now with nothing else's readers. The
-  transit sealer (ADR-0015) remains the answer to that half.
+  transit sealer ([the transit sealer](0015-transit-sealer.md)) remains the answer to that half.
 - **The namespace becomes a boundary an operator can point at.** A `NetworkPolicy` that
   defaults to deny, Pod Security `restricted` and "who has any `Role` here" are each a
   one-namespace statement. The example overlay's `NetworkPolicy` moves as it is; shipping one in
@@ -455,7 +455,7 @@ deployment's and is not shipped.
   exercised.
 - **A sandbox in the broker's home namespace keeps working** and is warned about (decision 6).
   Its session Secret is owner-referenced as today; everywhere else release and the sweep
-  remove it, the path ADR-0046 already tests.
+  remove it, the path [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) already tests.
 - **The broker cannot start against an API server it cannot ask** (decision 5). That is one
   more dependency at start, on a server the store already needs for everything.
 - **The `ClusterRole` is unchanged**, so the pinned test stays, and so is every token, SPIFFE
@@ -494,7 +494,7 @@ deployment's and is not shipped.
   and did not stop the entries policy from failing a different way from the other two; one
   value and a fail-closed validation is the smaller thing to get right.
 - **A webhook in place of the CEL policy, to read the broker's identity at run time.**
-  ADR-0006 decision 6 chose CEL in the API server, with no webhook, so the restriction holds
+  [the registration entries](0006-registration-entries-as-clusterstaticentry.md) decision 6 chose CEL in the API server, with no webhook, so the restriction holds
   whatever mediatore's own code does; that stands.
 - **The self-check alone, the policy left as it is.** The check proves the policy binds the
   broker that runs it; it does nothing for a second principal or for the hours between a
@@ -602,7 +602,7 @@ as they were asked; the answer follows each.
    *Answered 2026-11-27: the parameter.* Both points were confirmed on API servers before it was taken, on kind clusters of the build host at Kubernetes 1.30.13 (the floor) and 1.36.4 (the tiers' version): a policy whose only match condition is `request.userInfo.username == params.data.broker.trim()` matched the broker's request and no other, so `matchConditions` read `params`; and the namespaced ConfigMap was resolved for dry-run creates of the cluster-scoped `ClusterStaticEntry` through `paramRef.namespace` (the broker's permitted entry admitted, its forbidden one refused by a shape validation, another sender's refused by the sender validation, a gateway entry from another sender not claimed). With the key removed, and with the ConfigMap deleted, every create was refused on both versions. One run on a reused 1.30 cluster, right after every policy and the namespace had been deleted under it, admitted creates with the parameter missing; it did not reproduce on a fresh cluster of the same version, twice, and is recorded here because it was seen.
 
 4. **Is the added validation on the sender wanted (decision 4), given that it forbids an
-   operator from declaring a `/banlieue/` entry by hand?** Recommendation: yes. ADR-0006
+   operator from declaring a `/banlieue/` entry by hand?** Recommendation: yes. [the registration entries](0006-registration-entries-as-clusterstaticentry.md)
    decision 7 already makes that an operating rule, and the validation is what turns a wrong
    name from silent to loud. Deletion by hand is not affected (the policy is on `CREATE` and
    `UPDATE`).

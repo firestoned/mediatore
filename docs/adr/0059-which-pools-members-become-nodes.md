@@ -38,7 +38,7 @@ open questions answered on 2026-11-20 keep their answers.
 
 ## Context
 
-ADR-0046 made the broker the place that decides **who may claim where**. Nothing yet decides
+[the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) made the broker the place that decides **who may claim where**. Nothing yet decides
 **which machines may serve a claim**, and the two are not the same question. What is true today,
 read in the source:
 
@@ -48,14 +48,14 @@ read in the source:
   the endorsement certificate the VM publishes and calls `ensure_node_entry` for its EK hash. It
   reads neither the VM's namespace nor the label's value. A label is set by whoever may create or
   patch a `VirtualMachine`, and a pool's template by whoever may edit the pool.
-- **Attestation proves the device, not the software.** ADR-0018 verifies that the EK was signed
+- **Attestation proves the device, not the software.** [TPM node attestation](0018-tpm-attestation-with-the-spiffe-plugin.md) verifies that the EK was signed
   by a hypervisor's CA. Nothing measures what the VM booted, so the image a member runs is the
   control plane's word (TB-2 already records that a pool's editor decides what its members run).
 - **The bind follows banlieue.** `Watcher::resolve` binds a claim to the registered node whose EK
   hash is on the claim's status. The claim's namespace and the pool it was bound from
-  (`status.poolRef`, ADR-0044 decision 5) are not consulted.
+  (`status.poolRef`, [the pool selection](0044-a-sandbox-selects-its-pool-by-label.md) decision 5) are not consulted.
 - **A node entry is retracted when its machine is gone, and only then.** Since 2026-11-23
-  (ADR-0039 decision 7, #157) the Lease holder runs `Watcher::collect_node_entries` after each
+  ([the node collection](0039-a-node-leaves-the-register-when-its-vm-is-gone.md) decision 7, #157) the Lease holder runs `Watcher::collect_node_entries` after each
   resync, behind `Watcher::collect_nodes` (`collect_gone`, `crates/mediatore-claims/src/watch.rs`).
   The rule is the pure function `nodegc::node_entries_to_delete`
   (`crates/mediatore-claims/src/nodegc.rs`): a TPM node entry (`nodegc::tpm_node_entry_ek`) whose
@@ -67,10 +67,10 @@ read in the source:
   `register_node` (`crates/mediatore-api/src/lib.rs`) checks the peer's SPIFFE ID against the EK
   hash it registers and nothing about the machine.
 - **Audiences are no longer one global list.** When this ADR was first written, `audiences` and
-  `registries` in `mediatore.yaml` carried no namespace. Since then ADR-0053 scoped an audience to
-  namespaces, ADR-0055 reads audience definitions from notaio's signed `SandboxAudience` bundles
+  `registries` in `mediatore.yaml` carried no namespace. Since then [the namespace-scoped audience](0053-an-audience-scoped-to-namespaces-each-with-its-own-rules.md) scoped an audience to
+  namespaces, [the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md) reads audience definitions from notaio's signed `SandboxAudience` bundles
   (a team audience locked to its namespace), and
-  [ADR-0063](0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md)
+  [the image pull through the proxy](0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md)
   made a registry an audience a namespace's signed bundles must grant, in an environment with
   gateways. What is left global is in decision 7.
 - **notaio has no pool object.** Its kinds are the policy, the ceiling and `SandboxAudience`;
@@ -78,12 +78,12 @@ read in the source:
 
 R-44 states the limit that follows: rights on a pool are rights on what its members are handed,
 and the namespace map governs who may claim, not who may run a pool. It was accepted because the
-operator alone created pools and images (ADR-0029). The revisit condition is a second team with
+operator alone created pools and images ([the image pull on a routeless segment](0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md)). The revisit condition is a second team with
 rights on pools or images. The namespace map exists for exactly that deployment, so the
 condition is met by the first operator who uses the map as intended.
 
 The first text answered with a list in the broker's configuration file. On 2026-11-20 the
-maintainer decided against the file, for the reasons ADR-0055 gives for audiences: the file is
+maintainer decided against the file, for the reasons [the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md) gives for audiences: the file is
 unsigned and trusted from whoever can write one ConfigMap, while every other statement on the
 authorization path (the grant, the ceiling, the audience's definition) is signed by notaio and
 delivered from a reviewed repository; and a change to the file is a broker rollout. The list of
@@ -129,9 +129,9 @@ machines the broker vouches for is the root of that path. It belongs under the s
      kind: the pool list's own payload type, checked before the signature, a trusted key, the
      schema, the content digest and the lifetime (`notAfter`).
    - **The replay floor.** A version floor for the object's namespace and name, with the rules
-     of notaio ADR-0008 (the same incarnation never goes down; a new incarnation only if it was
+     of a notaio decision (the same incarnation never goes down; a new incarnation only if it was
      issued later), persisted before the list is used, as a `PolicyFloor` moved by compare-and-set
-     (ADR-0034) under a floor name no policy and no audience can take. A list that was shrunk is
+     ([the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md)) under a floor name no policy and no audience can take. A list that was shrunk is
      therefore not put back by delivering the older envelope again.
    - **One list, one snapshot.** The whole list is one object, one bundle, one version and one
      floor, so every removal of a pool is a newer signed version, which the floor makes stick,
@@ -139,7 +139,7 @@ machines the broker vouches for is the root of that path. It belongs under the s
      lifetime ends. Two objects of the kind that both verify are refused together, never merged
      and never resolved by order (open question 8).
    - **Live.** The verified list is an immutable snapshot swapped atomically when a bundle is
-     admitted, replaced, expires or is withdrawn, as the audience catalog is (ADR-0055 decision
+     admitted, replaced, expires or is withdrawn, as the audience catalog is ([the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md) decision
      2). A change to the list is no broker rollout.
 
    Types: a new module `crates/mediatore-claims/src/pools.rs` with `PoolReflector`, `LivePools`
@@ -153,9 +153,9 @@ machines the broker vouches for is the root of that path. It belongs under the s
    not built, and is not the key.** A machine is **admitted** when the list has an entry whose
    `namespace` is the machine's `metadata.namespace` and whose `name` is the value of its
    `banlieue.io/pool` label. Exact match, no pattern and no "every pool in the namespace": a pool
-   created next month would be admitted by a wildcard nobody re-read (the reasoning of ADR-0046's
+   created next month would be admitted by a wildcard nobody re-read (the reasoning of [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)'s
    rejected glob). The list is its own object and not a field of the namespace map, because it
-   governs the watcher for both paths: a pool in a namespace reached only declaratively (ADR-0046
+   governs the watcher for both paths: a pool in a namespace reached only declaratively ([the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)
    decision 11) is listed and is not in the map. The three things the broker can read about a
    member, and what each is worth:
    - the **namespace** is set by the API server and cannot be chosen by someone whose grant is
@@ -178,8 +178,8 @@ machines the broker vouches for is the root of that path. It belongs under the s
    first schema of the bundle does not carry it, notaio refuses the field, and the broker's
    verifier refuses a member the schema does not model, so the pin is never read and ignored.
    When a deployment needs it, it arrives as a second schema version that a broker built before
-   it refuses whole (the route notaio's ADR-0022 took for `role`). The end state for "which
-   software" is a measured boot checked at attestation, which is a different ADR (ADR-0018's
+   it refuses whole (the route a notaio decision took for `role`). The end state for "which
+   software" is a measured boot checked at attestation, which is a different ADR ([TPM node attestation](0018-tpm-attestation-with-the-spiffe-plugin.md)'s
    successor), and this one does not pretend to be it. Control: `Pools::admits`,
    `crates/mediatore-claims/src/pools.rs`.
 
@@ -210,7 +210,7 @@ machines the broker vouches for is the root of that path. It belongs under the s
    state:
    - nothing new is admitted: `reconcile_machine` declares no entry, `resolve` binds no claim,
      `refuse()` refuses a sandbox (before the first list completes it holds the sandbox instead,
-     as `awaiting_bundles` does for unread policy bundles, ADR-0054 decision 4), and
+     as `awaiting_bundles` does for unread policy bundles, [the policy namespaces](0054-which-policies-a-namespace-may-name.md) decision 4), and
      `register_node` answers `503 pools_not_synced`;
    - **nothing is torn down on the strength of it.** The retraction pass falls back to the rule
      that is built (a machine that is gone), and a bound claim keeps running. Only a verified
@@ -232,8 +232,8 @@ machines the broker vouches for is the root of that path. It belongs under the s
    reconciles every machine again, as a bundle change reconciles the sandboxes that name its
    policy (`bundle_changes`), so a pool added to the list gets its entries without waiting for a
    resync. `list_machines` returns admitted machines only under a held list, so the node
-   collection of ADR-0039 sees an excluded machine as absent (decision 9). The watcher does not
-   yet declare a node entry for a guest without a vTPM (ADR-0049, waiting on ADR-0050 decision
+   collection of [the node collection](0039-a-node-leaves-the-register-when-its-vm-is-gone.md) sees an excluded machine as absent (decision 9). The watcher does not
+   yet declare a node entry for a guest without a vTPM ([the x509pop attestation](0049-a-guest-without-a-vtpm-attests-with-x509pop-and-a-certificate-its-host-signs.md), waiting on [the host trust anchors at scale](0050-host-trust-anchors-roots-in-the-bundle-and-a-short-lived-intermediate-per-host.md) decision
    6); when it does, that entry passes the same check. Control: `Watcher::reconcile_machine` and
    `KubeClaims::list_machines`, `crates/mediatore-claims/src/watch.rs`.
 
@@ -265,17 +265,17 @@ machines the broker vouches for is the root of that path. It belongs under the s
 7. **Which sandboxes are handed which credential is not decided here.** *Rewritten 2026-11-27.*
    The first text gave an audience and a registry a `namespaces` list. Neither is this ADR's any
    more, and what is true of each is:
-   - **Audiences are ADR-0055's** (and ADR-0053's under `config`): a team audience is locked to
+   - **Audiences are [the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md)'s** (and [the namespace-scoped audience](0053-an-audience-scoped-to-namespaces-each-with-its-own-rules.md)'s under `config`): a team audience is locked to
      its namespace, a platform audience is usable where a signed grant reaches. This ADR adds
      nothing.
    - **Registries.** The decision of 2026-11-20 moved a registry's scope to a `SandboxPolicy`
-     grant and named ADR-0060 for it; ADR-0055 decision 9 refers to that number. **No ADR-0060
+     grant and named ADR-0060 for it; [the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md) decision 9 refers to that number. **No ADR-0060
      was written**: there is no such file in `docs/adr`. What was written and built instead, on
-     2026-11-22, is ADR-0063: with `gateways` set a registry is an audience marked
+     2026-11-22, is [the image pull through the proxy](0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md): with `gateways` set a registry is an audience marked
      `role: registry`, a claim may pull only from a registry its namespace's signed bundles
      grant (`400 registry_not_granted`), and `registries[]` refuses the start. Under
      `policy.audience_definitions.mode: bundles` that waited on notaio carrying the marker
-     (notaio ADR-0022; R-63), which it does since v0.9.1, read by the broker since 2026-11-28.
+     (a notaio decision; R-63), which it does since v0.9.1, read by the broker since 2026-11-28.
    - **What stays global.** In an environment without gateways, `registries[]` and its pull
      credential (A-16) are still the broker's configuration and are served to any bound claim
      whose image names the registry. This ADR does not scope them; decision 8 and the residue of
@@ -284,14 +284,14 @@ machines the broker vouches for is the root of that path. It belongs under the s
 8. **A credential shared by every namespace should be gateway-placed, and the broker says so.**
    Scoping bounds which sandboxes are handed a credential; it does not change that a
    proxy-placed credential is in a pool VM's memory, outside the jail, where the member's root
-   reads it (A-23). ADR-0040's placement keeps it off every pool VM whatever image the member
+   reads it (A-23). [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)'s placement keeps it off every pool VM whatever image the member
    runs. So an operator-held audience placed in the proxy that more than one namespace can use
    (under `config`, `via: secret` with `inject: proxy`, unscoped or scoped to several; under
    `bundles`, a platform audience with `placement: proxy`) is named in one `warn` line with
-   ADR-0040, at start for the file and when the definition is admitted for a bundle. notaio's
+   [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md), at start for the file and when the definition is admitted for a bundle. notaio's
    `L029` already warns for a team audience. It is a warning and not a refusal (answered
    question 6), because an operator without gateways has no other placement. For a registry
-   without gateways the equivalent is an anonymous mirror on the segment (ADR-0029). Not built.
+   without gateways the equivalent is an anonymous mirror on the segment ([the image pull on a routeless segment](0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md)). Not built.
    Control: the start log in `crates/mediatore/src/main.rs`, the admission log in
    `crates/mediatore-claims/src/audience.rs`; the guide, `docs/guides/deploying.md`.
 
@@ -300,10 +300,10 @@ machines the broker vouches for is the root of that path. It belongs under the s
    control: the entry is what yields the node identity. And once the broker can say "this entry's
    machine is not admitted", "this entry's machine does not exist" is the same predicate with an
    empty machine (answered question 3).
-   - **Built** (ADR-0039 decision 7, 2026-11-23, #157): `nodegc::node_entries_to_delete` and
+   - **Built** ([the node collection](0039-a-node-leaves-the-register-when-its-vm-is-gone.md) decision 7, 2026-11-23, #157): `nodegc::node_entries_to_delete` and
      `Watcher::collect_node_entries`, with the guards listed under *Context*, for TPM node
      entries, with every labelled machine counted as publishing. The `SandboxNode` record goes
-     by `nodegc::nodes_to_delete` and `Watcher::collect_nodes` (ADR-0039 decision 1). Neither
+     by `nodegc::nodes_to_delete` and `Watcher::collect_nodes` ([the node collection](0039-a-node-leaves-the-register-when-its-vm-is-gone.md) decision 1). Neither
      function changes.
    - **To build:** under a held list both passes are fed the EK hashes of **admitted** machines
      only (decision 4's `list_machines`), so an excluded machine's entry and record go by the
@@ -316,7 +316,7 @@ machines the broker vouches for is the root of that path. It belongs under the s
      per pass. Shrinking the list is the operator withdrawing trust in a pool, and a sandbox
      there does not run to its TTL on it (answered question 2). This is the one place a change
      to a signed bundle releases a running claim: an audience or a grant that is withdrawn only
-     stops being served (ADR-0055 decision 7, ADR-0061).
+     stops being served ([the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md) decision 7, [the bundle follow rule](0061-a-running-claim-follows-a-new-bundle-only-while-it-is-still-inside-it.md)).
    - **When.** On the replica holding the Lease, after each resync as now, and once more when a
      newer list version is admitted, so a withdrawal does not wait up to a resync period.
 
@@ -328,14 +328,14 @@ machines the broker vouches for is the root of that path. It belongs under the s
 
 10. **The window a retracted entry leaves is closed at the broker.** Retracting a
     `ClusterStaticEntry` stops renewal; a node SVID already issued stays valid until it expires,
-    and the broker holds no SPIRE admin identity to evict an agent (ADR-0006). In that window
+    and the broker holds no SPIRE admin identity to evict an agent ([the registration entries](0006-registration-entries-as-clusterstaticentry.md)). In that window
     the node's calls already fail once its `SandboxNode` is gone (`claim_of_node_peer`), but
     `POST /v1/nodes` would write the record back. So under `enforce`, `register_node` refuses
     (`403`, the EK hash logged) an EK hash that no admitted machine publishes, read from a
     per-replica cache of the labelled machines and the replica's own snapshot of the list (every
     replica runs the pool reflector, as every replica runs the audience one). A registration
     that precedes the cache or the list is refused once (`403`, or `503 pools_not_synced`) and
-    retried by the guest's unit (ADR-0039 decision 5). Under `any` and `shadow` nothing is
+    retried by the guest's unit ([the node collection](0039-a-node-leaves-the-register-when-its-vm-is-gone.md) decision 5). Under `any` and `shadow` nothing is
     checked, as today. Not built. Control: `register_node` in `crates/mediatore-api/src/lib.rs`,
     a machine reflector in `crates/mediatore-claims/src/watch.rs`.
 
@@ -373,14 +373,14 @@ machines the broker vouches for is the root of that path. It belongs under the s
        object applied from the platform's policy repository;
     2. the broker build that carries this ADR, with `policy.pools: shadow` **in the same apply**:
        the new build refuses a map without the key (decision 3), and a build before this ADR
-       refuses the key, so both halves fail closed and neither order of ADR-0046 decision 18 is
+       refuses the key, so both halves fail closed and neither order of [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) decision 18 is
        available;
     3. `shadow` until the log names no refusal the operator did not intend, then `enforce`,
        which is the last rollout the list needs.
 
     At the first pass under `enforce` with a list held, entries and records of machines outside
     the list are retracted and claims bound on them released (decision 9), each logged. The
-    entries of machines that are gone have been draining since ADR-0039 decision 7 and are not
+    entries of machines that are gone have been draining since [the node collection](0039-a-node-leaves-the-register-when-its-vm-is-gone.md) decision 7 and are not
     part of this migration. An operator with a map and no notaio writes `policy.pools: any` and
     keeps R-44 as accepted, in words. The release notes say all of it.
 
@@ -397,7 +397,7 @@ machines the broker vouches for is the root of that path. It belongs under the s
        the consumer. No pattern, no selector, no "all". `imageRevisions` is not in the first
        schema and is refused (decision 2).
     3. **At most one published list.** A second object of the kind never yields a second
-       bundle: at least one side of the pair is refused, as notaio ADR-0020 decision 6 refuses
+       bundle: at least one side of the pair is refused, as a notaio decision decision 6 refuses
        colliding audiences.
     4. **Findings with stable codes**, in the controller and in `notaio lint`: an object outside
        the platform namespace; a second object; a duplicate `(namespace, name)`; an invalid
@@ -409,22 +409,21 @@ machines the broker vouches for is the root of that path. It belongs under the s
        `application/vnd.firestoned.sandboxpooladmission.bundle.v1+json` and
        `sandbox.firestoned.io/pool-admission-bundle/v1`), RFC 8785 canonical form with the
        entries sorted by namespace then name, signed under the custody and the keys of the
-       other two kinds (notaio ADR-0004). Content: the object's namespace, name and `uid`, and
+       other two kinds (a notaio decision). Content: the object's namespace, name and `uid`, and
        the entries. Meta as for the others: a version that only goes up and moves only with the
-       content digest, `issuedAt`, and `notAfter` on the policy bundle's lifetime (notaio
-       ADR-0018), re-signed before it lapses.
-    6. **Delivery as for audiences** (notaio ADR-0003, ADR-0020 decision 10): one ConfigMap in
+       content digest, `issuedAt`, and `notAfter` on the policy bundle's lifetime (a notaio decision), re-signed before it lapses.
+    6. **Delivery as for audiences** (a notaio decision, [the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md) decision 10): one ConfigMap in
        the object's namespace (proposed `<name>-pools`, key `pools.dsse.json`), labelled
        `app.kubernetes.io/managed-by=notaio`, owned by the object, written by notaio alone,
        deleted with the object.
     7. **The verifier, in `sandboxpolicy-bundle`**, for the broker to link at a release tag
-       (notaio ADR-0014), with no `kube` and no `schemars` under default features: the payload
+       (a notaio decision), with no `kube` and no `schemars` under default features: the payload
        type refused before the signature when it is another kind's; a member the schema does
-       not model refused, not dropped (notaio ADR-0026 decision 8); and a later schema version
+       not model refused, not dropped (a notaio decision decision 8); and a later schema version
        refused whole by a consumer built before it.
     8. **The floor:** a floor name for the kind that no policy name and no audience name can
        take (as `audience_floor_name` gives `audience/<name>`), and the pure function that
-       applies ADR-0008's rules to it (as `next_audience_floor` does), so the broker persists
+       applies [the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md)'s rules to it (as `next_audience_floor` does), so the broker persists
        the floor in its own store without rewriting the rule.
     9. **Conformance vectors** for the kind, which this repository runs through the calls the
        broker makes.
@@ -432,7 +431,7 @@ machines the broker vouches for is the root of that path. It belongs under the s
         and digest. A finding blocks a new version and the last valid bundle serves until its
         lifetime ends; so a removal that shares an edit with a finding is not published, which
         is why the same findings run at pull request time.
-    11. **Who may write it,** as a requirement on the deployment (notaio ADR-0020 decision 12):
+    11. **Who may write it,** as a requirement on the deployment (a notaio decision decision 12):
         the object and the ConfigMaps of the platform namespace admit the platform's GitOps
         identity and notaio as writers, nobody else.
 
@@ -448,22 +447,22 @@ Rows that depend on notaio depend on an ADR it has not written.
 | A machine in a namespace the operator never listed is vouched for to SPIRE as a node | S/E | `Pools::admits` called by `Watcher::reconcile_machine`, `crates/mediatore-claims/src/watch.rs` (not yet built) |
 | A pool label written by hand on a machine in an unlisted namespace | S | The namespace is the key and is the API server's, `Pools::admits`, `crates/mediatore-claims/src/pools.rs` (not yet built). Inside a listed namespace the label is trusted by design (decision 2) |
 | A claim bound by banlieue to a member of an unlisted pool, through a selector | E | `Watcher::resolve` refuses on the claim's namespace and `status.poolRef`, `crates/mediatore-claims/src/watch.rs` (not yet built) |
-| The list changed by whoever can write an object or a ConfigMap in the cluster | T/E | Only a signed bundle is read, under `policy.trusted_keys` (exists for the other two kinds, ADR-0026 decision 2); the CRD is never read; `PoolReflector`, `crates/mediatore-claims/src/pools.rs` (not yet built; the kind does not exist in notaio) |
+| The list changed by whoever can write an object or a ConfigMap in the cluster | T/E | Only a signed bundle is read, under `policy.trusted_keys` (exists for the other two kinds, [the policy bundles](0026-notaio-bundles-verified-in-shadow.md) decision 2); the CRD is never read; `PoolReflector`, `crates/mediatore-claims/src/pools.rs` (not yet built; the kind does not exist in notaio) |
 | A list published from a tenant's namespace | E | The reflector reads the platform namespace alone, the start refuses a platform namespace that is a sandbox namespace, and a bundle naming another namespace is not admitted (not yet built) |
 | A policy bundle or an audience bundle presented as the pool list, or the reverse | S/T | A payload type of its own, checked before the signature; DSSE signs the type (notaio's verifier; does not exist for this kind) |
-| A wider, older list delivered again after the list was shrunk | T | The version floor for the object, persisted before use as a `PolicyFloor` (the store's floor exists, ADR-0034; the floor name and rule for this kind do not) |
+| A wider, older list delivered again after the list was shrunk | T | The version floor for the object, persisted before use as a `PolicyFloor` (the store's floor exists, [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md); the floor name and rule for this kind do not) |
 | A newer, narrower list held back by whoever can write ConfigMaps in the platform namespace | T | Bounded by the held bundle's `notAfter`, after which nothing new is admitted (decision 3); the writers of that namespace are notaio and the platform's GitOps identity (decision 13, a requirement on the deployment, not a check the broker can make) |
 | The list deleted, expired or unverifiable, and the broker falls back to every pool | E | `Pools::Unknown` admits nothing new and is never `Any` (decision 3; not yet built) |
 | The list deleted, expired or unverifiable, and every running sandbox is released | D | The same state tears nothing down; only a verified list withdraws (decision 3; not yet built) |
 | Two lists, and the broker takes the wider | T/E | Both refused, never merged or ordered (decision 1; not yet built); at most one published by notaio (decision 13) |
 | A refusal tells a tenant which pools another tenant has | I | The refusal texts of decision 6, pinned by test, `crates/mediatore-claims/src/sandbox.rs` (not yet built) |
-| A node entry left behind by a machine that no longer exists | E | `nodegc::node_entries_to_delete`, run by `Watcher::collect_node_entries` (**exists**, ADR-0039 decision 7) |
+| A node entry left behind by a machine that no longer exists | E | `nodegc::node_entries_to_delete`, run by `Watcher::collect_node_entries` (**exists**, [the node collection](0039-a-node-leaves-the-register-when-its-vm-is-gone.md) decision 7) |
 | The list is shrunk and the node entries already declared stay | E | The same rule fed admitted machines only, and the release of a claim bound on an excluded one, `Watcher::collect_node_entries`, `crates/mediatore-claims/src/watch.rs` (not yet built) |
 | A node identity still valid after its entry was retracted registers again | S | `register_node` refuses an EK hash no admitted machine publishes, `crates/mediatore-api/src/lib.rs` (not yet built). Residual: the SVID's remaining lifetime at the SPIRE layer |
-| A lagging or failed machine list retracts the entries of a healthy pool | D | The guards of ADR-0039 in `nodegc::node_entries_to_delete` and `nodegc::nodes_to_delete` (grace, cap, a failed list removes nothing; **exist**) |
+| A lagging or failed machine list retracts the entries of a healthy pool | D | The guards of [the node collection](0039-a-node-leaves-the-register-when-its-vm-is-gone.md) in `nodegc::node_entries_to_delete` and `nodegc::nodes_to_delete` (grace, cap, a failed list removes nothing; **exist**) |
 | A map-era deployment started on a build, or with a configuration, that reads no list | E | `PolicySection` denies unknown fields (**exists**), so an older build refuses the key; the refusal of a map without `policy.pools`, `crates/mediatore/src/config.rs` (not yet built) |
 | Who was refused, under which list, cannot be reconstructed | R | One log line per refused machine, bind and sandbox with namespace, pool, list version and reason; the admission line of each version with what it added and removed; `status.reason` on the sandbox (not yet built) |
-| A shared credential read by root on a pool VM that runs a tenant's image | I | Not closed by this ADR: gateway placement (exists, ADR-0040) is the control, and decision 8 only warns. Stays in R-44 as its residue, with the pull credential of an environment without gateways (decision 7) |
+| A shared credential read by root on a pool VM that runs a tenant's image | I | Not closed by this ADR: gateway placement (exists, [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)) is the control, and decision 8 only warns. Stays in R-44 as its residue, with the pull credential of an environment without gateways (decision 7) |
 
 ## Consequences
 
@@ -490,7 +489,7 @@ Rows that depend on notaio depend on an ADR it has not written.
 - **The lifetime of the bundle is an availability bound.** Past `notAfter` with no newer bundle,
   no new node is declared and no new sandbox is served, until notaio signs again. Running
   sandboxes are not touched (decision 3).
-- **Node entries stop accumulating**, which ADR-0039 decision 7 already delivered for machines
+- **Node entries stop accumulating**, which [the node collection](0039-a-node-leaves-the-register-when-its-vm-is-gone.md) decision 7 already delivered for machines
   that are gone; this ADR adds the entries of machines that exist and are not admitted.
 - **RBAC.** No verb is added. `get`, `list`, `watch` on `virtualmachines` and `delete` on
   `clusterstaticentries` are already in `deploy/base/rbac.yaml`. The bundle reader's `Role`
@@ -536,7 +535,7 @@ Rows that depend on notaio depend on an ADR it has not written.
   ends. It also gives "no bundle for this namespace" three meanings (never listed, withdrawn,
   not delivered yet) where one object gives each a different, visible state. Open question 8.
 - **The CRD read by the broker directly.** Write access to the object would be enough (the
-  argument of ADR-0055 and of notaio ADR-0020).
+  argument of [the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md) and of a notaio decision).
 - **The image digest as the key.** Decision 2: a label's word, stale at every rebuild, and
   silent about the namespace.
 - **A wildcard, or "every pool in a listed namespace".** It admits pools that do not exist yet.
@@ -550,8 +549,8 @@ Rows that depend on notaio depend on an ADR it has not written.
   same control with the evidence kept.
 - **Per-namespace `Role`s for `virtualmachines` instead of the `ClusterRole` rule.** It would
   make Kubernetes enforce the namespace half. It also makes every new tenant a manifest change
-  to the broker's RBAC, which ADR-0046 decision 10 chose against; worth revisiting with
-  ADR-0056, not here.
+  to the broker's RBAC, which [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) decision 10 chose against; worth revisiting with
+  [the broker namespace](0056-the-broker-in-a-namespace-of-its-own.md), not here.
 - **Deriving the list from the namespace map** (every pool in every mapped namespace). The map
   says who may claim; reading it as who may run a pool is the confusion R-44 names.
 - **A label or annotation on the pool that the operator sets** (`mediatore.io/admit: "true"`).
@@ -560,7 +559,7 @@ Rows that depend on notaio depend on an ADR it has not written.
   entries only, and an operator who removed a pool from it would have changed nothing for the
   machines already declared.
 - **Banning excluded nodes** (`ban_node`). A ban is a security record an operator removes by
-  hand (ADR-0039 decision 2); a pool that is listed again would come back banned.
+  hand ([the node collection](0039-a-node-leaves-the-register-when-its-vm-is-gone.md) decision 2); a pool that is listed again would come back banned.
 
 ## What must be proven
 
@@ -642,9 +641,9 @@ Kind tiers, on the build host:
   entry and one in a listed pool gets one; removing the pool from the object retracts the entry
   within a pass **with no restart of the broker**; the older envelope written back over the
   ConfigMap is refused and nothing returns.
-- `make kind-e2e-watcher` (ADR-0011 live, no notaio): under `any` every case passes as today;
+- `make kind-e2e-watcher` ([the claim watcher](0011-claim-watcher.md) live, no notaio): under `any` every case passes as today;
   under `enforce` with no list published, no entry is declared and none is retracted.
-- `make kind-e2e-sandbox` (ADR-0008 live): a sandbox naming an unlisted pool is `Failed` with
+- `make kind-e2e-sandbox` ([the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md) live): a sandbox naming an unlisted pool is `Failed` with
   the reason and owns no claim.
 - **`make kind-e2e-tpm` is run by hand on the build host before this merges**, the cluster
   recreated first (`make kind-delete`, then `make kind-e2e-ci KIND_E2E_SUITES=kind-e2e-tpm`).
@@ -679,7 +678,7 @@ answer is the first line of each item. Decision numbers are this text's.
 3. *Answered: both, as one rule.* **Does this ADR take node-entry retraction for machines that
    are gone, or only for excluded ones?** Recommendation: both, as one rule (decision 9); the
    predicate is the same and a second ADR would re-open the same guards. (The gone half was then
-   built first, as ADR-0039 decision 7; decision 9 feeds the same rule.)
+   built first, as [the node collection](0039-a-node-leaves-the-register-when-its-vm-is-gone.md) decision 7; decision 9 feeds the same rule.)
 4. *Answered: no, today's behaviour and the start line.* **Should no list, without a map, narrow
    to `sandboxes.namespace`?** It would close R-44 for the single-namespace operator too, and it
    would stop nodes for declarative sandboxes in other namespaces that work today.
@@ -687,7 +686,7 @@ answer is the first line of each item. Decision numbers are this text's.
    default namespace form is next touched.
 5. *Answered: no marker; a warning.* **A marker `all_namespaces: true` on a shared credential:
    required under a map, or is absence enough?** The recommendation was "required", on the
-   precedent of `allow_any_authenticated` (ADR-0046 decision 19). ADR-0053, merged after this was
+   precedent of `allow_any_authenticated` ([the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) decision 19). [the namespace-scoped audience](0053-an-audience-scoped-to-namespaces-each-with-its-own-rules.md), merged after this was
    written, keeps an unscoped audience open with a warning and closes it under
    `policy.audiences: enforce`; requiring a marker here would reverse it. The maintainer chose to
    follow it. (The scoping itself has since left this ADR, decision 7.)
@@ -720,7 +719,7 @@ text is whole; any of them can change before the status does.
    could be added later; none is proposed.
 10. **Does an operator with a namespace map and no notaio have a route (decision 3)?**
     Recommendation: yes, one, the written word `policy.pools: any`, warned about at start and at
-    each resync, on the precedent of `allow_any_authenticated` (ADR-0046 decision 19, R-37). It
+    each resync, on the precedent of `allow_any_authenticated` ([the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) decision 19, R-37). It
     is R-44 accepted in the file, not a list. The stricter answer, no route, makes notaio a
     requirement of the namespace map itself and would keep such an operator on an older build.
     No unsigned list is offered in either case.

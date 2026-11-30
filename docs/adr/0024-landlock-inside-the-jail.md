@@ -33,7 +33,7 @@ file modes say it may: a world-writable directory in the image is writable in th
 and an image is the requester's. And what the workload may do with sockets is anything
 the kernel allows a process to do: it can bind a TCP port in the VM's namespace (threat
 model R-13, "nothing reaches it" because the segment admits nothing inbound), and the
-only thing stopping its `connect()` is a packet filter that root can flush (ADR-0020
+only thing stopping its `connect()` is a packet filter that root can flush ([the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md)
 decision 7). Roadmap 06 kept an item for "a real seccomp policy for nsjail" to close the
 syscall side; a seccomp allowlist for an arbitrary workload image is a policy nobody can
 write once, and a filter on syscall numbers says nothing about paths or ports.
@@ -42,7 +42,7 @@ The kernel has had the right primitive since 5.13: Landlock, an unprivileged LSM
 applies to itself with `landlock_restrict_self`, irreversible, inherited by every child.
 It expresses exactly the two properties above: which paths may be read, executed and
 written, and (ABI 4 and later, kernel 6.7) which TCP ports may be connected to or bound.
-ABI 6 (kernel 6.12, which is what Debian 13 and the image of ADR-0023 run) adds scoping:
+ABI 6 (kernel 6.12, which is what Debian 13 and the image of [the sandbox VM image](0023-sandbox-vm-image-kairos-derivative.md) run) adds scoping:
 signals and abstract Unix sockets confined to the sandbox's own domain. Landlock does not
 need root, `CAP_SYS_ADMIN`, `/proc` or cgroups, so it works where the jail already puts
 the workload.
@@ -58,38 +58,38 @@ requirements checked against the kernel and the scopes added where the ABI has t
 crate depends on `landlock`, `nix` and the Sigstore verify stack only: no `ring`, no TLS,
 no runtime (checked with `cargo tree` on the build host, 2026-10-30). The `nono-proxy`
 and `nono-cli` crates pull `ring` through `rcgen` and the AWS SDK and are out of reach
-of this workspace (ADR-0007, `deny.toml`).
+of this workspace ([the broker identity and mutual TLS](0007-broker-identity-and-spiffe-mtls.md), `deny.toml`).
 
 ## Decision
 
 1. **nsjail stays the outer jail; Landlock is the inner layer, applied by the workload's
    own process.** nsjail keeps doing what only a privileged parent can: the rootfs as
-   root, the user and group, the mounts, the rlimits, no `/proc` (since ADR-0036, a
+   root, the user and group, the mounts, the rlimits, no `/proc` (since [the jail process view](0036-proc-inside-the-jail-the-workloads-own-processes-only.md), a
    `/proc` showing the jail's own processes alone), the VM's namespace.
    What nsjail execs is no longer the workload but the one binary, mounted read-only at
-   the pinned path already (ADR-0014 decision 4): `/usr/bin/mediatore jail-exec`, which
+   the pinned path already ([the one binary](0014-one-binary-roles-as-subcommands.md) decision 4): `/usr/bin/mediatore jail-exec`, which
    builds the capability set, applies it to itself and execs the workload's argv. The
    restriction is in place before the first instruction of the workload runs and
-   follows every process it spawns. A role of the one binary, as ADR-0014 says every
+   follows every process it spawns. A role of the one binary, as [the one binary](0014-one-binary-roles-as-subcommands.md) says every
    piece of the guest is; nothing new enters the image.
 
 2. **The capability set is the claim's, as data.** The whole rootfs readable and
    executable (the jail's `/`, which is the image plus the two mounts), `/work`, `/tmp`
    and the home writable, nothing else writable whatever the image's modes say; TCP
    `connect()` only to the ports of the broker and of the claim's `egress` endpoints,
-   the same destinations the ruleset of ADR-0020 resolved, taken from it so the two
+   the same destinations the ruleset of [the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md) resolved, taken from it so the two
    layers cannot disagree; no TCP `bind()` at all; signals and abstract Unix sockets
    scoped to the jail. The set is a plain value (`Plan` in
    `crates/mediatore-guest/src/confine.rs`), pinned by unit tests on every platform
    like the nsjail arguments and the ruleset text are. UDP is not Landlock's: DNS to
-   the resolvers keeps working and keeps being the ruleset's to bound (ADR-0020, R-12).
+   the resolvers keeps working and keeps being the ruleset's to bound ([the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md), R-12).
 
-   *Amended 2026-10-30 by [ADR-0025](0025-phantom-token-egress-proxy.md) (its decision 5): the
+   *Amended 2026-10-30 by [the egress proxy](0025-phantom-token-egress-proxy.md) (its decision 5): the
    jail reaches the egress proxy on loopback and nothing else, so the connect set is the
    proxy's port alone (`JailSpec::proxy_port` is what `jail-exec` is handed, and `Plan` in
    `crates/mediatore-guest/src/confine.rs` is built from it).*
 
-   *Amended 2026-11-27 by [ADR-0069](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)
+   *Amended 2026-11-27 by [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)
    (its decision 10): under `policy.traps` `shadow` or `enforce` the set also admits the claim's
    drawn decoy ports, and port 80 when the metadata decoy is drawn; under `off` it is the proxy's
    port alone.*
@@ -110,7 +110,7 @@ of this workspace (ADR-0007, `deny.toml`).
    broker is always one, so an empty list is a bug). It exits with status 125 and the
    supervisor treats that status as fatal for the claim: no restart, teardown, the
    claim stays bound with no workload until its deadline, as a claim whose image never
-   pulls does (ADR-0021). Any other exit is the workload's and is restarted as before.
+   pulls does ([the sandbox filesystem](0021-sandbox-filesystem-tmpfs-and-rootfs-from-the-registry.md)). Any other exit is the workload's and is restarted as before.
    On a platform without Landlock the role refuses outright; it is not a dev-mode path.
 
 5. **No seccomp allowlist, no cgroups, no nono supervisor.** Landlock is the answer to
@@ -139,14 +139,14 @@ of this workspace (ADR-0007, `deny.toml`).
   dashboard) does not work in the jail; it did not usefully before (nothing reached it),
   now it fails at `bind()`. If a legitimate case appears, it is a bind port in the plan,
   declared on the claim, never a default.
-- Guest root is still outside both layers (ADR-0020 decision 7). What changes against a
+- Guest root is still outside both layers ([the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md) decision 7). What changes against a
   root compromise: nothing. What changes against the workload: its filesystem and TCP
   bounds hold in the kernel of its own process, independent of file modes and of the
   packet filter.
 - Rejected: a seccomp allowlist per image (unwritable in general, blind to paths and
   ports); running the `nono` CLI inside the jail as the supervisor (it wants `/proc` for
   its connect mediation and a delegated cgroup, both deliberately absent then, the
-  `/proc` of ADR-0036 being the process directories alone, and the guest
+  `/proc` of [the jail process view](0036-proc-inside-the-jail-the-workloads-own-processes-only.md) being the process directories alone, and the guest
   is already the supervisor); the raw `landlock` crate (it would mean re-implementing
   the ABI and scope handling nono maintains, for no gain in dependencies); applying
   Landlock from the guest before `nsjail` (the guest is root and must stay unconfined

@@ -10,14 +10,14 @@ Roadmap 08 (the `AgentSandbox` CRD). Amends
 
 ## Context
 
-`AgentSandbox` has been `mediatore.io/v1alpha1` since ADR-0008 (2026-10-12). Since then its
-spec grew by addition alone: `policyRef` (ADR-0026), `workload.restart` (ADR-0033),
-`poolSelector` beside an optional `poolRef` (ADR-0044), `workload.logs` (ADR-0045),
-`selection` (ADR-0047); its status by `poolRef`, `record` and the fields ADR-0034 keeps on
+`AgentSandbox` has been `mediatore.io/v1alpha1` since [the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md) (2026-10-12). Since then its
+spec grew by addition alone: `policyRef` ([the policy bundles](0026-notaio-bundles-verified-in-shadow.md)), `workload.restart` ([the one-shot workload](0033-a-one-shot-workload-the-restart-policy-and-the-claim-released-when-it-is-done.md)),
+`poolSelector` beside an optional `poolRef` ([the pool selection](0044-a-sandbox-selects-its-pool-by-label.md)), `workload.logs` ([the workload output](0045-a-sandbox-workloads-output-streamed-to-its-owner.md)),
+`selection` ([the member selection](0047-a-sandbox-chooses-its-member-by-strategy.md)); its status by `poolRef`, `record` and the fields [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md) keeps on
 the resource. It has been reconciled live on the core cluster since 2026-10-31, through the
 v0.2.x releases and v0.3.0, with every change kept wire compatible for the manifests already
 written. `v1alpha1` says "this may change incompatibly without notice", which stopped being
-how the type is treated some releases ago. Erick's decision, 2026-11-18, after ADR-0047 added
+how the type is treated some releases ago. Erick's decision, 2026-11-18, after [the member selection](0047-a-sandbox-chooses-its-member-by-strategy.md) added
 one more optional field: the version should say what the type is, a beta API whose fields are
 added and never taken away.
 
@@ -36,7 +36,7 @@ still listed there, and every client that speaks the old version (a manifest, a
    never a silent read under another version.
 
 2. **No conversion, because nothing long-lived exists to convert.** An `AgentSandbox` lives
-   its claim's TTL and is swept `store.retention_secs` after the claim ends (ADR-0034); it is
+   its claim's TTL and is swept `store.retention_secs` after the claim ends ([the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md)); it is
    a request, not a record of lasting state. A cluster upgrading therefore cuts over with no
    object of the old version left, rather than carrying a conversion webhook for objects that
    expire within hours. The procedure is in the consequences.
@@ -52,12 +52,12 @@ still listed there, and every client that speaks the old version (a manifest, a
 4. **The promise of beta.** From `v1beta1` on, a field is added optional with a default that
    means "as before", and no field is removed or renamed within the version. A change that
    cannot keep that promise is a new version served beside this one, with conversion, under
-   its own ADR. The HTTP API (`/v1/claims`, ADR-0008 decision 4) has its own versioning and is
+   its own ADR. The HTTP API (`/v1/claims`, [the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md) decision 4) has its own versioning and is
    unchanged by this ADR.
 
 5. **`SandboxNode` and `PolicyFloor` stay `v1alpha1`.** They are the broker's store
-   (ADR-0034), written and read by the broker alone, not an API anyone else writes; their
-   version is a statement about the store's schema, which ADR-0034 owns.
+   ([the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md)), written and read by the broker alone, not an API anyone else writes; their
+   version is a statement about the store's schema, which [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md) owns.
 
 ## Consequences
 

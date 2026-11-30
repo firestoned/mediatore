@@ -29,12 +29,12 @@ Four things had to be decided.
 byte orders on vSphere) → registered node. banlieue's `VirtualMachine` publishes neither
 a DMI UUID nor a providerID; those live on the provider-specific infrastructure CRs, one
 type per backend, which mediatore does not read. What the claim does mirror, since
-banlieue ADR-0045, is the member's vTPM endorsement certificate
+A banlieue decision, is the member's vTPM endorsement certificate
 (`status.tpmEndorsementCertificates`, copied from the `VirtualMachine`). Its
-SubjectPublicKeyInfo hash is exactly the node identity (ADR-0006: the tpm attestor's agent
+SubjectPublicKeyInfo hash is exactly the node identity ([the registration entries](0006-registration-entries-as-clusterstaticentry.md): the tpm attestor's agent
 ID, the `/banlieue/node/<ek>` SVID, the key of the node record a guest registers under).
 
-**Which store record a claim object is.** ADR-0004 names the workload identity
+**Which store record a claim object is.** [the SPIFFE identity scheme](0004-spiffe-identity-scheme.md) names the workload identity
 `spiffe://<td>/banlieue/claim/<claim-uid>` without saying where the UID comes from.
 
 **What happens when a bound member never registers.** A claim can be `Bound` to a VM
@@ -47,12 +47,12 @@ both would race on entries and on the store.
 ## Decision
 
 **1. The claim UID is the `VirtualMachineClaim`'s `metadata.uid`.** That UUID is the
-`<claim-uid>` of ADR-0004, the store record's key, and the claim UID the entry carries.
+`<claim-uid>` of [the SPIFFE identity scheme](0004-spiffe-identity-scheme.md), the store record's key, and the claim UID the entry carries.
 mediatore watches only claims labelled `app.kubernetes.io/managed-by=mediatore`, the label
-it puts on everything it creates (ADR-0006 uses it on entries; ADR-0008 will put it on the
+it puts on everything it creates ([the registration entries](0006-registration-entries-as-clusterstaticentry.md) uses it on entries; [the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md) will put it on the
 claims it creates). A claim without the label is not fetched at all. A labelled claim with
 no store record is held and logged at debug (today that is a restart, §8 R-5; after
-ADR-0008 the record exists before the claim does).
+[the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md) the record exists before the claim does).
 
 **2. The node is resolved by EK hash, never by address, name or UUID.** On `Bound`, the
 watcher hashes the claim's `status.tpmEndorsementCertificates` with the same
@@ -78,7 +78,7 @@ while no watcher was running is still cut off.
 **5. Node entries are declared from `VirtualMachine` events.** A pool member
 (`banlieue.io/pool` label) whose `status.tpmEndorsementCertificates` is non-empty gets
 `EntryManager::ensure_node_entry(ek)`; a member without a certificate gets nothing and can
-never attest (ADR-0006). This is the trigger ADR-0006 left to the watcher. Declaring is
+never attest ([the registration entries](0006-registration-entries-as-clusterstaticentry.md)). This is the trigger [the registration entries](0006-registration-entries-as-clusterstaticentry.md) left to the watcher. Declaring is
 idempotent (409 is tolerated), so a restart re-declares harmlessly.
 
 **6. One leader, elected with a `coordination.k8s.io` Lease.** The loop runs only on the
@@ -94,8 +94,8 @@ API stays stateless and runs on every replica.
 makes the crate depend on kube's `derive` feature only: with kube's default features it
 dragged the `ring` provider into this graph and `cargo deny` refused it; the pin moves to
 the merge commit, then to a tag when banlieue cuts a release with `VirtualMachineClaim`;
-on the `v0.4.14` tag since 2026-11-07, on `v0.5.9` since 2026-11-16 with ADR-0044; the pin
-is in `Cargo.toml`), so schema drift is a compile error (ADR-0002). `cargo deny` already allows that one git source. The watcher runs only
+on the `v0.4.14` tag since 2026-11-07, on `v0.5.9` since 2026-11-16 with [the pool selection](0044-a-sandbox-selects-its-pool-by-label.md); the pin
+is in `Cargo.toml`), so schema drift is a compile error ([the separate project](0002-separate-project-from-banlieue.md)). `cargo deny` already allows that one git source. The watcher runs only
 outside `dev_mode`; under `dev_mode` the dev binder is unchanged and the dev loop needs no
 cluster.
 
@@ -107,7 +107,7 @@ cluster.
 | mediatore → Kubernetes API | A claim object forged to look like mediatore's (label set by someone else) | S | The label only selects what the watcher looks at; binding still needs a store record for that UID, which only mediatore writes, and a registered node for the EK. banlieue's claim-subject policy governs who may create claims at all |
 | mediatore → Kubernetes API | Two replicas bind or release the same claim concurrently | T/D | Lease leader election (decision 6); `bind` is idempotent and `KubeEntryManager` tolerates 409 as a second line |
 | mediatore → Kubernetes API | A deleted claim keeps minting tokens | E | `Releasing`/`Failed`/deletion → release; resync releases records whose claim is gone and sweeps orphan entries (decision 4) |
-| mediatore → Kubernetes API | Broker SA used to delete arbitrary claims | D | RBAC already grants `delete` on `virtualmachineclaims` (ADR-0008 needs it); the watcher deletes only a claim it holds a record for and could not resolve within the timeout, logged with the UID |
+| mediatore → Kubernetes API | Broker SA used to delete arbitrary claims | D | RBAC already grants `delete` on `virtualmachineclaims` ([the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md) needs it); the watcher deletes only a claim it holds a record for and could not resolve within the timeout, logged with the UID |
 | VM → SPIRE server (TB-4) | A VM without a vTPM becomes a node | S | No certificate, no entry (decision 5); the entries admission policy still bounds the shape |
 | mediatore → Kubernetes API | Lease stolen or held by a stale replica | D | Lease is namespaced and the Role grants only `get`, `create`, `update` on it; a stale holder expires after `lease_duration_secs` and the new leader starts from a resync |
 
@@ -118,10 +118,10 @@ cluster.
   test-only binary in `mediatore-testkit`, never copied by hand.
 - A sandbox is bound by what banlieue decided and what the VM proved about itself, in that
   order; the dev binder survives only under `dev_mode`.
-- Until ADR-0008 lands, nothing outside `dev_mode` creates store records, so the watcher
+- Until [the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md) lands, nothing outside `dev_mode` creates store records, so the watcher
   binds nothing in production yet; the node-entry trigger and the leader election are live
   from this ADR on. The kind tier proves those two against a real cluster. (Resolved
-  2026-10-14: ADR-0008's reconciler writes the record before the claim exists, and the
+  2026-10-14: [the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md)'s reconciler writes the record before the claim exists, and the
   watcher binds from it.)
 - The roadmap's DMI route is dropped, not deferred: `NodeRecord.dmi_uuid` stays for audit
   and for the cloned-TPM check (two registrations of one EK with different DMI UUIDs are

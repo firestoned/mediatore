@@ -11,9 +11,9 @@ decision 3 named and deferred: a `Sealer` whose key never enters the broker proc
 
 ## Context
 
-Since ADR-0012 every refresh token the broker keeps (the Dex sessions of
-[ADR-0013](0013-dex-session-delegation.md), the Entra material still to come) rests in
-the store as a `Sealed` envelope, and since ADR-0013 the broker opens one before every
+Since [the sealed store](0012-persistent-store.md) every refresh token the broker keeps (the Dex sessions of
+[the Dex path](0013-dex-session-delegation.md), the Entra material still to come) rests in
+the store as a `Sealed` envelope, and since [the Dex path](0013-dex-session-delegation.md) the broker opens one before every
 token it mints. The only sealer so far is `LocalKeySealer`: AES-256-GCM under a 32-byte
 key read from a Secret volume at startup and held in memory. That is the homelab shape,
 and the threat model's R-4 says what it costs: a compromised broker, or anyone who can read
@@ -37,7 +37,7 @@ is how a rotated key stays readable. Nothing in `ClaimRecord`, the store or the 
 changes; the sealer chosen at startup is the only difference between the two shapes.
 
 **2. The binding is the transit key's derivation context.** The key is created
-`derived`, and the broker sends the binding UID (the sandbox UID, ADR-0013) as `context`
+`derived`, and the broker sends the binding UID (the sandbox UID, [the Dex path](0013-dex-session-delegation.md)) as `context`
 on every encrypt and decrypt, so an envelope moved onto another claim does not open:
 OpenBao derives a different key for a different context and the decrypt fails, which is
 the same guarantee the local sealer gets from associated data. A key created without
@@ -74,7 +74,7 @@ expired token) and is as strict as OpenBao.
 **6. Rotation is OpenBao's, not the broker's.** `bao write -f transit/keys/<key>/rotate`
 makes new envelopes `vN+1` while every older version still decrypts until the
 administrator raises `min_decryption_version`; the broker re-seals a session on every
-refresh anyway (ADR-0013 decision 4), so a live claim migrates to the new version within
+refresh anyway ([the Dex path](0013-dex-session-delegation.md) decision 4), so a live claim migrates to the new version within
 one issue. Nothing in the broker needs to know a rotation happened.
 
 ## Alternatives considered

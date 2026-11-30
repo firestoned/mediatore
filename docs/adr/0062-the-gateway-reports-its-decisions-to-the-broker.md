@@ -65,7 +65,7 @@ deployment without the collector has no answer, and the claim's owner never has 
    credential. `served` is absent on an inject decision, `reason` on an allow, `audience` where no
    route matched.
 
-   *Amended 2026-11-27 by [ADR-0070](0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)
+   *Amended 2026-11-27 by [the tripwires beyond the sandbox](0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)
    (its decisions 4 and 8): the batch may also carry `probes`, at most 64, what the gateway's host
    table dropped since the last one, each one `warn` line at the broker and never stored; and a
    reported deny may be classified `deny_outside_rendered`.*
@@ -105,7 +105,7 @@ deployment without the collector has no answer, and the claim's owner never has 
    verdict Envoy receives is the same whether the broker hears of it or not.
 
 5. **The broker logs and keeps nothing.** The route accepts the authorizer's identity alone (with
-   ADR-0053 decision 7's transition switch, as the other gateway routes), checks the batch's shape
+   [the authorizer identity](0053-the-gateways-authorizer-has-an-identity-of-its-own.md) decision 7's transition switch, as the other gateway routes), checks the batch's shape
    and refuses the whole batch with `400` if any part is off: at most 256 decisions; a name of 1
    to 63 characters of `a-z`, `0-9`, `-` and `.`; an authority of at most 261 bytes of the
    characters a `host[:port]` can hold; an audience and a refusal code of the characters a name
@@ -115,7 +115,7 @@ deployment without the collector has no answer, and the claim's owner never has 
    claim up: a line about a claim it no longer knows is still a fact about the gateway. Nothing
    is stored.
 
-   *Amended 2026-11-27 by [ADR-0070](0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)
+   *Amended 2026-11-27 by [the tripwires beyond the sandbox](0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)
    (its decision 3, amended): the route now takes at most 20 batches a second per gateway
    identity, a burst of 20, and answers `429 too_many_batches` with `Retry-After: 1` past it,
    logging nothing of the batch (`GATEWAY_BATCHES_PER_SECOND`,
@@ -145,9 +145,9 @@ deployment without the collector has no answer, and the claim's owner never has 
 ## Open questions
 
 1. **The owner's view.** A route for the claim's owner (`GET /v1/claims/{name}/egress`, the owner
-   and namespace checks of ADR-0045's logs route) would let a user see their claim's path without
+   and namespace checks of [the workload output](0045-a-sandbox-workloads-output-streamed-to-its-owner.md)'s logs route) would let a user see their claim's path without
    reading the broker log. It needs a place to keep the decisions (the claim's record, or a ring in
    memory that a broker restart empties) and is left for an ADR of its own.
 2. **A gateway's identity of its own.** A per-gateway SPIFFE ID (`spiffe://<td>/gateway/<name>`)
    would turn decision 3's name into an authenticated one. It changes ADR-0053's static entry and
-   ADR-0004's scheme, and is not needed for attribution.
+   [the SPIFFE identity scheme](0004-spiffe-identity-scheme.md)'s scheme, and is not needed for attribution.

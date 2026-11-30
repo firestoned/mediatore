@@ -33,7 +33,7 @@ separate organisations — not needed here.
 Two couplings constrain the design:
 
 1. VMs reach a SPIRE server on TCP 8081, and mediatore reaches the cluster that hosts the
-   downstream server's controller manager through its Kubernetes API (ADR-0006; originally
+   downstream server's controller manager through its Kubernetes API ([the registration entries](0006-registration-entries-as-clusterstaticentry.md); originally
    "the entry API over gRPC"). Both are plain endpoints, so nothing in mediatore requires
    colocation.
 2. mediatore's own SVID comes from the `k8s_psat` node attestor, so the server that
@@ -52,7 +52,7 @@ Two couplings constrain the design:
   cluster) holds the TPM attestor, the EK trust bundle and the `k8s_psat` config for
   its own cluster. mediatore declares its entries in the downstream server's cluster only
   (originally: `admin_ids` granted on the downstream server only), so a compromised broker
-  can forge entries in its own tier, never org-wide; ADR-0006 further restricts them to two
+  can forge entries in its own tier, never org-wide; [the registration entries](0006-registration-entries-as-clusterstaticentry.md) further restricts them to two
   shapes under `/banlieue/` by admission policy.
 - One trust domain across the whole tree; no federation.
 

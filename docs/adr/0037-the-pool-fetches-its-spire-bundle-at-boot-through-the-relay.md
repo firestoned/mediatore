@@ -15,11 +15,11 @@ token shape, no SPIFFE ID, no entry shape and no storage contract.
 ## Context
 
 A pool member authenticates the SPIRE server on its first boot with a bundle the deployment's
-layer carries (ADR-0023 decision 3, ADR-0027 decision 3). The server signs with a CA that
+layer carries ([the sandbox VM image](0023-sandbox-vm-image-kairos-derivative.md) decision 3, [the control relay](0027-control-plane-relay-on-the-egress-gateway.md) decision 3). The server signs with a CA that
 rotates every `ca_ttl`, 24 hours by default, so a bundle written into a layer at some instant
 admits a first boot for under a day; past that a new member trusts nothing the server can
-present, never registers, and the pool recycles it into the same failure (ADR-0031 context).
-ADR-0031 fixes the cause: the server's CA becomes an intermediate under a root that lives for
+present, never registers, and the pool recycles it into the same failure ([the trust anchor](0031-a-trust-anchor-that-outlives-the-servers-ca.md) context).
+[the trust anchor](0031-a-trust-anchor-that-outlives-the-servers-ca.md) fixes the cause: the server's CA becomes an intermediate under a root that lives for
 years, and the layer carries the root. That needs OpenBao's PKI engine in front of the SPIRE
 servers, a change to servers that are not the pool's to make, and until it lands every layer
 built from `bundle show` has a life of hours.
@@ -29,7 +29,7 @@ a bundle: it uses `trust_bundle_url` against the SPIRE servers' bundle endpoint 
 `bundle_endpoint` block, `https_web` profile), whose certificate comes from a web PKI that the
 gateway's image already trusts, and the agent verifies it by hostname. Nothing is baked, so
 nothing expires. A pool member cannot do the same directly: its segment has no route and no
-resolver (ADR-0010, ADR-0027 context), and it reaches the identity plane only through the
+resolver ([no inbound to sandboxes](0010-no-inbound-to-sandboxes.md), [the control relay](0027-control-plane-relay-on-the-egress-gateway.md) context), and it reaches the identity plane only through the
 gateway's control relay. The relay has two legs, the SPIRE server's attestation port and the
 broker's sandbox listener; the bundle endpoint is a third place a member needs to reach and
 nothing carries it there.
@@ -39,11 +39,11 @@ nothing carries it there.
 1. **The relay gains a third fixed leg, the bundle leg.** A third `tcp_proxy` listener on the
    gateway's sandbox address, `RELAY_BUNDLE_PORT` (3131), to one fixed upstream by address,
    `SPIRE_BUNDLE_ADDRESS:SPIRE_BUNDLE_PORT` (the bundle endpoint, 8443), the same shape as the
-   other two (ADR-0027 decision 2): L4 pass-through, no CONNECT, no authority from the client,
+   other two ([the control relay](0027-control-plane-relay-on-the-egress-gateway.md) decision 2): L4 pass-through, no CONNECT, no authority from the client,
    no name resolution on behalf of the sandbox, no SDS and no TLS context in the relay (the
    image check still refuses both), one access-log line per connection with `upstream=bundle`.
    The host table's `relay_ports` set admits 3131 beside 3129 and 3130 under the same
-   per-source connection cap (ADR-0027 decision 5). A new upstream remained a reviewed change in
+   per-source connection cap ([the control relay](0027-control-plane-relay-on-the-egress-gateway.md) decision 5). A new upstream remained a reviewed change in
    the template, never a parameter; this is that change.
 
 2. **The pool fetches its bundle with curl at every boot.** `image/spire-bundle-fetch`, run by
@@ -68,7 +68,7 @@ nothing carries it there.
    unset). With `SPIRE_BUNDLE_HOST` unset the script does nothing and the unit succeeds: a
    deployment with no bundle endpoint still carries a PEM file, as before. The host table
    reads `SPIRE_BUNDLE_GATEWAY` and `SPIRE_BUNDLE_PORT` from the same file and admits that one
-   address and port for the fetch, by address, with the same refusal of names (ADR-0029). The
+   address and port for the fetch, by address, with the same refusal of names ([the image pull on a routeless segment](0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md)). The
    image carries `curl` and `ca-certificates` for it.
 
 4. **First contact anchors on the web PKI, and this ADR says so.** Before: a bundle written by
@@ -83,12 +83,12 @@ nothing carries it there.
    name); a host on the segment that stands in for a gateway cannot present a certificate for
    the name either, because the hostname and the CA set are the member's, not the network's;
    and after the first attestation every later bundle arrives over the attested channel
-   (ADR-0027 decision 3), unchanged. This is a weaker anchor than a root only the operator
+   ([the control relay](0027-control-plane-relay-on-the-egress-gateway.md) decision 3), unchanged. This is a weaker anchor than a root only the operator
    holds. It is a stronger one than `insecure_bootstrap`, and a stronger operating posture
    than a baked bundle that expires and is refreshed by hand, which in practice means an
    image nobody can scale.
 
-5. **It coexists with ADR-0031; neither replaces the other.** ADR-0031 rejected
+5. **It coexists with [the trust anchor](0031-a-trust-anchor-that-outlives-the-servers-ca.md); neither replaces the other.** [the trust anchor](0031-a-trust-anchor-that-outlives-the-servers-ca.md) rejected
    `trust_bundle_url` because the endpoint's certificate needs an anchor the agent already
    holds, "the problem moved". That holds when the endpoint's certificate is the SPIRE
    server's own. It does not hold when the endpoint presents a web PKI certificate: the anchor
@@ -98,7 +98,7 @@ nothing carries it there.
    good for years, no network fetch at all) and a deployment that has it keeps
    `trust_bundle_path` with a PEM and needs no bundle leg. A deployment that has not, and
    whose endpoint has a web PKI certificate, uses this ADR in the meantime, and may use both:
-   the PEM of ADR-0031 as the file and the fetch dropped.
+   the PEM of [the trust anchor](0031-a-trust-anchor-that-outlives-the-servers-ca.md) as the file and the fetch dropped.
 
 6. **What is not decided here.** The endpoint's certificate lifecycle (its issuer, renewal and
    the CA set in the image) is the SPIRE operators'; this ADR depends on the endpoint serving
@@ -108,14 +108,14 @@ nothing carries it there.
 
 ## Consequences
 
-- A pool layer carries no bundle and none expires: the failure ADR-0031 describes (a pool that
+- A pool layer carries no bundle and none expires: the failure [the trust anchor](0031-a-trust-anchor-that-outlives-the-servers-ca.md) describes (a pool that
   churns until the layer is rebuilt) is gone for any deployment whose bundle endpoint has a
   web PKI certificate, without a change on the SPIRE servers.
 - The relay's surface grows by one fixed upstream and one port. It still has no identity, no
   socket and no credential; the table's cap bounds each source on 3131 as on the other two.
 - The member's first-boot trust moves from "the operator's bundle" to "the web PKI plus a
   hostname". The threat model extends TB-15 (five rows) and records the accepted risk R-24
-  with its revisit condition: the OpenBao upstream root of ADR-0031 landing on the servers.
+  with its revisit condition: the OpenBao upstream root of [the trust anchor](0031-a-trust-anchor-that-outlives-the-servers-ca.md) landing on the servers.
 - One more boot-time dependency, `curl` against the gateway; a gateway that is down at a
   member's first boot keeps the member down until it is back (the same dependency the agent
   already has on the SPIRE leg).
@@ -126,12 +126,12 @@ nothing carries it there.
 - **`trust_bundle_url` in the agent.** The agent's own fetch dials a name; the segment has no
   resolver and the agent has no `--resolve`. The unit that curls with the hostname and the
   address does what the agent cannot, and leaves the agent on `trust_bundle_path`.
-- **`insecure_bootstrap`.** The server unauthenticated on first contact; rejected by ADR-0031
+- **`insecure_bootstrap`.** The server unauthenticated on first contact; rejected by [the trust anchor](0031-a-trust-anchor-that-outlives-the-servers-ca.md)
   and still.
 - **Baking the bundle and refreshing the layer daily.** A chore standing in for a control; the
-  pool churns the moment it is late (ADR-0031).
+  pool churns the moment it is late ([the trust anchor](0031-a-trust-anchor-that-outlives-the-servers-ca.md)).
 - **Serving the bundle from the relay itself.** The relay would then hold a copy and be the
   anchor, and an Envoy with a file to serve is an Envoy with a credential to protect; the leg
   carries the endpoint's own reply and nothing else.
 - **A longer `ca_ttl` on the servers.** Moves the cliff and widens the plaintext key's life
-  (ADR-0031).
+  ([the trust anchor](0031-a-trust-anchor-that-outlives-the-servers-ca.md)).

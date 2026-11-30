@@ -21,18 +21,18 @@ identity and terminates mTLS).
 ## Context
 
 mediatore creates exactly two kinds of SPIRE registration entry
-([ADR-0004](0004-spiffe-identity-scheme.md)): a node entry
+([the SPIFFE identity scheme](0004-spiffe-identity-scheme.md)): a node entry
 `spiffe://<td>/banlieue/node/<ek-hash>` for the in-guest agent and a claim entry
 `spiffe://<td>/banlieue/claim/<uid>` for the jailed workload. Roadmap 01 planned to create them
 by speaking the SPIRE server's gRPC entry API with an **admin SVID**: vendored
 `spire-api-sdk` protos compiled with `tonic`, `admin: true` on the broker's `ClusterSPIFFEID`,
-and the server's TCP endpoint reachable from the broker (`spire.endpoint` in ADR-0005).
+and the server's TCP endpoint reachable from the broker (`spire.endpoint` in [the SPIRE topology](0005-spire-topology.md)).
 
 Three things argue against that design.
 
 **1. A SPIRE admin identity is trust-domain-wide, not path-scoped.** `admin: true` lets the
 holder create *any* entry: any SPIFFE ID, any parent, any selector, including entries flagged
-`admin` or `downstream`. ADR-0005 contains the blast radius to one environment by granting
+`admin` or `downstream`. [the SPIRE topology](0005-spire-topology.md) contains the blast radius to one environment by granting
 admin on the downstream server only; nothing contains it *within* the environment. A
 compromised broker, or a bug in the entry code, can mint an identity for anything the
 downstream server serves. The threat model's TB-3 row "Forged registration entry" names the
@@ -61,14 +61,14 @@ A fourth, verified fact removes the only reason the gRPC design needed the serve
 `x509.MarshalPKIXPublicKey`). That is byte-for-byte the hash `mediatore-guest` computes
 (`crates/mediatore-guest/src/identity.rs`) and byte-for-byte derivable from the EK
 certificate banlieue publishes on `VirtualMachine.status.tpmEndorsementCertificates` and
-mirrors onto the bound claim (banlieue ADR-0045). The parent of every entry on a node is
+mirrors onto the bound claim (a banlieue decision). The parent of every entry on a node is
 therefore computable from control-plane data, before the agent has attested.
 
 ## Decision
 
 **1. mediatore holds no SPIRE admin identity, ever.** `admin: true` is removed from
 `deploy/base/clusterspiffeid.yaml`. The broker's SVID (`spiffe://<td>/mediatore`) is a
-transport identity only (ADR-0007). ADR-0005's "`admin_ids` on the downstream server"
+transport identity only ([the broker identity and mutual TLS](0007-broker-identity-and-spiffe-mtls.md)). [the SPIRE topology](0005-spire-topology.md)'s "`admin_ids` on the downstream server"
 becomes "the downstream server's controller manager renders entries declared in its
 cluster"; the per-environment containment it argued for still holds, and is tighter.
 
@@ -111,10 +111,10 @@ flowchart LR
 | claim | `mediatore-claim-<uid>` | `spiffe://<td>/banlieue/claim/<uid>` | `spiffe://<td>/spire/agent/tpm/<ek-hash>` | `unix:user:sb-<12 hex>` | `1h` |
 
 *Amended:* two cells of the table have moved since. The node entry's path selector is
-`unix:path:/usr/bin/mediatore`, the one binary of ADR-0014 at the pinned path of ADR-0023
+`unix:path:/usr/bin/mediatore`, the one binary of [the one binary](0014-one-binary-roles-as-subcommands.md) at the pinned path of [the sandbox VM image](0023-sandbox-vm-image-kairos-derivative.md)
 decision 2 (`GUEST_AGENT_PATH` in `crates/mediatore-spire/src/lib.rs`). The claim entry's
 `x509SVIDTTL` is `spire.entries.claim_svid_ttl`, default `15m` and never more
-(`MAX_CLAIM_SVID_TTL`; `crates/mediatore/src/config.rs`), per ADR-0027 decision 7.
+(`MAX_CLAIM_SVID_TTL`; `crates/mediatore/src/config.rs`), per [the control relay](0027-control-plane-relay-on-the-egress-gateway.md) decision 7.
 
 Every resource carries `spec.className` (the controller manager this cluster runs with
 `watchClassless: false`, so a classless resource is silently ignored; the value is
@@ -184,10 +184,10 @@ feature. (The controller manager's treatment of foreign entries is a deployment 
 and is deliberately not relied on here.)
 
 **8. Enterprise split.** Resources live in the cluster that hosts the downstream server and
-its controller manager (ADR-0005). In the homelab collapse that is the management cluster
+its controller manager ([the SPIRE topology](0005-spire-topology.md)). In the homelab collapse that is the management cluster
 and the in-cluster client is used. In the enterprise split, `spire.entries.kubeconfig`
 names a kubeconfig whose identity has the same narrow RBAC and policy in that cluster.
-ADR-0005's `spire.endpoint` (a gRPC address) is retired unimplemented.
+[the SPIRE topology](0005-spire-topology.md)'s `spire.endpoint` (a gRPC address) is retired unimplemented.
 
 **9. Orphan sweep.** A cluster-scoped resource cannot carry an owner reference to a
 namespaced `VirtualMachineClaim`, so deletion is explicit (decision 3) and a periodic sweep
@@ -227,10 +227,10 @@ sequenceDiagram
 
 ### What does not change
 
-The SPIFFE ID scheme and selectors (ADR-0004), the `EntryManager` trait as the single
+The SPIFFE ID scheme and selectors ([the SPIFFE identity scheme](0004-spiffe-identity-scheme.md)), the `EntryManager` trait as the single
 boundary in `crates/mediatore-spire` (its implementation changes from "gRPC, planned" to
 `KubeEntryManager`; `Noop` stays for `dev_mode`), the release ordering (entry first, then
-refresh material), and the nested topology (ADR-0005). (As built, the `dev_mode` and test
+refresh material), and the nested topology ([the SPIRE topology](0005-spire-topology.md)). (As built, the `dev_mode` and test
 implementation is `MemoryEntries`, which validates like `KubeEntryManager`; there is no
 `Noop`.)
 
@@ -249,7 +249,7 @@ implementation must provide; the threat model records it only once the code exis
 | controller manager → server | Admin surface reachable over the network | E | None needed: private Unix socket in the server pod; the server's TCP listener serves attestation and agent sync only |
 | controller manager → server | Controller manager unavailable: entries never render | D | Fail closed: decision 5 (`status.set` gate, bounded wait, claim fails); two leader-elected replicas (deployment) |
 | broker → API server | Masking: an attacker-declared entry with the same parent and selectors shadows the broker's | S | `status.masked` fails the claim (decision 5); only the broker's SA may declare `/banlieue/` entries (decision 6, RBAC for everyone else) |
-| banlieue → broker | A guest reports another VM's EK certificate so its agent ID is wrong | S | The EK certificate is a public key: an entry parented to an agent the guest does not control yields no SVID to that guest (banlieue ADR-0045, "the lie is self-defeating"); `put_node` cloned-EK 409 |
+| banlieue → broker | A guest reports another VM's EK certificate so its agent ID is wrong | S | The EK certificate is a public key: an entry parented to an agent the guest does not control yields no SVID to that guest (a banlieue decision, "the lie is self-defeating"); `put_node` cloned-EK 409 |
 
 ### Threat-model deltas to apply when roadmap 01 lands
 
@@ -284,5 +284,5 @@ implementation must provide; the threat model records it only once the code exis
   on the homelab cluster (already true as of 2026-10-03) and records them in the runbook.
 - Operators must not create entries by other means. Decision 7 is an operating rule, and
   the runbook states it.
-- ADR-0005's `spire.endpoint` and the phrase "mediatore reaches the entry API over gRPC"
+- [the SPIRE topology](0005-spire-topology.md)'s `spire.endpoint` and the phrase "mediatore reaches the entry API over gRPC"
   are amended in place; the topology decision stands.

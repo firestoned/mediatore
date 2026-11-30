@@ -39,22 +39,22 @@ These rules are specific to one team's repository, yet any claim from any namesp
 repository as the person). The only checks are that the audience exists
 (`create_claim`, `crates/mediatore-api/src/lib.rs`, and `refusal` in
 `crates/mediatore-claims/src/sandbox.rs` for a declarative `AgentSandbox`) and that the caller may
-claim in the namespace (ADR-0046). N applications means N repositories and N rule sets, and
+claim in the namespace ([the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)). N applications means N repositories and N rule sets, and
 today the only way to write them is N audiences that every namespace can still name.
 
 What already exists and this ADR uses (verified in the source):
 
 - The claim record carries its namespace (`ClaimRecord.namespace`, set from the resolved
-  namespace of ADR-0046 decision 4). It is the broker's own value, never read from a later request.
+  namespace of [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) decision 4). It is the broker's own value, never read from a later request.
 - Three places turn an audience's `rules` into enforcement, each from a per-audience map built once
   in `crates/mediatore/src/main.rs`: the proxy's routes in `GET /v1/me`
   (`st.rules`, `crates/mediatore-api/src/lib.rs`), the gateway's inject routes
   (`st.inject`, from `AudienceConfig::inject_routes`), and the shadow comparison with the policy
   bundle (`Audience.rules` in `crates/mediatore-claims/src/shadow.rs`).
-- `inject: gateway` already refuses an audience with no `rules` at start (ADR-0040 decision 1), because
+- `inject: gateway` already refuses an audience with no `rules` at start ([the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md) decision 1), because
   an empty list means "every method and path".
 - The notaio policy bundle is per policy and per namespace, but in shadow it refuses nothing
-  (ADR-0026), so `P001` to `P004` report a looseness and the broker's configuration is still the
+  ([the policy bundles](0026-notaio-bundles-verified-in-shadow.md)), so `P001` to `P004` report a looseness and the broker's configuration is still the
   only control.
 
 ## Decision
@@ -97,7 +97,7 @@ What already exists and this ADR uses (verified in the source):
    namespace is listed or it is not. Each namespace's `rules` is a **grant**, and the audience's
    top-level `rules`, when written, is the **ceiling**: a grant rule that no ceiling rule covers
    (`rule_covers` in `crates/mediatore-claims/src/shadow.rs`, the sound-not-complete glob test
-   ADR-0026's `P004` already uses, so a covering it cannot prove is refused) is a start error naming
+   [the policy bundles](0026-notaio-bundles-verified-in-shadow.md)'s `P004` already uses, so a covering it cannot prove is refused) is a start error naming
    the audience and the namespace. The effective rules of a claim are its namespace's grant. This is
    the defence in depth: the platform sets the outer bound once per audience, a namespace's grant sits
    inside it, and a mistaken or hostile grant cannot widen a path past the ceiling. With **no**
@@ -105,7 +105,7 @@ What already exists and this ADR uses (verified in the source):
    `rules` has always meant every path. (The first draft refused a top-level `rules` together with
    `namespaces`; that threw away the ceiling and is withdrawn.) Each grant must be non-empty: an empty list is
    not "no rules" and is not "refuse": it is a configuration that does not start, because under the proxy an empty list
-   admits everything (the reading ADR-0040 already refuses for a placed audience). A grant that wants every
+   admits everything (the reading [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md) already refuses for a placed audience). A grant that wants every
    path says so: `{method: "*", path: "/**"}`, and needs a ceiling that covers it or none.
 
 4. **The check runs where the audience is named, and at every use after.**
@@ -115,7 +115,7 @@ What already exists and this ADR uses (verified in the source):
      `400 unknown_audience` with the caller's own value echoed (the API), and
      `audience <name> is not configured` (the reconciler). The response does not separate "not
      configured" from "not yours", so it does not tell a caller which audiences exist elsewhere. The
-     namespace check of ADR-0046 comes first: a caller outside the namespace's groups is refused there.
+     namespace check of [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) comes first: a caller outside the namespace's groups is refused there.
    - **At a token mint and at the gateway's answer:** `POST /v1/token` and
      `GET /v1/gateway/claims/{uid}` take the namespace from the claim record and drop an audience the
      record's namespace no longer lists. The configuration is read at start, so this takes effect
@@ -134,21 +134,21 @@ What already exists and this ADR uses (verified in the source):
    its namespace's grant (`inject_of`, `rules_in`). The proxy's routes (`GET /v1/me`), the gateway's inject routes
    and the `egress_of` allowlist are computed from the claim's `rec.namespace`. The gateway's
    authorizer is unchanged: it is handed the routes the claim may use and enforces them as before
-   (ADR-0040 decision 2), so it needs no namespace of its own.
+   ([the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md) decision 2), so it needs no namespace of its own.
 
 6. **What the broker refuses to start on**, each message naming the audience and the key:
    - `namespaces` written together with a top-level non-empty `rules`;
    - `namespaces: {}` (an empty map), or an entry with empty `rules`, or a rule that fails the
      existing rule checks (method, absolute path glob);
    - a key that is not an RFC 1123 label;
-   - with `sandboxes.namespaces` set (ADR-0046), a key that is not one of its namespaces: an audience
+   - with `sandboxes.namespaces` set ([the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)), a key that is not one of its namespaces: an audience
      scoped to a namespace nobody can claim in is a typo, not a policy. With the single-namespace form,
      the key must equal `sandboxes.namespace`;
    - two audiences whose `egress` share an authority, unless both are scoped to **disjoint**
      namespaces and neither is `inject: gateway`: a claim would then have two audiences for one
-     endpoint, and "one audience per endpoint" is what the proxy's routing relies on (ADR-0025,
+     endpoint, and "one audience per endpoint" is what the proxy's routing relies on ([the egress proxy](0025-phantom-token-egress-proxy.md),
      `crates/mediatore-api/src/lib.rs` where the routes are built). Two gateway-placed audiences never
-     share a host even in disjoint namespaces, because the registry-by-host map of ADR-0043 names one
+     share a host even in disjoint namespaces, because the registry-by-host map of [the person registry credential](0043-a-persons-registry-credential-is-placed-at-the-gateway-the-vm-never-sees-it.md) names one
      audience per host. Disjoint scoped audiences are a way to give two teams different credential
      kinds against one host.
 
@@ -166,22 +166,22 @@ What already exists and this ADR uses (verified in the source):
 
 ### Phase 2: the verified bundle is the source of the grants (Implemented, shadow by default)
 
-This is the enforcing step that [ADR-0026](0026-notaio-bundles-verified-in-shadow.md) (decisions 6 to 8) and
-[ADR-0030](0030-policy-egress-enforced-at-the-gateway.md) left to "the enforcing ADR": it turns `P001` to `P005`, `P010` and `P011` into
+This is the enforcing step that [the policy bundles](0026-notaio-bundles-verified-in-shadow.md) (decisions 6 to 8) and
+[the policy egress](0030-policy-egress-enforced-at-the-gateway.md) left to "the enforcing ADR": it turns `P001` to `P005`, `P010` and `P011` into
 refusals behind a switch, and it is written here, in the ADR that already defines the effective grant, so the two
-cannot disagree. It reuses everything ADR-0026 built (the verifier, the keys from configuration, the floor, the
+cannot disagree. It reuses everything [the policy bundles](0026-notaio-bundles-verified-in-shadow.md) built (the verifier, the keys from configuration, the floor, the
 reflector, `policyRef`) and adds no component.
 
 9. **A switch, `policy.audiences: shadow | enforce`, default `shadow`.** It is the broker's own configuration, reviewed with
-   the deployment like the trusted keys (ADR-0026 decision 2), never cluster state, and global to a broker process, so rollout is
+   the deployment like the trusted keys ([the policy bundles](0026-notaio-bundles-verified-in-shadow.md) decision 2), never cluster state, and global to a broker process, so rollout is
    per environment. Without a `policy` section there is nothing to enforce and the switch does not exist. In
-   `shadow` the broker behaves exactly as phase 1 and as ADR-0026 does today, and additionally logs, per claim, each
+   `shadow` the broker behaves exactly as phase 1 and as [the policy bundles](0026-notaio-bundles-verified-in-shadow.md) does today, and additionally logs, per claim, each
    refusal `enforce` would make (the code, the claim, the policy and the bundle version; never a rule, a host or a token).
 
 10. **Under `enforce`, a claim is admitted only under a verified bundle that grants what it asks for.** At `POST /v1/claims` and
-    in the reconciler (the declarative path), after the namespace check of ADR-0046:
+    in the reconciler (the declarative path), after the namespace check of [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md):
     - `policyRef` is required (`P010`): `400 policy_required`, and the reconciler fails the sandbox in the same words.
-    - It must resolve, in the claim's own namespace first and then in `policy.namespaces` (ADR-0026 decision 6), to a bundle that
+    - It must resolve, in the claim's own namespace first and then in `policy.namespaces` ([the policy bundles](0026-notaio-bundles-verified-in-shadow.md) decision 6), to a bundle that
       verified and is unexpired (`P011`). A policy that does not exist is `400 unknown_policy`; before every watched namespace has
       completed its first list (`BundleCache::synced_all`) the answer is `503 policy_not_synced` and nothing is created,
       so a restart never reads "no bundle yet" as "no policy".
@@ -200,13 +200,13 @@ reflector, `policyRef`) and adds no component.
     - **Lifetime.** A token or placed credential lives at most the least of the audience's `max_ttl` and the grant's `ttlSeconds` (`P002`).
     The same function feeds `GET /v1/me`, the gateway's claim answer, the mint and the allowlist (`egress_of`), so they cannot disagree.
 
-12. **Every use reads the current bundle, and an unusable bundle takes the audience away.** As ADR-0030 decision 2 does for direct
+12. **Every use reads the current bundle, and an unusable bundle takes the audience away.** As [the policy egress](0030-policy-egress-enforced-at-the-gateway.md) decision 2 does for direct
     egress, a mint, `GET /v1/me` and the gateway's answer look the bundle up by the claim's recorded policy `uid` and use the
     **current** one, so a policy that tightens narrows running claims on their next ask, and the version floor keeps it from ever
     being older than one already accepted. A bundle that is missing, expired or no longer verified at that moment grants
     **nothing**: the claim's audiences are dropped (fail closed), not served from the last bundle it saw. A claim recorded with no policy
     (created before `enforce`) loses its audiences the same way at its next ask, so the rollout of decision 15 drains them first.
-    *Amended by [ADR-0061](0061-a-running-claim-follows-a-new-bundle-only-while-it-is-still-inside-it.md) (2026-11-21):* a claim
+    *Amended by [the bundle follow rule](0061-a-running-claim-follows-a-new-bundle-only-while-it-is-still-inside-it.md) (2026-11-21):* a claim
     follows a newer version only while it is still inside it: the lease and the policy's name are checked again, and what the guest
     rendered must not be wider than the newer version allows; otherwise `403 policy_changed` under `policy.follow: enforce`.
 
@@ -234,7 +234,7 @@ reflector, `policyRef`) and adds no component.
     setting `shadow` restores phase 1's behaviour on the next ask. `make kind-e2e-policy` is extended to run both modes.
 
 16. **Nothing fails open, and what is new is named.** A bundle that does not verify is never used; an expired one is gone for every
-    reader at once with no skew allowance (ADR-0026); the floor still refuses a downgrade; a policy can narrow what the broker's
+    reader at once with no skew allowance ([the policy bundles](0026-notaio-bundles-verified-in-shadow.md)); the floor still refuses a downgrade; a policy can narrow what the broker's
     configuration allows and never widen it. What becomes a refusal under `enforce` is exactly: a missing `policyRef`, an
     unresolved or not-yet-synced policy, an audience, a lifetime or a rule the bundle does not grant, and a claim whose bundle is
     unusable at an ask. Default-deny, exact matching and the gateway's checks are untouched, and each has a test that says so.
@@ -272,7 +272,7 @@ What was built within decisions 9 to 16, so a reader of the code finds it here:
   written once and reviewed once. A new team is a new entry under `namespaces`, in a reviewed
   config change, with no new audience name for clients to learn.
 - **A namespace can no longer reach another team's rules by naming the audience.** Combined with
-  ADR-0046, the chain is: the person is in the namespace's groups, the namespace lists the audience,
+  [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md), the chain is: the person is in the namespace's groups, the namespace lists the audience,
   and the claim gets only that namespace's rules.
 - **A configuration change is a restart.** The broker reads `audiences[]` at start, so adding or
   removing a namespace is a rollout, as every other audience change is today. Running claims lose a
@@ -292,7 +292,7 @@ What was built within decisions 9 to 16, so a reader of the code finds it here:
   the broker depends on notaio re-signing: a bundle lives its lifetime (15 minutes by default, a site value up to a day) and is
   refreshed at half, so a notaio outage longer than that takes the audiences away from every claim under a policy (decision 12), and a
   broker clock ahead of notaio's by more than the refresh margin does the same. That is R-42 in the threat model once phase 2 is
-  implemented; the mitigations are a lifetime sized to the site's tolerance, the NTP requirement ADR-0026 already states, and the
+  implemented; the mitigations are a lifetime sized to the site's tolerance, the NTP requirement [the policy bundles](0026-notaio-bundles-verified-in-shadow.md) already states, and the
   `shadow` rollback.
 - **Two bounds, two owners.** The bundle's grant is bounded by notaio's approved ceiling and by the audience's own `rules`; the
   second is the broker operator's and survives a mistake or a compromise in the first.
@@ -327,7 +327,7 @@ What was built within decisions 9 to 16, so a reader of the code finds it here:
    other's through the real proxy and the fake gateway.
 4. Implement the minimum, then `make check`.
 5. Docs: `docs/design/issuers-and-audiences.md` (the audience table), `docs/guides/configuration.md`,
-   the README status table, ADR-0040 and ADR-0046 cross-links.
+   the README status table, [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md) and [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) cross-links.
 6. Threat model: a full pass over `docs/security/threat-model.md`, stamp bumped (date and ADR range).
    The questions to answer: TB-1 (the namespace now selects which rules a claim gets), the
    gateway and proxy tables, and an accepted risk for the unscoped default. Controls cited by file
@@ -360,19 +360,19 @@ What was built within decisions 9 to 16, so a reader of the code finds it here:
 
 ## Open questions
 
-1. **Names or groups.** The key is a namespace, and who may claim there is ADR-0046's map. The
+1. **Names or groups.** The key is a namespace, and who may claim there is [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)'s map. The
    alternative, listing groups on the audience, would make a second place that says who may do what.
    The default here is the namespace; say if you want groups.
 2. **Unscoped audiences once `sandboxes.namespaces` is set.** Decision 2 keeps them open and decision 7
    only warns. The stricter reading is a start error unless the audience writes
    `namespaces: all` (or a flag) to say so in words, as `allow_any_authenticated: true` does for the
-   issuer gate (ADR-0046 decision 19). It would break every existing multi-namespace config on upgrade.
+   issuer gate ([the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) decision 19). It would break every existing multi-namespace config on upgrade.
 3. **The word `namespaces`.** `sandboxes.namespaces` is a map to groups and `audiences[].namespaces` is a
    map to rules. The same word with two shapes is easy to misread; `scopes` or `per_namespace` are
    the alternatives.
 4. **Eligibility from the bundle (phase 2).** notaio has a notion of who may name a policy (its K7.2, eligibility by group). Decision 13
    makes eligibility the policy's location. If the bundle carries a group list, the broker could also require the caller's groups to
-   intersect it; that is a second place that says who may do what, next to ADR-0046's map. The default here is the location only.
+   intersect it; that is a second place that says who may do what, next to [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)'s map. The default here is the location only.
 5. **A base policy per namespace, applied without being named (phase 2).** `policyRef` is a single name, and notaio composes no base plus
    extras. To make "the team's base policy" apply by default, the broker could take `policy.default_name` (for example `base`) and use that
    policy in the claim's namespace when a claim names none. It is one setting, not one per team, but it makes `policyRef` optional again

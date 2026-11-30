@@ -17,7 +17,7 @@ topology (no database).
 
 ## Context
 
-ADR-0012 gave the broker a database because the `AgentSandbox` could not hold everything:
+[the sealed store](0012-persistent-store.md) gave the broker a database because the `AgentSandbox` could not hold everything:
 the sealed refresh material, the node registry, the policy floors, the audit rows. SQLite
 was the one-replica homelab shape, PostgreSQL the shape for more. The homelab has run
 SQLite since, on a PVC, and the kind tiers run PostgreSQL.
@@ -31,9 +31,9 @@ followed was the better one: why does a Kubernetes-native broker, which already 
 the API server for its resources, its leader lease and its SPIRE entries, carry a second
 datastore with a C library in it?
 
-It need not. Every table of ADR-0012 has a natural home in the API:
+It need not. Every table of [the sealed store](0012-persistent-store.md) has a natural home in the API:
 
-| ADR-0012 table | Where it goes |
+| [the sealed store](0012-persistent-store.md) table | Where it goes |
 | --- | --- |
 | `claims` | the `AgentSandbox`'s status: the resource is the record |
 | the sealed refresh envelope on the row | a Secret per sandbox, owned by the `AgentSandbox` |
@@ -44,7 +44,7 @@ It need not. Every table of ADR-0012 has a natural home in the API:
 
 ## Decision
 
-1. **The `AgentSandbox` is the claim record.** What ADR-0012 kept in the `claims` row and
+1. **The `AgentSandbox` is the claim record.** What [the sealed store](0012-persistent-store.md) kept in the `claims` row and
    the resource did not already mirror moves into `status`: the entry id, the node, the
    policy uid and bundle version, the revocation time, the guest's report, the workload's
    exit. Two labels make the record findable the way the store finds it: the claim's UID
@@ -54,7 +54,7 @@ It need not. Every table of ADR-0012 has a natural home in the API:
    policy that freezes `spec` is untouched; `status` is the broker's alone.
 
    *Amended 2026-11-19 by
-   [ADR-0057](0057-a-claims-record-written-by-compare-and-set-and-bound-to-its-sandbox.md): the
+   [the claim record](0057-a-claims-record-written-by-compare-and-set-and-bound-to-its-sandbox.md): the
    sentence on writes is reversed. An update of an existing record names the resource version
    it was read at and a stale one is a `Conflict`; only the release carries no precondition.
    The record also names its sandbox (`sandboxUid`, `namespace`) and one that names another
@@ -65,7 +65,7 @@ It need not. Every table of ADR-0012 has a natural home in the API:
    with an owner reference to the `AgentSandbox` so it is garbage-collected with it. The
    reconciler claims it when it writes the record (today's `take_session`), and from then on
    the Secret is the claim's refresh envelope, rotated in place at every mint. Revocation
-   empties it (ADR-0012's "drop the refresh envelope"). The Secret holds the `Sealed`
+   empties it ([the sealed store](0012-persistent-store.md)'s "drop the refresh envelope"). The Secret holds the `Sealed`
    envelope as the row did: key id, nonce, ciphertext, and the subject and issuer beside
    it. etcd holds ciphertext; the sealing key is where it was (the local key or OpenBao
    transit). An operator who wants Secrets encrypted at rest as well enables it on the
@@ -76,7 +76,7 @@ It need not. Every table of ADR-0012 has a natural home in the API:
    retention sweep of decision 4 deletes it with the sandbox either way.)
 
    *Amended 2026-11-16 by
-   [ADR-0043](0043-a-persons-registry-credential-is-placed-at-the-gateway-the-vm-never-sees-it.md)
+   [the person registry credential](0043-a-persons-registry-credential-is-placed-at-the-gateway-the-vm-never-sees-it.md)
    (decision 4): a delegation's Secret is deleted when the claim is released, not emptied (the
    released marker is the status record), and its envelope's `expires_at` is bounded by the
    claim's creation plus its `ttl_seconds`, swept every 15 seconds
@@ -89,7 +89,7 @@ It need not. Every table of ADR-0012 has a natural home in the API:
    Secrets; closing the window between that read and the write needs a compare-and-set on
    the resource version, which changes the store contract and is not decided here.*
    *Amended 2026-11-19 by
-   [ADR-0057](0057-a-claims-record-written-by-compare-and-set-and-bound-to-its-sandbox.md): that
+   [the claim record](0057-a-claims-record-written-by-compare-and-set-and-bound-to-its-sandbox.md): that
    compare-and-set is decided and built there, with the order of every write (status first, an
    update never creates a Secret) and the binding of a session envelope to its slot as well as
    its sandbox.*
@@ -99,11 +99,11 @@ It need not. Every table of ADR-0012 has a natural home in the API:
    (also a label, for the clone check), hostname, provider, `banned`, the registration
    time. `PolicyFloor` is named `<policy namespace>.<policy name>` and holds the policy's
    incarnation uid, the highest version accepted and its `issuedAt`; the compare-and-set
-   that ADR-0026 needs is the resource's own `resourceVersion`: a write decided from a
+   that [the policy bundles](0026-notaio-bundles-verified-in-shadow.md) needs is the resource's own `resourceVersion`: a write decided from a
    floor another replica has since moved is a `409`, which the store reports as `Conflict`
    as it does today. Both are rendered by `crdgen` beside the `AgentSandbox`, both print
    their columns, both are readable with `kubectl`. A node's removal once its VM is gone is
-   [ADR-0039](0039-a-node-leaves-the-register-when-its-vm-is-gone.md).
+   [the node collection](0039-a-node-leaves-the-register-when-its-vm-is-gone.md).
 
 4. **Retention is the finalizer; the audit is the resource and the log.** Today a row
    outlives its claim by `store.retention_secs` and is then copied to `claim_audit`. Now the

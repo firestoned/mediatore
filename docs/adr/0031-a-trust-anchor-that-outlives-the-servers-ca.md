@@ -17,11 +17,11 @@ as its anchor, and where the key behind it lives.
 
 A pool member or a gateway VM authenticates the SPIRE server on its first boot with the
 bundle the deployment's cloud-config layer writes to `/etc/spire/bundle.pem`
-([ADR-0023](0023-sandbox-vm-image-kairos-derivative.md) decision 3: the image carries no
+([the sandbox VM image](0023-sandbox-vm-image-kairos-derivative.md) decision 3: the image carries no
 bundle, the layer does). After attestation the agent receives every later bundle over the
 attested channel; the layer's copy matters for first boots alone.
 
-The server, as deployed (the ADR-0005 collapse: one server, no root above it, no upstream
+The server, as deployed (the [the SPIRE topology](0005-spire-topology.md) collapse: one server, no root above it, no upstream
 authority), signs with a **self-signed CA that rotates every `ca_ttl`**, 24 hours, the
 chart's default (`dev/kind/spire/spire.yaml` carries the same value). SPIRE prepares the
 next CA halfway through the current one's life and publishes both in the bundle, so a layer
@@ -31,7 +31,7 @@ about 22. Past that, **a member that boots for the first time trusts no certific
 server can present**, the agent logs a verification failure, the node never registers, the
 pool recycles it, and the next member fails the same way: a pool that churns until the
 operator rebuilds the layer. Two release candidates hit this in a row (rc.3, then rc.4), the
-relay of ADR-0027 removes nothing of it (its decision 3 says so), and the deploying guide
+relay of [the control relay](0027-control-plane-relay-on-the-egress-gateway.md) removes nothing of it (its decision 3 says so), and the deploying guide
 asks the operator to rebuild daily, which is not a control.
 
 The threat model carries this topology as accepted risk R-7: no root, no upstream
@@ -54,17 +54,17 @@ What SPIRE offers (1.15.3):
   first contact; SPIRE's own documentation warns that an attacker in the path then
   controls the infrastructure).
 
-OpenBao is already in the architecture: [ADR-0015](0015-transit-sealer.md) places it
+OpenBao is already in the architecture: [the transit sealer](0015-transit-sealer.md) places it
 beside the broker for the refresh envelopes' sealing key, the kind tier runs it
 (`make kind-openbao`, over TLS, Kubernetes auth), and notaio signs its bundles with it
-([ADR-0026](0026-notaio-bundles-verified-in-shadow.md)). Its PKI engine keeps Vault's API
+([the policy bundles](0026-notaio-bundles-verified-in-shadow.md)). Its PKI engine keeps Vault's API
 and the `root/sign-intermediate` path, which the SPIRE plugin uses.
 
 ## Decision
 
 1. **The anchor the layer carries is a root that lives for years, not the server's
    signing CA.** The SPIRE server (the one server in the collapse; the root server where
-   the ADR-0005 topology is deployed, which already names an `UpstreamAuthority` for it)
+   the [the SPIRE topology](0005-spire-topology.md) topology is deployed, which already names an `UpstreamAuthority` for it)
    runs the `vault` `UpstreamAuthority` against an OpenBao PKI mount. The server's CA is an
    intermediate signed by that mount, `ca_ttl` stays 24 hours (at or under the mount's
    maximum lease), and the bundle the server publishes, hence `bundle.pem` in every layer,
@@ -74,8 +74,8 @@ and the `root/sign-intermediate` path, which the SPIRE plugin uses.
    sits on the server's volume, the place today's key sits, and R-7 stands unchanged. With
    OpenBao the root key never leaves the PKI engine; the server holds a Kubernetes-auth
    role whose policy grants `update` on `<mount>/root/sign-intermediate` and nothing else,
-   and every signing is in OpenBao's audit log. The same OpenBao that ADR-0015 deploys, a
-   second mount; where ADR-0015 is not yet deployed (the homelab cluster today), it comes
+   and every signing is in OpenBao's audit log. The same OpenBao that [the transit sealer](0015-transit-sealer.md) deploys, a
+   second mount; where [the transit sealer](0015-transit-sealer.md) is not yet deployed (the homelab cluster today), it comes
    first.
 
 3. **The root.** An EC P-384 key, ten years (`87600h`), common name the trust domain's
@@ -84,7 +84,7 @@ and the `root/sign-intermediate` path, which the SPIRE plugin uses.
    has settled. The root's renewal is a documented operation years out, not a daily one.
 
 4. **The agent does not change.** `trust_bundle_path` in `image/spire/agent.conf` stays,
-   PEM format, written by the layer at every boot (ADR-0023 decision 3). Rejected:
+   PEM format, written by the layer at every boot ([the sandbox VM image](0023-sandbox-vm-image-kairos-derivative.md) decision 3). Rejected:
    `trust_bundle_url`, because an endpoint the agent could verify needs a certificate from
    an anchor the agent already holds, which is the problem moved, and a unix-socket helper
    would need the same anchor to fetch from anywhere; `insecure_bootstrap`, because a host
@@ -116,21 +116,21 @@ and the `root/sign-intermediate` path, which the SPIRE plugin uses.
 ## Consequences
 
 - The first-boot window closes: a layer verifies the server for the root's life, a pool
-  recycling after a day stops churning, and the ADR-0027 decision 3 sentence "an image
+  recycling after a day stops churning, and the [the control relay](0027-control-plane-relay-on-the-egress-gateway.md) decision 3 sentence "an image
   whose bundle shares no root with the server's fails closed and needs a rebuild" keeps
   its truth but stops describing a daily event.
 - **R-7 narrows.** The signing key that was the root is in OpenBao's PKI engine; what stays
   online on the server's volume is a 24-hour intermediate's key, revocable from above by
   refusing to sign the next one. The row's "no upstream authority" clause goes; its "one
-  flat trust domain on the management cluster" stays until the ADR-0005 split.
+  flat trust domain on the management cluster" stays until the [the SPIRE topology](0005-spire-topology.md) split.
 - **OpenBao joins the identity plane's dependencies.** If OpenBao is unreachable when the
   server prepares its next intermediate (halfway through `ca_ttl`, so twelve hours of
   slack), the server logs the failure and keeps signing with the current CA until it
   expires; SVIDs already issued run to their own TTL. An OpenBao outage longer than half a
   `ca_ttl` stops new identities. The deploying guide says so, and the OpenBao deployment
-  of ADR-0015 is sized for it (two replicas, the same storage class as the server's).
+  of [the transit sealer](0015-transit-sealer.md) is sized for it (two replicas, the same storage class as the server's).
 - The kind tier grows one setup step and one assertion; CI time by a few seconds.
-- The ADR-0005 topology gets its upstream authority for real; the enterprise split later
+- The [the SPIRE topology](0005-spire-topology.md) topology gets its upstream authority for real; the enterprise split later
   moves the plugin to the root server and leaves this cluster's server as a nested one,
   with no change to any member.
 
@@ -143,14 +143,14 @@ and the `root/sign-intermediate` path, which the SPIRE plugin uses.
   leaves the root key where today's key is (decision 2).
 - **Rebuilding the layer daily**, as the guide says now: an operator chore standing in for
   a control; it is what this ADR replaces.
-- **The full ADR-0005 tier** (a root SPIRE server on its own cluster): the right end state
+- **The full [the SPIRE topology](0005-spire-topology.md) tier** (a root SPIRE server on its own cluster): the right end state
   and out of scope for the homelab collapse; this ADR is its first step and does not
   preclude it.
 
 ## Implementation notes
 
 Implemented 2026-11-07, in the repository and in kind; the homelab cluster's switch (OpenBao
-on it first, ADR-0015, then the component and the last layer rebuild of decision 5) is
+on it first, [the transit sealer](0015-transit-sealer.md), then the component and the last layer rebuild of decision 5) is
 roadmap 02's open item and an operator's run.
 
 - **The component**, `deploy/spire-upstream/`: `server.conf.fragment.hcl` with the
@@ -187,14 +187,14 @@ roadmap 02's open item and an operator's run.
   `make calm-validate` passes, the diagrams re-rendered.
 - **Docs**: the deploying guide's OpenBao side (`bao` commands for the mount, the root, the
   policy, the role) and the migration of decision 5 replacing "rebuild the layer daily";
-  the testing guide's tier row; README's status table; ADR-0005 and ADR-0027 marked
+  the testing guide's tier row; README's status table; [the SPIRE topology](0005-spire-topology.md) and [the control relay](0027-control-plane-relay-on-the-egress-gateway.md) marked
   Amended; roadmap 02's item ticked with the homelab switch as its next open item.
-- **Threat model**, full pass stamped 2026-11-07 against ADR-0001 to ADR-0031: new boundary
+- **Threat model**, full pass stamped 2026-11-07 against [the decision records](0001-record-architecture-decisions.md) to [the trust anchor](0031-a-trust-anchor-that-outlives-the-servers-ca.md): new boundary
   TB-16 (the server to OpenBao's PKI, eight rows), new asset A-22 (the root key), one TB-4
   row for the first-boot window the rc.3 and rc.4 live runs hit, **R-7 revised** (the key
   on the server's volume is now a 24-hour intermediate's), **R-21 new** (OpenBao as a
   dependency of CA rotation).
-- **On the homelab cluster, 2026-11-08** (roadmap 02). The OpenBao of ADR-0015 was already
+- **On the homelab cluster, 2026-11-08** (roadmap 02). The OpenBao of [the transit sealer](0015-transit-sealer.md) was already
   there, so the PKI mount, root, policy and role went beside notaio's transit key; the
   server is a Helm release there, so decision 7's component became the chart's
   `upstreamAuthority.vault` values with the same CA ConfigMap and projected token. Two

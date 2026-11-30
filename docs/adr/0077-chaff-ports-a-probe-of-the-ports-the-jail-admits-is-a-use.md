@@ -23,7 +23,7 @@ nothing under `policy.traps: off`.
 
 ## Context
 
-Under ADR-0069 the jail's Landlock admits a TCP connect to the egress proxy's port, to each
+Under [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) the jail's Landlock admits a TCP connect to the egress proxy's port, to each
 drawn decoy port, and to 80 when the metadata decoy is drawn (`--connect-port`,
 `crates/mediatore-guest/src/jail.rs`; `Draw::connect_ports`, `draw.rs`), at every address, and
 refuses every other port in the syscall with `EACCES`. Nothing listens on a decoy port: the
@@ -38,12 +38,12 @@ from Landlock's `EACCES`, so the set of admitted ports can be read off the error
 that a decoy or a class sees. Every admitted port but the proxy's is a decoy, so knowing the set
 is knowing the decoys.
 
-ADR-0069 named the follow-up: ports Landlock admits that nothing listens on, any use of which
+[the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) named the follow-up: ports Landlock admits that nothing listens on, any use of which
 trips, so that probing which ports are admitted is itself a use.
 
 What shapes the answer:
 
-- **A trip is decided on the VM by the guest** (ADR-0069 decision 1); the claim's table is one
+- **A trip is decided on the VM by the guest** ([the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 1); the claim's table is one
   `nft -f` transaction keyed by the sandbox uid, and the guest already reads two counted sets
   of it every 250 ms for the `denied` classes (`read_denied`, `net.rs`; `watch_denied`,
   `trip.rs`).
@@ -51,7 +51,7 @@ What shapes the answer:
   over IPv4 (`SO_ORIGINAL_DST`).
 - **Landlock admits a port at every address**, so a port added to it is bounded only by the
   claim's table at any other address (R-82).
-- **The draw is the secret, never the method** (ADR-0069 decision 3): this ADR is public, and
+- **The draw is the secret, never the method** ([the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 3): this ADR is public, and
   only each claim's draw is not.
 
 ## Decision
@@ -78,7 +78,7 @@ What shapes the answer:
      number, or the trap listener's.
 
    A collision draws that port again, at most `ATTEMPTS` times; a port that cannot be placed
-   fails the arming (ADR-0069 decision 5: under `enforce` no jail starts), and a draw is never
+   fails the arming ([the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 5: under `enforce` no jail starts), and a draw is never
    shortened. The ruleset refuses chaff that breaks any of these rules (`Ruleset::with_chaff`,
    `net.rs`), and refuses chaff on a ruleset that carries no draw.
 
@@ -117,9 +117,9 @@ What shapes the answer:
 
    What each reader learns. The owner (whoever may `get` the sandbox) sees, under `shadow`, the
    chaff ports a scan touched, which is part of the draw of a sandbox still running, as
-   ADR-0069 accepted for decoys; under `enforce` one port, of a sandbox that has ended. The
+   [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) accepted for decoys; under `enforce` one port, of a sandbox that has ended. The
    workload reads nothing of the status. A sweep under `shadow` folds into one entry per port
-   touched, within ADR-0069's bounds (32 distinct events a minute, 16 entries with `overflow`,
+   touched, within [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)'s bounds (32 distinct events a minute, 16 entries with `overflow`,
    the oldest `shadow` entry evicted first).
 
 5. **Landlock and the confinement line.** The chaff ports join the jail's `--connect-port`
@@ -141,11 +141,11 @@ What shapes the answer:
    the guest's and the VM's own traffic for nothing.
 
 8. **Under `off` nothing changes, byte for byte.** No chaff is drawn, the ruleset, the jail's
-   arguments and the proxy's are what they were before ADR-0069 (pinned by the existing tests,
+   arguments and the proxy's are what they were before [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) (pinned by the existing tests,
    which now also look for `chaff`).
 
 9. **Nothing of the chaff leaves the VM** but the one port a report names. The public hash of
-   the ruleset (ADR-0069 decision 13, amended) leaves the two sets and the rule out, so it is
+   the ruleset ([the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 13, amended) leaves the two sets and the rule out, so it is
    still the hash of the claim under `off`; an `nft` refusal of the armed table writes `<drawn>`
    in place of every chaff port too; no log line names one.
 
@@ -200,8 +200,8 @@ What shapes the answer:
 - **Fold chaff into the `denied` sets.** Those sets hold any dropped destination, so a workload
   could fill them (1024 elements) with connections that are no use and then probe unseen; and
   their classes are switched per deployment, while a chaff use is always a use.
-- **Admit every port in Landlock.** Removes one of the jail's three layers (ADR-0024), and would
-  make every honest localhost probe reach the table; ADR-0069 decision 10 already rejects it.
+- **Admit every port in Landlock.** Removes one of the jail's three layers ([the jail sandboxing](0024-landlock-inside-the-jail.md)), and would
+  make every honest localhost probe reach the table; [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 10 already rejects it.
 - **Refuse other uids at chaff ports**, as at decoy ports (decision 7).
 - **A switch to set chaff to `report`.** A chaff port is the guest's own value, chosen off every
   port an honest tool is known to use; if a soak shows otherwise, the fix is in

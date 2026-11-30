@@ -58,7 +58,7 @@ name. The guest cannot make it, for two reasons that are both deliberate:
   credential the gateway placed" being refused (kind `refused`). That is right for a registry
   that takes a user's credential, where a token fetched in the guest would be a credential on
   the VM. It is wrong for a route that carries none, where there is nothing to protect.
-- The proxy owns `Authorization` on every route (ADR-0025 decision 3): a request that carries an
+- The proxy owns `Authorization` on every route ([the egress proxy](0025-phantom-token-egress-proxy.md) decision 3): a request that carries an
   `Authorization` the proxy did not place is `401 unknown_credential` and nothing is forwarded.
   So a guest-side token flow could not reach the registry even if the guest ran it.
 
@@ -105,7 +105,7 @@ does not say which host was refused.
    a mirror's token host by listing it in the policy's direct egress, which its ceiling bounds.
 
 4. **The realm request is bounded.** `GET` only, no body, no credential header, no redirect
-   followed, the bounds of ADR-0063 decision 9 (a 10 s connect, a 60 s idle read), a response
+   followed, the bounds of [the image pull through the proxy](0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md) decision 9 (a 10 s connect, a 60 s idle read), a response
    capped at 16 KiB. The query carries only the `service` and `scope` the challenge named. A
    challenge that is not `Bearer`, or has no realm, is not answered. One retry per request: a
    second `401` after the token is final and is the pull's refusal.
@@ -146,7 +146,7 @@ does not say which host was refused.
 ## Alternatives rejected
 
 - **The guest runs the flow.** The proxy owns `Authorization` and would refuse the token, and
-  the token would live in a root process outside the jail, against ADR-0043's reasoning. It would
+  the token would live in a root process outside the jail, against [the person registry credential](0043-a-persons-registry-credential-is-placed-at-the-gateway-the-vm-never-sees-it.md)'s reasoning. It would
   need the proxy's refusal relaxed for the puller, which weakens the one rule that keeps a
   credential off the workload's requests.
 - **A platform-held service credential (`backend: secret`) placed at the gateway.** It works

@@ -16,13 +16,13 @@ threat-model pass is part of done.
 
 The broker trusts SPIFFE IDs by their path. `spiffe://<td>/banlieue/claim/<uuid>` is a claim:
 it may ask for that claim's tokens. `spiffe://<td>/banlieue/node/<key>` is a pool member.
-`spiffe://<td>/gateway/authorizer` reads any live claim's egress and, under ADR-0040, places
+`spiffe://<td>/gateway/authorizer` reads any live claim's egress and, under [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md), places
 its credentials; `spiffe://<td>/gateway` is what a sandbox's forwarder accepts as the gateway.
 `spiffe://<td>/mediatore` is what a guest, a gateway and the CLI accept as the broker.
 
-ADR-0006 and ADR-0056 decision 4 put the first two shapes behind a `ValidatingAdmissionPolicy`
+[the registration entries](0006-registration-entries-as-clusterstaticentry.md) and [the broker namespace](0056-the-broker-in-a-namespace-of-its-own.md) decision 4 put the first two shapes behind a `ValidatingAdmissionPolicy`
 on `ClusterStaticEntry` (`deploy/base/admission/clusterstaticentry-mediatore.yaml`), and
-ADR-0053 decision 4 the gateway's two (`clusterstaticentry-gateway.yaml`). The SPIRE controller
+[the authorizer identity](0053-the-gateways-authorizer-has-an-identity-of-its-own.md) decision 4 the gateway's two (`clusterstaticentry-gateway.yaml`). The SPIRE controller
 manager has a second kind that becomes registration entries, `ClusterSPIFFEID`: a template,
 `spec.spiffeIDTemplate`, rendered per pod from the pod's and its node's metadata. No policy
 looked at it.
@@ -85,7 +85,7 @@ segment is the first segment of every ID the template can produce.
    carries `kubernetes.io/metadata.name` equal to the broker's namespace, and
    `workloadSelectorTemplates` contains `k8s:sa:<the broker's ServiceAccount>`, both read from
    the key `broker` of the ConfigMap `mediatore-agentsandbox-subject-policy`
-   (`system:serviceaccount:<namespace>:<name>`, the same parameter ADR-0056 decision 4 gave the
+   (`system:serviceaccount:<namespace>:<name>`, the same parameter [the broker namespace](0056-the-broker-in-a-namespace-of-its-own.md) decision 4 gave the
    three other policies), and `admin` and `downstream` are not set. Both selectors only narrow
    (selector requirements and an entry's selectors are ANDed), so extra labels or selectors
    are admitted. `/mediatore/<anything>` is refused.

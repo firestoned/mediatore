@@ -36,8 +36,8 @@ dated amendment at the decision says what the code does and why.
 ## Context
 
 A gateway VM runs four processes, each a user of its own: the relay (`envoy-relay`, no identity,
-ADR-0027), the tunnel Envoy (`envoy`, ADR-0028), the inject Envoy (`envoy-inject`, ADR-0040) and
-the authorizer (`mediatore gateway`, user `mediatore-gateway`). ADR-0040 decision 3 divides them
+[the control relay](0027-control-plane-relay-on-the-egress-gateway.md)), the tunnel Envoy (`envoy`, [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md)), the inject Envoy (`envoy-inject`, [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)) and
+the authorizer (`mediatore gateway`, user `mediatore-gateway`). [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md) decision 3 divides them
 so that "the one that carries every tunnel never holds a credential", and decision 6 enforces
 that at the authorizer: two unix sockets, one per kind of Envoy, in directories of their own, so
 the tunnel Envoy cannot ask an inject question.
@@ -47,7 +47,7 @@ as it stands:
 
 - **One SPIFFE ID for three of the four processes.** `deploy/gateway/clusterstaticentries.yaml`
   gives `spiffe://<td>/gateway` to `unix:user:envoy` and to `unix:user:mediatore-gateway`, and
-  ADR-0040 decision 3 adds a third entry of the same ID for `unix:user:envoy-inject`. The two
+  [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md) decision 3 adds a third entry of the same ID for `unix:user:envoy-inject`. The two
   Envoys need it as a server identity: the forwarder in every sandbox verifies exactly that ID
   (`Forwarder::new`, `crates/mediatore-guest/src/forward.rs`). The authorizer needs an identity
   as a client of the broker. Those are two different uses under one name.
@@ -55,14 +55,14 @@ as it stands:
   (`GET /v1/gateway/claims/{uid}`) and `gateway_credential`
   (`POST /v1/gateway/claims/{uid}/credential`) both test `Naming::is_gateway(peer)` and nothing
   else (`crates/mediatore-api/src/lib.rs`), and `sandbox_authorizer` admits the same ID at the
-  handshake. So the broker cannot tell the authorizer from a listener. ADR-0040's consequences
+  handshake. So the broker cannot tell the authorizer from a listener. [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)'s consequences
   say as much for the VM as a whole ("it holds the gateway SVID"); the compartment between the
   processes on that VM is what this ADR is about.
 - **The gateway's host table has no output chain.** `image/gateway/nftables.conf.in` filters
   input and forward. Which local user may open a connection to which address is not stated
   anywhere on the VM, so the broker's address is as reachable to an Envoy's user as to the
   authorizer's. The pool VM's table has had a default-drop output chain with an owner-matched rule
-  since [ADR-0029](0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md)
+  since [the image pull on a routeless segment](0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md)
   (`image/host-table`); the gateway's never gained one.
 
 So the property the threat model states for the tunnel Envoy (a compartment with no path to a
@@ -71,7 +71,7 @@ and rests, at the broker, on the processes behaving. A compartment that one laye
 the next assumes is not yet a control. The design intended it; this ADR makes the broker and the
 kernel enforce it.
 
-A second, related gap is in the same table. ADR-0028 decision 5 has the tunnel Envoy resolve the
+A second, related gap is in the same table. [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) decision 5 has the tunnel Envoy resolve the
 `CONNECT` authority itself, and the authorizer admits by name
 (`crates/mediatore-gateway/src/lib.rs`). Nothing constrains the address a name resolves to. The
 threat model's answer (TB-14, "name resolution poisoned") is the TLS inside the tunnel, which
@@ -84,9 +84,9 @@ both rules in one place.
 Constraints that shape the decision:
 
 - A SPIRE entry's selectors are a conjunction, so identities are per entry and per user
-  (ADR-0028 implementation notes). A user with two entries is handed two SVIDs, and
+  ([the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) implementation notes). A user with two entries is handed two SVIDs, and
   `WorkloadApiSource` (`crates/mediatore-tls/src/material.rs`) takes the source's default one.
-- The gateway's entries are applied by the platform team, never by the broker (ADR-0028
+- The gateway's entries are applied by the platform team, never by the broker ([the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md)
   decision 2). The admission policy in `deploy/base/admission/clusterstaticentry-mediatore.yaml`
   binds the broker's ServiceAccount alone and admits two shapes, node and claim. Nothing in this
   repository pins the shape of a gateway entry today.
@@ -96,7 +96,7 @@ Constraints that shape the decision:
 ## Decision
 
 1. **The authorizer's identity is `spiffe://<td>/gateway/authorizer`; the listeners keep
-   `spiffe://<td>/gateway`.** The table of ADR-0004 gains a row:
+   `spiffe://<td>/gateway`.** The table of [the SPIFFE identity scheme](0004-spiffe-identity-scheme.md) gains a row:
 
    | ID | Held by | Created by |
    | --- | --- | --- |
@@ -113,7 +113,7 @@ Constraints that shape the decision:
    templates are untouched (`image/gateway/envoy/gateway.yaml.in`, `inject.yaml.in`: the SDS
    secret name stays the gateway ID). `deploy/gateway/clusterstaticentries.yaml` changes each
    VM's second entry: named `gateway-NN-authorizer`, the new ID, the same selector, `hint:
-   gateway-authorizer`, and gains the third entry ADR-0040 describes for `unix:user:envoy-inject`
+   gateway-authorizer`, and gains the third entry [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md) describes for `unix:user:envoy-inject`
    so the file shows all three. The path sits under `/gateway` because the authorizer is a part
    of the gateway and the scheme's top-level names stay four; the sibling form is open
    question 1.
@@ -144,7 +144,7 @@ Constraints that shape the decision:
    ID, which then fails the handshake like any other stranger. Both layers are kept and both
    are tested: the handshake is the outer refusal, the route's own check is what holds under the
    dev header and if the listener's list is ever widened again. The checks after the guard, the
-   audit line and the answers are those of ADR-0028 decision 4 and ADR-0040 decision 2,
+   audit line and the answers are those of [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) decision 4 and [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md) decision 2,
    unchanged. A listener's identity is from now on a name the sandboxes verify and nothing the
    broker serves.
 
@@ -200,7 +200,7 @@ Constraints that shape the decision:
 
    Two rules hold for every user. No new connection leaves by the sandbox interface
    (`oifname "@SANDBOX_IF@"`): nothing on a gateway initiates toward the segment, which is
-   [ADR-0010](0010-no-inbound-to-sandboxes.md)'s rule stated on the gateway itself. And the
+   [no inbound to sandboxes](0010-no-inbound-to-sandboxes.md)'s rule stated on the gateway itself. And the
    broker's address is reached by the authorizer's and the relay's users and by nobody else.
    Refusals are logged with a prefix and counted, as the input chain's are. The authorizer's URL
    (`MEDIATORE_URL`) must name `BROKER_ADDRESS`, because the table is rendered from the
@@ -221,7 +221,7 @@ Constraints that shape the decision:
      (rendered from an optional key, `CHECK_TCP_ELEMENTS`, default `elements = { 9001 }`; a
      deployment whose check is the unix socket renders it empty). No rule restricts that port to
      the Envoy's user: root and the users the table does not name reach it as they did before
-     this ADR. The check answers an allowlist question and never a credential (ADR-0040
+     this ADR. The check answers an allowlist question and never a credential ([the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)
      decision 6), so what is left open is what was open; it closes with open question 7.*
    - *A second optional key, `RESOLVER_ELEMENTS`, empty by default, was added beyond this text:
      addresses the two Envoys' users may reach on port 53, tested before the loopback refusal.
@@ -242,7 +242,7 @@ Constraints that shape the decision:
    defaults for an absent key are the same (`AUTHORIZER_ENDPOINT` became optional, and the
    default of `CHECK_TCP_ELEMENTS` went from `elements = { 9001 }` to empty). The tunnel
    Envoy's row therefore reads: loopback refused, no exception. The socket is the CHECK socket
-   of ADR-0040 decision 6, as inject deployments already had it: its directory `2750`, setgid,
+   of [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md) decision 6, as inject deployments already had it: its directory `2750`, setgid,
    owned by `mediatore-gateway` and the group `envoy`, made by an `ExecStartPre=+` that is now
    in the image's unit, the socket `0660`. No other local user can ask the check, which closes
    what the first bullet above left open ("root and the users the table does not name reach it
@@ -275,13 +275,13 @@ Constraints that shape the decision:
 6. **The same chain bounds the address a resolved name may lead to, and says what it does not
    bound.** The refused column for `envoy` and `envoy-inject` is applied by the kernel at
    connect time, after resolution, so it holds whatever a name resolved to and however often
-   it is resolved again. It amends ADR-0028 decision 5: the gateway resolves names, and the
+   it is resolved again. It amends [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) decision 5: the gateway resolves names, and the
    gateway's table refuses the destinations no name should lead to. What this covers is exactly
    the list above. What it does not cover:
    - an internal address that is not in the env file: the Kubernetes API, the secrets store,
      the identity provider, any other service on the operator's own ranges. A blanket refusal
      of private address space is not right for every environment (an audience may legitimately
-     be an on-premises host, as the ADR-0041 run was), so the list is the operator's: a new
+     be an on-premises host, as the [the requester credential](0041-a-requesters-own-username-and-password-or-token-from-the-os-credential-store.md) run was), so the list is the operator's: a new
      optional env key, `EGRESS_DENY_ELEMENTS`, empty by default and rendered into a set the two
      Envoys' users may not dial, in the manner of `INJECT_PORT_ELEMENT`. Until an operator fills
      it, those addresses remain the datacenter firewall's to refuse on the three egress
@@ -296,7 +296,7 @@ Constraints that shape the decision:
 
    *Amended 2026-11-26 (open question 7, built): the authorizer's check socket is now one of
    those unix sockets by default, so the table is not what keeps a local user away from the
-   check: the socket's directory is (`2750`, the group `envoy`, ADR-0040 decision 6). In the
+   check: the socket's directory is (`2750`, the group `envoy`, [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md) decision 6). In the
    default table the refusal of loopback for the tunnel Envoy has no exception, so a name that
    resolves to `127.0.0.1` leads nowhere on any port, the former check port included. A
    deployment that sets loopback TCP on purpose (decision 5's amendment of the same date) has
@@ -357,7 +357,7 @@ Constraints that shape the decision:
 
 8. **What is not decided here.**
    - *Per-gateway identities.* All three gateways still share each of the two IDs
-     (ADR-0028 decision 2: a client verifies "a gateway of this environment"). The broker
+     ([the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) decision 2: a client verifies "a gateway of this environment"). The broker
      cannot tell one gateway's authorizer from another's.
    - *Binding a credential ask to the gateway that is serving the claim.* The broker still
      answers any authorizer for any live claim; it does not know, and is not told, which
@@ -365,7 +365,7 @@ Constraints that shape the decision:
      remains what R-27 says a compromised gateway VM is.
    - *An identity for each listener.* The tunnel Envoy and the inject Envoy keep one server
      ID. Splitting it would change what the forwarder verifies on each port, on every pool VM.
-   - *Certificate validation in the Envoy templates*, the per-claim limit of ADR-0040
+   - *Certificate validation in the Envoy templates*, the per-claim limit of [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)
      decision 5, and how a tunnel is ended before its lifetime. Each has its own item on
      roadmap 10.
 
@@ -392,7 +392,7 @@ runs in the kind gateway tier, not the entries tier.
 | A credential or an allowlist is disclosed to a peer that is not the authorizer | I | The same guard, placed before the claim lookup, so a refusal carries neither a credential nor the existence of a claim: `crates/mediatore-api/src/lib.rs` *(not built)* |
 | The transition switch is left on, and the old acceptance becomes permanent | E | Default `false`, a `warn` line per ask under the plain ID, and removal in the following release where an unknown key refuses the start: `crates/mediatore/src/config.rs` *(not built)* |
 | A refused authorizer keeps serving what it had cached | E | Unchanged and existing: a broker that refuses the authorizer's identity denies whatever is cached (`broker_refused`, `crates/mediatore-gateway/src/lib.rs`); to be re-proven with the new ID *(test not built)* |
-| Who asked for a credential cannot be told apart afterwards | R | The audit line of ADR-0040 decision 2 gains the peer's SPIFFE ID, which is now informative: `crates/mediatore-api/src/lib.rs` *(not built)* |
+| Who asked for a credential cannot be told apart afterwards | R | The audit line of [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md) decision 2 gains the peer's SPIFFE ID, which is now informative: `crates/mediatore-api/src/lib.rs` *(not built)* |
 
 **TB-3, registration entries (the gateway's, applied by the platform team)**
 
@@ -419,7 +419,7 @@ runs in the kind gateway tier, not the entries tier.
 - **The compartment has two enforcers that do not depend on each other.** A listener's process
   that reaches the agent's socket still obtains `spiffe://<td>/gateway`, as it must to serve.
   That name no longer completes a handshake with the broker, and that process's packets no
-  longer reach the broker's address. Either control alone would restore what ADR-0040
+  longer reach the broker's address. Either control alone would restore what [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)
   decision 6 intended; both are proposed because one is the broker's code and the other is the
   image's, and they fail differently.
 - **What does not change.** Root on a gateway VM, or the authorizer's own process, still yields
@@ -427,7 +427,7 @@ runs in the kind gateway tier, not the entries tier.
   ability to ask for any live claim's. This ADR narrows R-27 from "any process holding the
   gateway SVID" to "the authorizer's user and root"; it does not close it. A listener's SVID
   still lets its holder impersonate a gateway to a sandbox's forwarder (A-21, unchanged).
-- **`/gateway` is no longer a leaf.** ADR-0004's amendment note ("exactly that id, nothing under
+- **`/gateway` is no longer a leaf.** [the SPIFFE identity scheme](0004-spiffe-identity-scheme.md)'s amendment note ("exactly that id, nothing under
   it") is reworded when this is implemented, and `Naming`'s tests pin both IDs as exact. Any
   future code that matched `spiffe://<td>/gateway` by prefix would take in the authorizer; the
   tests of decision 1 exist to make that fail.
@@ -435,18 +435,18 @@ runs in the kind gateway tier, not the entries tier.
   entry per user per VM (three with inject), against the agent ID the SPIRE server logs. The
   deploying guide and `deploy/gateway/clusterstaticentries.yaml` carry the new shape.
 - **A deployment's own copies must follow.** The deployment's gateway repository renders its
-  own templates and table (ADR-0040 decision 10 (g)); its table needs the chain and its entries
+  own templates and table ([the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md) decision 10 (g)); its table needs the chain and its entries
   the new ID. Until then that deployment has decision 3 and not decision 5.
 - **Operations.** A refused `BROKER_ADDRESS` connection, a refused sandbox-interface connection
   and a refused Envoy destination each have a log prefix; a name that resolves into the refused
   set shows as Envoy's upstream connect failure (`503`) for that tunnel and as a counter on the
-  gateway, and the forwarder moves to the next gateway (ADR-0028 decision 7, the `5xx` kind),
+  gateway, and the forwarder moves to the next gateway ([the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) decision 7, the `5xx` kind),
   which refuses it the same way.
 - **Rollback is not free.** An old image against the new entries presents the authorizer's ID
   to a broker that may not know it. Rolling an image back means rolling its entry back, or the
   switch of decision 7.
-- **Documents to change at implementation, not before:** amendment notes on ADR-0004, ADR-0007,
-  ADR-0027, ADR-0028 and ADR-0040; CALM (`docs/architecture/calm/architecture.json`: the
+- **Documents to change at implementation, not before:** amendment notes on [the SPIFFE identity scheme](0004-spiffe-identity-scheme.md), [the broker identity and mutual TLS](0007-broker-identity-and-spiffe-mtls.md),
+  [the control relay](0027-control-plane-relay-on-the-egress-gateway.md), [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) and [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md); CALM (`docs/architecture/calm/architecture.json`: the
   gateway node's identities, the relationship that carries the gateway routes, the host table);
   the deploying guide; roadmap 10's detail doc and its board row. The threat-model pass that
   makes this ADR implemented rewrites A-21 (two identities, and what each can and cannot do at
@@ -472,7 +472,7 @@ runs in the kind gateway tier, not the entries tier.
   broker is the one to rename.
 - **The broker tells the processes apart by something other than the SPIFFE ID** (a second
   factor in a header, the source address, a client-certificate extension). The identity scheme
-  is the place identities live (ADR-0004); a header is the caller's word, and three gateways
+  is the place identities live ([the SPIFFE identity scheme](0004-spiffe-identity-scheme.md)); a header is the caller's word, and three gateways
   share nothing by address that an Envoy on the same VM does not share too.
 - **Accept both IDs for a release, unconditionally.** The simplest migration and the one most
   likely to outlive its release: nothing would fail if the acceptance were never removed. A
@@ -481,7 +481,7 @@ runs in the kind gateway tier, not the entries tier.
 - **Network namespaces or one VM per process instead of `meta skuid`.** Stronger, and a
   different gateway: new interfaces, new units, a new image shape and a new live proof. The
   owner match is the mechanism the pool VM's table already uses for the registry leg
-  (ADR-0029) and costs one chain.
+  ([the image pull on a routeless segment](0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md)) and costs one chain.
 - **A fixed refusal of all private and reserved address space for the tunnel Envoy.** Right for
   an environment whose audiences are all public, wrong for one with an on-premises audience.
   The fixed part is what every gateway knows about itself; the rest is the operator's list.
@@ -681,7 +681,7 @@ first is asserted in the built image by `image/gateway/check.sh`).
    `accept_plain_gateway_identity`, default off, a `warn` at start and at each use. Its removal
    in the following release is still to do.)
 4. **Default policy of the output chain: `accept` or `drop`?** The pool VM's table is
-   default-drop (ADR-0029). On the gateway that would mean enumerating every system user that
+   default-drop ([the image pull on a routeless segment](0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md)). On the gateway that would mean enumerating every system user that
    opens a connection (the resolver, the clock, the log forwarder, the upgrade path), none of
    which this repository has listed. *Recommendation:* `accept` in this ADR with allowlists for
    the five named users, and a follow-up to move to `drop` once the live run has produced the
@@ -706,7 +706,7 @@ first is asserted in the built image by `image/gateway/check.sh`).
 7. **Should the tunnel check move to the unix socket by default in the same change?** With the
    check on loopback TCP the table needs a loopback exception for the tunnel Envoy's user and a
    rule that only that user may reach the port. With the unix socket as the default
-   (ADR-0040 decision 6 already ships it for inject) there is no loopback rule to get wrong.
+   ([the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md) decision 6 already ships it for inject) there is no loopback rule to get wrong.
    *Recommendation:* yes, in the same image release, as its own small change, so that the
    exception in decision 5 is temporary. (Answered 2026-11-26 by a change of its own, built: the unix
    socket is the default on the gateway image, with or without inject, the default table has no

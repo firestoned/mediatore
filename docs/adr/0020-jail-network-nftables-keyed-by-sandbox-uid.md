@@ -34,16 +34,16 @@ shapes of [ADR-0003](0003-token-backends.md).
 The jail is an `nsjail` started by `mediatore guest` as the per-subject user. `nsjail`
 puts its child in a fresh network namespace unless told otherwise, and the spec in
 `crates/mediatore-guest/src/jail.rs` never told it otherwise: the jail had loopback and
-nothing else. ADR-0010 decision 5 described that state as intended, "an empty network
+nothing else. [no inbound to sandboxes](0010-no-inbound-to-sandboxes.md) decision 5 described that state as intended, "an empty network
 namespace", with the workload reaching the world "only through a socket to
-mediatore-guest". That socket was never built. ADR-0014 instead mounted the one binary
+mediatore-guest". That socket was never built. [the one binary](0014-one-binary-roles-as-subcommands.md) instead mounted the one binary
 into the jail so the workload runs `mediatore token`, which opens its own mutual-TLS
 session to the broker with the claim SVID, and the workload then calls the downstream API
 with the token it got. Both calls need a route out of the jail. The guide promised "no
 network beyond the broker and the claim's audiences"; nothing enforced the bound, and the
 namespace enforced a different one, under which `mediatore token` could not have worked.
 
-ADR-0010's ruleset outline already names the mechanism: output for the jailed uid, matched
+[no inbound to sandboxes](0010-no-inbound-to-sandboxes.md)'s ruleset outline already names the mechanism: output for the jailed uid, matched
 by `skuid`, to the allowed destinations only. What was missing is where the destinations
 come from, when the ruleset is loaded, and what happens when it cannot be.
 
@@ -51,7 +51,7 @@ come from, when the ruleset is loaded, and what happens when it cannot be.
 
 1. **The jail keeps the guest's network namespace.** `nsjail` runs with
    `--disable_clone_newnet`; the workload's sockets are ordinary sockets of the `sb-` uid
-   on the VM's interfaces, which is what lets the kernel attribute them. ADR-0010 decision
+   on the VM's interfaces, which is what lets the kernel attribute them. [no inbound to sandboxes](0010-no-inbound-to-sandboxes.md) decision
    5 is amended: the jailed process reaches the broker and its audiences' endpoints through
    nftables keyed by its uid, not through a relay socket. The relay that injects
    credentials so the workload never holds a token is roadmap 07, a different design with
@@ -83,11 +83,11 @@ come from, when the ruleset is loaded, and what happens when it cannot be.
    related traffic, TCP to the resolved address and port pairs, DNS (53, UDP and TCP) to
    the resolvers in the VM's `/etc/resolv.conf`, and then logs and drops. Packets of any
    other uid, and packets with no socket, never enter that chain: the root-level rules and
-   the input chain of ADR-0010's outline belong with the image, once its system users
+   the input chain of [no inbound to sandboxes](0010-no-inbound-to-sandboxes.md)'s outline belong with the image, once its system users
    (DHCP, NTP, the SPIRE agent) are known; roadmap 06 keeps that item. `nft -f` applies
    the ruleset atomically; a stale table from an earlier claim is replaced in the same
    transaction. *Done 2026-11-04 by
-   [ADR-0029](0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md)
+   [the image pull on a routeless segment](0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md)
    decisions 1 to 4: the image loads `inet mediatore_host` from the pool's own files before
    the agent and the guest (`image/host-table`, `image/systemd/mediatore-host-nft.service`):
    input and forward dropped, output to the gateways and the registries alone.*
@@ -101,9 +101,9 @@ come from, when the ruleset is loaded, and what happens when it cannot be.
 5. **No ruleset, no jail.** A failure to load (no `nft` on the image, a syntax the
    installed `nft` refuses, no uid) is an error before `nsjail` is spawned, and the guest
    tears down what it created. The SHA-256 of the loaded ruleset is logged with the claim
-   UID; reporting it to the broker, so a flush or change is detected (ADR-0010's outline),
+   UID; reporting it to the broker, so a flush or change is detected ([no inbound to sandboxes](0010-no-inbound-to-sandboxes.md)'s outline),
    is a follow-up item of roadmap 06. *Done 2026-11-04 by
-   [ADR-0029](0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md)
+   [the image pull on a routeless segment](0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md)
    decision 5: `POST /v1/me/report`, with the host table's hash and the image digest.*
 
 6. **Teardown deletes the table**, after the jail is stopped, best effort like the rest of
@@ -115,7 +115,7 @@ come from, when the ruleset is loaded, and what happens when it cannot be.
    says so (`user::kill_all`, `supervise::cleanup_after`). A table left loaded costs nothing
    on a VM that is about to be destroyed.
 
-7. **Second layer, restated.** Guest root can flush the table (ADR-0010 decision 4). The
+7. **Second layer, restated.** Guest root can flush the table ([no inbound to sandboxes](0010-no-inbound-to-sandboxes.md) decision 4). The
    enforcement that holds against guest root is outside the guest: the segment and the
    hypervisor's rules, which banlieue's providers own. This ruleset bounds the workload,
    which is not root.
@@ -132,16 +132,16 @@ come from, when the ruleset is loaded, and what happens when it cannot be.
   one is reachable (`MEDIATORE_NFT`, the build host), since `nft` checks syntax through
   netlink and wants `CAP_NET_ADMIN` even to check.
 - The workload shares the VM's interfaces. It can open a listening socket; nothing reaches
-  it, because ADR-0010 decision 1 is enforced by the segment, and the input chain is the
-  image item above (built 2026-11-04, `image/host-table`, ADR-0029). Recorded in the
+  it, because [no inbound to sandboxes](0010-no-inbound-to-sandboxes.md) decision 1 is enforced by the segment, and the input chain is the
+  image item above (built 2026-11-04, `image/host-table`, [the image pull on a routeless segment](0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md)). Recorded in the
   threat model.
 - DNS to the VM's resolvers is open for the sandbox uid, by name of any zone: a covert
   channel bounded by the resolver's logging and the claim's deadline, recorded as an
   accepted risk until the egress proxy of roadmap 07 answers names itself. (Only without
   gateways: in the gateway shape the sandbox uid's chain has no DNS rule and names are
-  refused, ADR-0028 decision 6; `Shape` in `crates/mediatore-guest/src/net.rs`.)
+  refused, [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) decision 6; `Shape` in `crates/mediatore-guest/src/net.rs`.)
 - Rejected: a namespace per jail with a `veth` pair and NAT (the uid is lost behind the
-  translation, and the guest would carry a router); the relay socket of ADR-0010 decision
+  translation, and the guest would carry a router); the relay socket of [no inbound to sandboxes](0010-no-inbound-to-sandboxes.md) decision
   5 as written (it rebuilds the mTLS client as a proxy, which is roadmap 07's design, with
   credential injection, not a second copy of it); letting `nft` resolve names at load
   (equivalent, but the admitted addresses would appear nowhere the operator can read).

@@ -11,16 +11,16 @@ from working as banlieue's own documentation says they do.
 
 ## Context
 
-ADR-0003 chose the backends by audience: the `sts` backend for services that validate
+[the two token backends](0003-token-backends.md) chose the backends by audience: the `sts` backend for services that validate
 mediatore's own tokens, `entra-obo` for Entra-protected APIs. The issuer side was written
-as if there were two issuers in the world: "the Dex path" (ADR-0013) and "the Entra path"
-(ADR-0016). That is not the model banlieue runs with. banlieue's claim subject policy
+as if there were two issuers in the world: "the Dex path" ([the Dex path](0013-dex-session-delegation.md)) and "the Entra path"
+([the Entra path](0016-entra-on-behalf-of.md)). That is not the model banlieue runs with. banlieue's claim subject policy
 accepts whatever OIDC issuer the API server trusts, and its developer guide covers three:
 GitHub, which is OAuth2 only and therefore sits behind Dex; Google; and Auth0, both genuine
 OIDC providers that need no Dex. A corporate tenant on Entra is a fourth.
 
 mediatore's issuer model was already generic (`issuers[].url`, `client_id`,
-`subject_claim`, `required_group`, `session`, `ca_file`), and the session path of ADR-0013
+`subject_claim`, `required_group`, `session`, `ca_file`), and the session path of [the Dex path](0013-dex-session-delegation.md)
 is the OAuth refresh grant of a public PKCE client, which Google and Auth0 both serve. What
 was missing was small and specific:
 
@@ -42,7 +42,7 @@ was missing was small and specific:
 provider that serves the authorization-code flow with PKCE to a public client and the
 `refresh_token` grant on what it issued. Dex (with GitHub or LDAP behind it), Google and
 Auth0 are that; the fake issuer plays each as a profile. Entra is the only issuer with its
-own path, because only it exchanges a token On-Behalf-Of (ADR-0016). The documentation
+own path, because only it exchanges a token On-Behalf-Of ([the Entra path](0016-entra-on-behalf-of.md)). The documentation
 says "session issuer", not "the Dex path", from here on.
 
 **2. The login's parameters belong to the issuer, so the CLI takes them.** `mediatore
@@ -63,7 +63,7 @@ deployments name their namespaced claim; Google deployments leave `required_grou
 and gate on who may log in at Google (Workspace domain, the `hd` claim) or on nothing,
 which the issuers guide says plainly.
 
-*Amended by [ADR-0046](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) (2026-11-17):* `required_group` stays valid and means a list of one;
+*Amended by [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) (2026-11-17):* `required_group` stays valid and means a list of one;
 `required_groups` is the any-of list, matched exactly; and an issuer must now carry exactly one of
 `required_group`, `required_groups` or `allow_any_authenticated: true`, so "leave `required_group`
 unset" is written `allow_any_authenticated: true` and an issuer with none of the three refuses to

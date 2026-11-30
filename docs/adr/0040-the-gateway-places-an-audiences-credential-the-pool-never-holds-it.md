@@ -15,23 +15,23 @@ one gateway process and one listener. Nothing changes for an audience that does 
 
 ## Context
 
-A credential for an audience (the operator's key, ADR-0032; the requester's own session,
-ADR-0035; an STS token) is fetched today by the guest's `mediatore egress-proxy` at
+A credential for an audience (the operator's key, [the operator-held credential](0032-operator-held-credentials-as-an-audience-backend.md); the requester's own session,
+[the delegated session](0035-a-requesters-own-session-delegated-at-claim-time.md); an STS token) is fetched today by the guest's `mediatore egress-proxy` at
 `POST /v1/token` over the claim SVID and held in that process's memory, outside the jail
-(ADR-0025 decisions 1 and 3). The jail sees a phantom. So the credential does reach the pool VM:
-root on the VM, or a flaw in the proxy, can read it, which ADR-0025 accepts. The operator wants
+([the egress proxy](0025-phantom-token-egress-proxy.md) decisions 1 and 3). The jail sees a phantom. So the credential does reach the pool VM:
+root on the VM, or a flaw in the proxy, can read it, which [the egress proxy](0025-phantom-token-egress-proxy.md) accepts. The operator wants
 the credential for the Anthropic API never to reach a pool VM: held by OpenBao, short lived (five
 minutes), and placed for that subject at the gateway.
 
 The gateway cannot do that today. The sandbox leg is mutual TLS carrying `CONNECT`
-(ADR-0028 decision 3); the upstream TLS runs end to end inside the tunnel, so Envoy sees an
+([the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) decision 3); the upstream TLS runs end to end inside the tunnel, so Envoy sees an
 authority and bytes, never a request, and a header cannot be added to a request Envoy cannot
-read. ADR-0028 decision 9 said so and named the way out: "a per-API opt-in for known hosts", with
+read. [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) decision 9 said so and named the way out: "a per-API opt-in for known hosts", with
 its own ADR. For an opted-in audience the gateway itself originates the TLS to the audience, so
 it sees the request and can add the header. No certificate authority is minted or installed
-anywhere (a MITM of the workload's TLS stays rejected, ADR-0028 decision 9).
+anywhere (a MITM of the workload's TLS stays rejected, [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) decision 9).
 
-What OpenBao's transit engine is, and is not (ADR-0015): encryption as a service. The broker
+What OpenBao's transit engine is, and is not ([the transit sealer](0015-transit-sealer.md)): encryption as a service. The broker
 seals refresh material with a key OpenBao keeps; the key is `derived` and the claim's binding UID
 is the derivation context. Transit has no lifetime on a ciphertext and mints no Anthropic
 credential. So "a session key from transit with a five minute TTL" is, in this design: the
@@ -91,7 +91,7 @@ Anthropic flow, under any placement, needs an egress allowance first (open quest
    `credential: gateway` and the inject port on the audience's routes.
 
    *Amended 2026-11-19 by
-   [ADR-0053](0053-the-gateways-authorizer-has-an-identity-of-its-own.md)
+   [the authorizer identity](0053-the-gateways-authorizer-has-an-identity-of-its-own.md)
    (decision 3): "the gateway" that this route and the egress route answer is the authorizer's
    own identity, `spiffe://<td>/gateway/authorizer`, and no longer the listeners'
    `spiffe://<td>/gateway`, which both Envoys keep and which is no peer of the broker. The
@@ -102,18 +102,18 @@ Anthropic flow, under any placement, needs an egress allowance first (open quest
 
    | Process | Identity | Credential | TLS |
    | --- | --- | --- | --- |
-   | `envoy-relay` (ADR-0027) | none | never | none: ciphertext in, ciphertext out |
-   | `envoy` (data plane, ADR-0028) | gateway SVID | never | mutual TLS to claims, `CONNECT`, `ext_authz` yes or no |
+   | `envoy-relay` ([the control relay](0027-control-plane-relay-on-the-egress-gateway.md)) | none | never | none: ciphertext in, ciphertext out |
+   | `envoy` (data plane, [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md)) | gateway SVID | never | mutual TLS to claims, `CONNECT`, `ext_authz` yes or no |
    | `envoy-inject` (new) | gateway SVID, for the claim mutual TLS | transient, in a request's headers | terminates claim mutual TLS, originates TLS to the fixed hosts |
 
    `envoy-inject` runs a unit and a static user of its own, has no admin interface, and takes its
    SVID from the agent socket by its own SPIRE entry (`unix:user:envoy-inject`, a third entry for
    the `gateway` SPIFFE ID beside `unix:user:envoy` and `unix:user:mediatore-gateway`: an entry's
-   selectors are a conjunction, so one entry per user, ADR-0028 implementation notes). Its listener is on the sandbox address and its
-   own port (`INJECT_PORT`): the same mutual TLS 1.3 with the claim SAN prefix (ADR-0028
+   selectors are a conjunction, so one entry per user, [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) implementation notes). Its listener is on the sandbox address and its
+   own port (`INJECT_PORT`): the same mutual TLS 1.3 with the claim SAN prefix ([the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md)
    decision 4), HTTP/1.1, no `CONNECT` route, no dynamic forward proxy. A route matches the request's
    `:authority` exactly against the operator's fixed list (`INJECT_ENDPOINTS=api.anthropic.com:443`
-   in the gateway's env, a reviewed change like a relay leg, ADR-0027) and goes to a static cluster per
+   in the gateway's env, a reviewed change like a relay leg, [the control relay](0027-control-plane-relay-on-the-egress-gateway.md)) and goes to a static cluster per
    upstream with TLS origination (`sni` the host; the system roots, or a PEM for an audience on a
    private PKI, `ca_file`). A host not in the list has no route (`404`). The deployment's gateway repository renders one virtual
    host and one cluster per entry of `INJECT_ENDPOINTS`; this repository's own image template
@@ -165,7 +165,7 @@ Anthropic flow, under any placement, needs an egress allowance first (open quest
    claim, and bounded in size by least recent use. Concurrent asks for one key make one broker call. A
    cached credential is served through a broker outage until its bound and then denied; with none
    cached the answer is a deny. The decision line is claim UID, audience, host, verdict, reason
-   (ADR-0028: never a token, never a body, never the query); the listener's access log names peer,
+   ([the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md): never a token, never a body, never the query); the listener's access log names peer,
    method, authority, the path without its query, status and flags, and no header. A compromised
    workload must not be able to spend without bound through a valid claim: the intended mechanism, a
    limit by request rate and concurrent streams keyed by the claim identity on the connection (a local
@@ -192,10 +192,10 @@ Anthropic flow, under any placement, needs an egress allowance first (open quest
    bit and no other special bit, on a directory only, and is applied after any `chown`, because some
    systems clear the bit on a `chown`. A compromised data-plane Envoy, even holding the gateway SVID,
    cannot obtain a credential through the authorizer. Without a gateway-placed audience the loopback
-   TCP of ADR-0028 stays (`--listen`) and `envoy-inject` is not started.
+   TCP of [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) stays (`--listen`) and `envoy-inject` is not started.
 
    *Amended 2026-11-26 by
-   [ADR-0053](0053-the-gateways-authorizer-has-an-identity-of-its-own.md) open question 7: the
+   [the authorizer identity](0053-the-gateways-authorizer-has-an-identity-of-its-own.md) open question 7: the
    last sentence no longer describes the gateway image. The check socket, with the directory,
    owner, group and modes above, is the image's default without a gateway-placed audience too:
    the image's unit makes `check/` and starts the authorizer on `check/check.sock`, and an
@@ -203,9 +203,9 @@ Anthropic flow, under any placement, needs an egress allowance first (open quest
    setting (the kind tier's pod keeps it); `envoy-inject` is still not started by default.*
 
 7. **The guest proxy sends the request to the gateway instead of tunnelling; the direct path stays
-   rejected.** A route gains `credential: gateway` beside `token` and `none` (ADR-0025 decision 8) and
+   rejected.** A route gains `credential: gateway` beside `token` and `none` ([the egress proxy](0025-phantom-token-egress-proxy.md) decision 8) and
    carries the gateway's inject port. For such a route the proxy never calls `POST /v1/token`, still
-   refuses a non-phantom `Authorization` with `401` (decision 3 of ADR-0025), still checks the rules
+   refuses a non-phantom `Authorization` with `401` (decision 3 of [the egress proxy](0025-phantom-token-egress-proxy.md)), still checks the rules
    (a request outside them never leaves the guest), strips the phantom and any `x-api-key` the client
    sent, and sends the request in origin form with `Host: <audience host>` (bare at 443, `host:port`
    otherwise) and no credential over the claim-SVID mutual TLS dialler the forwarder already has
@@ -217,7 +217,7 @@ Anthropic flow, under any placement, needs an egress allowance first (open quest
    The proxy refuses to start for a gateway-placed route with no inject port, with port 0 or with a
    direct dialler (no gateways), and never falls back to a tunnel or to fetching the credential. The
    workload is untouched (its base URL is still the loopback proxy, its header still the phantom), and
-   the jail still reaches the proxy and nothing else (ADR-0025 decision 5). A direct path from the
+   the jail still reaches the proxy and nothing else ([the egress proxy](0025-phantom-token-egress-proxy.md) decision 5). A direct path from the
    jail to the gateway is smaller on the wire and larger in the trust model: the jail has no SVID, so
    it could not authenticate. The sandbox uid's table gains `gateway . INJECT_PORT` for each gateway
    when, and only when, the claim has a gateway-placed route (`Ruleset::with_inject_ports`; a claim
@@ -245,8 +245,8 @@ Anthropic flow, under any placement, needs an egress allowance first (open quest
    `headers_named_in_connection_are_dropped_with_the_fixed_hop_by_hop_list`.*
 
 8. **The credential source is unchanged, and transit is configured for sealing.** The first source
-   is `via: delegated` (ADR-0035): the requester's session, delegated with `--delegate`, sealed under
-   `store.sealing.transit` (ADR-0015: `url`, `mount`, `key` created `derived`, a Kubernetes-auth
+   is `via: delegated` ([the delegated session](0035-a-requesters-own-session-delegated-at-claim-time.md)): the requester's session, delegated with `--delegate`, sealed under
+   `store.sealing.transit` ([the transit sealer](0015-transit-sealer.md): `url`, `mount`, `key` created `derived`, a Kubernetes-auth
    `role`, `token_file`), opened by the broker at the gateway's ask. The audience reads
    `{ via: delegated, inject: gateway, max_ttl: 300, egress: ["api.anthropic.com:443"], rules: ... }`.
    Switching the sealer from the local key file to transit invalidates the sealed sessions that
@@ -255,14 +255,14 @@ Anthropic flow, under any placement, needs an egress allowance first (open quest
    another; it does not stop a compromised broker, which supplies the context. The protections that
    hold against a stolen broker token are the key's non-exportability, a policy limited to encrypt
    and decrypt on that one key, a short token TTL on the role, the audit device, and rotation by
-   rewrap. The federation end state (ADR-0032 decision 7, named the end state by ADR-0035) is a later
+   rewrap. The federation end state ([the operator-held credential](0032-operator-held-credentials-as-an-audience-backend.md) decision 7, named the end state by [the delegated session](0035-a-requesters-own-session-delegated-at-claim-time.md)) is a later
    source behind the same placement: a broker-signed JWT with a 300 second `exp`, its signing key in
    transit (`sign`, non-exportable), exchanged at the upstream's token endpoint for a short lived
    token. It is described here so the placement does not have to change; it is not built.
 
 9. **The layers, in order from the workload to the upstream, and what each stops.** (1) The jail's
    Landlock and mount plan: the workload reaches the loopback proxy and nothing else. (2) The
-   sandbox uid's nftables table (ADR-0020): no address but the proxy's. (3) The guest proxy: a
+   sandbox uid's nftables table ([the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md)): no address but the proxy's. (3) The guest proxy: a
    non-phantom credential is refused, the rules are checked, nothing is fetched. (4) The firewall of
    the gateway: `INJECT_PORT` only for the sandbox range, under the per-source cap. (5) The claim
    SVID's mutual TLS at `envoy-inject`: no SVID, no connection; the peer is a claim, by its SAN.
@@ -293,7 +293,7 @@ Anthropic flow, under any placement, needs an egress allowance first (open quest
     Stages (a) to (g), (i) and (j) exist in the repository; (h) and the live proof are the
     operator's (the egress allowance, the transit key and a release). (2026-11-16: released in
     v0.2.7 and v0.2.9; the transit key exists and a claim was sealed under it, and a credential was
-    placed through the inject listener to an on-premises git host, the ADR-0041 run in
+    placed through the inject listener to an on-premises git host, the [the requester credential](0041-a-requesters-own-username-and-password-or-token-from-the-os-credential-store.md) run in
     `docs/guides/testing.md`. The egress allowance to the Anthropic audience is still the
     operator's.)
 
@@ -319,7 +319,7 @@ code, the templates and the tests cite it.
     confirm with the real authorizer (the integration proof, below).
 
 13. **The pool VM's host table admits the inject port, for every uid.** The proxy dials the gateways'
-    inject port as the sandbox uid, so a table that drops it (default-drop output, ADR-0029) would
+    inject port as the sandbox uid, so a table that drops it (default-drop output, [the image pull on a routeless segment](0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md)) would
     drop the request before the sandbox uid's own table mattered. `MEDIATORE_INJECT_PORT` in the
     guest's env (`/etc/mediatore-guest/env`) makes `image/host-table` admit each gateway at that port
     in the every-uid set, as the data port is; the port must be a number from 1 to 65535 or the table
@@ -333,14 +333,14 @@ code, the templates and the tests cite it.
 - **Where the credential is now.** Held by the broker (as before), and by the authorizer and
   `envoy-inject` on a gateway VM for at most 300 seconds. No pool VM holds it, whatever the VM's
   state: root on a pool VM yields no credential for a gateway-placed audience, which closes
-  ADR-0025's accepted residual for those audiences. The tunnel Envoy and the relay never hold it, and
+  [the egress proxy](0025-phantom-token-egress-proxy.md)'s accepted residual for those audiences. The tunnel Envoy and the relay never hold it, and
   the authorizer's data-plane socket cannot return one. A compromised gateway VM yields the
   credentials of the live claims with a gateway-placed audience, each for at most 300 seconds, and
   it can ask the broker for any live claim's (it holds the gateway SVID): the blast radius moves from
-  one pool VM's claims to every live gateway-placed claim, on three hardened VMs (ADR-0028
+  one pool VM's claims to every live gateway-placed claim, on three hardened VMs ([the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md)
   decision 8) that run no sandbox code. The threat model records this as a new accepted risk with a
   revisit condition (the federation source).
-- **The relay is untouched.** ADR-0027's control relay stays a separate process and user with no
+- **The relay is untouched.** [the control relay](0027-control-plane-relay-on-the-egress-gateway.md)'s control relay stays a separate process and user with no
   SVID, no credential and no TLS termination. `envoy-inject` originates TLS to a fixed list of hosts
   for its own listener only; the `CONNECT` path, and every tunnel on it, stays end to end, and no CA
   exists in any sandbox or on any gateway for the workload's traffic.
@@ -348,7 +348,7 @@ code, the templates and the tests cite it.
   marker, which the guest passes through as a plain `403` (decision 12 marks only the authorizer's
   own refusals); the authorizer refusing gives `502 gateway_refused`. Broker unreachable and nothing cached: deny, no new
   credential; a cached one is used until its bound. An expired delegation: the broker answers
-  `403` and the request is `403`; a claim cannot outlive its delegation (ADR-0035 decision 5,
+  `403` and the request is `403`; a claim cannot outlive its delegation ([the delegated session](0035-a-requesters-own-session-delegated-at-claim-time.md) decision 5,
   `delegation_expires_first`). An upstream `401` is returned to the workload; the next request
   re-asks once the cache entry has aged out. `envoy-inject` down: gateway-placed audiences fail,
   tunnels and the relay are unaffected.
@@ -371,7 +371,7 @@ code, the templates and the tests cite it.
   every tunnel would hold a credential in memory, and one `ext_authz` channel would serve both
   questions. The relay is already separate for the same reason.
 - **A MITM CA in the guest** (or on the gateway for `CONNECT`). A certificate authority trusted by
-  every workload, and a gateway that reads every tunnel: ADR-0028 decision 9's rejected shape.
+  every workload, and a gateway that reads every tunnel: [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) decision 9's rejected shape.
   Origination to a fixed list, for an opt-in audience, reads only what it was asked to place.
 - **A credential in the guest's memory for five minutes anyway.** Shorter exposure, same place; it
   does not answer "never reaches the pool VM".
@@ -443,7 +443,7 @@ Not proven, said plainly:
 
 1. **Source.** Delegated session now, federation later (decision 8). Two things only the operator
    can answer: whether the upstream accepts a subscription session placed from a gateway's address
-   (ADR-0035 notes sessions are bound to Claude's own harnesses; a placement the harness does not
+   ([the delegated session](0035-a-requesters-own-session-delegated-at-claim-time.md) notes sessions are bound to Claude's own harnesses; a placement the harness does not
    make may be refused or against terms), and whether refresh-token rotation by the broker could
    invalidate the user's own CLI session. Also whether a workload-identity-federation path exists for
    the organisation.
@@ -465,5 +465,5 @@ Not proven, said plainly:
    by name or the vendor's published ranges, or a corporate proxy that `envoy-inject` tunnels
    through (a `CONNECT` upstream in its cluster, a change to the template). The operator says which
    exists. (The corporate proxy is
-   [ADR-0042](0042-the-corporate-forward-proxy-through-a-kerberos-holder-on-the-gateway.md),
+   [the corporate forward proxy](0042-the-corporate-forward-proxy-through-a-kerberos-holder-on-the-gateway.md),
    accepted 2026-11-15 and deferred; the allowance is still open.)

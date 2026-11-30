@@ -17,13 +17,13 @@ does to read them back, and it adds no OpenBao policy: the broker already holds 
 
 ## Context
 
-ADR-0045 stores a claim's output in a ring of `Secret` segments, `mediatore-logs-<claim
+[the workload output](0045-a-sandbox-workloads-output-streamed-to-its-owner.md) stores a claim's output in a ring of `Secret` segments, `mediatore-logs-<claim
 uid>-<n>`, whose `entries` key is the NDJSON of the records. It chose Secrets for "encryption at
 rest where the cluster has it", and recorded as R-39 that the output is not sealed, giving two
 reasons: it "must be served by any replica without a key round trip", and "sealing would not
 change who can read it through the API".
 
-The first live run of ADR-0045 on the shared cluster (2026-11-19, a workload printing 1675
+The first live run of [the workload output](0045-a-sandbox-workloads-output-streamed-to-its-owner.md) on the shared cluster (2026-11-19, a workload printing 1675
 records of which 4 carried planted fake secrets) showed what that leaves:
 
 - The segment decodes with a plain `base64 -d` to readable text. Redaction in the VM removed
@@ -77,10 +77,10 @@ home and its proof.
    - **append** reads the open segment's blob list (not its contents), adds the new sealed
      blobs and writes the Secret back on `resourceVersion` as today; ingest needs `encrypt` only,
      never `decrypt`;
-   - **trim** drops whole segments as ADR-0045 does, by a segment's weight: its record text
+   - **trim** drops whole segments as [the workload output](0045-a-sandbox-workloads-output-streamed-to-its-owner.md) does, by a segment's weight: its record text
      plus 256 bytes per sealed batch (`BLOB_OVERHEAD`, `crates/mediatore-claims/src/kubestore.rs`),
      which is what a batch really costs in the Secret beyond its text (the line's keys, the key id,
-     the nonce, the transit header and base64). Counting text alone, as ADR-0045 did, would let a
+     the nonce, the transit header and base64). Counting text alone, as [the workload output](0045-a-sandbox-workloads-output-streamed-to-its-owner.md) did, would let a
      workload printing a line a second (one tiny batch a second) grow one Secret toward the
      object cap and one claim's ring without bound, since the cap would never be reached. The
      same weight decides when a segment is rolled, so a segment holds at most 64 KiB of weight
@@ -98,10 +98,10 @@ home and its proof.
    every two seconds from its cursor, so its transit calls track the new data, not the size of
    the ring. Then:
    - transit unavailable on a read: `503`, never a partial success and never plaintext
-     (ADR-0045 decision 7 already says a store that cannot be read is a `503`; the sealer is
+     ([the workload output](0045-a-sandbox-workloads-output-streamed-to-its-owner.md) decision 7 already says a store that cannot be read is a `503`; the sealer is
      part of the store now);
    - transit unavailable on an ingest: `503` to the guest, which retries the same `seq` range
-     with its backoff (ADR-0045 decision 8; the write is idempotent on `seq`), so nothing is
+     with its backoff ([the workload output](0045-a-sandbox-workloads-output-streamed-to-its-owner.md) decision 8; the write is idempotent on `seq`), so nothing is
      stored unsealed and nothing is lost within the guest's 1 MiB queue;
    - a blob that does not open (`Rejected`: wrong claim, tampered, retired key) or a segment
      without the seal marker is **not served**: the owner gets a `LogGap` with reason
@@ -111,7 +111,7 @@ home and its proof.
 
 5. **Sealing is required whenever the output is kept.** `logs.enabled: true` without a configured
    sealer (`store.sealing`) is refused at start-up (`Config::validate`, with the other `logs`
-   refusals of ADR-0045 decision 11); there is no option to store the output in clear. A claim that
+   refusals of [the workload output](0045-a-sandbox-workloads-output-streamed-to-its-owner.md) decision 11); there is no option to store the output in clear. A claim that
    opts in on a broker with logs off is still refused `501`. In `dev_mode` the in-memory ring is
    unchanged: it is memory, not a store at rest, and the dev sealer exists for the session path
    already; the fake must refuse what the real store refuses (`.claude/rules/testing.md` rule 2),
@@ -163,7 +163,7 @@ home and its proof.
 - Threat model: TB-1, TB-6 and TB-9 rows for the output (A-27) change from "unsealed Secret" to
   "sealed Secret"; R-39 is rewritten as above; a new row covers the transit dependency on the
   read path (availability, not confidentiality: a fail-closed `503`); the stamp is bumped to
-  ADR-0052 when this is implemented. No unremediated finding is recorded here.
+  [the sealed output](0052-a-sandbox-workloads-stored-output-sealed-per-batch-with-the-transit-key.md) when this is implemented. No unremediated finding is recorded here.
 - *Revisit when* the deployment wants a key per claim that the broker cannot use after the
   claim ends (sealing to a key the broker deletes at release), which would make a released
   claim's output unreadable even to the broker, or when OpenBao load from busy claims is the

@@ -21,10 +21,10 @@ threat-model pass is part of done.
 An `AgentSandbox` reaches the cluster through two doors. `POST /v1/claims` validates a bearer
 token at exactly one issuer and writes `spec.subject` from it (`create_sandbox`,
 `crates/mediatore-api/src/lib.rs`). The declarative path is a `create` on `agentsandboxes` by
-anybody Kubernetes RBAC lets, and for that path ADR-0008 decision 5 put a
+anybody Kubernetes RBAC lets, and for that path [the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md) decision 5 put a
 `ValidatingAdmissionPolicy` in front (`deploy/base/admission/agentsandbox-subject.yaml`).
 
-ADR-0008 decision 5 says the policy requires `spec.subject.id` and `spec.subject.issuer` to match
+[the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md) decision 5 says the policy requires `spec.subject.id` and `spec.subject.issuer` to match
 the requesting user. What ships checks the id only, and says so in its header: the API server
 cannot tell which issuer minted the caller's token. The code was read for this ADR, and this is
 what it does:
@@ -39,11 +39,11 @@ what it does:
 
 So the issuer on a hand-created sandbox is its creator's own statement. With one trusted issuer
 that statement has one possible value and the id binding is the whole control, which is the case
-ADR-0008 was written for. With two trusted issuers, and an `issuerPrefixes` list that does not
+[the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md) was written for. With two trusted issuers, and an `issuerPrefixes` list that does not
 give each its own prefix, a Kubernetes user is bound to their id and is free to choose which
 issuer it is an id *at*. The sandbox, its record, the user in the guest and the audit trail then
 attribute the work to the holder of that id at the other issuer, and where that issuer has no
-`session` and is not Entra the STS mints for the pair. ADR-0071 made `sub` say which issuer; this
+`session` and is not Entra the STS mints for the pair. [the qualified subject](0071-sub-qualified-by-issuer-when-the-broker-trusts-several.md) made `sub` say which issuer; this
 is the path on which the issuer said is not the issuer authenticated.
 
 ### Can the reconciler tell the two doors apart?
@@ -63,7 +63,7 @@ Not today, in any way a tenant cannot copy. This was checked, because the rule b
   there would arrive in a second write, after the reconciler may already have looked.
 
 What the cluster does have is the admission policy itself, which sees the requesting username on
-every create and already knows the broker's (`params.data.broker`, ADR-0056 decision 4). Decision 3
+every create and already knows the broker's (`params.data.broker`, [the broker namespace](0056-the-broker-in-a-namespace-of-its-own.md) decision 4). Decision 3
 uses it.
 
 ## Decision
@@ -71,7 +71,7 @@ uses it.
 1. **Once `issuerPrefixes` lists anything, an issuer that is not listed is refused at admission.
    There is no fallback.** "Lists anything" is one non-blank line, whether or not it parses, so a
    list of typos is not read as an empty list. With the key empty or absent the policy is exactly
-   what it was: the single `usernamePrefix`, any issuer, the single-issuer cluster of ADR-0008.
+   what it was: the single `usernamePrefix`, any issuer, the single-issuer cluster of [the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md).
    The refusal names the issuer and the key:
    `spec.subject.issuer <url> is not listed in issuerPrefixes of ConfigMap
    mediatore-agentsandbox-subject-policy: this cluster's users come from the issuers listed there
@@ -85,7 +85,7 @@ uses it.
 2. **A list that cannot tell its issuers apart admits nothing.** Three shapes, each refused with a
    message naming `issuerPrefixes`, for every creator the id check applies to: a non-blank line
    that is not exactly `<issuer> <prefix>`; an issuer listed twice; two prefixes that are equal or
-   one the start of the other. The last is the property ADR-0071 decision 3 holds for `sub`,
+   one the start of the other. The last is the property [the qualified subject](0071-sub-qualified-by-issuer-when-the-broker-trusts-several.md) decision 3 holds for `sub`,
    applied to usernames: with it, `prefix_a + id_a` equals `prefix_b + id_b` only when the issuer
    is the same, so a username names one listed issuer at most. An issuer whose API-server prefix
    is empty cannot be written as a pair and cannot sit beside another: an empty prefix is the
@@ -102,7 +102,7 @@ uses it.
    `created_through_the_api(sb)`, and treats anything else, a second value included, as created
    by hand.
 
-   The mark is exactly as strong as the id binding of ADR-0008 decision 5: both are validations of
+   The mark is exactly as strong as the id binding of [the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md) decision 5: both are validations of
    one policy, bound with `Deny`, parameterised by one ConfigMap. A cluster without the policy has
    neither. It is not a second root of trust, and decision 5 keeps the broker from relying on it
    where the policy does not yet guard it.
@@ -124,7 +124,7 @@ uses it.
 
    Each entry must equal an `issuers[].url` byte for byte and appear once; anything else is a
    start error naming the key and the value, so a typo is not a silently closed path.
-   `SandboxesSection` already rejects unknown keys (ADR-0046 decision 17).
+   `SandboxesSection` already rejects unknown keys ([the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) decision 17).
 
    The rule is applied where the reconciler already refuses an issuer, before any claim exists and
    only then (`refuse_before_the_claim`): a sandbox that is not `created_through_the_api` and
@@ -149,7 +149,7 @@ uses it.
    one server-side dry run (`dryRun=All`) of an `AgentSandbox` in its own namespace carrying the
    annotation with a value that is not `api`, which the policy must refuse by name. Admitted, or
    refused by anything else, the broker says which and does not serve, as it does for its SPIRE
-   entries (`KubeEntryManager::self_check`, `crates/mediatore-spire/src/kube.rs`, ADR-0056).
+   entries (`KubeEntryManager::self_check`, `crates/mediatore-spire/src/kube.rs`, [the broker namespace](0056-the-broker-in-a-namespace-of-its-own.md)).
    Without this, a broker deployed ahead of its manifests would trust a mark that any creator
    could set. Where the rule is not in force the mark decides nothing and no probe is sent.
 
@@ -168,7 +168,7 @@ uses it.
 
    Control: `Config::log_startup` (`crates/mediatore/src/config.rs`).
 
-7. **ADR-0008 decision 5 is corrected, not only amended.** Its sentence that admission requires
+7. **[the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md) decision 5 is corrected, not only amended.** Its sentence that admission requires
    the issuer "to match the requesting user" described an intent the policy never held. After
    this ADR the true statement is: admission pins the id to the username, and pins the issuer to
    the username's prefix when the operator has listed the issuers; the broker refuses, for a
@@ -205,7 +205,7 @@ What this does not close, stated so nobody reads more into it:
 
 - **One issuer, and an API server whose users do not come from it.** The policy binds an id to a
   username; that the username and the issuer's subject are the same person is the operator's
-  `usernamePrefix` statement, as in ADR-0008. Nothing here changes it.
+  `usernamePrefix` statement, as in [the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md). Nothing here changes it.
 - **Several issuers declared and `issuerPrefixes` left empty.** The operator has then told the
   broker that the API server speaks for several issuers and has not told admission how to tell
   them apart. The broker cannot see the ConfigMap; it warns (decision 6).
@@ -213,7 +213,7 @@ What this does not close, stated so nobody reads more into it:
   username with an expression. A pair in `issuerPrefixes` states a prefix and nothing else.
 - **The two exemptions.** The broker's ServiceAccount, and a principal on the `brokers` list, may
   name any id. A listed broker is still held to the declared issuers by decision 4; the broker's
-  own credential is not, and remains the trust concentration ADR-0008 says it is.
+  own credential is not, and remains the trust concentration [the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md) says it is.
 - **Whoever can edit the ConfigMap** can change the broker's username, the lists and the
   prefixes. That is the standing note in the file, unchanged.
 
@@ -237,7 +237,7 @@ What this does not close, stated so nobody reads more into it:
   annotation, which that account may set. The kind broker trusts two issuers, so its
   configuration declares the fixture issuer.
 - `create_sandbox_in_the_default_namespace_is_byte_identical_to_before`
-  (`crates/mediatore/tests/e2e_sandbox.rs`, ADR-0046) pins the object a request produces: it is
+  (`crates/mediatore/tests/e2e_sandbox.rs`, [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)) pins the object a request produces: it is
   amended to expect the one annotation and nothing else new.
 - The fakes follow (`rules/testing.md`, rule 2): `MemorySandboxes` in `mediatore-testkit` keeps
   the annotation it is given and gives none of its own, so a test cannot pass on a mark the real
@@ -259,7 +259,7 @@ What this does not close, stated so nobody reads more into it:
   default here. As the only behaviour it would take the path away from a cluster whose API server
   does authenticate against one of the issuers, which is the common shape.
 - **Requiring `declarative_issuers` to be written, as a start error under several issuers.**
-  ADR-0071 did this for `subject_prefix` because there was no safe value to assume. Here there is
+  [the qualified subject](0071-sub-qualified-by-issuer-when-the-broker-trusts-several.md) did this for `subject_prefix` because there was no safe value to assume. Here there is
   one: none. A broker whose people all come through `POST /v1/claims` should not be stopped for a
   path it does not use.
 - **Leaving the fallback and documenting it.** The fallback is the finding: an unlisted issuer was
@@ -375,4 +375,4 @@ cites each control. Where the build differs from the text, or says more than it:
    an optional key in the ConfigMap naming the extra attribute. It would make the issuer a fact
    the API server vouches for, on clusters that map it.
 6. **The names.** `sandboxes.declarative_issuers` and `mediatore.io/front-door: api`.
-   Recommendation: keep both; "declarative" is the word ADR-0008 and ADR-0046 use for the path.
+   Recommendation: keep both; "declarative" is the word [the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md) and [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) use for the path.

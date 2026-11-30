@@ -54,9 +54,9 @@ What is already true and this ADR builds on (verified in the source):
 - The claim watcher is cluster-wide, and the broker's `ClusterRole` already grants
   `agentsandboxes` (`get`, `list`, `watch`, `patch`, `create`, `delete`) and `virtualmachineclaims`
   across namespaces (`deploy/base/rbac.yaml`).
-- A pool (`poolRef` or `poolSelector`, ADR-0044) and the `VirtualMachineClaim` are same-namespace;
+- A pool (`poolRef` or `poolSelector`, [the pool selection](0044-a-sandbox-selects-its-pool-by-label.md)) and the `VirtualMachineClaim` are same-namespace;
   the policy is resolved from the sandbox's namespace, then across `policy.namespaces`
-  (ADR-0026 decision 6 as amended 2026-11-05).
+  ([the policy bundles](0026-notaio-bundles-verified-in-shadow.md) decision 6 as amended 2026-11-05).
 - The session and delegation Secrets live in the broker's home namespace; `owner_refs` in
   `crates/mediatore-claims/src/kubestore.rs` returns an owner reference only when the sandbox is in
   that namespace and none otherwise (an owner reference cannot cross a namespace). That path is
@@ -80,7 +80,7 @@ What is already true and this ADR builds on (verified in the source):
    - `required_groups: []`, or a list with an empty or whitespace-only entry, or an entry with
      leading or trailing whitespace: refused. An empty list is **not** "no gate" and is **not**
      "refuse everyone at runtime": it is a configuration that does not start, the same fail-closed
-     reading as `policy:` with no keys (ADR-0026). No gate is spelled `allow_any_authenticated: true` (decision 19);
+     reading as `policy:` with no keys ([the policy bundles](0026-notaio-bundles-verified-in-shadow.md)). No gate is spelled `allow_any_authenticated: true` (decision 19);
    - a duplicate value in one list: refused (a copy-paste mistake that looks like two groups).
    The match stays on the existing groups source (`groups` plus `roles`, or `groups_claim`).
    The `403` text no longer names the required values: "not in a required group". Today's message
@@ -148,7 +148,7 @@ What is already true and this ADR builds on (verified in the source):
    (`crates/mediatore/src/config.rs`) with `#[serde(deny_unknown_fields)]` on the entry type, so a
    typo (`group:` for `groups:`) is a start error, never an entry with no groups.
 
-   *Amended by [ADR-0074](0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md)
+   *Amended by [the namespace issuers](0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md)
    (2026-11-27):* an entry gains `issuers`, the issuers whose tokens its groups are read from. A
    token qualifies only when its issuer is listed and its groups intersect; a token of another
    issuer gets the answer of an unqualified caller. With two or more issuers every entry lists its
@@ -192,7 +192,7 @@ What is already true and this ADR builds on (verified in the source):
    tenant's group can no longer read or delete the sandbox they created through the broker. The
    maintainer chose this over letting the owner check stand alone: access to a namespace is its
    group's, end to end. The cost is stated in Consequences: the sandbox runs to its TTL unless a
-   cluster administrator deletes the `AgentSandbox` (the break-glass path, decision 7). ADR-0045's
+   cluster administrator deletes the `AgentSandbox` (the break-glass path, decision 7). [the workload output](0045-a-sandbox-workloads-output-streamed-to-its-owner.md)'s
    rule is untouched and now stricter in practice: only the claim's subject may read its output, and
    only while in the namespace's groups. A namespace not in the map, and a namespace the caller does
    not qualify for, are both `404 not_found` on `GET` and `DELETE`, the same answer as a listed
@@ -240,13 +240,13 @@ What is already true and this ADR builds on (verified in the source):
    tenant's groups, `403` for the caller in the tenant's groups who is not the subject, and the claim
    still exists after both).
 
-8. **Pool and policy stay same-namespace; ADR-0044 decision 6 is amended, and exactly this
+8. **Pool and policy stay same-namespace; [the pool selection](0044-a-sandbox-selects-its-pool-by-label.md) decision 6 is amended, and exactly this
    moves.** A `poolRef` and a `poolSelector` are resolved in the sandbox's namespace, which is the
    resolved namespace of decision 4: a pool in `team-a` is claimed by a claim in `team-a`, and no
-   selector or name reaches another namespace's pool (ADR-0044 decision 6's last sentence stands).
-   The `policyRef` is resolved as ADR-0026 decision 6 amended: the sandbox's own namespace first,
-   then `policy.namespaces` in order. What changes in ADR-0044 decision 6: the sentence "who may
-   claim from a pool is still the namespace RBAC question of ADR-0008 decision 5" described a
+   selector or name reaches another namespace's pool ([the pool selection](0044-a-sandbox-selects-its-pool-by-label.md) decision 6's last sentence stands).
+   The `policyRef` is resolved as [the policy bundles](0026-notaio-bundles-verified-in-shadow.md) decision 6 amended: the sandbox's own namespace first,
+   then `policy.namespaces` in order. What changes in [the pool selection](0044-a-sandbox-selects-its-pool-by-label.md) decision 6: the sentence "who may
+   claim from a pool is still the namespace RBAC question of [the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md) decision 5" described a
    boundary that, for a request through the broker, was the issuer gate alone (the broker's
    `ServiceAccount` creates the resource, so Kubernetes RBAC applied to the broker, not to the
    person). That boundary is now the broker's per-namespace group check (decisions 3 and 4) for
@@ -262,7 +262,7 @@ What is already true and this ADR builds on (verified in the source):
    (`deploy/policy-bundles`) as today; with `policy` absent nothing is read. Tests:
    `a_selector_in_team_a_matches_only_team_as_pools` and
    `a_pool_ref_naming_another_namespaces_pool_is_carried_as_a_plain_name_in_the_resolved_namespace_only`
-   (`crates/mediatore-api/src/lib.rs`), and the existing ADR-0026 tests unchanged. The broker has no pool
+   (`crates/mediatore-api/src/lib.rs`), and the existing [the policy bundles](0026-notaio-bundles-verified-in-shadow.md) tests unchanged. The broker has no pool
    lookup of its own: banlieue matches a selector, and answers `PoolNotFound` for a name, in the
    sandbox's namespace. So the tests pin what the broker controls: the `AgentSandbox` it writes lands
    in the one resolved namespace and nowhere else, carrying `poolSelector` or `poolRef` exactly as
@@ -271,7 +271,7 @@ What is already true and this ADR builds on (verified in the source):
    (`the_claim_is_owned_labelled_and_copies_the_spec`, `crates/mediatore-claims/src/sandbox.rs`). The
    `PoolNotFound` itself is banlieue's and is not asserted here.
 
-   *Amended 2026-11-19 by [ADR-0054](0054-which-policies-a-namespace-may-name.md): the policy sentence
+   *Amended 2026-11-19 by [the policy namespaces](0054-which-policies-a-namespace-may-name.md): the policy sentence
    above no longer holds. A `policyRef` is resolved in the namespaces the sandbox's own namespace draws
    from, itself alone by default or the list written for it under `policy.sources`; it is not looked up
    across `policy.namespaces`. The pool half of this decision stands as written. A tenant namespace
@@ -286,7 +286,7 @@ What is already true and this ADR builds on (verified in the source):
    once the map is set, decision 3). Put
    plainly: a claim created before the move to the map is unreachable (`404`) unless the operator
    lists its old namespace in the map
-   (ADR-0034: the record is rebuilt from the `AgentSandbox` resource and its status, so the
+   ([the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md): the record is rebuilt from the `AgentSandbox` resource and its status, so the
    truth is the resource's `metadata.namespace`; the field is its copy for the paths that hold a
    record and not a resource: `exit`, `report`, `get_claim_by_name` in `dev_mode`). `ClaimResponse`
    gains `namespace`, always present (an `Option<String>` on the wire, `crates/mediatore-proto`,
@@ -330,7 +330,7 @@ What is already true and this ADR builds on (verified in the source):
     RBAC. No test is added: the existing `make kind-e2e-sandbox` cases (admin, impersonated stranger,
     listed broker, `ServiceAccount`) are the proof and must stay green.
 
-    *Amended by [ADR-0072](0072-a-hand-created-sandbox-names-only-an-issuer-its-creator-can-come-from.md)
+    *Amended by [the declarative issuers](0072-a-hand-created-sandbox-names-only-an-issuer-its-creator-can-come-from.md)
     (2026-11-27):* the declarative requester is no longer unchanged when the broker trusts several
     issuers. A sandbox the broker did not create through `POST /v1/claims` may name only an issuer
     of `sandboxes.declarative_issuers` (none by default once two or more issuers are trusted), and
@@ -380,7 +380,7 @@ What is already true and this ADR builds on (verified in the source):
     (`crates/mediatore-api/src/lib.rs`) and `a_404_from_the_api_server_is_the_catch_all_error`
     (`crates/mediatore-claims/src/sandbox.rs`).
 
-    *Amended by [ADR-0074](0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md)
+    *Amended by [the namespace issuers](0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md)
     (2026-11-27):* also refused at start, naming the key and the namespace: with two or more
     issuers, an entry without `issuers`; on any entry, an empty `issuers`, a value that is not an
     `issuers[].url` byte for byte, or an issuer listed twice. The per-namespace line names the
@@ -398,8 +398,8 @@ What is already true and this ADR builds on (verified in the source):
 16. **The CLI.** `mediatore sandbox create --namespace <ns>` sends `namespace`; omitted, it sends
     nothing and, against a broker with the map, prints the broker's `400 namespace_required`
     message as the error; against a single-namespace broker it says on stderr, one line, which
-    namespace the broker used (the response's `namespace`), in the way ADR-0044 decision 3 says the
-    pool default. `sandbox get`, `sandbox delete` and `sandbox logs` (ADR-0045; pending, with that
+    namespace the broker used (the response's `namespace`), in the way [the pool selection](0044-a-sandbox-selects-its-pool-by-label.md) decision 3 says the
+    pool default. `sandbox get`, `sandbox delete` and `sandbox logs` ([the workload output](0045-a-sandbox-workloads-output-streamed-to-its-owner.md); pending, with that
     ADR, since the command does not exist yet) take `--namespace`
     and send it as `?namespace=`; omitted, nothing is sent (the broker's answer decides, decision 5).
     If a response's `namespace` differs from the flag the user gave, the CLI prints an error naming
@@ -421,7 +421,7 @@ What is already true and this ADR builds on (verified in the source):
 
 17. **The issuer and sandboxes blocks reject unknown keys.** Today only `AudienceConfig`
     carries `#[serde(deny_unknown_fields)]` (`crates/mediatore/src/config.rs`, added by
-    [ADR-0040](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md) for the
+    [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md) for the
     same reason: a misspelled `inject` must not fall back to the default silently). `IssuerConfig`
     (`crates/mediatore-entra/src/lib.rs`) and `SandboxesSection` do not, so a binary that predates
     this ADR, given `required_groups` or `sandboxes.namespaces`, ignores the key, and an issuer
@@ -457,7 +457,7 @@ What is already true and this ADR builds on (verified in the source):
     meant. Tests: `startup_logs_the_gate_form_per_issuer`,
     `startup_logs_single_open_namespace_without_a_map`.
 
-    *Amended by [ADR-0074](0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md)
+    *Amended by [the namespace issuers](0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md)
     (2026-11-27):* the `namespace groups` line gains `issuers=`, the entry's issuers, or the one
     issuer followed by `(the only issuer)` when the entry lists none.
 
@@ -498,7 +498,7 @@ What is already true and this ADR builds on (verified in the source):
   the typos into start errors, but the mapping is a security configuration and is reviewed as one.
 - **What a mapping mistake can and cannot do.** It can place a sandbox in a namespace the person
   should not use, consuming that tenant's pool and running under that tenant's policy
-  (ADR-0026). It cannot read or delete another tenant's sandboxes (decisions 5 and 7), cannot reach
+  ([the policy bundles](0026-notaio-bundles-verified-in-shadow.md)). It cannot read or delete another tenant's sandboxes (decisions 5 and 7), cannot reach
   another namespace's pool (decision 8) and cannot change what a token is minted for: audiences and
   the sandbox's policy are the same checks as before. A claim in the wrong namespace is visible in
   the audit line (decision 13) and the `AgentSandbox`'s namespace.
@@ -524,7 +524,7 @@ What is already true and this ADR builds on (verified in the source):
   namespace, the delegated-session Secrets are removed by release and the sweep, not by Kubernetes
   garbage collection (`owner_refs`). The test in decision 9 is what makes that safe; a Secret that
   outlived its sandbox is sealed under the sandbox's UID and bounded by its envelope expiry
-  (ADR-0013, ADR-0035), as R-33 already accepts for a deleted envelope.
+  ([the Dex path](0013-dex-session-delegation.md), [the delegated session](0035-a-requesters-own-session-delegated-at-claim-time.md)), as R-33 already accepts for a deleted envelope.
 - **Not changed:** every token's shape, the SPIFFE ID scheme (the claim's identity is its UID,
   not its namespace), the sandbox API on the node mTLS listener, the admission policy, the CRD, the
   store's Kubernetes objects and banlieue.
@@ -580,16 +580,16 @@ Answered by the maintainer on 2026-11-17 and folded into the decisions above.
    `policy.namespaces` is not widened by the map and no per-tenant bundle Role is added
    (decision 8).
 
-   *Reopened 2026-11-19 by [ADR-0054](0054-which-policies-a-namespace-may-name.md) for
+   *Reopened 2026-11-19 by [the policy namespaces](0054-which-policies-a-namespace-may-name.md) for
    `policy.egress: enforce`. The answer was given while naming a policy granted nothing. Under `enforce`
    the policy a sandbox names decides part of what it reaches, and every tenant whose namespace draws
    from one policy namespace may name every policy in it: the signed bundle carries no subjects, so
-   the broker has nothing to tell the tenants apart with. ADR-0054 recommends, and its open question 1
+   the broker has nothing to tell the tenants apart with. [the policy namespaces](0054-which-policies-a-namespace-may-name.md) recommends, and its open question 1
    was answered so, that an operator who needs tenants apart under `enforce` keeps each tenant's
    policies in a namespace only that tenant draws from (a `policy.namespaces` line, a bundle `Role`
    and a `policy.sources` entry each); one shared namespace stays right for `shadow`, and for policies
    every mapped tenant is meant to have. A check by subject (which groups may use a policy) is not
-   built: it waits on notaio's bundle carrying `subjects.groups` (ADR-0054 decision 7).*
+   built: it waits on notaio's bundle carrying `subjects.groups` ([the policy namespaces](0054-which-policies-a-namespace-may-name.md) decision 7).*
 6. **Top-level unknown keys are rejected in this change** (decision 17).
 7. **Decision 19 refuses at start immediately,** with no warn-only release.
 
@@ -615,11 +615,11 @@ Answered by the maintainer on 2026-11-17 and folded into the decisions above.
   `mediatore` (`SandboxesSection`, validation, startup log), `mediatore-client` (`--namespace`),
   `mediatore-claims` (the Secrets' cleanup in another namespace).
 - [x] Docs: `README.md` status table, `docs/guides` (the config reference and a multi-tenant
-  example with placeholder groups), the ADR-0008 Namespace paragraph and ADR-0044 decision 6 gain a
-  pointer to this ADR, ADR-0017's `required_group` text gains one.
+  example with placeholder groups), the [the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md) Namespace paragraph and [the pool selection](0044-a-sandbox-selects-its-pool-by-label.md) decision 6 gain a
+  pointer to this ADR, [the issuer profiles](0017-issuer-profiles.md)'s `required_group` text gains one.
 - [x] Threat-model full pass (`rules/threat-modeling.md`): every section, TB-1 and TB-2 rows as above,
   A-9 re-read, the namespace map as an asset, the residual-risk entry with its *Revisit when*, the
-  Mermaid diagram checked, the header stamp bumped (date and ADR range to ADR-0046).
+  Mermaid diagram checked, the header stamp bumped (date and ADR range to [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)).
 - [ ] (open, manual, build host) `make kind-e2e-sandbox` with a second namespace, run by hand before release
   (`.claude/rules/testing.md`; a cluster is needed and the tier is not in CI): `make kind-delete && make kind-e2e-ci KIND_E2E_SUITES=kind-e2e-sandbox`
   (plus the provider and CLI variables the host needs). Not run for this change.

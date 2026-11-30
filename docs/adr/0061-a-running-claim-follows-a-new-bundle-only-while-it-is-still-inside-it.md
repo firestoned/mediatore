@@ -40,8 +40,8 @@ It is not enough in two places that exist today:
 
 A mint, `/v1/me` and the gateway's answer already repeat the rest of admission:
 `claims_bundle` finds the bundle by the recorded `uid`, verified and unexpired, signed for a
-namespace the claim's namespace still draws from (ADR-0054); `effective_in` keeps only the
-audiences the bundle still grants inside the ceiling, applies ADR-0055 decision 3 to a team
+namespace the claim's namespace still draws from ([the policy namespaces](0054-which-policies-a-namespace-may-name.md)); `effective_in` keeps only the
+audiences the bundle still grants inside the ceiling, applies [the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md) decision 3 to a team
 audience, and caps the lifetime.
 
 Two further cases arrive when the guest renders its jail from the bundle's knobs and tools
@@ -70,7 +70,7 @@ every new version leaves the two gaps above. The rule here sits between them.
    so a change the sandbox is already inside never ends it.
 
 2. **The record keeps what the guest was handed.** A new field on the claim's record,
-   `rendered`, written once by compare-and-set (ADR-0057) when `GET /v1/me` first answers `200`
+   `rendered`, written once by compare-and-set ([the claim record](0057-a-claims-record-written-by-compare-and-set-and-bound-to-its-sandbox.md)) when `GET /v1/me` first answers `200`
    for the claim, and never overwritten:
    - the bundle's version and the SHA-256 of its verified payload;
    - the routes as `/v1/me` answered them (audience, endpoint, rules) and the egress list.
@@ -84,7 +84,7 @@ every new version leaves the two gaps above. The rule here sits between them.
    they cannot disagree:
    - **Admission** (`PolicyUnresolved`, `LeaseExceeded`): the claim would be admitted under
      `current`. The policy's name still resolves, in the namespace's sources, to the same `uid`
-     (ADR-0054); `ttl_seconds` is within `current`'s `lease.maxDurationSeconds`. The audiences are
+     ([the policy namespaces](0054-which-policies-a-namespace-may-name.md)); `ttl_seconds` is within `current`'s `lease.maxDurationSeconds`. The audiences are
      already filtered per answer and are not a leg here. Eligibility by group joins this leg when
      it exists (`NotEligible`).
    - **What the guest rendered** (`RenderedWider`): every route `rendered` holds is covered by a
@@ -130,7 +130,7 @@ Decided 2026-11-21 by the maintainer: each at its recommendation.
    is possible for a narrowing and not in general. *Recommendation:* refuse (decision 4) now, and
    revisit with D4, when the guest gains a reason to re-read the bundle at all.
 2. **Release the claim, or leave it to its owner?** The broker already releases a claim on the
-   workload's exit (ADR-0033) and on the subject's `DELETE`. *Recommendation:* leave it; the
+   workload's exit ([the one-shot workload](0033-a-one-shot-workload-the-restart-policy-and-the-claim-released-when-it-is-done.md)) and on the subject's `DELETE`. *Recommendation:* leave it; the
    condition tells the owner, the deadline bounds the VM, and the broker gains no new release
    path. Revisit if refused claims hold pool members long enough to matter.
 3. **The version in the token (D6).** With this rule a claim spans versions. *Recommendation:*
@@ -202,4 +202,4 @@ amendments made at implementation:
 ## What is not decided here
 
 The knob and tool legs and their tests (phase 3, with D4), eligibility by group (its own ADR, per
-ADR-0054 decision 7), and the token's policy claim (D6).
+[the policy namespaces](0054-which-policies-a-namespace-may-name.md) decision 7), and the token's policy claim (D6).

@@ -30,25 +30,25 @@ whole broker.
 What the code does today (`serve_claim`, `crates/mediatore-guest/src/guest.rs`):
 
 - **Three ways to reach a registry, two of which skip the policy.** A registry that is a
-  gateway-placed audience (ADR-0043) is pulled through the claim's egress proxy (its pull
+  gateway-placed audience ([the person registry credential](0043-a-persons-registry-credential-is-placed-at-the-gateway-the-vm-never-sees-it.md)) is pulled through the claim's egress proxy (its pull
   listener, `--pull-listen`/`--pull-host`) and the gateway's inject port. The authorizer checks it
   against the claim's allowlist, and the route's rules apply. Every other registry is pulled **by
   root, before the proxy exists**:
-  - `reach: segment` (ADR-0029): a registry on the sandbox segment, reached at layer 2. No gateway
+  - `reach: segment` ([the image pull on a routeless segment](0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md)): a registry on the sandbox segment, reached at layer 2. No gateway
     sees the connection.
-  - `reach: relay` (ADR-0038): the relay's fourth leg, a `tcp_proxy` on `RELAY_REGISTRY_PORT` to
+  - `reach: relay` ([the registry leg](0038-the-pull-reaches-the-operators-registry-through-a-fourth-relay-leg.md)): the relay's fourth leg, a `tcp_proxy` on `RELAY_REGISTRY_PORT` to
     one fixed address. The connection goes through a gateway VM, but not through the authorizer.
     The leg has no identity, no claim and no policy, and any claim on any pool member reaches the
     same upstream.
 - **The list of registries is broker-global.** `registries[]` in the broker's configuration
   names the registries and their reach. Every namespace sees the same set, and a claim whose image
-  is on one is admitted whatever its namespace's policy says (ADR-0029 decision 1's refusal is
+  is on one is admitted whatever its namespace's policy says ([the image pull on a routeless segment](0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md) decision 1's refusal is
   "not a declared registry", not "not your registry").
 - **The rest of the egress is already per namespace.** The claim's allowlist at the gateway is the
-  union of its audiences' endpoints and its policy bundle's direct `egress[]` (ADR-0030). Team
-  audiences are signed per namespace and resolve only for a claim in that namespace (ADR-0055
+  union of its audiences' endpoints and its policy bundle's direct `egress[]` ([the policy egress](0030-policy-egress-enforced-at-the-gateway.md)). Team
+  audiences are signed per namespace and resolve only for a claim in that namespace ([the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md)
   decision 3), and a running claim follows a newer bundle only while it is still inside it
-  (ADR-0061).
+  ([the bundle follow rule](0061-a-running-claim-follows-a-new-bundle-only-while-it-is-still-inside-it.md)).
 
 So the only egress a namespace's policy does not govern is the pull, the one fetch that decides
 what code runs in the sandbox.
@@ -57,21 +57,21 @@ what code runs in the sandbox.
 
 1. **In a gateway-era environment, every image pull goes through the claim's egress proxy and a
    gateway.** The guest starts the claim's proxy before the pull for every claim, not only for a
-   placed registry (ADR-0043's reorder becomes the only order). Root's puller reaches the registry
+   placed registry ([the person registry credential](0043-a-persons-registry-credential-is-placed-at-the-gateway-the-vm-never-sees-it.md)'s reorder becomes the only order). Root's puller reaches the registry
    through the proxy's pull listener alone. The proxy sends the request to a gateway as it sends
    the workload's: a placed route to the inject port, any other route as a `CONNECT` tunnel on the
    data port under the claim's SVID. The authorizer decides it against the claim's allowlist like
    any other request. A pull the allowlist does not admit is refused at the gateway, the claim
-   fails before the jail (ADR-0021 decision 6), and the log names the host and the refusal.
+   fails before the jail ([the sandbox filesystem](0021-sandbox-filesystem-tmpfs-and-rootfs-from-the-registry.md) decision 6), and the log names the host and the refusal.
 
 2. **The registries a claim may pull from are its namespace's, from signed bundles.** A registry
    is an audience marked `role: registry` (open question 1), declared in a `SandboxAudience` bundle
-   (ADR-0055): a platform audience that a namespace's policy grants, or a team audience locked to
-   that namespace (ADR-0055 decision 3). A claim may pull an image only from a registry its
+   ([the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md)): a platform audience that a namespace's policy grants, or a team audience locked to
+   that namespace ([the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md) decision 3). A claim may pull an image only from a registry its
    allowlist reaches. The broker refuses a claim whose image is on any other registry at the
    front door (`400 registry_not_granted`), and on the declarative path a `Failed` sandbox with
    that reason. The refusal reads the same whether the registry exists in another namespace or
-   not at all (ADR-0055 decision 3's rule, so a refusal tells a tenant nothing about another
+   not at all ([the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md) decision 3's rule, so a refusal tells a tenant nothing about another
    tenant).
 
 3. **The pull listener serves every route kind.** Today `handle_pull` refuses a host whose route
@@ -81,7 +81,7 @@ what code runs in the sandbox.
    so the registry's certificate is checked by the proxy against the route's CA. The listener
    still serves the one registry host the guest names (`not_the_pull_host` for any other), still
    binds on loopback at a port no jail rule lists, and still runs under the claim's `sb-` user and
-   SVID (ADR-0043 decision 3).
+   SVID ([the person registry credential](0043-a-persons-registry-credential-is-placed-at-the-gateway-the-vm-never-sees-it.md) decision 3).
 
 4. **The bypasses are removed, not left as options.** With `gateways` set:
    - the broker refuses to start with any `registries[]` entry (the list moves to bundles,
@@ -99,7 +99,7 @@ what code runs in the sandbox.
 
 5. **The pull is held to the same rules as the workload, with one difference.** The route's
    `rules` apply to the pull's requests (method and path; a placed registry audience already
-   admits only the read paths of the registry API, ADR-0043 decision 1). A tunnelled route cannot
+   admits only the read paths of the registry API, [the person registry credential](0043-a-persons-registry-credential-is-placed-at-the-gateway-the-vm-never-sees-it.md) decision 1). A tunnelled route cannot
    be matched by path at the gateway, which sees only `host:port`. The proxy applies the rules
    before it dials, as it does for the workload. The difference: a `role: registry` audience is
    **pull-only**. The proxy's pull listener serves it and the workload's listener refuses it
@@ -109,7 +109,7 @@ what code runs in the sandbox.
    grants a second, ordinary audience for it, with its own rules.
 
 6. **The identity plane is not workload egress, and stays on the relay.** The relay's SPIRE
-   attestation, broker and bundle legs (ADR-0027, ADR-0037) carry the node's own traffic before it
+   attestation, broker and bundle legs ([the control relay](0027-control-plane-relay-on-the-egress-gateway.md), [the SPIRE bundle fetch](0037-the-pool-fetches-its-spire-bundle-at-boot-through-the-relay.md)) carry the node's own traffic before it
    has an identity to present. No workload byte uses them, and the jail's table does not list them
    beyond the broker's leg it already names. They are unchanged here, and the threat model says
    so. The pool VM's own image (the ISO or disk banlieue boots) is not pulled by the guest, and is
@@ -117,8 +117,8 @@ what code runs in the sandbox.
 
 7. **The follow rule applies to the pull's route as to any other.** A newer bundle that removes
    the registry from a running claim's allowlist refuses that claim's next pull under
-   `policy.follow: enforce` (ADR-0061). A claim pulls once, at start, so this matters only for a
-   claim that restarts its workload (ADR-0033).
+   `policy.follow: enforce` ([the bundle follow rule](0061-a-running-claim-follows-a-new-bundle-only-while-it-is-still-inside-it.md)). A claim pulls once, at start, so this matters only for a
+   claim that restarts its workload ([the one-shot workload](0033-a-one-shot-workload-the-restart-policy-and-the-claim-released-when-it-is-done.md)).
 
 8. **Nothing else on the pool VM dials out, and the host table is up before anything could.**
    Open question 4 found exits in the image that the host table either does not see or is not
@@ -144,7 +144,7 @@ what code runs in the sandbox.
    - `image/check.sh` asserts each of these, and the pool's live proof reads the boot's journal for
      any `mediatore-host drop:` line and the conntrack table for any flow that is not to a gateway.
 
-9. **The pull has bounds of its own, and they are in the code.** ADR-0038 decision 7(f) says the
+9. **The pull has bounds of its own, and they are in the code.** [the registry leg](0038-the-pull-reaches-the-operators-registry-through-a-fourth-relay-leg.md) decision 7(f) says the
    pull "runs before the jail, bounded at fifteen seconds". The puller has no such bound
    (`crates/mediatore-guest/src/image.rs`, `Puller::new`, `with_placed_registry` and
    `build_client` set no timeout), so a registry that stalls holds the claim until its TTL. And
@@ -155,23 +155,23 @@ what code runs in the sandbox.
      with the host named;
    - **a deadline for the whole pull,** `MEDIATORE_PULL_DEADLINE_SECS`, default 900, refused at
      start above the claim's longest TTL; past it the claim fails before the jail, as any failed
-     pull does (ADR-0021 decision 6);
+     pull does ([the sandbox filesystem](0021-sandbox-filesystem-tmpfs-and-rootfs-from-the-registry.md) decision 6);
    - the gateway's limits stay as they are: a tunnel is cut only past `TUNNEL_MAX_SECS` (86400),
      and the inject listener's `INJECT_STREAM_IDLE_SECS` (300) and `INJECT_MAX_STREAM_SECS` (3600)
      are wider than the guest's own. The guest's bound is the one that decides, and it fails
      first and says why;
-   - ADR-0038 decision 7(f) is amended to point here.
+   - [the registry leg](0038-the-pull-reaches-the-operators-registry-through-a-fourth-relay-leg.md) decision 7(f) is amended to point here.
 
 ## Consequences
 
 - **No path from a pool member to a registry skips the authorizer.** The pull, like every other
   request, is decided per claim, against the namespace's signed policy, at a gateway that logs it
-  (and reports it to the broker once ADR-0062 lands).
+  (and reports it to the broker once [the gateway decision reports](0062-the-gateway-reports-its-decisions-to-the-broker.md) lands).
 - **A team chooses its registries in its own bundles.** A platform registry is granted per
   namespace by policy, and a team registry is the team's own audience. The broker's operator no
   longer edits a global list for a team to pull from a new mirror.
 - **Every image's layers go through a gateway.** Today only a placed registry's do. This is the
-  cost ADR-0043 open question 4 named, now for every claim: start time, gateway bandwidth and
+  cost [the person registry credential](0043-a-persons-registry-credential-is-placed-at-the-gateway-the-vm-never-sees-it.md) open question 4 named, now for every claim: start time, gateway bandwidth and
   memory, and the stream limits (`INJECT_STREAM_IDLE_SECS`, `INJECT_MAX_STREAM_SECS`, and the data
   plane's own for a tunnel). It is measured before the ADR is accepted (open question 3).
 - **The guest's order is one order.** Proxy, then pull, for every claim. A proxy that fails to
@@ -179,7 +179,7 @@ what code runs in the sandbox.
   segment and relay reaches, and the tests that pin them are removed.
 - **A registry that redirects blobs to another host** (a cloud store) needs that host in the
   registry audience's endpoints, under the same policy, or the pull fails with the host named
-  (ADR-0038 decision 2's refusal, kept).
+  ([the registry leg](0038-the-pull-reaches-the-operators-registry-through-a-fourth-relay-leg.md) decision 2's refusal, kept).
 - **Breaking for a gateway-era deployment that uses `reach: segment` or `reach: relay`.** The
   migration moves each `registries[]` entry into a `SandboxAudience` bundle and grants it in the
   policies of the namespaces that pull from it. The broker's start refusal and the guest's boot
@@ -195,7 +195,7 @@ what code runs in the sandbox.
   claim. That is the bypass the operator's rule forbids.
 - **An authorizer on the relay leg.** It would duplicate the data plane's identity, allowlist and
   logging on a second listener. The data plane already does all of that for the claim's SVID.
-- **Pull as the node identity, at the gateway.** Rejected by ADR-0043 open question 2 for the
+- **Pull as the node identity, at the gateway.** Rejected by [the person registry credential](0043-a-persons-registry-credential-is-placed-at-the-gateway-the-vm-never-sees-it.md) open question 2 for the
   same reasons: it widens TB-17 and lets a node identity act for a claim.
 
 ## Open questions
@@ -287,7 +287,7 @@ Not yet, and why:
   (`sandboxpolicy-types` v0.7.0). Until notaio carries it and the pin moves, a broker under
   `policy.audience_definitions.mode: bundles` with `gateways` refuses every image (fail closed). An older broker would
   ignore the field and serve a registry audience to the workload, so the broker moves first.
-  *Amended 2026-11-28: done. notaio v0.9.1 (its ADR-0022) carries `role: api | registry` on the definition, signs a
+  *Amended 2026-11-28: done. notaio v0.9.1 (its [the registry pull credentials](0022-registry-pull-credentials-from-the-broker.md)) carries `role: api | registry` on the definition, signs a
   registry under `audience-bundle/v2` (a consumer before that release refuses it at the schema check, so the order
   of rollout no longer matters) and lints it read-only (`L037`). The pin moved the same day, and the role maps one to
   one onto this ADR's: the catalog checks `L037` again (`audience_of`, stricter than decision 2 here, since an empty
@@ -298,12 +298,12 @@ Not yet, and why:
   units in `crates/mediatore-claims/src/audience.rs` and `watch.rs`, `the_shadow_comparison_counts_the_registry_role`,
   and over real listeners `a_signed_registry_audience_is_granted_pulled_from_and_kept_from_the_workload`. One thing
   the file can say and a bundle cannot yet: a registry on the operator's PKI (`ca_file`; a `caRef` is `NotBuilt`).*
-- **The puller answers no challenge through the proxy.** It sends no credential and follows no redirect (ADR-0043
+- **The puller answers no challenge through the proxy.** It sends no credential and follows no redirect ([the person registry credential](0043-a-persons-registry-credential-is-placed-at-the-gateway-the-vm-never-sees-it.md)
   decision 2), so a registry whose anonymous pull needs a token from a realm is not served by a tunnelled route; a
   pull-through mirror that answers anonymously, or a placed credential, is. The kind tier will show which the
   operator's mirror is.
 - **Decision 8, two findings when it was started.** the pool image is shared by direct
-  pools, which need `systemd-resolved` for their DNS rule (ADR-0020), so the masks must apply only where the host table
+  pools, which need `systemd-resolved` for their DNS rule ([the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md)), so the masks must apply only where the host table
   loads; and `/etc/mediatore/gateways` and the guest's env are written by the deployment layer's cloud-config stage,
   so a host table ordered before `network-pre.target` may run before its inputs exist and skip itself
   (`ConditionPathExists`). Both need the stage the deployment layer writes in, checked on a pool member's boot.
@@ -336,7 +336,7 @@ Not yet, and why:
       stand-in gateway's tunnel as the claim, the same route refused to the jail)
 - [ ] A kind tier: a claim pulls through a gateway, a claim in another namespace is refused the
       same registry, the relay has no registry leg
-- [x] Guides, README, roadmaps 06 and 10, ADR-0029, ADR-0038 (superseded, decision 7(f) too) and ADR-0043
+- [x] Guides, README, roadmaps 06 and 10, [the image pull on a routeless segment](0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md), [the registry leg](0038-the-pull-reaches-the-operators-registry-through-a-fourth-relay-leg.md) (superseded, decision 7(f) too) and [the person registry credential](0043-a-persons-registry-credential-is-placed-at-the-gateway-the-vm-never-sees-it.md)
       amended (2026-11-22)
 - [x] Threat model full pass (2026-11-22): TB-15 narrowed, TB-11 rewritten, TB-13 one row, R-13 revised, R-25
       withdrawn, R-63 to R-65 new, the stamp bumped

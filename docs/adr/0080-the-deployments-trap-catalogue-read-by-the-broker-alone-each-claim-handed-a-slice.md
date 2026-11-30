@@ -42,18 +42,18 @@ So, once a catalogue is served:
 
 - **A jailed workload** learns only the entries drawn for it, as decoys it sees. Which other
   entries exist it cannot read from the jail.
-- **Root on a pool VM** (ADR-0070's actor: an escape, a compromised image) holds the node SVID
+- **Root on a pool VM** ([the tripwires beyond the sandbox](0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)'s actor: an escape, a compromised image) holds the node SVID
   and can read the **whole catalogue**: from the guest's memory, or by calling `GET /v1/me`
   itself, as often as it likes.
-- **Under ADR-0069 decision 4 as written**, the catalogue would sit in notaio's policy bundle,
+- **Under [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 4 as written**, the catalogue would sit in notaio's policy bundle,
   which notaio publishes as the ConfigMap `<policy>-bundle` in the policy's own namespace (the
   policy bundle guide; `deploy/policy-bundles/rbac.yaml` applies the broker's read Role to
   `sandboxes`, "where the pool and the sandboxes already live"). Its readers are then not only
-  "the policy repository's readers" (ADR-0069's consequence) but **whoever may read ConfigMaps
+  "the policy repository's readers" ([the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)'s consequence) but **whoever may read ConfigMaps
   in that namespace**: in the default layout the tenants who create `AgentSandbox`es there, and
   anyone bound to Kubernetes' built-in `view` role, which grants ConfigMaps and not Secrets.
 
-The catalogue's value is exactly that an attacker has not read it: ADR-0069's red-team
+The catalogue's value is exactly that an attacker has not read it: [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)'s red-team
 simulation (`a_prober_that_avoids_every_seed_still_trips_within_n_probes_with_a_deployment_catalogue`,
 `draw.rs`) gives a prober who avoids every public seed 19.5% of the traps avoided with a
 deployment catalogue against 42.6% without. A catalogue the tenants can read is worth little
@@ -77,12 +77,12 @@ the policy and the catalogue in one object.
    absent by default (no catalogue, today's draw):
    - **`bundle`, signed by notaio.** A notaio kind of its own (`SandboxTrapCatalogue`), linted
      for shape and signed with the same DSSE envelope and keys as the policy bundles
-     (ADR-0026 decision 2: the broker trusts only `policy.trusted_keys`), under a payload type
+     ([the policy bundles](0026-notaio-bundles-verified-in-shadow.md) decision 2: the broker trusts only `policy.trusted_keys`), under a payload type
      of its own so that no policy or audience bundle can verify as a catalogue, nor the
      reverse. notaio publishes it as a **Secret**, `<name>-traps` (key `traps.dsse.json`), in
      **notaio's own namespace**, named in `tripwires.catalogue.namespace` and `.name`. The
      broker reads it with a Role there granting `get` on that one `resourceNames` entry and
-     nothing else (`deploy/trap-catalogue/rbac.yaml`, new), polled with `get` as ADR-0055
+     nothing else (`deploy/trap-catalogue/rbac.yaml`, new), polled with `get` as [the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md)
      decision 5 reads audience bundles. notaio keeps no write in the broker's namespace, so it
      gains no reach over the broker's own Secrets.
    - **`file`, the operator's own.** A JSON `TrapCatalogue` at `tripwires.catalogue.file`,
@@ -98,10 +98,10 @@ the policy and the catalogue in one object.
    the built-in `view` role.
 
 3. **The replay floor, for `bundle`.** The broker keeps a version floor per catalogue, under
-   notaio's floor rule and in the store with the others (a `PolicyFloor` named as ADR-0055
+   notaio's floor rule and in the store with the others (a `PolicyFloor` named as [the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md)
    names the audience floors, under notaio's floor name `traps/<name>`): a lower version is
    refused after a restart too, and the same version with another content digest is refused.
-   The floor moves only after the floor write succeeds, then the catalogue is used (ADR-0026
+   The floor moves only after the floor write succeeds, then the catalogue is used ([the policy bundles](0026-notaio-bundles-verified-in-shadow.md)
    decision 4's order). `file` has no floor: a rollback of the file is a rollback of the
    broker's configuration, the operator's act.
 
@@ -135,7 +135,7 @@ the policy and the catalogue in one object.
 5. **Nothing else reads the catalogue.** The broker's process memory, the Secret, and its
    source in the operator's or notaio's repository. The gateway, the proxy, the CLI, the
    `AgentSandbox` status and every tenant-facing route carry no part of it. `status.tripwires`
-   carries a trap's name only once that trap was used (ADR-0069 decision 9), as today.
+   carries a trap's name only once that trap was used ([the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 9), as today.
 
 ## Security analysis
 
@@ -158,24 +158,24 @@ the policy and the catalogue in one object.
 - notaio gains a kind, a payload type and a publication target in its own namespace; until it
   ships them, `source: file` is the way in. The bundle guide's "Traps: not yet in the bundle"
   section is rewritten to say the catalogue is not in the bundle at all.
-- `P017` is not needed and is not asked of notaio; ADR-0069 decision 4 is superseded.
+- `P017` is not needed and is not asked of notaio; [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 4 is superseded.
 - One more Secret (`mediatore-traps-slice`), one more floor object, one more Role.
-- ADR-0069's red-team number must be measured again with slices, and its live number still
+- [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)'s red-team number must be measured again with slices, and its live number still
   needs a deployment catalogue, which `source: file` makes possible without notaio.
 - Readers of the source repository (the operator's or notaio's) still read the catalogue:
   accepted, and the narrowest set that can review it.
 
 ## Alternatives rejected
 
-- **The `traps` section of each policy bundle** (ADR-0069 decision 4): its readers are the
+- **The `traps` section of each policy bundle** ([the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 4): its readers are the
   policy namespace's, tenants included, and a policy author is not necessarily trusted with the
   deployment's decoys.
-- **The broker makes the draw** and hands it to the guest: rejected by ADR-0069 for good
+- **The broker makes the draw** and hands it to the guest: rejected by [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) for good
   reasons (the draw leaves the VM and sits wherever the broker keeps it); a slice is an input
   to the draw, not the draw.
 - **A fresh random slice per request**: a VM's root asks again until it has everything.
 - **A slice stored on the record**: readable by whatever reads the record, which is the
-  `AgentSandbox` status (ADR-0034).
+  `AgentSandbox` status ([the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md)).
 - **Encrypting the catalogue to the guest** (sealed in the bundle): the guest's root is one of
   the readers this ADR narrows, and sealing does not narrow it.
 - **A ConfigMap in the broker's namespace**: the `view` role reads ConfigMaps.
@@ -201,13 +201,13 @@ the policy and the catalogue in one object.
   refused `get` on the Secret; under `source: file`, two claims' `GET /v1/me` differ and one
   claim's repeats agree.
 - Live on the homelab under `shadow`: a deployment catalogue from `source: file`, the soak, and
-  ADR-0069's red-team live number.
+  [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)'s red-team live number.
 
 ## Open questions
 
-1. **Is it worth its cost?** (ADR-0069's own question.) Recommendation: yes, and `source: file`
+1. **Is it worth its cost?** ([the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)'s own question.) Recommendation: yes, and `source: file`
    first. It is a broker-only change, it unblocks the deployment catalogue without waiting on
-   notaio, and it moves the catalogue out of the tenants' reach, which ADR-0069 decision 4
+   notaio, and it moves the catalogue out of the tenants' reach, which [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 4
    would have put it in.
    *Answered 2026-11-28 by the maintainer's acceptance: yes, `source: file` first.*
 2. **The slice fraction.** Recommendation: a quarter, with twice the kind's upper count as a
@@ -225,7 +225,7 @@ the policy and the catalogue in one object.
 
 Accepted by the maintainer on 2026-11-28, with the open questions answered by their
 recommendations. Built: decision 1, decision 2's `file` source, decision 4 whole, decision 5, and
-the superseding of ADR-0069 decision 4. Not built: decision 2's `bundle` source and decision 3's
+the superseding of [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 4. Not built: decision 2's `bundle` source and decision 3's
 floor. Where the build says more than the text:
 
 - **The slice** is `DeploymentCatalogue::slice` in `crates/mediatore-api/src/trapslice.rs`,

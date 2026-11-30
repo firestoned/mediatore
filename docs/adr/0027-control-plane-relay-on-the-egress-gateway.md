@@ -30,16 +30,16 @@ segment of banlieue
 ## Context
 
 A sandbox gets its claim identity in three steps that already exist: the SPIRE agent on the
-VM attests with the vTPM to a SPIRE server (ADR-0018), `mediatore guest` registers the node
-with the broker over the node SVID (ADR-0007, ADR-0019), and the broker creates the claim's
+VM attests with the vTPM to a SPIRE server ([TPM node attestation](0018-tpm-attestation-with-the-spiffe-plugin.md)), `mediatore guest` registers the node
+with the broker over the node SVID ([the broker identity and mutual TLS](0007-broker-identity-and-spiffe-mtls.md), [the guest ready signal](0019-guestready-after-attestation-and-registration.md)), and the broker creates the claim's
 registration entry on `Bound` so the agent issues `spiffe://<td>/banlieue/claim/<claim-uid>`
-(ADR-0004, ADR-0006). Every one of them is a connection from the VM to something that is not
+([the SPIFFE identity scheme](0004-spiffe-identity-scheme.md), [the registration entries](0006-registration-entries-as-clusterstaticentry.md)). Every one of them is a connection from the VM to something that is not
 the gateway: the SPIRE server (TCP 8081) and the broker.
 
-The network says the opposite. banlieue ADR-0109 decision 1 makes the sandbox segment layer 2
+The network says the opposite. A banlieue decision decision 1 makes the sandbox segment layer 2
 only, with no route anywhere, so that "a sandbox can reach exactly two things: other members
-of its own segment, and the proxy VMs". The gateway does not forward (ADR-0028 decision 8),
-and the segment has no resolver. ADR-0028 decision 6 nevertheless lists "the broker" as a
+of its own segment, and the proxy VMs". The gateway does not forward ([the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) decision 8),
+and the segment has no resolver. [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) decision 6 nevertheless lists "the broker" as a
 destination the sandbox's ruleset admits directly, which no route can provide, and decision 4
 makes the gateway refuse every peer that is not under `/banlieue/claim/`, so the node SVID
 could never pass it either. There is also a circle: the forwarder learns the gateways'
@@ -54,7 +54,7 @@ their own; nothing joins them.
 
 Two designs were considered first and are not the answer. Delivering a certificate and key
 through `guestinfo` puts a private key in the VM's configuration in the hypervisor, readable
-by anyone with that access and by guest root (ADR-0009's follow-on: guest configuration
+by anyone with that access and by guest root ([the VM and Kubernetes split](0009-kubernetes-orchestrates-vms-run-agents.md)'s follow-on: guest configuration
 carries no secrets). Routing the segment to the SPIRE servers and the broker contradicts
 ADR-0109 and turns "no inbound, no route" from a topological fact into a firewall rule.
 
@@ -65,9 +65,9 @@ the thing at the far end and not by the relay, bounded in rate, and short-lived 
 credential it produces. No layer is relied on alone.
 
 1. **The gateway carries two planes, on separate listeners and separate processes.**
-   - The **data plane** is ADR-0028's: one listener, mutual TLS, claim SVIDs only, CONNECT to
+   - The **data plane** is [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md)'s: one listener, mutual TLS, claim SVIDs only, CONNECT to
      an allowlist. It is unchanged. In particular the claim-only peer check stays exactly as
-     strict as ADR-0028 decision 4 made it, and a node SVID still cannot use it.
+     strict as [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) decision 4 made it, and a node SVID still cannot use it.
    - The **control plane** is new: a relay that carries the three bootstrap connections and
      nothing else. It runs as its own systemd unit under its own user, **with no SPIRE
      socket, no SVID and no credential of any kind**, so a compromise of it, or of the data
@@ -85,15 +85,15 @@ credential it produces. No layer is relied on alone.
 3. **Authentication stays end to end, at the far side.** The relay adds no trust and sees
    only ciphertext.
    - The SPIRE leg: the agent verifies the server's SVID against the trust bundle and the
-     server verifies the vTPM's endorsement key against its EK CAs (ADR-0018). The agent's
+     server verifies the vTPM's endorsement key against its EK CAs ([TPM node attestation](0018-tpm-attestation-with-the-spiffe-plugin.md)). The agent's
      `server_address` is the gateway's `sandbox` address and the relay's SPIRE port, so the
      VM needs no resolver. The bundle the agent starts with is the image's
-     (ADR-0018 decision 3); later rotations arrive over the attested channel. An image
+     ([TPM node attestation](0018-tpm-attestation-with-the-spiffe-plugin.md) decision 3); later rotations arrive over the attested channel. An image
      whose bundle shares no root with the server's fails closed and needs a rebuild; since
-     ADR-0031 that bundle is OpenBao's PKI root and the server's CA an intermediate under
+     [the trust anchor](0031-a-trust-anchor-that-outlives-the-servers-ca.md) that bundle is OpenBao's PKI root and the server's CA an intermediate under
      it, so a layer stays good for the root's life and not for one `ca_ttl`.
    - The broker leg: mutual TLS with the node SVID, end to end through the relay, exactly as
-     ADR-0007 specifies. The broker's gateway-only route of ADR-0028 decision 4 is a
+     [the broker identity and mutual TLS](0007-broker-identity-and-spiffe-mtls.md) specifies. The broker's gateway-only route of [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) decision 4 is a
      different route (the gateway's own SVID); this one is the node's.
    - A compromised or malicious relay can drop, delay or observe the metadata of
      connections. It cannot attest as a node, mint a claim identity or read a token.
@@ -102,7 +102,7 @@ credential it produces. No layer is relied on alone.
    circle in the Context is broken by a bootstrap list: the three gateways' `sandbox`
    addresses and ports are written into the guest by the pool's cloud-config
    (`/etc/mediatore/gateways`; addresses are not secrets). `GET /v1/me` keeps its
-   `gateways` field as the authoritative list for the data plane (ADR-0028 decision 7) and
+   `gateways` field as the authoritative list for the data plane ([the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) decision 7) and
    may disagree with the bootstrap list; the guest follows `/v1/me` once it has it.
 
 5. **The gateway host admits the control and data ports and nothing else on the sandbox
@@ -113,40 +113,40 @@ credential it produces. No layer is relied on alone.
    the cgroup filter and service masking added on 2026-10-30, which stay until the table is
    proven, as the stopgap they are.
 
-   *Amended 2026-11-19 by [ADR-0053](0053-the-gateways-authorizer-has-an-identity-of-its-own.md)
+   *Amended 2026-11-19 by [the authorizer identity](0053-the-gateways-authorizer-has-an-identity-of-its-own.md)
    (its decisions 5 and 6): the gateway's host table gains an output chain beside this input
    chain, keyed on the owner of the socket, so that the broker's address is reached by the
    authorizer's and the relay's users and by nobody else, and nothing on a gateway opens a
    new connection toward the sandbox interface. The input chain of this decision is
    unchanged. The output chain is asserted in the built image. Since 2026-11-27 it has been
    loaded by one booted gateway VM, which served a claim under it with nothing legitimate
-   dropped; a refused connection being dropped has not been observed on a VM (ADR-0053, *What
+   dropped; a refused connection being dropped has not been observed on a VM ([the namespace-scoped audience](0053-an-audience-scoped-to-namespaces-each-with-its-own-rules.md), *What
    was proven, and what was not*).*
 
-6. **The sandbox's own ruleset narrows by every uid, not only the sandbox uid.** ADR-0020
+6. **The sandbox's own ruleset narrows by every uid, not only the sandbox uid.** [the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md)
    decision 3 filters the `sb-` uid and leaves root-level rules to the image. For the
    segment interface the image adds: output to the gateways' `sandbox` addresses on the
    data and control ports and to the segment's neighbours' none, for every uid. Guest root
-   can flush this table (ADR-0010 decision 4), so it is a second layer; the first is that
+   can flush this table ([no inbound to sandboxes](0010-no-inbound-to-sandboxes.md) decision 4), so it is a second layer; the first is that
    the segment has no other route and the gateway carries only what decisions 1 and 2 name.
-   The broker leaves ADR-0020's list of direct destinations: it is reached through the
+   The broker leaves [the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md)'s list of direct destinations: it is reached through the
    control relay at the gateway's address.
 
 7. **The claim's identity is short-lived and tied to the claim's life.** The registration
    entry the broker writes on `Bound` carries an explicit `x509_svid_ttl` of no more than 15
    minutes (the value is configuration, and never exceeds the time left to the claim's
-   deadline), and is deleted on release, expiry or a failed group gate (ADR-0006). Renewal
+   deadline), and is deleted on release, expiry or a failed group gate ([the registration entries](0006-registration-entries-as-clusterstaticentry.md)). Renewal
    rides the same control path, so a gateway outage ends a sandbox's identity within one
    TTL (fail closed). The data plane's `ext_authz` check against live claim state
-   (ADR-0028 decision 4) refuses a released claim even while its certificate is still valid.
+   ([the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) decision 4) refuses a released claim even while its certificate is still valid.
 
-8. **The claim SVID's key is held where ADR-0025 put it.** The loopback proxy of ADR-0025
+8. **The claim SVID's key is held where [the egress proxy](0025-phantom-token-egress-proxy.md) put it.** The loopback proxy of [the egress proxy](0025-phantom-token-egress-proxy.md)
    fetches the claim SVID from the Workload API as the `sb-` uid, outside the jail, and is
    the only process that holds it. This ADR makes that process the data plane's client as
-   well: `mediatore forward` (ADR-0028 decision 3) is a role of the same process, not a
-   second listener, so the workload gets one loopback port (3128 by ADR-0025) and neither
+   well: `mediatore forward` ([the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) decision 3) is a role of the same process, not a
+   second listener, so the workload gets one loopback port (3128 by [the egress proxy](0025-phantom-token-egress-proxy.md)) and neither
    an identity nor a socket to one. The forwarder's upstream dial is a CONNECT to the
-   gateway, where ADR-0025 dials the upstream directly. The vTPM binds the **node**, through
+   gateway, where [the egress proxy](0025-phantom-token-egress-proxy.md) dials the upstream directly. The vTPM binds the **node**, through
    attestation; SPIRE's agent holds SVID keys in memory or on disk, never in the TPM, and
    this ADR does not change that.
 
@@ -155,7 +155,7 @@ credential it produces. No layer is relied on alone.
      bytes each way, duration). No identity exists to log, and nothing is read.
    - SPIRE server: its own log of attestations and refusals, which is where a rogue agent
      shows up.
-   - Data plane: ADR-0028 decision 8's per-tunnel line, keyed by claim.
+   - Data plane: [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) decision 8's per-tunnel line, keyed by claim.
    - Alert on: control connections from a source with no attested node, a source over its
      connection cap, an attestation refused, and a 403 burst from one claim.
 
@@ -166,10 +166,10 @@ What roadmap 10 fixed within the decisions above, as it is built:
 - **The relay is a second Envoy** (decisions 1, 2 and 9), `envoy-relay.service` in the
   gateway image (`image/gateway/`), as user `envoy-relay`, on the bootstrap
   `image/gateway/envoy/relay.yaml.in`: two `tcp_proxy` listeners on the sandbox address,
-  3129 to the SPIRE server and 3130 to the broker (four since ADR-0037 and ADR-0038: the
+  3129 to the SPIRE server and 3130 to the broker (four since [the SPIRE bundle fetch](0037-the-pool-fetches-its-spire-bundle-at-boot-through-the-relay.md) and [the registry leg](0038-the-pull-reaches-the-operators-registry-through-a-fourth-relay-leg.md): the
   bundle endpoint on `RELAY_BUNDLE_PORT` and the operator's registry on
   `RELAY_REGISTRY_PORT`; the host table lists the four relay ports and, where set, the
-  inject port of ADR-0040, `image/gateway/nftables.conf.in`), each a static cluster by address from
+  inject port of [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md), `image/gateway/nftables.conf.in`), each a static cluster by address from
   the deployment's env file, no TLS context, no SDS, no admin block, one access-log line per
   connection (source, upstream, bytes each way, duration, flags). Its unit keeps `/run/spire`
   inaccessible, so the mount namespace enforces "no socket" beside the file modes, and it
@@ -192,7 +192,7 @@ What roadmap 10 fixed within the decisions above, as it is built:
   `MEDIATORE_URL` is `https://<a gateway's sandbox address>:3130` and the agent's
   `server_address` the same address with port 3129. With gateways the sandbox ruleset
   admits the broker's address and port as the one the relay has, resolves nothing and
-  carries no DNS rule (decision 6, ADR-0028's implementation notes); a broker given by name
+  carries no DNS rule (decision 6, [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md)'s implementation notes); a broker given by name
   in that shape is refused at the guest before the claim starts. The agent's failover
   between gateways stays as *Still to decide* says.
 - **`x509_svid_ttl` is at most 15 minutes and never more than the claim has left**
@@ -217,11 +217,11 @@ What roadmap 10 fixed within the decisions above, as it is built:
 - **The SPIRE servers and the broker are now reachable from every sandbox's relay.** The
   network team's firewall on them should admit the three gateways' `egress` addresses on
   these ports and nothing from the sandbox range. A deployment requirement, like the one in
-  ADR-0028, and not something this ADR builds.
+  [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md), and not something this ADR builds.
 - **The gateways are now an identity-plane dependency.** All three down means no new sandbox
   attests, and a running one loses its identity within one TTL. That is the cost of decision
-  7, accepted for the same reason ADR-0028 accepted the broker's dependency: closed beats
-  open. The agent holds one `server_address`, so unlike the forwarder (ADR-0028 decision 7)
+  7, accepted for the same reason [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) accepted the broker's dependency: closed beats
+  open. The agent holds one `server_address`, so unlike the forwarder ([the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) decision 7)
   it fails over only when it restarts.
 - **New code and configuration:** the control relay's unit, listeners and `nftables` table
   in the gateway cloud-config; `/etc/mediatore/gateways` and the agent's `server_address`
@@ -229,15 +229,15 @@ What roadmap 10 fixed within the decisions above, as it is built:
   forwarder as a dialer inside `egress-proxy` (`crates/mediatore-guest/src/egress.rs`); the
   per-interface rule in `crates/mediatore-guest/src/net.rs`.
 - **Threat model and CALM:** a new boundary (the control relay), a new relation (sandbox to
-  SPIRE and broker through it) and a changed assumption (ADR-0009 decision 4). The pass is
+  SPIRE and broker through it) and a changed assumption ([the VM and Kubernetes split](0009-kubernetes-orchestrates-vms-run-agents.md) decision 4). The pass is
   owed when this is implemented. (Done: the pass of 2026-11-04 added TB-13, TB-14 and TB-15
-  for the relay, `docs/security/threat-model.md`, and the passes for ADR-0037 and ADR-0038
+  for the relay, `docs/security/threat-model.md`, and the passes for [the SPIRE bundle fetch](0037-the-pool-fetches-its-spire-bundle-at-boot-through-the-relay.md) and [the registry leg](0038-the-pull-reaches-the-operators-registry-through-a-fourth-relay-leg.md)
   extended TB-15 for the third and fourth legs.)
 - **Rejected:**
   - a certificate and key delivered through `guestinfo` (the key in the VM's configuration);
   - a route or SVI from the segment to the SPIRE servers and the broker (breaks ADR-0109
     decision 1);
-  - the node SVID on the data listener (widens the claim-only check that gives ADR-0028
+  - the node SVID on the data listener (widens the claim-only check that gives [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md)
     decision 4 its meaning, and attestation happens before any SVID exists);
   - a SPIRE agent on the gateway that issues for sandboxes (the gateway would hold signing
     authority for every claim);
@@ -265,9 +265,9 @@ What roadmap 10 fixed within the decisions above, as it is built:
   gateway's own SVID uses, or one listener that accepts both SVID shapes.
 - ~~**The bundle's age limit:** how often the image's bundle is rebuilt so a long-lived image
   still shares a root with the servers.~~ Settled: the anchor is the OpenBao PKI root, good
-  for years ([ADR-0031](0031-a-trust-anchor-that-outlives-the-servers-ca.md), 2026-11-07),
+  for years ([the trust anchor](0031-a-trust-anchor-that-outlives-the-servers-ca.md), 2026-11-07),
   and where the bundle endpoint serves a web PKI certificate the bundle is fetched at boot
   through the relay, not baked
-  ([ADR-0037](0037-the-pool-fetches-its-spire-bundle-at-boot-through-the-relay.md), 2026-11-14).
+  ([the SPIRE bundle fetch](0037-the-pool-fetches-its-spire-bundle-at-boot-through-the-relay.md), 2026-11-14).
 - **The `x509_svid_ttl` value,** against the SPIRE server's capacity at the renewal rate it
   implies for the pool's size.
