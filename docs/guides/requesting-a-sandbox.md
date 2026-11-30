@@ -310,6 +310,11 @@ Deleting the resource, by `kubectl delete` or `DELETE /v1/claims/{name}`, runs t
 finalizer `mediatore.io/sandbox`: the claim's registration entry is retracted first,
 then the store record is revoked (tokens stop at once), then the claim is deleted,
 which makes banlieue destroy the VM. The object disappears only once the claim is gone.
+From the pass that revokes the record, the status says `Releasing` with `ready: false` and
+`entrySet: false` (a sandbox already `Failed` keeps that phase and its reason), for as long as
+the object stays, the store's retention window included. A workload run with `restart: never`
+deletes its sandbox when it exits, so this is what such a sandbox shows after its run (up to
+v0.5.2 it went on reading `Bound` and `ready: true` until it was swept).
 A caller watching for deletion never sees success while the VM, or an identity that can
 still mint tokens for it, exists.
 

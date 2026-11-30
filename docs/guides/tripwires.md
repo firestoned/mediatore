@@ -241,7 +241,8 @@ What changes, and what does not:
   `maxReplicas`: size pools with that headroom.
 - **The owner cannot shorten it.** Deleting the sandbox (`mediatore sandbox delete`,
   `kubectl delete`) leaves it `Terminating`, `Quarantined=True`, until the hold ends, and the
-  retention sweep waits for it too. **The operator ends a hold early by deleting the
+  retention sweep waits for it too, and for a minute after it ends, so the broker ends the hold
+  itself and logs `quarantine ended`. **The operator ends a hold early by deleting the
   `VirtualMachineClaim`**; tenants must hold no `delete` on `virtualmachineclaims` in their
   namespaces, or they can end a hold (and today can already destroy a running claim's VM
   behind mediatore).

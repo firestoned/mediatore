@@ -517,8 +517,9 @@ audience, `e2e-registry` in the first namespace with `role: registry`, is assert
 `audience-bundle/v2` (the API ones under `v1`) and admitted with `role=registry`;
 no policy in the tier grants it, so its pull-only routes are proven over real listeners
 (`a_signed_registry_audience_is_granted_pulled_from_and_kept_from_the_workload`,
-`crates/mediatore/tests/e2e_dev.rs`), not in kind. The kind notaio is v0.9.1, which
-reads bundle schema v3 and v4 and still signs v3 by default (both tiers, and `kind-e2e-policy-v4`, green on it on 2026-11-28, as on v0.9.0 the same day;
+`crates/mediatore/tests/e2e_dev.rs`), not in kind. The kind notaio is v0.9.2, which
+reads bundle schema v3 and v4 and signs v4 by default, so `make kind-e2e-policy` sets
+`NOTAIO_BUNDLE_SCHEMA=v3` for its run (v0.9.1: both tiers, and `kind-e2e-policy-v4`, green on it on 2026-11-28, as on v0.9.0 the same day;
 on v0.8.0 and its rc.1 on 2026-11-23; on v0.7.0 and its rc.2 on 2026-11-21; rc.1, the first with
 `SandboxAudience`, on 2026-11-20). Since v0.8.0-rc.1 `make kind-e2e-policy` also writes the older
 bundle back into the policy's own object for the floor to refuse (`Downgrade`), and puts a valid
@@ -737,13 +738,14 @@ for the other two, never `eligible` or `not_eligible` (each sandbox is created t
 Kubernetes API, whose creator's groups the broker never holds), and every claim created. It also
 asserts the payload type of every bundle it reads, so it cannot pass on the wrong schema.
 
-`make kind-e2e-policy-v4` is the same script with `MEDIATORE_NOTAIO_BUNDLE_SCHEMA=v4`: after notaio
-is installed it sets `NOTAIO_BUNDLE_SCHEMA=v4` on `deploy/notaio` in `notaio-system` (the namespace
+`make kind-e2e-policy-v4` is the same script with `MEDIATORE_NOTAIO_BUNDLE_SCHEMA=v4`. After notaio
+is installed, the script sets `NOTAIO_BUNDLE_SCHEMA` to the schema it asserts (`v3` for
+`make kind-e2e-policy`, `v4` here; notaio signs v4 by default since v0.9.2) on `deploy/notaio` in `notaio-system` (the namespace
 `notaio-install.sh` installs into) and waits for the rollout, before any policy exists, so every
 bundle is signed v4. Each bundle is asserted to carry
 `application/vnd.firestoned.sandboxpolicy.bundle.v4+json` and the policy's `subjects.groups`; every
 other assertion is the v3 tier's, unchanged; the eligibility lines say `no_groups` where v3 says
-`v3_bundle`. On exit notaio is put back on its default (v3) for the tiers after it. The judged
+`v3_bundle`. On exit the setting is removed, so notaio is back on its default (v4) for the tiers after it. The judged
 verdicts (`eligible`, `not_eligible`) need a requester through `POST /v1/claims` with groups, which
 this tier has none of: they are proven over real listeners in `crates/mediatore/tests/e2e_dev.rs`.
 

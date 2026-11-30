@@ -68,9 +68,9 @@ the bundle of that audience. A valid bundle copied under another name, or into a
 notaio would not have written, is refused with `WrongSubject` and the broker's log names the
 object; nothing is cached and no floor moves. Copy nothing by hand: notaio writes these.
 
-Both bundle schemas notaio writes are accepted (the pin is notaio v0.9.1; v0.9.0 brought v4):
-schema v3, which notaio signs by default, and schema v4, which it signs once an operator sets
-`NOTAIO_BUNDLE_SCHEMA=v4`. Each travels under its own payload type, and a v4 bundle is admitted
+Both bundle schemas notaio writes are accepted (the pin is notaio v0.9.2; v0.9.0 brought v4):
+schema v4, which notaio signs by default since v0.9.2, and schema v3, which it signs while an
+operator sets `NOTAIO_BUNDLE_SCHEMA=v3` (before v0.9.2, v3 was the default and v4 the setting). Each travels under its own payload type, and a v4 bundle is admitted
 and read exactly as its v3 twin: the same grants, the same egress, the same comparison. v4 adds
 the groups that may use the policy (`subjects.groups`); the broker reads them only under
 `policy.eligibility: shadow`, to record who would be eligible, and refuses nothing on their account
@@ -551,7 +551,8 @@ exists, with `path="declarative"` and `reason="no_groups"` (or `v3_bundle`); tha
 by Kubernetes RBAC and the admission policy.
 
 **Rolling it out.** Upgrade every broker to this build first (it reads v3 and v4), set
-`policy.eligibility: shadow`, then set `NOTAIO_BUNDLE_SCHEMA=v4` on notaio. Read the lines: every
+`policy.eligibility: shadow`, then move notaio to v0.9.2 or later, which signs v4 by default (on
+v0.9.0 and v0.9.1, set `NOTAIO_BUNDLE_SCHEMA=v4`). Read the lines: every
 `not_eligible` is a claim `enforce` would refuse once it is built, and every `v3_bundle` a policy
 still signed as v3. There is no metric: the broker has no metrics facility yet (roadmap 15), so the
 log line is the signal.
