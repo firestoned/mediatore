@@ -59,11 +59,14 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
 }
 
 /// The document as JSON, as it is published: its descriptions come from the types' doc comments,
-/// which cite decision records, so each is passed through [`scrub`].
+/// which cite decision records, so each is passed through [`scrub`]. Every object's keys are
+/// sorted, so the document is the same whether or not the build unified `serde_json`'s
+/// `preserve_order` (a Linux build does, through the guest's sandbox library; a macOS one does not).
 #[must_use]
 pub fn openapi_value() -> serde_json::Value {
     let mut value = serde_json::to_value(openapi()).unwrap_or_default();
     scrub_descriptions(&mut value);
+    value.sort_all_objects();
     value
 }
 
@@ -242,6 +245,34 @@ mod tests {
             !openapi_json().contains("ADR-"),
             "a description cites a decision record"
         );
+    }
+
+    /// The object keys of `v`, at every level, in the order the text gave them.
+    fn keys_in_order(v: &Value, out: &mut Vec<Vec<String>>) {
+        match v {
+            Value::Object(map) => {
+                out.push(map.keys().cloned().collect());
+                map.values().for_each(|c| keys_in_order(c, out));
+            }
+            Value::Array(items) => items.iter().for_each(|c| keys_in_order(c, out)),
+            _ => {}
+        }
+    }
+
+    // serde_json's `preserve_order` is unified across the workspace: a Linux build pulls it in
+    // (through the guest's sandbox library) and a macOS one does not, so without a sort the
+    // document's key order depended on the host that generated it. Read back with
+    // `preserve_order` on, the text's own order shows; without it, this holds trivially.
+    #[test]
+    fn the_document_is_key_sorted_whatever_features_are_unified() {
+        let read: Value = serde_json::from_str(&openapi_json()).expect("the document is JSON");
+        let mut objects = Vec::new();
+        keys_in_order(&read, &mut objects);
+        for keys in objects {
+            let mut sorted = keys.clone();
+            sorted.sort();
+            assert_eq!(keys, sorted, "an object's keys are not sorted");
+        }
     }
 
     #[test]
