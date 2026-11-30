@@ -15,20 +15,20 @@ one place they are built and parsed.
 | Identity | SPIFFE ID | Held by | Proven by |
 | --- | --- | --- | --- |
 | the broker | `spiffe://<td>/mediatore` | the broker pod | a `ClusterSPIFFEID` for the pod, delivered over the SPIFFE CSI driver's Workload API socket |
-| a node | `spiffe://<td>/banlieue/node/<node key>` | the guest agent on a pool VM, as root | the TPM node attestor or, for a guest without a vTPM, the `x509pop` one (ADR-0049), then selectors `unix:uid:0` and `unix:path:/usr/bin/mediatore` |
+| a node | `spiffe://<td>/banlieue/node/<node key>` | the guest agent on a pool VM, as root | the TPM node attestor or, for a guest without a vTPM, the `x509pop` one, then selectors `unix:uid:0` and `unix:path:/usr/bin/mediatore` |
 | a claim | `spiffe://<td>/banlieue/claim/<uid>` | the egress proxy of a claimed VM, as the sandbox user | the selector `unix:user:<sandbox user>` |
 | a gateway | `spiffe://<td>/gateway` | the gateway VM's processes | one entry per Linux user: the data-plane Envoy, the authorizer, and, where an audience opts in, the inject Envoy |
 
 A node's `<node key>` is 64 hex characters. For a TPM node it is the hash of the VM's endorsement key, so the identity
 is anchored in the vTPM. For an x509pop node, in a pool the operator listed in `watcher.x509pop_pools`, it is the
 SHA-256 of the agent ID `spiffe://<td>/spire/agent/x509pop/<host CA common name>/<machine UID>`, so it is anchored in
-a certificate the VM's host signed for the guest's own key (ADR-0049). Either way it is not
+a certificate the VM's host signed for the guest's own key. Either way it is not
 anything the VM says about itself. A claim's `<uid>` is the banlieue claim's UID. The gateway is not a claim, so the
 claim identity space never overlaps it: a route that must be answered to the gateway alone can check one exact ID.
 
 ## Entries are declared, not pushed
 
-mediatore creates exactly two kinds of registration entry, the node's and the claim's (ADR-0006). It never holds a
+mediatore creates exactly two kinds of registration entry, the node's and the claim's (more details [here](../adr/0006-registration-entries-as-clusterstaticentry.md)). It never holds a
 SPIRE admin identity. Instead `KubeEntryManager` writes each as a `ClusterStaticEntry` through the Kubernetes API and
 the **SPIRE Controller Manager** renders it into the server, reporting back when it is set. The two kinds:
 
@@ -79,6 +79,5 @@ to the bundle.
 
 ## Read next
 
-ADR-0004 (the scheme), ADR-0005 (SPIRE topology), ADR-0006 (entries), ADR-0007 (the broker identity and mTLS), ADR-0018
-(TPM attestation), ADR-0031 (a trust anchor that outlives the server's CA). Threat model TB-3 (entries), TB-4 (a VM to
+Why it is built this way: the [decision records](../adr/0001-record-architecture-decisions.md). Threat model TB-3 (entries), TB-4 (a VM to
 the SPIRE server), TB-6 (a VM to the sandbox API), risk R-8 (post-quantum signatures).

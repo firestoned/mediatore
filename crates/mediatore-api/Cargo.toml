@@ -13,7 +13,7 @@ publish.workspace = true
 doctest = false
 
 [dependencies]
-mediatore-proto.workspace = true
+mediatore-proto = { workspace = true, features = ["openapi"] }
 mediatore-store.workspace = true
 mediatore-entra.workspace = true
 mediatore-sts.workspace = true
@@ -34,6 +34,9 @@ tracing.workspace = true
 anyhow.workspace = true
 # The NDJSON body of `GET /v1/claims/{name}/logs` is a channel drained as a stream (ADR-0045).
 futures.workspace = true
+# ADR-0083: the OpenAPI document of the user API, generated from the types and handlers.
+utoipa.workspace = true
+regex = "1"   # scrubbing decision-record citations out of the document's descriptions
 # ADR-0080: the HMAC that chooses a claim's slice of the trap catalogue, and the catalogue's digest,
 # on the provider every TLS stack here already runs on.
 aws-lc-rs.workspace = true

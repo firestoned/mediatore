@@ -5,8 +5,8 @@
 
 notaio certifies a `SandboxPolicy`: it lints it against its profile and its approved
 ceiling, compiles it, signs the result and publishes it beside the policy as a ConfigMap.
-Since [ADR-0026](../adr/0026-notaio-bundles-verified-in-shadow.md) the broker reads that
-bundle, verifies it, keeps a version floor that survives restarts, and compares every
+The broker reads that
+bundle (more details [here](../adr/0026-notaio-bundles-verified-in-shadow.md)), verifies it, keeps a version floor that survives restarts, and compares every
 sandbox with it. It refuses nothing on the bundle's account: this is shadow mode, where the
 broker's configuration is still the policy and the bundle says where the two disagree.
 Enforcing the bundle is the next step (notaio's roadmap 00, phase 2).
@@ -68,7 +68,7 @@ the bundle of that audience. A valid bundle copied under another name, or into a
 notaio would not have written, is refused with `WrongSubject` and the broker's log names the
 object; nothing is cached and no floor moves. Copy nothing by hand: notaio writes these.
 
-Both bundle schemas notaio writes are accepted (the pin is notaio v0.9.1; v0.9.0 brought v4, its ADR-0026):
+Both bundle schemas notaio writes are accepted (the pin is notaio v0.9.1; v0.9.0 brought v4):
 schema v3, which notaio signs by default, and schema v4, which it signs once an operator sets
 `NOTAIO_BUNDLE_SCHEMA=v4`. Each travels under its own payload type, and a v4 bundle is admitted
 and read exactly as its v3 twin: the same grants, the same egress, the same comparison. v4 adds
@@ -97,8 +97,8 @@ policy:
   trusted_keys:
     - { id: "notaio:v1", public_key: "<base64 Ed25519 public key>" }
   namespaces: [sandboxes]        # default: sandboxes.namespace (no default once sandboxes.namespaces is set)
-  egress: shadow                 # ADR-0030: a bundle's direct egress at the gateway: shadow | enforce
-  audiences: shadow              # ADR-0053: the bundle as the source of a claim's audiences: shadow | enforce
+  egress: shadow                 # a bundle's direct egress at the gateway: shadow | enforce
+  audiences: shadow              # the bundle as the source of a claim's audiences: shadow | enforce
   # sources: { ... }             # optional: which of those namespaces a sandbox namespace draws from (below)
 ```
 
@@ -131,7 +131,7 @@ at or above the floor, replaces the held copy so the new `notAfter` takes, and c
 sandbox again, since nothing the comparison reads has changed. Expiry is strict: a bundle
 past `notAfter` is gone for every reader at once, with no skew allowance, so the broker's
 clock may run ahead of notaio's by less than the refresh margin (half the lifetime) or the
-policy briefly reads as having no bundle (`P011`, and under ADR-0030's `enforce` the
+policy briefly reads as having no bundle (`P011`, and under the policy egress's `enforce` the
 gateway's answer shrinks to the audience endpoints on its next ask). Keep both on NTP.
 
 ## Naming a policy on a sandbox
@@ -140,7 +140,7 @@ gateway's answer shrinks to the audience endpoints on its next ask). Keep both o
 namespaces the sandbox's own namespace draws its policies from: its own namespace alone,
 unless the operator wrote a `policy.sources` entry for it
 ([which policies a namespace may name](#which-policies-a-namespace-may-name),
-[more details here](../adr/0054-which-policies-a-namespace-may-name.md)). A build before ADR-0054
+[more details here](../adr/0054-which-policies-a-namespace-may-name.md)). A build before namespace-scoped policies
 also looked in every namespace of `policy.namespaces`; that is gone. It is optional in this
 release and, like the rest of the spec, immutable after creation.
 
@@ -235,7 +235,7 @@ running sandboxes on the gateway's next ask, as a tightened policy does; it does
 them. A sandbox held as `Unknown` / `BundlesNotRead` for longer than a broker start is a
 watched namespace the broker cannot list: check the bundle `Role` there.
 
-### Upgrading to a build with ADR-0054
+### Upgrading to a build with namespace-scoped policies
 
 Sandboxes and policies in one namespace: nothing to write, nothing changes.
 
@@ -328,7 +328,7 @@ the earlier one replayed and refused before and after a broker restart.
 
 ## Enforcing a claim's audiences (`policy.audiences`)
 
-Shadow mode is the default and changes nothing. With `policy.audiences: enforce` (ADR-0053 decisions 9 to 16) the verified bundle
+Shadow mode is the default and changes nothing. With `policy.audiences: enforce` the verified bundle
 of the sandbox's policy decides what a claim may use:
 
 - the claim must name a policy (`policy_ref`, `--policy`): `400 policy_required`, and a declarative `AgentSandbox` without one fails;
@@ -347,7 +347,7 @@ every token or credential read the **current** bundle at each ask, so a policy t
 bundle that is missing, expired or unverified takes the audiences away (fail closed). A claim created before `enforce`, with no recorded
 policy, loses its audiences the same way.
 
-Roll it out as ADR-0030's egress was: `shadow` everywhere, read the `P001` to `P005`, `P010` and `P011` lines and conditions for a week,
+Roll it out as the policy egress's egress was: `shadow` everywhere, read the `P001` to `P005`, `P010` and `P011` lines and conditions for a week,
 make sure no live claim lacks a policy, then `enforce` in dev and each tier in turn. Setting `shadow` again restores today's behaviour on the
 next ask. The cost is a dependency: under `enforce` a notaio outage longer than the bundle lifetime (15 minutes by default), or a broker clock
 ahead of notaio's by more than the refresh margin, takes the audiences away from every claim under a policy.
@@ -356,7 +356,7 @@ ahead of notaio's by more than the refresh margin, takes the audiences away from
 
 Under `policy.audiences: enforce` every answer for a claim reads its policy's **current** bundle. The guest, though, renders its
 ruleset, its proxy's routes and rules and Landlock's ports once, from its first `GET /v1/me`, and the lease is checked only at the
-claim. [ADR-0061](../adr/0061-a-running-claim-follows-a-new-bundle-only-while-it-is-still-inside-it.md) has a running claim follow a
+claim. A running claim follows a
 newer version only while it is still inside it:
 
 - the policy's name still resolves, in the namespace's sources, to the claim's policy, and `ttl_seconds` fits the newer lease;
@@ -367,7 +367,7 @@ Otherwise, under `policy.follow: enforce` (which bites only with `policy.audienc
 with the reason, the gateway denies the claim as it does a released one, and the sandbox's `PolicyFollowed` condition is `False`
 with `Refused`, the reason and both versions. The refusal is final for the claim; its owner claims again, and tokens already minted
 run out. Under `shadow` (the default) nothing is refused: the same line is logged with `enforced=false` and the condition reads
-`WouldRefuse`, cleared once the claim is inside again. A claim whose guest rendered under a broker older than ADR-0061 has no
+`WouldRefuse`, cleared once the claim is inside again. A claim whose guest rendered under a broker older than following a newer bundle has no
 `rendered` and is refused as `rendered_unknown` at the first changed version. Roll it out after `policy.audiences`: shadow for a week,
 read the `WouldRefuse` conditions, then `enforce`.
 
@@ -411,7 +411,7 @@ reserved (`host`, `content-length`, `proxy-authorization` and the rest); every e
 `host:port`. A name or an endpoint that two audiences share is refused, for both, from every namespace
 that can see both, and nowhere else.
 
-**A registry audience.** Since notaio v0.9.1 (its ADR-0022) a `SandboxAudience` may carry
+**A registry audience.** Since notaio v0.9.1 a `SandboxAudience` may carry
 `role: registry`, and notaio signs it under `sandbox.firestoned.io/audience-bundle/v2` (an API
 audience, the field absent, stays `v1`, byte for byte). The broker reads the role from the signed
 definition and serves it as it serves a file audience of `role: registry` (more details [here](../adr/0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md)):
@@ -481,11 +481,9 @@ audience needs.
 
 ## Traps: not in the bundle
 
-[ADR-0069](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 4
-put a deployment's own catalogue of tripwires in a `traps` section of the signed policy bundle,
+An earlier design put a deployment's own catalogue of tripwires in a `traps` section of the signed policy bundle,
 with admission refusing an entry that overlaps a grant as `P017`. **That decision is superseded**
-by [ADR-0080](../adr/0080-the-deployments-trap-catalogue-read-by-the-broker-alone-each-claim-handed-a-slice.md)
-(2026-11-28): a policy bundle is published as a ConfigMap in the policy's namespace, readable by
+by a later one (2026-11-28, more details [here](../adr/0080-the-deployments-trap-catalogue-read-by-the-broker-alone-each-claim-handed-a-slice.md)): a policy bundle is published as a ConfigMap in the policy's namespace, readable by
 the tenants who create sandboxes there and by anyone bound to the built-in `view` role, and a
 catalogue its attackers can read is worth little. The catalogue is not in a policy bundle at all,
 and neither the section nor `P017` is asked of notaio.
@@ -509,7 +507,7 @@ What else holds:
 
 ## Who may use a policy, in shadow
 A schema v4 bundle lists the identity provider groups whose members may claim a sandbox under the
-policy (`subjects.groups`, notaio's ADR-0024; `[]` means nobody). ADR-0066 makes that list a rule
+policy (`subjects.groups`; `[]` means nobody). eligibility by group makes that list a rule
 the broker applies at the front door. It is **built in shadow only**: the broker judges every claim
 and writes what it found, and refuses, delays or changes nothing. The switch is
 `policy.eligibility`:
@@ -541,7 +539,7 @@ The line never carries a token, the requester's own group list, or the policy's 
 
 **Spelling.** The groups compared are the validated token's, exactly as its issuer spells them,
 the same list the issuer's gate and `sandboxes.namespaces` read. The `subject_prefix` is never
-added or stripped (ADR-0073 qualifies groups in minted tokens only). A policy that lists
+added or stripped (group qualification qualifies groups in minted tokens only). A policy that lists
 `dex:platform` does not admit a Dex token's `platform`: list the spelling the issuer sends, and
 both spellings where two connectors send different ones. Under a namespace map the token's issuer is
 one the namespace entry lists (more details [here](../adr/0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md)); under the single-namespace form a name is read from every
@@ -561,7 +559,7 @@ log line is the signal.
 ## What comes next
 
 `policy.audiences` enforces a claim's audiences, rules, endpoints and lifetimes (above), and `policy.sources` decides which namespace may
-name which policy (above, ADR-0054). Still shadow-only: eligibility by group from the bundle (ADR-0066, above: recorded, `enforce` not built), a default
+name which policy (above). Still shadow-only: eligibility by group from the bundle (above: recorded, `enforce` not built), a default
 policy per namespace applied without being named, and removing `egress` and `rules` from the broker's configuration (the audience's
 `rules` stay as the ceiling for now). Until `policy.audiences` is `enforce` in your environment, the condition on the sandbox is the
 list of what would break.

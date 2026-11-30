@@ -25,15 +25,15 @@ delegation available`).
 | Command | Does |
 | --- | --- |
 | `sandbox create` | `POST /v1/claims` with the ID token as the bearer; prints the sandbox's name and phase (`--json` for the whole answer) |
-| `sandbox get <name>` | `GET /v1/claims/{name}` (`--namespace` adds `?namespace=`, ADR-0046): the phase, readiness, deadline, the guest's report (the image digest, the ruleset's hash) and the workload's exit |
+| `sandbox get <name>` | `GET /v1/claims/{name}` (`--namespace` adds `?namespace=`): the phase, readiness, deadline, the guest's report (the image digest, the ruleset's hash) and the workload's exit |
 | `sandbox delete <name>` | `DELETE /v1/claims/{name}` (`--namespace` as for `get`) |
 
-`create` takes the request's fields as flags: `--namespace` (the namespace to claim in, ADR-0046; a broker with a
+`create` takes the request's fields as flags: `--namespace` (the namespace to claim in; a broker with a
 namespace map requires it), `--pool` (one pool by name) or `--pool-selector key=value` (repeatable, all must match;
-neither means every pool in the namespace, ADR-0044), `--ttl` (seconds), `--audience` (repeatable), `--image`, `--arg`
+neither means every pool in the namespace), `--ttl` (seconds), `--audience` (repeatable), `--image`, `--arg`
 (repeatable, the workload's argv; use `--arg=-c` for a value that starts with a dash), `--policy` (a notaio policy by
 name), `--restart` (`always`, the default, `on-failure` or `never`), `--strategy` (`longest-ready`, `most-available` or
-`spread`, how banlieue ranks the Ready members it may take, ADR-0047; nothing is sent without it), and `--delegate`
+`spread`, how banlieue ranks the Ready members it may take; nothing is sent without it), and `--delegate`
 (below). `--mediatore` is the broker's URL and
 `--ca-file` a CA for a broker behind a private PKI (`MEDIATORE_CA_FILE`).
 
@@ -59,7 +59,7 @@ audience). The sources, parsed by `Source` (`delegate.rs`):
 A `basic` credential is a user name and a secret joined `user:secret` (`join_basic`): neither part empty, no control
 character, and no colon in the user name (RFC 7617 ends the user name at the first colon). The CLI refuses a malformed
 one before sending, and the broker refuses the same at claim time. The secret can be a password or a personal access token;
-on a host that refuses passwords for a protocol, it must be a token (ADR-0041, decision 7).
+on a host that refuses passwords for a protocol, it must be a token (more details [here](../adr/0041-a-requesters-own-username-and-password-or-token-from-the-os-credential-store.md)).
 
 There is **no flag that takes the secret**, so it never lands in shell history or a process listing, and **no source reads
 a browser's cookies or another application's store**; any other value of `--delegate` is refused.
@@ -88,7 +88,6 @@ which other programs may read the item.
 
 ## Read next
 
-ADR-0013 (the session), ADR-0014 (one binary), ADR-0035 (delegated credentials and the `--delegate` sources), ADR-0041
-(user name and secret, the Keychain), ADR-0043 (the saved item's claim-TTL limit). Threat model TB-1 and TB-18 (the CLI to
+Why it is built this way: the [decision records](../adr/0001-record-architecture-decisions.md). Threat model TB-1 and TB-18 (the CLI to
 the credential store and terminal), asset A-12 (the session file) and A-25 (the saved item). Guide:
 [Requesting a sandbox](../guides/requesting-a-sandbox.md).

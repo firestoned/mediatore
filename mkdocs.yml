@@ -160,6 +160,8 @@ nav:
   - Architecture:
       - System: architecture/diagrams/system.md
       - Flows: architecture/diagrams/flows.md
+  - API:
+      - User API (OpenAPI): api/index.md
   - Design:
       - Overview: design/index.md
       - Broker API: design/broker-api.md
@@ -259,6 +261,7 @@ nav:
       - "ADR-0080: The deployment's trap catalogue read by the broker alone, each claim handed a slice": adr/0080-the-deployments-trap-catalogue-read-by-the-broker-alone-each-claim-handed-a-slice.md
       - "ADR-0081: A trip names the executable that took the bait": adr/0081-a-trip-names-the-executable-that-took-the-bait.md
       - "ADR-0082: A registry audience with no credential answers a bearer challenge anonymously at the proxy": adr/0082-a-registry-audience-with-no-credential-answers-a-bearer-challenge-anonymously-at-the-proxy.md
+      - "ADR-0083: The user API is described by an OpenAPI document generated from the code": adr/0083-the-user-api-described-by-an-openapi-document-generated-from-the-code.md
   - Security:
       - Threat model: security/threat-model.md
       - NIST AI 800-1 crosswalk: security/nist-ai-800-1.md

@@ -51,6 +51,7 @@ pub const METADATA_ADDRESS: &str = "169.254.169.254:80";
 
 /// `policy.traps` (ADR-0069 decision 5). Anything else refuses the broker at start.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum TrapsMode {
     /// Nothing is armed and `POST /v1/me/trip` answers `501`.
@@ -86,6 +87,7 @@ impl TrapsMode {
 
 /// The mode a report is made under: never `off`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum TripMode {
     /// The reporter cut nothing.
@@ -107,6 +109,7 @@ impl TripMode {
 
 /// What kind of trap an event is about (ADR-0069 decision 2, ADR-0070 decisions 3 and 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TripKind {
     /// A drawn loopback listener, or the metadata address.
@@ -140,6 +143,7 @@ impl TripKind {
 
 /// Whose value an event's target is (ADR-0069 decision 8, ADR-0070).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TripSource {
     /// The guest's own: a decoy's port or host.
@@ -162,8 +166,9 @@ impl TripSource {
     }
 }
 
-/// Every class of both ADRs, one closed enum (so a label set built from it is fixed).
+/// Every tripwire class, one closed enum (so a label set built from it is fixed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TripClass {
     /// `denied`: a loopback port that is neither the proxy's nor drawn.
@@ -312,6 +317,7 @@ impl TripClass {
 
 /// What a class does: `report` records, `trip` ends the claim. `report` everywhere by default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum ClassAction {
     /// Record the event and end nothing.
@@ -336,6 +342,7 @@ impl ClassAction {
 /// `{"host":"git.example"}`, `{"port":6379}` or `{"address":"192.0.2.7:22"}`. Never a path, a
 /// query, a header, a body or a bait value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TripTarget {
     /// An RFC 1123 name or a literal address without brackets, lower case, at most
@@ -417,6 +424,7 @@ pub const PROCESS_EXE_INVALID: &str = "invalid";
 
 /// Where the executable of the process that took the bait lies (ADR-0081 decision 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ProcessOrigin {
     /// In the unpacked image, outside the writable directories.
@@ -456,6 +464,7 @@ impl ProcessOrigin {
 
 /// Why a trip names no process (ADR-0081 decision 3): never a guess.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Unattributed {
     /// No holder: the client closed, or the socket was not found.
@@ -487,6 +496,7 @@ impl Unattributed {
 /// The executable that took the bait, small and kernel-sourced (ADR-0081 decision 3). Never
 /// its directory, argv, `comm`, the environment, the working directory or the pid.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ProcessIdentity {
     /// The basename of `/proc/<pid>/exe`'s target: 1 to 63 of `A-Z`, `a-z`, `0-9`, `.`, `_`,
@@ -504,6 +514,7 @@ pub struct ProcessIdentity {
 
 /// `{"unattributed": <reason>}` on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ProcessUnattributed {
     /// Why no process is named.
@@ -513,6 +524,7 @@ pub struct ProcessUnattributed {
 /// `process` on a trip event, the record and a status entry (ADR-0081 decision 3): exactly one
 /// of an identity and a reason it has none.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(untagged)]
 pub enum TripProcess {
     /// The executable.
@@ -589,6 +601,7 @@ fn is_zero_u16(n: &u16) -> bool {
 
 /// One event of `POST /v1/me/trip` (ADR-0069 decision 8, extended by ADR-0070 decision 8).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct TripEvent {
     /// Random per event, from the reporter: what the broker deduplicates on.
@@ -752,6 +765,7 @@ fn host_target(target: &TripTarget, fault: &'static str) -> Result<(), &'static 
 
 /// `POST /v1/me/trip` body (ADR-0069 decision 8): sent by the guest over the node SVID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct TripReport {
     /// The mode the reporter acted under.
@@ -793,6 +807,7 @@ impl TripReport {
 
 /// `tripped` on the claim's record (ADR-0069 decision 9): the first event that ended the claim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Tripped {
     /// The event's id: a second report naming it changes nothing.
     pub id: Uuid,
@@ -816,12 +831,12 @@ pub struct Tripped {
     /// The VM contained this trip itself (ADR-0079 decision 3): a node's report of kind
     /// `port`, `route`, `credential` or `denied` whose event carried `containment_ms`, the
     /// guest's cut confirmed. Only such a trip may be held for the operator. Absent reads as
-    /// `false`: a record written before ADR-0079, a `protocol` or `segment` trip, and a cut
+    /// `false`: a record written before the hold existed, a `protocol` or `segment` trip, and a cut
     /// that was not confirmed are never held.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub contained: bool,
     /// The executable that took the bait, or why none is named (ADR-0081 decision 4): the
-    /// event's own. Absent from a guest or a broker before ADR-0081.
+    /// event's own. Absent from a guest or a broker that predates attribution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<TripProcess>,
 }
@@ -861,6 +876,7 @@ impl Tripped {
 
 /// What an entry of the summary did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TripEffect {
     /// Under `shadow`: it would have ended the claim.
@@ -885,6 +901,7 @@ impl TripEffect {
 
 /// One folded entry of a claim's trip summary. Never carries an event's `id`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct TripEntry {
     /// What the events folded here did.
     pub effect: TripEffect,
@@ -975,6 +992,7 @@ impl TripEntry {
 
 /// A claim's trip summary: `status.tripwires` on the cluster, a map entry in the memory store.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct TripSummary {
     /// The broker's clock at the last fold.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1036,6 +1054,7 @@ impl TripSummary {
 /// What `GET /v1/me` says about traps (ADR-0069 decisions 4, 5 and 10). Absent from a broker
 /// under `off`, and from an older broker: the guest then arms nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct TrapsPolicy {
     /// `shadow` or `enforce`; `off` reads as absent.
     pub mode: TrapsMode,
@@ -1061,6 +1080,7 @@ pub struct TrapsPolicy {
 
 /// `policy.traps_denied` (ADR-0069 decision 10): each `denied` class `report` or `trip`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DeniedSwitches {
     /// A loopback port that is neither the proxy's nor drawn.
@@ -1099,6 +1119,7 @@ pub const MAX_TRAP_VARIABLE_BYTES: usize = 64;
 /// A deployment's additions to the draw (ADR-0069 decision 4). It adds and never narrows, and
 /// carries no literal value.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct TrapCatalogue {
     /// Seed ports, at most [`MAX_CATALOGUE_ENTRIES`], never zero.
@@ -1121,6 +1142,7 @@ pub struct TrapCatalogue {
 
 /// One variable a catalogue adds: its name and the generator of its value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct TrapVariable {
     /// An upper-case letter, then at most 63 of `A-Z`, `0-9` and `_`.
@@ -1131,6 +1153,7 @@ pub struct TrapVariable {
 
 /// The fixed set of generators: a catalogue names one and never a literal value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TrapGenerator {
     /// An AWS access key id.
@@ -1173,6 +1196,7 @@ pub enum TrapGenerator {
 
 /// A count's bounds, both inclusive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CountRange {
     /// The fewest.
@@ -1191,6 +1215,7 @@ impl CountRange {
 
 /// How many traps of each kind a draw has, where a catalogue says so.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct TrapCounts {
     /// Within [`PORT_COUNT`].
@@ -1280,6 +1305,7 @@ fn variable_ok(s: &str) -> bool {
 /// an audience that carries the agent's own conversation: the proxy then matches the headers,
 /// the path and the query only.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum TrapsBody {
     /// The body is matched.
@@ -1301,6 +1327,7 @@ impl TrapsBody {
 /// One host-table drop count read on a gateway (ADR-0070 decisions 4 and 8), in the `probes`
 /// of [`GatewayDecisions`](crate::GatewayDecisions).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct GatewayProbe {
     /// The gateway's clock when it read the counter.
@@ -1357,6 +1384,7 @@ pub const TRAP_FRAME_MAX: usize = 64 * 1024;
 
 /// What the guest sends the proxy on the trap socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GuestToProxy {
     /// The drawn result, once, first.
@@ -1369,6 +1397,7 @@ pub enum GuestToProxy {
 
 /// The drawn result the proxy is handed: never the catalogue, never the ports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ProxyTraps {
     /// `shadow` or `enforce`.
@@ -1383,6 +1412,7 @@ pub struct ProxyTraps {
 
 /// One decoy route: a host the proxy treats as a trap.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ProxyDecoyRoute {
     /// The decoy's name, what a report's `trap` says.
@@ -1393,6 +1423,7 @@ pub struct ProxyDecoyRoute {
 
 /// One bait credential: its catalogue name and every value planted for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ProxyBait {
     /// The catalogue entry's name, what a report's `trap` says.
@@ -1403,6 +1434,7 @@ pub struct ProxyBait {
 
 /// What the proxy sends the guest on the trap socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProxyToGuest {
     /// Once, after `arm`: the matcher is built. The guest reads the proxy's ready line only
@@ -1417,6 +1449,7 @@ pub enum ProxyToGuest {
 
 /// One verdict of the proxy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ProxyTrip {
     /// The proxy's clock at its verdict: the guest measures containment from it.

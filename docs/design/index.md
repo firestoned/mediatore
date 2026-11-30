@@ -14,7 +14,7 @@ How mediatore is built, part by part. The other sections answer different questi
 | **Design** (this section) | *How the code is organised*: what each part owns, how a request moves through it, and the rules it keeps |
 
 Every page names the crate and the files it describes, so the code is one click from the explanation, and
-links the ADRs that decided it and the threat-model boundary that covers it. Where something is built and not
+links the decision records behind it and the threat-model boundary that covers it. Where something is built and not
 yet proven on a live cluster, the page says so.
 
 ## The parts
@@ -41,7 +41,7 @@ credential shapes, the registry reference). They are versioned together: a break
 
 ## One binary, many roles
 
-mediatore ships as one static binary and every part above is a subcommand of it (ADR-0014), so the VM image pins
+mediatore ships as one static binary and every part above is a subcommand of it (more details [here](../adr/0014-one-binary-roles-as-subcommands.md)), so the VM image pins
 one file and the node's registration entry selects on its path.
 
 | Subcommand | Runs where | Part |
@@ -49,8 +49,8 @@ one file and the node's registration entry selects on its path.
 | `serve` | the management cluster | the broker: both APIs, the watcher, the store |
 | `guest` | each pool VM, as root | [the guest](guest.md) |
 | `egress-proxy` | each claimed VM, as the sandbox user, outside the jail | [the egress proxy](egress-proxy.md) |
-| `jail-exec` | inside the jail, before the workload | Landlock, then the workload (ADR-0024) |
-| `token` | where a Workload API socket and a broker route exist (not inside the jail since ADR-0025) | trade the claim identity for a token; the egress proxy does this for the workload |
+| `jail-exec` | inside the jail, before the workload | Landlock, then the workload (more details [here](../adr/0024-landlock-inside-the-jail.md)) |
+| `token` | where a Workload API socket and a broker route exist (not inside the jail since) | trade the claim identity for a token; the egress proxy does this for the workload |
 | `gateway` | each gateway VM | [the authorizer](gateway.md) |
 | `login`, `logout`, `sandbox`, `session` | the person's machine | [the CLI](client-cli.md) |
 | `revoke` | an operator | revoke a claim at once (an admin stub) |
@@ -94,7 +94,7 @@ These are enforced by tests, not just stated; the pages say which.
   the production ones do; the conformance suite pins what `MemoryStore` must share with `KubeStore`, which the kind
   tiers prove on a real API server.
 - **The pool VM and the sandbox never see a person's secret.** A credential for an audience that opts in is placed at
-  the gateway (ADR-0040, ADR-0041, ADR-0043), and no secret is stored longer than its claim's TTL.
+  the gateway (more details [here](../adr/0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md), [here](../adr/0041-a-requesters-own-username-and-password-or-token-from-the-os-credential-store.md) and [here](../adr/0043-a-persons-registry-credential-is-placed-at-the-gateway-the-vm-never-sees-it.md)), and no secret is stored longer than its claim's TTL.
 - **One decision, one record.** A change to a trust boundary, a token shape, the SPIFFE ID scheme or the storage
-  contract starts with an ADR, then the CALM model, then a failing test, then the code, then these pages and the
+  contract starts with a decision record, then the CALM model, then a failing test, then the code, then these pages and the
   threat model (`.claude/rules/architecture-driven-development.md`).

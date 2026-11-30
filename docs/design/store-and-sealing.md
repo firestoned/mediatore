@@ -28,14 +28,14 @@ so the in-memory fake is never more permissive than the real store.
 
 ## What lives where (`KubeStore`)
 
-The store is the Kubernetes API (ADR-0034); there is no database.
+The store is the Kubernetes API (more details [here](../adr/0034-the-kubernetes-api-as-the-brokers-store.md)); there is no database.
 
 | Data | Kept as | Notes |
 | --- | --- | --- |
 | the claim record | `status.record` on the `AgentSandbox` | written in `kubestore.rs` and nowhere else; an ended claim stays for `store.retention_secs` (3600 by default), then the sweep releases it with an audit line |
 | the issuer's session (the login's refresh token), sealed | a `Secret` named `mediatore-session-<sandbox uid>` | |
 | each delegated credential, sealed | a `Secret` named `mediatore-session-<sandbox uid>-<16 hex of a hash of the audience>` | one per audience |
-| an attested pool member | a `SandboxNode` resource named by its node key (a TPM node's EK hash, or an x509pop node's SHA-256 of its agent ID, ADR-0049) | `kubestore.rs`, `nodegc.rs` |
+| an attested pool member | a `SandboxNode` resource named by its node key (a TPM node's EK hash, or an x509pop node's SHA-256 of its agent ID) | `kubestore.rs`, `nodegc.rs` |
 | a policy's version floor | a `PolicyFloor` resource | moved only upward, by compare and set |
 
 A session Secret holds `key_id`, `nonce` and `ciphertext` (the sealed envelope) beside `subject`, `issuer`, `created_at`
@@ -44,7 +44,7 @@ it yet) or `claimed` (the record has taken it), with the sandbox's UID and, for 
 labels. A `claimed` Secret is owned by the sandbox, so the cluster's garbage collector removes it with the sandbox;
 ownership is set only within the broker's own namespace, since an owner reference cannot cross one.
 
-## The workload output ring (ADR-0045)
+## The workload output ring (more details [here](../adr/0045-a-sandbox-workloads-output-streamed-to-its-owner.md))
 
 Beside the session Secrets, `KubeStore` keeps a sandbox workload's output when its requester
 opted in (`workload.logs`) and the broker's `logs.enabled` is on: the `LogStore` trait, which
@@ -68,7 +68,7 @@ ciphertext }`, binding it to a UID so an envelope opens for that claim only.
 
 | Sealer | Key | Used for |
 | --- | --- | --- |
-| `TransitSealer` | a **derived** OpenBao transit key that never leaves OpenBao, the claim's UID as the derivation context; `key_id` is `transit:<mount>/<key>` | the work shape (ADR-0015) |
+| `TransitSealer` | a **derived** OpenBao transit key that never leaves OpenBao, the claim's UID as the derivation context; `key_id` is `transit:<mount>/<key>` | the work shape (more details [here](../adr/0015-transit-sealer.md)) |
 | `LocalKeySealer` | a 32-byte key read from a mounted file (raw or 64 hex characters) | the homelab shape |
 
 The broker holds only a short-lived OpenBao token, obtained with its projected service-account token at the cluster's
@@ -117,6 +117,5 @@ ciphertext of a deleted envelope can remain in the API server's storage history 
 
 ## Read next
 
-ADR-0012 (the store's shape), ADR-0013 (the session), ADR-0015 (the transit sealer), ADR-0034 (the API as the store),
-ADR-0035 and ADR-0041 (delegated credentials), ADR-0043 (the envelope's expiry and deletion). Threat model TB-9 (the
+Why it is built this way: the [decision records](../adr/0001-record-architecture-decisions.md). Threat model TB-9 (the
 store) and TB-10 (OpenBao), risks R-32 and R-33. Roadmap 14 (expiry right on the TTL).

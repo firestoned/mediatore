@@ -22,7 +22,7 @@ identity) and a hardened systemd unit.
 | --- | --- | --- | --- | --- |
 | **Data plane** (Envoy) | `envoy-gateway.service` | 8443 (`DATA_PORT`) | the gateway SVID | accepts a claim's `CONNECT` over mutual TLS, asks the authorizer, relays the tunnel untouched |
 | **Authorizer** (`mediatore gateway`) | `mediatore-gateway.service` | unix sockets (below) | the gateway SVID | answers each Envoy check; fetches per-claim answers and credentials from the broker |
-| **Control relay** (Envoy) | `envoy-relay.service` | 3129 SPIRE, 3130 broker, 3131 bundle | none | three `tcp_proxy` legs to fixed upstreams (the registry leg removed by ADR-0063): the only path from the segment to the identity plane; credential-less and sees ciphertext only |
+| **Control relay** (Envoy) | `envoy-relay.service` | 3129 SPIRE, 3130 broker, 3131 bundle | none | three `tcp_proxy` legs to fixed upstreams (the registry leg is removed): the only path from the segment to the identity plane; credential-less and sees ciphertext only |
 | **Inject** (Envoy) | `envoy-inject.service` | 3133 (`INJECT_PORT`) | the gateway SVID | terminates a claim's mutual TLS, originates TLS to a fixed host, and adds the credential the authorizer returned; shipped, and enabled only where an audience is `inject: gateway` |
 
 ## The tunnel path
@@ -68,19 +68,19 @@ this path carries `x-mediatore-refusal: <code>`, so the guest can tell the gatew
 
 ## What the broker hears of each decision
 
-Each tunnel and inject decision about a claim is also reported to the broker (ADR-0062):
+Each tunnel and inject decision about a claim is also reported to the broker (more details [here](../adr/0062-the-gateway-reports-its-decisions-to-the-broker.md)):
 `POST /v1/gateway/decisions`, over the same mutual TLS as the ask, in batches every two seconds or of 256. A decision
 carries the claim, `tunnel` or `inject`, the authority, the audience of a matched inject route, the verdict, the refusal
 code and where the allowlist came from, and the batch carries the gateway's name (`--name`, `MEDIATORE_GATEWAY_NAME`; by
 default the VM's SMBIOS UUID, which the hypervisor sets per VM, then the host name, with a warning when that is a
-distribution's default such as `kairos`; ADR-0062 decision 3, amended 2026-11-27). The broker writes one `gateway decision` line for each and stores nothing, so its log alone says
+distribution's default such as `kairos`). The broker writes one `gateway decision` line for each and stores nothing, so its log alone says
 which gateway carried a claim to which host.
 
 The name is attribution, not authentication: every gateway's authorizer has the one identity. Reporting is never on the
 decision's path: a decision is queued without waiting, a full queue (1024) drops and counts it, and a failed batch is
 dropped, logged once per run of failures. The gateway's own decision line stays the complete record.
 
-### What the host table dropped (ADR-0070)
+### What the host table dropped (more details [here](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md))
 
 The gateway's host table counts by name what it drops and no honest machine sends: `gateway_port` (a new TCP connection
 from the sandbox interface to a port the gateway does not serve, its source and port kept in the set `probe_sources`) and
@@ -117,7 +117,7 @@ so the hardening stays on. (Found on the first live roll of the inject path, fix
 | Path | What |
 | --- | --- |
 | `envoy/gateway.yaml.in`, `relay.yaml.in`, `inject.yaml.in` | the three Envoy bootstrap templates |
-| `systemd/` | the units, each its own user, no capability and a read-only root, but `mediatore-gateway-probes.service`, which holds `CAP_NET_ADMIN` alone (ADR-0070) |
+| `systemd/` | the units, each its own user, no capability and a read-only root, but `mediatore-gateway-probes.service`, which holds `CAP_NET_ADMIN` alone (more details [here](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)) |
 | `nftables.conf.in`, `network.in` | the gateway's own firewall: the sandbox filter, with a per-source connection cap, and the two interfaces |
 | `render` | fills a template's placeholders from the env file; it refuses one left unfilled or a value that holds its delimiter |
 | `env.example`, `env.inject.example`, `vm.env.example` | the settings, including `INJECT_HOST`, `INJECT_UPSTREAM_PORT` and `INJECT_DOMAIN` (the one upstream the inject Envoy may originate to; a second is a reviewed change to the template, never a parameter) and `INJECT_PORT` |
@@ -145,5 +145,4 @@ Settings that must agree across the repository and the deployment: the broker's 
 
 ## Read next
 
-ADR-0027 (the control relay), ADR-0028 (the gateway), ADR-0030, ADR-0037 (the bundle leg), ADR-0038 (the registry leg, removed by ADR-0063),
-ADR-0040 (placing a credential), ADR-0062 (the decisions), ADR-0070 (the probes). Threat model TB-13 to TB-15 and TB-17, risks R-27 to R-29. Roadmaps 10 and 11.
+Why it is built this way: the [decision records](../adr/0001-record-architecture-decisions.md). Threat model TB-13 to TB-15 and TB-17, risks R-27 to R-29. Roadmaps 10 and 11.

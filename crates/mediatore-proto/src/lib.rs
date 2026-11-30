@@ -33,6 +33,7 @@ pub const USERNAME_HASH_LEN: usize = 12;
 
 /// Which hypervisor a node runs on. Recorded for audit; identity does not depend on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum Provider {
     /// `VMware vSphere` (vTPM, EK certificate issued by the VMCA).
@@ -46,6 +47,7 @@ pub enum Provider {
 /// How a node says it attested (ADR-0049 decision 8), tagged by `kind`. An unknown kind, or
 /// an unknown field inside, does not parse: a new attestor is a new variant, never a guess.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Attestation {
     /// A guest with a vTPM (ADR-0018).
@@ -83,6 +85,7 @@ pub enum AttestationError {
 /// guest sends `attestation` and no `ek_hash`. [`Self::resolve`] is the one rule that reads
 /// the two.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct NodeRegistration {
     /// SHA-256 of the TPM endorsement public key, as the SPIRE TPM attestor computes it.
     /// Empty, and then left off the wire, when the node is not a TPM node.
@@ -160,6 +163,7 @@ impl NodeRegistration {
 
 /// Response to a node registration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct NodeRegistered {
     /// The SPIFFE ID of the node's SPIRE agent, as the broker derived it from the attestation
     /// and stored it: `spire/agent/tpm/<ek hash>` or `spire/agent/x509pop/<issuer>/<subject>`.
@@ -168,6 +172,7 @@ pub struct NodeRegistered {
 
 /// The subject a claim was handed to. Mirrors `spec.subject` on the banlieue claim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Subject {
     /// OIDC issuer URL, byte-for-byte as it appears in `iss`.
     pub issuer: String,
@@ -197,6 +202,7 @@ impl Subject {
 /// reported: the hash of the table as `nft` lists it, or that it was missing where the
 /// environment has gateways, or that none is loaded in an environment without them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum HostTable {
     /// `inet mediatore_host` is loaded; the SHA-256 of `nft -s list table` output, hex.
@@ -214,6 +220,7 @@ pub enum HostTable {
 /// (ADR-0029 decision 5), sent over the node SVID once per claim, so the record says which
 /// bytes and which rules ran and a later `nft list table` can be compared.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct GuestReport {
     /// The manifest digest the pull resolved to, `sha256:<64 hex>`.
     pub image_digest: String,
@@ -258,6 +265,7 @@ impl GuestReport {
 /// The guest's report as the broker keeps it on the claim and shows it on
 /// `GET /v1/claims/{name}` (ADR-0029 decision 5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ClaimReport {
     /// When the broker received it.
     pub reported_at: Timestamp,
@@ -270,6 +278,7 @@ pub struct ClaimReport {
 /// first `200` from `GET /v1/me` was computed under and the routes and egress it carried. Kept
 /// on the claim's record, written once, never a credential or a header value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Rendered {
     /// The bundle's version.
     pub bundle_version: u64,
@@ -286,6 +295,7 @@ pub struct Rendered {
 /// One route of [`Rendered`]: the audience (none for a policy's direct egress), the endpoint
 /// and the rules the proxy enforces there (empty admits every method and path).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RenderedRoute {
     /// The audience, `None` for a direct egress entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -299,6 +309,7 @@ pub struct RenderedRoute {
 
 /// Why a running claim is not served under its policy's current bundle (ADR-0061 decision 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum FollowReason {
     /// The policy's name no longer resolves, in the namespace's sources, to the claim's policy.
@@ -336,6 +347,7 @@ impl std::fmt::Display for FollowReason {
 /// The follow rule's last refusal for a claim (ADR-0061 decisions 4 and 5), kept on its record
 /// so every replica and the reconciler read the same verdict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct FollowRefusal {
     /// Why.
     pub reason: FollowReason,
@@ -353,6 +365,7 @@ pub struct FollowRefusal {
 
 /// What the sandbox should run once identity is established.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Workload {
     /// OCI reference of the rootfs to unpack into `/mnt/sandbox`.
     pub image: String,
@@ -376,6 +389,7 @@ pub struct Workload {
 /// decision 1), the systemd shape. The confinement refusal and the egress proxy's exit end
 /// the claim whatever the policy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum RestartPolicy {
     /// Restart whatever the status, until the deadline: the agent that runs until told.
@@ -414,6 +428,7 @@ impl std::fmt::Display for RestartPolicy {
 /// How the workload ended when its restart policy ended the claim (ADR-0033 decision 2):
 /// the guest's `POST /v1/me/exit`, kept on the record until it is swept.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct GuestExit {
     /// The exit code, when the workload exited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -435,6 +450,7 @@ pub struct GuestExit {
 /// Why a guest ended its claim before the workload ran (ADR-0076 decision 4). A closed set,
 /// with no free text: nothing the registry, the gateway or the error said reaches the record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ExitReason {
     /// Every attempt at the image pull failed, or the pull's deadline passed.
@@ -460,6 +476,7 @@ impl ExitReason {
 /// the owner reads and the record carry the kind of the failure and never its text (which can
 /// name a URL path, a token realm or a gateway's answer).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PullError {
     /// No connection to the registry: the connect failed, or no gateway carried the request,
@@ -505,6 +522,7 @@ impl std::fmt::Display for PullError {
 
 /// [`GuestExit`] as the broker recorded it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct WorkloadExit {
     /// When the broker received it.
     pub exited_at: Timestamp,
@@ -515,6 +533,7 @@ pub struct WorkloadExit {
 
 /// Which of the workload's two output streams a [`LogRecord`] came from (ADR-0045 decision 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum LogStream {
     /// The workload's standard output.
@@ -526,6 +545,7 @@ pub enum LogStream {
 /// One line of the workload's output, or one piece of a line (`partial`), already redacted in
 /// the VM (ADR-0045 decisions 1 and 2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct LogRecord {
     /// Per-claim sequence number, strictly increasing in the order the guest's readers produced
     /// the records. It is what makes a retried batch idempotent at the broker.
@@ -550,6 +570,7 @@ pub struct LogRecord {
 /// the broker. The broker re-validates sizes and does not redact again, because it cannot know
 /// which secrets the jail was given; redaction is the guest's, before this leaves the VM.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct LogBatch {
     /// The records, `seq` strictly increasing.
     pub records: Vec<LogRecord>,
@@ -563,6 +584,7 @@ pub struct LogBatch {
 
 /// First line of the user route's NDJSON answer (ADR-0045 decision 9).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct LogHeader {
     /// Bytes of older output the broker's ring dropped (ADR-0045 decision 4); `0` when none.
     pub truncated_before: u64,
@@ -572,6 +594,7 @@ pub struct LogHeader {
 
 /// Why a log stream ended: the `reason` of its last line (ADR-0045 decision 9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum LogEnd {
     /// The claim ended and everything stored was sent.
@@ -587,6 +610,7 @@ pub enum LogEnd {
 /// never silence. Also written by the broker when its ring dropped stored records between two
 /// reads of a follower.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct LogGap {
     /// Bytes of stdout lost before this point.
     pub lost_stdout: u64,
@@ -607,6 +631,7 @@ fn is_zero(n: &u64) -> bool {
 /// One stored unit of a claim's output: a record, or a gap before the next one. Serialised
 /// untagged: a record has `seq`, a gap has `lost_stdout`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(untagged)]
 pub enum LogEntry {
     /// A line the guest shipped.
@@ -638,6 +663,7 @@ impl LogEntry {
 /// Last line of the user route's NDJSON answer (ADR-0045 decision 9): `{"end": true,
 /// "reason": ...}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct LogEndLine {
     /// Always `true`; what marks the line.
     pub end: bool,
@@ -658,6 +684,7 @@ impl LogEndLine {
 /// a follower may receive an empty line every [`LOG_KEEPALIVE_SECS`] seconds, which is not a
 /// `LogLine` and is skipped by the reader. Untagged: each variant has a field no other has.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(untagged)]
 pub enum LogLine {
     /// First line.
@@ -740,6 +767,7 @@ impl LogBatch {
 /// port. Declared per audience in the broker's config, returned by `GET /v1/me` for the
 /// claim's audiences, admitted by the guest's ruleset for the sandbox uid (ADR-0020).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Endpoint {
     /// Host name or IP address, without brackets.
     pub host: String,
@@ -790,6 +818,7 @@ impl std::fmt::Display for Endpoint {
 /// decision 4), in nono's `endpoint_rules` shape: an HTTP method or `*`, and a path glob
 /// where `*` matches one segment and `**` zero or more.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct EndpointRule {
     /// `GET`, `POST`, ... or `*` for any method. Compared case-insensitively.
     pub method: String,
@@ -927,6 +956,7 @@ fn escapes_are_plain(path: &[u8]) -> bool {
 
 /// What the egress proxy puts in place of the phantom on a route (ADR-0025 decision 8).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum Credential {
     /// The route's audience's bearer, fetched over the claim SVID: the default, so a route
@@ -950,6 +980,7 @@ pub enum Credential {
 /// (decision 8); the proxy chooses the route, and so the credential, by the endpoint a
 /// request names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Route {
     /// The audience this route belongs to: whose token goes in when `credential` is
     /// `token`, whose rules and CA apply either way. Absent on a route rendered from a
@@ -1025,6 +1056,26 @@ impl Route {
 #[serde(transparent)]
 pub struct Secret(pub String);
 
+/// ADR-0083: a secret is a write-only password string in the `OpenAPI` document, and the document
+/// never carries an example of one.
+#[cfg(feature = "openapi")]
+impl utoipa::PartialSchema for Secret {
+    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+        utoipa::openapi::schema::ObjectBuilder::new()
+            .schema_type(utoipa::openapi::schema::Type::String)
+            .format(Some(utoipa::openapi::schema::SchemaFormat::KnownFormat(
+                utoipa::openapi::schema::KnownFormat::Password,
+            )))
+            .write_only(true)
+            .description(Some("A credential: never returned, never logged."))
+            .build()
+            .into()
+    }
+}
+
+#[cfg(feature = "openapi")]
+impl utoipa::ToSchema for Secret {}
+
 impl std::fmt::Debug for Secret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("[redacted]")
@@ -1036,6 +1087,7 @@ impl std::fmt::Debug for Secret {
 /// Empty (`{}`) matches every pool in the sandbox's namespace, and is the explicit spelling
 /// of "any pool" (banlieue ADR-0132 decision 2).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct PoolSelector {
     /// Labels the pool must carry, each with this exact value.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1047,6 +1099,7 @@ pub struct PoolSelector {
 
 /// One requirement of a [`PoolSelector`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct PoolSelectorRequirement {
     /// The label key.
     pub key: String,
@@ -1059,6 +1112,7 @@ pub struct PoolSelectorRequirement {
 
 /// The operators of a [`PoolSelectorRequirement`], as Kubernetes spells them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub enum PoolSelectorOperator {
     /// The label's value is one of `values`.
     In,
@@ -1136,6 +1190,7 @@ pub enum PoolChoiceError {
 /// the same. A strategy only reorders, never filters: no strategy leaves a claim `Pending`
 /// while a Ready member exists.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub enum SelectionStrategy {
     /// No placement preference: the member Ready longest, the order every claim had before
     /// the field existed.
@@ -1165,6 +1220,7 @@ impl std::fmt::Display for SelectionStrategy {
 /// of banlieue's `ClaimSelection`, a struct so later knobs have somewhere to go. `{}` is the
 /// default strategy written down.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Selection {
     /// The ranking to apply; `LongestReady` when absent.
     #[serde(default)]
@@ -1179,6 +1235,7 @@ pub const DEFAULT_MAX_TTL_SECONDS: u32 = 86_400;
 
 /// `POST /v1/claims` body, sent by a user or agent with an `IdP` bearer token.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ClaimRequest {
     /// The namespace the claim is made in (ADR-0046 decision 4). Absent means the one
     /// namespace of a broker without a namespace map, and `400 namespace_required` with one;
@@ -1248,6 +1305,7 @@ impl ClaimRequest {
 /// proxy will place, what renews it, when it dies. `pending` promises it for a later
 /// `PUT /v1/claims/{name}/delegations/{audience}` (the transit shape), carrying nothing now.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Delegation {
     /// The audience it is for; must be one the broker serves `via: delegated`.
     pub audience: String,
@@ -1268,6 +1326,7 @@ pub struct Delegation {
 /// What a sealed delegation holds once opened (ADR-0035 decision 3): the envelope's
 /// plaintext is this, serialised, so the shape can grow without re-sealing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct DelegationPlain {
     /// The bearer.
     pub token: Secret,
@@ -1283,6 +1342,7 @@ pub struct DelegationPlain {
 
 /// Claim lifecycle as mirrored from banlieue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub enum ClaimPhase {
     /// Waiting for a Ready pool member.
     Pending,
@@ -1296,6 +1356,7 @@ pub enum ClaimPhase {
 
 /// `POST /v1/claims` and `GET /v1/claims/{name}` response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ClaimResponse {
     /// Kubernetes object name.
     pub name: String,
@@ -1349,6 +1410,7 @@ pub struct ClaimResponse {
 
 /// `GET /v1/me`, answered to the in-guest agent over the node SVID.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Me {
     /// Kubernetes UID of the claim bound to this node.
     pub claim_uid: Uuid,
@@ -1396,6 +1458,7 @@ pub struct Me {
 /// bound and live; a released, expired, pending or unknown claim is `404`, which the
 /// gateway's authorizer takes as "drop the cached answer, deny".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ClaimEgress {
     /// The claim, as its SVID names it.
     pub claim_uid: Uuid,
@@ -1418,6 +1481,7 @@ pub struct ClaimEgress {
 /// writes. Carries no credential: the credential comes from
 /// `POST /v1/gateway/claims/{uid}/credential`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct InjectRoute {
     /// The audience the credential is for.
     pub audience: String,
@@ -1519,6 +1583,7 @@ pub fn is_dns_label(s: &str) -> bool {
 /// `POST /v1/gateway/claims/{uid}/credential` body (ADR-0040 decision 2), sent by the gateway
 /// identity only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct GatewayCredentialRequest {
     /// Exactly one audience, declared `inject: gateway`.
     pub audience: String,
@@ -1528,6 +1593,7 @@ pub struct GatewayCredentialRequest {
 /// authorizer writes, whole, and when it stops being good. The value prints as `[redacted]`
 /// and is never logged; it travels only to the authorizer, over SPIFFE mutual TLS.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct GatewayCredential {
     /// Echo of the audience.
     pub audience: String,
@@ -1575,6 +1641,7 @@ impl GatewayCredential {
 /// The operator's pull credential for one registry, handed to the guest for the registry
 /// its claim's image names (ADR-0022). The password prints as `[redacted]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RegistryCredential {
     /// The registry host as the API reaches it (`registry-1.docker.io` for Docker Hub).
     pub host: String,
@@ -1586,6 +1653,7 @@ pub struct RegistryCredential {
 
 /// `POST /v1/token` body, sent by the jailed workload over its claim SVID.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct TokenRequest {
     /// Exactly one downstream audience.
     pub audience: String,
@@ -1593,6 +1661,7 @@ pub struct TokenRequest {
 
 /// `POST /v1/token` response. Never contains a refresh token.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct TokenResponse {
     /// The credential for `audience`: a bearer token, or with `header` set the bare value
     /// for that header (ADR-0032).
@@ -1617,6 +1686,7 @@ pub struct TokenResponse {
 
 /// One request header by name and value, as the configuration spells it (ADR-0032).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct HeaderPair {
     /// The header name, lowercase.
     pub name: String,
@@ -1626,6 +1696,7 @@ pub struct HeaderPair {
 
 /// Error body for every non-2xx response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ErrorBody {
     /// Stable machine-readable code (`unauthorized`, `unknown_audience`, ...).
     pub error: String,
@@ -1641,6 +1712,7 @@ pub const MAX_GATEWAY_DECISIONS: usize = 256;
 /// gateway authorizer's identity only. The fields of the gateway's own decision line and no
 /// others: never a path, a query, a header or a credential.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct GatewayDecisions {
     /// The gateway's name, as it names itself (decision 3): attribution, not authentication.
     pub gateway: String,
@@ -1655,6 +1727,7 @@ pub struct GatewayDecisions {
 
 /// What kind of check a reported decision answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum DecisionKind {
     /// A `CONNECT host:port` from the tunnel Envoy (ADR-0028).
@@ -1665,6 +1738,7 @@ pub enum DecisionKind {
 
 /// A reported decision's verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum DecisionVerdict {
     /// The request went on.
@@ -1675,6 +1749,7 @@ pub enum DecisionVerdict {
 
 /// One decision of one gateway about one claim (ADR-0062 decision 2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct GatewayDecision {
     /// The gateway's clock when it decided.
     pub at: Timestamp,

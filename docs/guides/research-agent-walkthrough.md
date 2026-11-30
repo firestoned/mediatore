@@ -164,7 +164,7 @@ spec:
     maxDurationSeconds: 3600
     maxConcurrent: 1
 ---
-# No ceiling, no bundle (notaio ADR-0007): the policy may never exceed this, whoever edits it.
+# No ceiling, no bundle: the policy may never exceed this, whoever edits it.
 apiVersion: sandbox.firestoned.io/v1alpha2
 kind: ExposureCeiling
 metadata:
@@ -225,17 +225,17 @@ issuers:
     client_id: mediatore
     subject_claim: preferred_username
     # The group a login must carry to claim at all. One gate for the broker (or, since v0.3.0,
-    # a list, `required_groups`, and a namespace-to-groups map, `sandboxes.namespaces`,
-    # ADR-0046); the policy's subjects.groups is the per-policy version, which M3 brings.
+    # a list, `required_groups`, and a namespace-to-groups map, `sandboxes.namespaces`);
+    # the policy's subjects.groups is the per-policy version, which M3 brings.
     required_group: firestoned:research
     session: { client_id: mediatore }
 audiences:
   # The audience the policy names, with its ceiling, and the one host the jail may open
-  # for it (ADR-0020). Without egress the agent gets tokens it can spend nowhere.
+  # for it. Without egress the agent gets tokens it can spend nowhere.
   - { name: internal-git, via: sts, max_ttl: 900, egress: ["git.home.example:443"] }
 registries:
   # The agent image is in a private GHCR package: a read-only token, from a Secret the
-  # Deployment mounts, handed to the guest for this one pull (ADR-0022). Never the user's.
+  # Deployment mounts, handed to the guest for this one pull. Never the user's.
   - { host: ghcr.io, username: octocat-pool, password_file: /etc/mediatore-registry/ghcr }
 sandboxes:
   namespace: sandboxes

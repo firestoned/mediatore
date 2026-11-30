@@ -28,10 +28,10 @@ policyfloors` the other two.
 ```yaml
 store:
   retention_secs: 3600   # how long an ended claim stays on its AgentSandbox
-  node_grace_secs: 600   # a registered node is never collected before this (ADR-0039)
+  node_grace_secs: 600   # a registered node is never collected before this
   sealing:               # the sealer for refresh material, below
     key_file: /etc/mediatore-sealing/key
-logs:                    # the workload output ring (ADR-0045), below; off by default
+logs:                    # the workload output ring, below; off by default
   enabled: true
   max_bytes: 1048576     # the newest output kept per claim; at least 65536, at most 4 MiB
   retention_secs: 3600   # how long after the claim ended it is kept; default: store.retention_secs

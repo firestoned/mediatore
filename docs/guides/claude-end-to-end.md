@@ -115,9 +115,9 @@ addresses):
 ```hcl
 agent {
   trust_domain      = "sandbox.home.example"
-  server_address    = "198.51.100.1"      # a gateway's sandbox address: the relay (ADR-0027)
+  server_address    = "198.51.100.1"      # a gateway's sandbox address: the relay
   server_port       = "3129"
-  trust_bundle_path   = "/run/spire/bundle.json"   # fetched at boot through the relay's bundle leg (ADR-0037)
+  trust_bundle_path   = "/run/spire/bundle.json"   # fetched at boot through the relay's bundle leg
   trust_bundle_format = "spiffe"
   socket_path       = "/run/spire/sockets/agent.sock"
   data_dir          = "/var/lib/spire/agent"
@@ -174,8 +174,8 @@ policy:
   trusted_keys:
     - { id: "notaio:v1", public_key: "<base64 Ed25519 public key>" }
   namespaces: [sandboxes]      # where the bundle ConfigMaps are read
-  egress: enforce              # ADR-0030: a bundle's direct egress joins the gateway allowlist
-  sources:                     # ADR-0054: the sandboxes are created in banlieue-system (section E)
+  egress: enforce              # a bundle's direct egress joins the gateway allowlist
+  sources:                     # the sandboxes are created in banlieue-system (section E)
     banlieue-system:           # and their policies are in sandboxes, so say so
       namespaces: [sandboxes]
 ```
@@ -255,13 +255,13 @@ spire:
 issuers:                      # section A
   - { url: https://dex.<tailnet>, backend: sts, client_id: mediatore, subject_claim: preferred_username, required_group: "<org>:sandbox-users", session: { client_id: mediatore } }
 audiences:
-  - name: github              # ADR-0025 decision 8: reached bare, the phantom dropped
+  - name: github              # reached bare, the phantom dropped
     via: none
     max_ttl: 480
     egress: ["api.github.com:443"]
     rules:
       - { method: GET, path: "/repos/<org>/**" }
-  - name: anthropic           # ADR-0032: the operator's key, placed by the proxy
+  - name: anthropic           # the operator's key, placed by the proxy
     via: secret
     secret_file: /etc/mediatore-audience-secrets/anthropic
     secret_header: x-api-key
@@ -277,7 +277,7 @@ sandboxes: { namespace: banlieue-system }    # where POST /v1/claims creates the
 store: { sealing: { key_file: /etc/mediatore-sealing/key } }
 policy: { trusted_keys: [...], namespaces: [sandboxes], egress: enforce, sources: { banlieue-system: { namespaces: [sandboxes] } } }    # section C
 gateways: ["198.51.100.1:8443", "198.51.100.2:8443", "198.51.100.3:8443"]  # section F
-# The mirror is an audience the claim names (ADR-0063), reached through the gateways; with
+# The mirror is an audience the claim names, reached through the gateways; with
 # gateways set, registries[] is refused.
 #   - { name: mirror, via: none, role: registry, egress: ["198.51.100.10:5000"],
 #       rules: [{ method: GET, path: "/v2/**" }, { method: HEAD, path: "/v2/**" }] }

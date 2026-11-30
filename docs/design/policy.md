@@ -25,7 +25,7 @@ its profile and an approved ceiling, signs the result with its own OpenBao trans
 
 `mediatore_policy::admit` is the one way a bundle comes in: **verify, decide the floor, persist it, and only then
 hand back the payload.** The verifier and the floor's rule are notaio's (`sandboxpolicy-bundle`, linked at a release
-tag and never re-implemented, ADR-0026 decision 1). What is the broker's:
+tag and never re-implemented). What is the broker's:
 
 - **The trusted keys come from configuration**, `policy.trusted_keys` (`notaio:v<N>` and a 32-byte Ed25519 key each),
   read at start and never from the cluster. A bundle signed by a key not listed fails.
@@ -55,7 +55,7 @@ comparison refuses a sandbox.
 
 ## Enforce: the bundle starts to decide
 
-`policy.egress` is `shadow` (the default) or `enforce` (ADR-0030), a switch in the broker's own configuration and never
+`policy.egress` is `shadow` (the default) or `enforce` (more details [here](../adr/0030-policy-egress-enforced-at-the-gateway.md)), a switch in the broker's own configuration and never
 cluster state.
 
 | Mode | A bundle's direct `egress[]` |
@@ -63,7 +63,7 @@ cluster state.
 | `shadow` | logged only (the gap a policy would add is a finding); the claim's routes and the gateway's allowlist are the audiences' endpoints alone |
 | `enforce` | **served**: the union of the audiences' endpoints and the bundle's servable direct egress goes to the claim's proxy (as routes with no credential) and to the gateway's per-claim allowlist |
 
-`enforce` also gives the bundle one more job, for a gateway-placed audience (ADR-0040): the gateway's credential route
+`enforce` also gives the bundle one more job, for a gateway-placed audience (more details [here](../adr/0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)): the gateway's credential route
 asks that the claim name a policy whose verified bundle lists the audience, and fails closed if it does not. A bundle
 that lists an audience as a delegated, rule-bounded endpoint is what lets the claim reach it by a placed credential, with
 no direct egress entry for the same host (the host leaves the claim's tunnel list, so it is reached only the placed way).
@@ -80,6 +80,5 @@ The switch is one value; `shadow` is the rollback, restoring the previous answer
 
 ## Read next
 
-ADR-0026 (bundles, verified in shadow), ADR-0030 (a policy's direct egress at the gateway), ADR-0040 (the credential
-route's policy admission). Threat model TB-2 (the bundle `ConfigMap`s and who can write them) and the actors for notaio
+Why it is built this way: the [decision records](../adr/0001-record-architecture-decisions.md). Threat model TB-2 (the bundle `ConfigMap`s and who can write them) and the actors for notaio
 and for anyone who can write `ConfigMap`s in a policy namespace. Roadmaps 09 and 11.

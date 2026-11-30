@@ -230,7 +230,7 @@ twice: the gate cannot say "this group may claim here". The decision:
   The map does not widen `policy.namespaces`, and no per-tenant policy `Role` is added by it. Which
   policy namespaces a tenant's sandboxes draw from is `policy.sources`, its own namespace alone when
   nothing is written (more details [here](../adr/0054-which-policies-a-namespace-may-name.md)); a build
-  before that ADR looked in every listed policy namespace. **With the map set, an empty `policy.namespaces` is a start
+  before that looked in every listed policy namespace. **With the map set, an empty `policy.namespaces` is a start
   error** telling you to list the policy namespaces: it no longer defaults to the claims' namespace,
   because there is none. Without the map the old default stands.
 - **The declarative path is not governed by the map.** A person with `create agentsandboxes` in a
@@ -252,7 +252,7 @@ twice: the gate cannot say "this group may claim here". The decision:
 The shape, as a v0.3.0 broker takes it (not working configuration on v0.2.10 or earlier):
 
 ```yaml
-# v0.3.0 and later (ADR-0046)
+# v0.3.0 and later
 issuers:
   - url: https://login.example.com
     backend: sts
@@ -279,7 +279,7 @@ issuers:
     client_id: mediatore
     subject_claim: preferred_username
     required_groups: [example-org:APP_EXAMPLE_ADMIN, APP_EXAMPLE_ADMIN, APP_EXAMPLE_TEAM_A_USER]
-    subject_prefix: "login:"              # two issuers: each qualifies `sub` and `groups` (ADR-0071, ADR-0073)
+    subject_prefix: "login:"              # two issuers: each qualifies `sub` and `groups`
   - url: https://dex.example.com
     backend: sts
     client_id: mediatore
@@ -302,8 +302,8 @@ nowhere else; a person in `APP_EXAMPLE_ADMIN` can do so in `infra`.
 
 The trust boundary this moves is real: the broker becomes the enforcement point for where a person
 may place a sandbox, and a mapping mistake grants cross-tenant claims, so review the map as a
-security configuration. The ADR states the checks, the tests that prove them and the
-threat-model entries. On a broker before v0.3.0, use sections 2 to 4, and do not rely on any
+security configuration. The decision record states the checks, the tests that prove them and the
+threat-model entries (more details [here](../adr/0053-an-audience-scoped-to-namespaces-each-with-its-own-rules.md)). On a broker before v0.3.0, use sections 2 to 4, and do not rely on any
 isolation between tenants beyond what Kubernetes RBAC and the pool's namespace give you.
 
 ### Upgrading
