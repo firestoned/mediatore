@@ -2524,9 +2524,12 @@ impl ClaimStore for KubeStore {
                 continue;
             }
             // ADR-0079 decision 7: a sandbox held for the operator is not swept before its
-            // hold ends; its finalizer keeps the claim, and the VM, until then.
+            // hold ends; its finalizer keeps the claim, and the VM, until then. Nor in the
+            // grace after: the reconciler, which wakes at `until`, ends the hold, deletes the
+            // claim and says so ("quarantine ended"); a sweep that ran first would take the
+            // claim by its owner reference and the operator would never be told.
             if let Some(until) = held_until(&sb)
-                && Timestamp::now() < until
+                && Timestamp::now() < until + HOLD_END_GRACE
             {
                 tracing::debug!(sandbox = %sb.name_any(), claim_uid = %rec.uid, %until, "retention sweep waits for the hold (ADR-0079)");
                 continue;
@@ -2831,6 +2834,10 @@ impl ClaimStore for KubeStore {
             .map_err(|e| backend(&e))
     }
 }
+
+/// How long after a hold's `until` the retention sweep still leaves a held sandbox alone
+/// (ADR-0079 decision 7, amended 2026-11-30): the reconciler's pass at `until` ends the hold.
+pub(crate) const HOLD_END_GRACE: jiff::SignedDuration = jiff::SignedDuration::from_secs(60);
 
 /// `status.quarantine.until` of a sandbox (ADR-0079), when this build reads one.
 /// Only a hold the reconciler could have written counts (`QuarantineStatus::is_bounded`).
@@ -4011,11 +4018,21 @@ mod tests {
             1,
             "swept as without a hold"
         );
-        // And a hold that has ended is history: swept.
+        // A hold that has just ended is the reconciler's to end (it wakes at `until` and says
+        // "quarantine ended"): not swept within the grace, which CI's kind tier lost to a sweep
+        // landing in the same second as the reconciler's wake.
         let (state, _) = fake::seed(true);
         let store = fake::store(&state);
         state.lock().unwrap().sandboxes[0]["status"]["quarantine"] =
             hold(now - jiff::SignedDuration::from_secs(1));
+        assert_eq!(
+            store.sweep(Timestamp::now()).await.unwrap(),
+            0,
+            "just ended: the reconciler ends it first"
+        );
+        // After the grace, a hold that has ended is history: swept.
+        state.lock().unwrap().sandboxes[0]["status"]["quarantine"] =
+            hold(now - HOLD_END_GRACE - jiff::SignedDuration::from_secs(1));
         assert_eq!(store.sweep(Timestamp::now()).await.unwrap(), 1);
     }
 

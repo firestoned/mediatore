@@ -35,7 +35,9 @@
 # MEDIATORE_NOTAIO_BUNDLE_SCHEMA=v4 (`make kind-e2e-policy-v4`) runs the same tier with notaio
 # signing schema v4 (its NOTAIO_BUNDLE_SCHEMA, notaio ADR-0026 decision 5): every assertion
 # above holds unchanged, each bundle carries the policy's subjects.groups, and the eligibility
-# lines say `no_groups` where v3 says `v3_bundle`. notaio is put back on v3 on exit.
+# lines say `no_groups` where v3 says `v3_bundle`. Since notaio v0.9.2 signs v4 by default, each
+# run sets the schema it asserts explicitly (v3 included), and puts notaio back on its default on
+# exit.
 #
 #   policy-e2e.sh <admin kubeconfig> <broker SA kubeconfig> <state dir>
 set -euo pipefail
@@ -101,9 +103,10 @@ dump() {
   done
 }
 
-# notaio signing <schema>: its NOTAIO_BUNDLE_SCHEMA, v3 being the default it is installed with.
+# notaio signing <schema>: its NOTAIO_BUNDLE_SCHEMA set to v3 or v4, or `default` for none (v4
+# since notaio v0.9.2).
 notaio_schema() {
-  if [ "$1" = v3 ]; then
+  if [ "$1" = default ]; then
     "${K[@]}" -n "$NOTAIO_NS" set env deploy/notaio NOTAIO_BUNDLE_SCHEMA- >/dev/null
   else
     "${K[@]}" -n "$NOTAIO_NS" set env deploy/notaio NOTAIO_BUNDLE_SCHEMA="$1" >/dev/null
@@ -113,7 +116,7 @@ notaio_schema() {
 
 cleanup() {
   # notaio back on its default for the tiers after this one.
-  [ "$SCHEMA" = v3 ] || notaio_schema v3 >/dev/null 2>&1 || true
+  notaio_schema default >/dev/null 2>&1 || true
   "${K[@]}" -n "$NS" delete configmap "$REPLAY_CM" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   "${K[@]}" delete namespace "$NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   "${K[@]}" delete namespace "$NSP" --ignore-not-found --wait=false >/dev/null 2>&1 || true
@@ -159,14 +162,12 @@ restart_broker() {
   wait_for "$TIMEOUT" "'claim watcher running' in the broker log" log_has "claim watcher running"
 }
 
-if [ "$SCHEMA" = v4 ]; then
-  say "notaio: signing schema v4 (NOTAIO_BUNDLE_SCHEMA=v4 on deploy/notaio in $NOTAIO_NS)"
-  notaio_schema v4
-  "${K[@]}" -n "$NOTAIO_NS" get deploy/notaio -o json \
-    | jq -e '[.spec.template.spec.containers[].env[]? | select(.name == "NOTAIO_BUNDLE_SCHEMA" and .value == "v4")] | length == 1' >/dev/null \
-    || fail "deploy/notaio does not carry NOTAIO_BUNDLE_SCHEMA=v4"
-  echo "notaio rolled out with NOTAIO_BUNDLE_SCHEMA=v4"
-fi
+say "notaio: signing schema $SCHEMA (NOTAIO_BUNDLE_SCHEMA=$SCHEMA on deploy/notaio in $NOTAIO_NS)"
+notaio_schema "$SCHEMA"
+"${K[@]}" -n "$NOTAIO_NS" get deploy/notaio -o json \
+  | jq -e --arg s "$SCHEMA" '[.spec.template.spec.containers[].env[]? | select(.name == "NOTAIO_BUNDLE_SCHEMA" and .value == $s)] | length == 1' >/dev/null \
+  || fail "deploy/notaio does not carry NOTAIO_BUNDLE_SCHEMA=$SCHEMA"
+echo "notaio rolled out with NOTAIO_BUNDLE_SCHEMA=$SCHEMA"
 
 # The envelope of the bundle in <namespace>/<configmap> carries the payload type of $SCHEMA, and
 # a v4 bundle the policy's groups as subjects.groups. Prints the payloadType line it read.

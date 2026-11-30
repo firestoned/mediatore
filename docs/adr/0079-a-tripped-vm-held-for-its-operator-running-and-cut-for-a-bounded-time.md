@@ -150,6 +150,14 @@ workload. A quarantine that kept such a VM would keep a live workload.
    Consequences); the reconciler then finds the claim gone and finishes as `fail_tripped` does.
    No annotation, route or CLI verb ends or extends a hold.
 
+   *Amended 2026-11-30: the retention sweep also leaves a held sandbox alone for
+   `HOLD_END_GRACE` (60 s) after `until` (`KubeStore::sweep`,
+   `crates/mediatore-claims/src/kubestore.rs`). The reconciler wakes at `until`, deletes the
+   claim and logs `quarantine ended`; a sweep that landed in the same second took the claim
+   first, by its owner reference, and the operator was never told (seen in CI's kind tier).
+   The hold itself ends at `until` as before: only the sandbox and its record stay up to a
+   minute longer.*
+
 8. **No new way into the VM.** The image gains no login, no `sshd`, no listener, no inbound
    rule ([no inbound to sandboxes](0010-no-inbound-to-sandboxes.md)); the broker gains no route that reaches a
    VM. Inspection is with the access the operator already has at the host: the provider's

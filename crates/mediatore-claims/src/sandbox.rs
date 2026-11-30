@@ -2367,6 +2367,29 @@ impl Watcher {
         self.keep_held(&record, &q, now).await.map(Some)
     }
 
+    /// On a sandbox being deleted, once its record is released: the status stops saying it is
+    /// bound and ready. It stays on the object for the retention window (ADR-0034 decision 4),
+    /// so a reader there (`kubectl`, `GET /v1/claims/{name}`) sees `Releasing`, not ready. A
+    /// sandbox already `Failed` (refused, tripped, held) keeps its phase and reason.
+    async fn mirror_released(&self, sb: &AgentSandbox) -> Result<(), WatchError> {
+        let current = sb.status.clone().unwrap_or_default();
+        let phase = if current.phase == SandboxPhase::Failed {
+            SandboxPhase::Failed
+        } else {
+            SandboxPhase::Releasing
+        };
+        self.mirror(
+            sb,
+            AgentSandboxStatus {
+                phase,
+                entry_set: false,
+                ready: false,
+                ..current
+            },
+        )
+        .await
+    }
+
     /// Decision 10, on a sandbox being deleted: release the record (entry first), delete
     /// the claim, and drop the finalizer only on a pass that finds no claim.
     async fn finalize_sandbox(&self, sb: &AgentSandbox) -> Result<Action, WatchError> {
@@ -2379,6 +2402,7 @@ impl Watcher {
             Some(claim) if owned_by(&claim, sb) => {
                 if let Some(uid) = claim_uid_of(&claim) {
                     self.reconciler.release(uid).await?;
+                    self.mirror_released(sb).await?;
                     // ADR-0079 decision 7: the owner's delete does not shorten a hold; the
                     // finalizer keeps the claim, and the sandbox stays Terminating, until it ends.
                     if let Some(held) =
@@ -2424,6 +2448,7 @@ impl Watcher {
                     // for the retention window; the store's sweep releases it, with the
                     // audit line. One that was never bound goes now.
                     if crate::kubestore::record_status_of(sb).is_some() {
+                        self.mirror_released(sb).await?;
                         tracing::info!(sandbox = %name, %namespace, "sandbox released; held for the retention window");
                         return Ok(Action::await_change());
                     }
@@ -5843,6 +5868,65 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
             r.claims.sandbox("sandboxes", "sb-1").unwrap().finalizers(),
             &Vec::<String>::new()
         );
+    }
+
+    // Found live on 2026-11-30: a workload run with `restart: never` deletes its sandbox when it
+    // exits, and the deletion path released the record and deleted the claim without touching
+    // the status, so the sandbox read `Bound` and `ready: true` for the whole retention window.
+    #[tokio::test]
+    async fn a_deleted_sandbox_stops_saying_it_is_ready_on_the_pass_that_releases_it() {
+        let r = rig(cfg());
+        r.claims.hold_deleted_claims(true);
+        settle(&r, &sandbox(false, false)).await;
+        r.claims.patch_claim_status(
+            "sandboxes",
+            "sb-1",
+            &json!({ "phase": "Bound", "tpmEndorsementCertificates": [RSA_EK_PEM] }),
+        );
+        r.store.put_node(node(RSA_EK_HASH, false)).await.unwrap();
+        let claim = r.claims.claim("sandboxes", "sb-1").unwrap();
+        r.watcher.reconcile_claim(&claim).await.unwrap();
+        let bound = r.claims.sandbox("sandboxes", "sb-1").unwrap();
+        r.watcher.reconcile_sandbox(&bound).await.unwrap();
+        let bound = r.claims.sandbox("sandboxes", "sb-1").unwrap();
+        let st = bound.status.clone().unwrap();
+        assert_eq!(
+            (st.phase, st.ready, st.entry_set),
+            (SandboxPhase::Bound, true, true)
+        );
+
+        let mut deleting = bound;
+        deleting.metadata.deletion_timestamp = Some(Time(k8s_openapi::jiff::Timestamp::UNIX_EPOCH));
+        r.claims.put_sandbox(deleting.clone());
+        r.watcher.reconcile_sandbox(&deleting).await.unwrap();
+        let st = r
+            .claims
+            .sandbox("sandboxes", "sb-1")
+            .unwrap()
+            .status
+            .unwrap();
+        assert_eq!(
+            (st.phase, st.ready, st.entry_set),
+            (SandboxPhase::Releasing, false, false),
+            "released and its claim deleted: not ready, not bound"
+        );
+        assert_eq!(
+            st.claim_uid,
+            deleting.status.unwrap().claim_uid,
+            "the rest of the status stays"
+        );
+
+        // The pass that finds the claim gone does not put it back.
+        let deleting = r.claims.sandbox("sandboxes", "sb-1").unwrap();
+        r.claims.remove_claim("sandboxes", "sb-1");
+        r.watcher.reconcile_sandbox(&deleting).await.unwrap();
+        let st = r
+            .claims
+            .sandbox("sandboxes", "sb-1")
+            .unwrap()
+            .status
+            .unwrap();
+        assert_eq!((st.phase, st.ready), (SandboxPhase::Releasing, false));
     }
 
     #[tokio::test]
