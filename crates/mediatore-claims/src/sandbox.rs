@@ -5890,25 +5890,42 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
         r.watcher.reconcile_sandbox(&bound).await.unwrap();
         let bound = r.claims.sandbox("sandboxes", "sb-1").unwrap();
         let st = bound.status.clone().unwrap();
-        assert_eq!((st.phase, st.ready, st.entry_set), (SandboxPhase::Bound, true, true));
+        assert_eq!(
+            (st.phase, st.ready, st.entry_set),
+            (SandboxPhase::Bound, true, true)
+        );
 
         let mut deleting = bound;
         deleting.metadata.deletion_timestamp = Some(Time(k8s_openapi::jiff::Timestamp::UNIX_EPOCH));
         r.claims.put_sandbox(deleting.clone());
         r.watcher.reconcile_sandbox(&deleting).await.unwrap();
-        let st = r.claims.sandbox("sandboxes", "sb-1").unwrap().status.unwrap();
+        let st = r
+            .claims
+            .sandbox("sandboxes", "sb-1")
+            .unwrap()
+            .status
+            .unwrap();
         assert_eq!(
             (st.phase, st.ready, st.entry_set),
             (SandboxPhase::Releasing, false, false),
             "released and its claim deleted: not ready, not bound"
         );
-        assert_eq!(st.claim_uid, deleting.status.unwrap().claim_uid, "the rest of the status stays");
+        assert_eq!(
+            st.claim_uid,
+            deleting.status.unwrap().claim_uid,
+            "the rest of the status stays"
+        );
 
         // The pass that finds the claim gone does not put it back.
         let deleting = r.claims.sandbox("sandboxes", "sb-1").unwrap();
         r.claims.remove_claim("sandboxes", "sb-1");
         r.watcher.reconcile_sandbox(&deleting).await.unwrap();
-        let st = r.claims.sandbox("sandboxes", "sb-1").unwrap().status.unwrap();
+        let st = r
+            .claims
+            .sandbox("sandboxes", "sb-1")
+            .unwrap()
+            .status
+            .unwrap();
         assert_eq!((st.phase, st.ready), (SandboxPhase::Releasing, false));
     }
 
