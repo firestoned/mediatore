@@ -1,0 +1,1594 @@
+{
+  "components": {
+    "schemas": {
+      "ClaimPhase": {
+        "description": "Claim lifecycle as mirrored from banlieue.",
+        "enum": [
+          "Pending",
+          "Bound",
+          "Releasing",
+          "Failed"
+        ],
+        "type": "string"
+      },
+      "ClaimReport": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/GuestReport",
+            "description": "What the guest said."
+          },
+          {
+            "properties": {
+              "reported_at": {
+                "description": "When the broker received it.",
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reported_at"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "The guest's report as the broker keeps it on the claim and shows it on\n`GET /v1/claims/{name}`."
+      },
+      "ClaimRequest": {
+        "description": "`POST /v1/claims` body, sent by a user or agent with an `IdP` bearer token.",
+        "properties": {
+          "audiences": {
+            "description": "Downstream audiences the sandbox may request tokens for. Must be a subset of\nwhat mediatore is configured to serve.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "delegations": {
+            "description": "The caller's own credentials for `via: delegated` audiences: one per such\naudience the claim names, sealed before they are stored, never returned. A\n`delegated` audience without one refuses the claim; one for any other audience too.",
+            "items": {
+              "$ref": "#/components/schemas/Delegation"
+            },
+            "type": "array"
+          },
+          "namespace": {
+            "description": "The namespace the claim is made in. Absent means the one\nnamespace of a broker without a namespace map, and `400 namespace_required` with one;\nnever serialised when `None`, so an existing client's body is unchanged.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "policy_ref": {
+            "description": "The notaio `SandboxPolicy` the sandbox is under, by name in the sandbox namespace: `spec.policyRef` on the `AgentSandbox`. Optional while the\nbundle is read in shadow; naming one grants and refuses nothing yet.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pool_ref": {
+            "description": "`spec.poolRef` on the banlieue claim: one pool, by name. Exactly one of this or\n`pool_selector`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pool_selector": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PoolSelector",
+                "description": "`spec.poolSelector` on the banlieue claim: any pool in the sandbox's namespace whose\nlabels match, `{}` for all of them. Exactly one of this or\n`pool_ref`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "refresh_token": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Secret",
+                "description": "The caller's upstream refresh token, delegated to mediatore so it can refresh the\nsession before every issue. Required for an issuer configured with a\n`session`, refused for any other. Sealed before it is stored; never returned."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "selection": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Selection",
+                "description": "`spec.selection` on the banlieue claim: how the member is picked among the Ready ones. Absent stays absent, which banlieue reads as\n`LongestReady`; the broker writes no default."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ttl_seconds": {
+            "description": "`spec.ttlSeconds` on the banlieue claim; a deadline counted from bind. Positive, and at\nmost the broker's `sandboxes.max_ttl_seconds` (`DEFAULT_MAX_TTL_SECONDS` unless\nconfigured): above it the answer is `400 ttl_exceeds_maximum`.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "workload": {
+            "$ref": "#/components/schemas/Workload",
+            "description": "What to run."
+          }
+        },
+        "required": [
+          "ttl_seconds",
+          "workload"
+        ],
+        "type": "object"
+      },
+      "ClaimResponse": {
+        "description": "`POST /v1/claims` and `GET /v1/claims/{name}` response.",
+        "properties": {
+          "addresses": {
+            "description": "Guest addresses, once known.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "exit": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WorkloadExit",
+                "description": "How the workload ended, when its restart policy ended the claim."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "expires_at": {
+            "description": "Deadline, once bound.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Kubernetes object name.",
+            "type": "string"
+          },
+          "namespace": {
+            "description": "The namespace the claim lives in. A current broker\nalways sets it; `None` is an old broker that predates the field, which the client\ntells from a broker that answered a different namespace than the one it asked for.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "phase": {
+            "$ref": "#/components/schemas/ClaimPhase",
+            "description": "Current phase."
+          },
+          "pool": {
+            "description": "The pool the bound member came from, once the claim is bound:\nthe answer, whether the request named a pool or selected among them.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "quarantined_until": {
+            "description": "Until when the operator holds the tripped VM, and with it the workload's files; absent for a claim that is not held.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ready": {
+            "description": "`Bound` and the claim's registration entry is set: the sandbox can fetch its SVID.",
+            "type": "boolean"
+          },
+          "report": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ClaimReport",
+                "description": "What the guest pulled and loaded before the workload started, once it reported; absent until then."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sandbox_uid": {
+            "description": "The `AgentSandbox` UID: what a delegation sealed on the caller's machine binds to. Absent in `dev_mode`, where there is no resource.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tripped": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Tripped",
+                "description": "The trip that ended the claim; absent for a\nclaim no trap ended."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "tripwires": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TripSummary",
+                "description": "The claim's trip events, folded; absent when it has none."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "uid": {
+            "description": "The claim's UID, once the claim exists: the key of the claim's SPIFFE identity.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "phase"
+        ],
+        "type": "object"
+      },
+      "Delegation": {
+        "description": "A credential the caller delegates for one audience: the bearer the\nproxy will place, what renews it, when it dies. `pending` promises it for a later\n`PUT /v1/claims/{name}/delegations/{audience}` (the transit shape), carrying nothing now.",
+        "properties": {
+          "audience": {
+            "description": "The audience it is for; must be one the broker serves `via: delegated`.",
+            "type": "string"
+          },
+          "expires_at": {
+            "description": "When the bearer dies, if the caller knows: a claim that would outlast it is refused.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pending": {
+            "description": "The envelope follows, sealed on the caller's machine (decision 3, transit shape).",
+            "type": "boolean"
+          },
+          "refresh_token": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Secret",
+                "description": "What renews it, when the audience declares a `refresh` endpoint (decision 5)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "token": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Secret",
+                "description": "The bearer itself. Absent only with `pending`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "audience"
+        ],
+        "type": "object"
+      },
+      "ErrorBody": {
+        "description": "Error body for every non-2xx response.",
+        "properties": {
+          "detail": {
+            "description": "Human-readable detail, safe to show to a caller.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "description": "Stable machine-readable code (`unauthorized`, `unknown_audience`, ...).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "ExitReason": {
+        "description": "Why a guest ended its claim before the workload ran. A closed set,\nwith no free text: nothing the registry, the gateway or the error said reaches the record.",
+        "oneOf": [
+          {
+            "description": "Every attempt at the image pull failed, or the pull's deadline passed.",
+            "properties": {
+              "attempts": {
+                "description": "How many attempts were made.",
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "error": {
+                "$ref": "#/components/schemas/PullError",
+                "description": "What the last one failed with."
+              },
+              "kind": {
+                "enum": [
+                  "pull_failed"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "attempts",
+              "error",
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "GuestExit": {
+        "description": "How the workload ended when its restart policy ended the claim:\nthe guest's `POST /v1/me/exit`, kept on the record until it is swept.",
+        "properties": {
+          "code": {
+            "description": "The exit code, when the workload exited.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ExitReason",
+                "description": "Why the guest ended the claim when it was not the workload's own exit: the\nimage could not be pulled, so no workload ran, and `code`, `signal` and `restarts` say\nnothing. Absent for the workload's exit, as before; an older broker ignores it and still\nreleases the claim."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "restarts": {
+            "description": "How many times the supervisor had restarted it before this exit.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "signal": {
+            "description": "The signal, when it was killed by one.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "GuestReport": {
+        "description": "`POST /v1/me/report`: what the guest pulled and loaded before it started the workload, sent over the node SVID once per claim, so the record says which\nbytes and which rules ran and a later `nft list table` can be compared.",
+        "properties": {
+          "host_table": {
+            "$ref": "#/components/schemas/HostTable",
+            "description": "The host table."
+          },
+          "image_digest": {
+            "description": "The manifest digest the pull resolved to, `sha256:<64 hex>`.",
+            "type": "string"
+          },
+          "sandbox_ruleset_sha256": {
+            "description": "SHA-256 of the sandbox uid's ruleset as loaded (`net::Ruleset::sha256`), hex.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "image_digest",
+          "sandbox_ruleset_sha256",
+          "host_table"
+        ],
+        "type": "object"
+      },
+      "HostTable": {
+        "description": "What the guest found loaded for the pool VM's host table when it\nreported: the hash of the table as `nft` lists it, or that it was missing where the\nenvironment has gateways, or that none is loaded in an environment without them.",
+        "oneOf": [
+          {
+            "description": "`inet mediatore_host` is loaded; the SHA-256 of `nft -s list table` output, hex.",
+            "properties": {
+              "sha256": {
+                "description": "The hash.",
+                "type": "string"
+              },
+              "state": {
+                "enum": [
+                  "loaded"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "sha256",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The environment has gateways and the table is not loaded: flushed, or never loaded.",
+            "properties": {
+              "state": {
+                "enum": [
+                  "missing"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "No gateways, no host table.",
+            "properties": {
+              "state": {
+                "enum": [
+                  "not_loaded"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "LogEnd": {
+        "description": "Why a log stream ended: the `reason` of its last line.",
+        "enum": [
+          "claim_ended",
+          "ttl",
+          "client"
+        ],
+        "type": "string"
+      },
+      "LogEndLine": {
+        "description": "Last line of the user route's NDJSON answer: `{\"end\": true,\n\"reason\": ...}`.",
+        "properties": {
+          "end": {
+            "description": "Always `true`; what marks the line.",
+            "type": "boolean"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/LogEnd",
+            "description": "Why the stream ended."
+          }
+        },
+        "required": [
+          "end",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "LogGap": {
+        "description": "Output the guest's queue dropped before the records that follow:\nstored and served in sequence as a line of its own, so a reader sees the gap where it is,\nnever silence. Also written by the broker when its ring dropped stored records between two\nreads of a follower.",
+        "properties": {
+          "lost_stderr": {
+            "description": "Bytes of stderr lost before this point.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "lost_stdout": {
+            "description": "Bytes of stdout lost before this point.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unreadable": {
+            "description": "Bytes of output stored here that the broker could not serve: a sealed batch that did\nnot open for this claim, or a segment not in the sealed format.\nZero, and absent on the wire, for a gap of the guest's own.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "lost_stdout",
+          "lost_stderr"
+        ],
+        "type": "object"
+      },
+      "LogHeader": {
+        "description": "First line of the user route's NDJSON answer.",
+        "properties": {
+          "claim_phase": {
+            "description": "The claim's phase when the read started.",
+            "type": "string"
+          },
+          "truncated_before": {
+            "description": "Bytes of older output the broker's ring dropped; `0` when none.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "truncated_before",
+          "claim_phase"
+        ],
+        "type": "object"
+      },
+      "LogLine": {
+        "description": "Every line `GET /v1/claims/{name}/logs` may send, as the CLI parses\nthem: the header first, then records and gaps in sequence, the end line last. Between them\na follower may receive an empty line every `LOG_KEEPALIVE_SECS` seconds, which is not a\n`LogLine` and is skipped by the reader. Untagged: each variant has a field no other has.",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/LogHeader",
+            "description": "First line."
+          },
+          {
+            "$ref": "#/components/schemas/LogRecord",
+            "description": "A line of output."
+          },
+          {
+            "$ref": "#/components/schemas/LogGap",
+            "description": "Output that was lost."
+          },
+          {
+            "$ref": "#/components/schemas/LogEndLine",
+            "description": "Last line."
+          }
+        ]
+      },
+      "LogRecord": {
+        "description": "One line of the workload's output, or one piece of a line (`partial`), already redacted in\nthe VM.",
+        "properties": {
+          "partial": {
+            "description": "The line does not end here: it continues in a later record of the same `stream`. Set on what the guest ships of a\nline that has not ended yet, and on every piece but the last of a line cut at the\nguest's raw cap or split at `MAX_LOG_RECORD_BYTES`. `false`, and absent on the wire,\nfor a whole line and for the piece that ends one; a record stored without the field\nreads as a whole line.",
+            "type": "boolean"
+          },
+          "seq": {
+            "description": "Per-claim sequence number, strictly increasing in the order the guest's readers produced\nthe records. It is what makes a retried batch idempotent at the broker.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stream": {
+            "$ref": "#/components/schemas/LogStream",
+            "description": "The stream the line was read from."
+          },
+          "text": {
+            "description": "The line, lossy UTF-8, without its terminator.",
+            "type": "string"
+          },
+          "ts": {
+            "description": "When the guest read the line.",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "seq",
+          "stream",
+          "ts",
+          "text"
+        ],
+        "type": "object"
+      },
+      "LogStream": {
+        "description": "Which of the workload's two output streams a `LogRecord` came from.",
+        "enum": [
+          "stdout",
+          "stderr"
+        ],
+        "type": "string"
+      },
+      "PoolSelector": {
+        "description": "A label selector over `VirtualMachinePool`s, the shape of Kubernetes' `LabelSelector`: the proto crate's own copy, since it depends on nothing of kube's.\nEmpty (`{}`) matches every pool in the sandbox's namespace, and is the explicit spelling\nof \"any pool\".",
+        "properties": {
+          "match_expressions": {
+            "description": "Requirements on the pool's labels, all of which must hold.",
+            "items": {
+              "$ref": "#/components/schemas/PoolSelectorRequirement"
+            },
+            "type": "array"
+          },
+          "match_labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Labels the pool must carry, each with this exact value.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "PoolSelectorOperator": {
+        "description": "The operators of a `PoolSelectorRequirement`, as Kubernetes spells them.",
+        "enum": [
+          "In",
+          "NotIn",
+          "Exists",
+          "DoesNotExist"
+        ],
+        "type": "string"
+      },
+      "PoolSelectorRequirement": {
+        "description": "One requirement of a `PoolSelector`.",
+        "properties": {
+          "key": {
+            "description": "The label key.",
+            "type": "string"
+          },
+          "operator": {
+            "$ref": "#/components/schemas/PoolSelectorOperator",
+            "description": "How `values` applies to the key."
+          },
+          "values": {
+            "description": "The values, for `In` and `NotIn`; empty for `Exists` and `DoesNotExist`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "key",
+          "operator"
+        ],
+        "type": "object"
+      },
+      "ProcessIdentity": {
+        "additionalProperties": false,
+        "description": "The executable that took the bait, small and kernel-sourced. Never\nits directory, argv, `comm`, the environment, the working directory or the pid.",
+        "properties": {
+          "exe": {
+            "description": "The basename of `/proc/<pid>/exe`'s target: 1 to 63 of `A-Z`, `a-z`, `0-9`, `.`, `_`,\n`+` and `-`, else `invalid`; `invalid` too when it holds a bait value.",
+            "type": "string"
+          },
+          "jail": {
+            "description": "Whether the holder's PID namespace is the jail's: `false` is an escape, seen.",
+            "type": "boolean"
+          },
+          "origin": {
+            "$ref": "#/components/schemas/ProcessOrigin",
+            "description": "Where the executable lies."
+          },
+          "sha256": {
+            "description": "The SHA-256 of the executed file, lower-case hex: absent when it was larger than\n512 MiB or not read in time.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "exe",
+          "origin",
+          "jail"
+        ],
+        "type": "object"
+      },
+      "ProcessOrigin": {
+        "description": "Where the executable of the process that took the bait lies.",
+        "enum": [
+          "image",
+          "writable",
+          "deleted",
+          "anonymous",
+          "outside"
+        ],
+        "type": "string"
+      },
+      "ProcessUnattributed": {
+        "additionalProperties": false,
+        "description": "`{\"unattributed\": <reason>}` on the wire.",
+        "properties": {
+          "unattributed": {
+            "$ref": "#/components/schemas/Unattributed",
+            "description": "Why no process is named."
+          }
+        },
+        "required": [
+          "unattributed"
+        ],
+        "type": "object"
+      },
+      "PullError": {
+        "description": "What an image pull attempt failed with: a closed set, so that a line\nthe owner reads and the record carry the kind of the failure and never its text (which can\nname a URL path, a token realm or a gateway's answer).",
+        "enum": [
+          "unreachable",
+          "timeout",
+          "refused",
+          "not_found",
+          "unavailable",
+          "invalid",
+          "failed"
+        ],
+        "type": "string"
+      },
+      "RestartPolicy": {
+        "description": "What the guest does when the workload exits before the claim's deadline, the systemd shape. The confinement refusal and the egress proxy's exit end\nthe claim whatever the policy.",
+        "enum": [
+          "always",
+          "on-failure",
+          "never"
+        ],
+        "type": "string"
+      },
+      "Secret": {
+        "description": "A credential: never returned, never logged.",
+        "format": "password",
+        "type": "string",
+        "writeOnly": true
+      },
+      "Selection": {
+        "description": "How a claim chooses among the Ready members it may take: the shape\nof banlieue's `ClaimSelection`, a struct so later knobs have somewhere to go. `{}` is the\ndefault strategy written down.",
+        "properties": {
+          "strategy": {
+            "$ref": "#/components/schemas/SelectionStrategy",
+            "description": "The ranking to apply; `LongestReady` when absent."
+          }
+        },
+        "type": "object"
+      },
+      "SelectionStrategy": {
+        "description": "How banlieue ranks the Ready members of the matched pools when it picks one for the claim: the proto crate's own copy of banlieue's\n`SelectionStrategy`, spelled as banlieue spells it so a body, a sandbox and a claim read\nthe same. A strategy only reorders, never filters: no strategy leaves a claim `Pending`\nwhile a Ready member exists.",
+        "enum": [
+          "LongestReady",
+          "MostAvailable",
+          "Spread"
+        ],
+        "type": "string"
+      },
+      "TripClass": {
+        "description": "Every tripwire class, one closed enum (so a label set built from it is fixed).",
+        "enum": [
+          "loopback_port",
+          "private_range",
+          "unknown_host",
+          "identity_shape",
+          "foreign_route",
+          "unknown_route",
+          "no_record",
+          "audience_outside_rendered",
+          "claim_never_issued",
+          "credential_outside_inject",
+          "deny_outside_rendered",
+          "gateway_port",
+          "gateway_output",
+          "pool_inbound",
+          "pool_output"
+        ],
+        "type": "string"
+      },
+      "TripEffect": {
+        "description": "What an entry of the summary did.",
+        "enum": [
+          "would_trip",
+          "reported",
+          "tripped"
+        ],
+        "type": "string"
+      },
+      "TripEntry": {
+        "description": "One folded entry of a claim's trip summary. Never carries an event's `id`.",
+        "properties": {
+          "class": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TripClass",
+                "description": "The class, on `denied`, `protocol` and `segment`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "containment_ms": {
+            "description": "The first containment figure reported for this entry, in milliseconds.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "count": {
+            "description": "How many uses, saturating at `MAX_TRIP_COUNT`.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "effect": {
+            "$ref": "#/components/schemas/TripEffect",
+            "description": "What the events folded here did."
+          },
+          "first_at": {
+            "description": "The earliest event folded here, by the reporter's clock.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TripKind",
+            "description": "What kind of trap."
+          },
+          "last_at": {
+            "description": "The latest.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "process": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TripProcess",
+                "description": "The first process named for this entry. Never part of the key:\nan attribution never splits an entry."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source": {
+            "$ref": "#/components/schemas/TripSource",
+            "description": "Whose value the target is."
+          },
+          "source_address": {
+            "description": "The peer's address, on a `segment` entry of an inbound class.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TripTarget",
+                "description": "What was reached for."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "trap": {
+            "description": "The trap's name, on `port`, `route` and `credential`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "effect",
+          "kind",
+          "source",
+          "count",
+          "first_at",
+          "last_at"
+        ],
+        "type": "object"
+      },
+      "TripKind": {
+        "description": "What kind of trap an event is about.",
+        "enum": [
+          "port",
+          "route",
+          "credential",
+          "denied",
+          "protocol",
+          "segment"
+        ],
+        "type": "string"
+      },
+      "TripProcess": {
+        "description": "`process` on a trip event, the record and a status entry: exactly one\nof an identity and a reason it has none.",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/ProcessIdentity",
+            "description": "The executable."
+          },
+          {
+            "$ref": "#/components/schemas/ProcessUnattributed",
+            "description": "No executable, and why."
+          }
+        ]
+      },
+      "TripSource": {
+        "description": "Whose value an event's target is.",
+        "enum": [
+          "drawn",
+          "workload",
+          "peer"
+        ],
+        "type": "string"
+      },
+      "TripSummary": {
+        "description": "A claim's trip summary: `status.tripwires` on the cluster, a map entry in the memory store.",
+        "properties": {
+          "entries": {
+            "description": "At most `MAX_TRIP_STATUS_ENTRIES`, the latest first.",
+            "items": {
+              "$ref": "#/components/schemas/TripEntry"
+            },
+            "type": "array"
+          },
+          "overflow": {
+            "description": "The uses of the entries that did not fit.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "updated_at": {
+            "description": "The broker's clock at the last fold.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "TripTarget": {
+        "description": "What the workload or peer reached for: exactly one of the three. On the wire\n`{\"host\":\"git.example\"}`, `{\"port\":6379}` or `{\"address\":\"192.0.2.7:22\"}`. Never a path, a\nquery, a header, a body or a bait value.",
+        "oneOf": [
+          {
+            "description": "An RFC 1123 name or a literal address without brackets, lower case, at most\n`MAX_TARGET_HOST_BYTES`.",
+            "properties": {
+              "host": {
+                "description": "An RFC 1123 name or a literal address without brackets, lower case, at most\n`MAX_TARGET_HOST_BYTES`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "host"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A TCP port, never zero.",
+            "properties": {
+              "port": {
+                "description": "A TCP port, never zero.",
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "port"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "An IP address and a port, as `std::net::SocketAddr` prints one, lower case.",
+            "properties": {
+              "address": {
+                "description": "An IP address and a port, as `std::net::SocketAddr` prints one, lower case.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "address"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Tripped": {
+        "description": "`tripped` on the claim's record: the first event that ended the claim.",
+        "properties": {
+          "at": {
+            "description": "The reporter's clock.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "class": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TripClass",
+                "description": "The class, on `denied` and `protocol`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "contained": {
+            "description": "The VM contained this trip itself: a node's report of kind\n`port`, `route`, `credential` or `denied` whose event carried `containment_ms`, the\nguest's cut confirmed. Only such a trip may be held for the operator. Absent reads as\n`false`: a record written before the hold existed, a `protocol` or `segment` trip, and a cut\nthat was not confirmed are never held.",
+            "type": "boolean"
+          },
+          "id": {
+            "description": "The event's id: a second report naming it changes nothing.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TripKind",
+            "description": "What kind of trap."
+          },
+          "process": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TripProcess",
+                "description": "The executable that took the bait, or why none is named: the\nevent's own. Absent from a guest or a broker that predates attribution."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "recorded_at": {
+            "description": "The broker's clock when it recorded the trip.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/TripSource",
+            "description": "Whose value the target is."
+          },
+          "target": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TripTarget",
+                "description": "What was reached for."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "trap": {
+            "description": "The trap's name, on `port`, `route` and `credential`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "at",
+          "recorded_at",
+          "kind",
+          "source"
+        ],
+        "type": "object"
+      },
+      "Unattributed": {
+        "description": "Why a trip names no process: never a guess.",
+        "enum": [
+          "gone",
+          "late",
+          "ambiguous",
+          "unreadable"
+        ],
+        "type": "string"
+      },
+      "Workload": {
+        "description": "What the sandbox should run once identity is established.",
+        "properties": {
+          "args": {
+            "description": "Command and arguments to exec inside the jail.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "image": {
+            "description": "OCI reference of the rootfs to unpack into `/mnt/sandbox`.",
+            "type": "string"
+          },
+          "logs": {
+            "description": "The requester's opt-in to output capture: `true` and\nthe guest tees the workload's stdout and stderr, redacts them and ships them to the\nbroker, where the claim's owner reads them back. `false` (the default, left off the\nwire) and the output lands on the VM console only, as every guest did before. A\nclaim that opts in on a broker whose `logs` section is off is refused at creation.",
+            "type": "boolean"
+          },
+          "restart": {
+            "$ref": "#/components/schemas/RestartPolicy",
+            "description": "What the guest does when the workload exits before the deadline; `always` when absent, which is what every guest did before."
+          }
+        },
+        "required": [
+          "image"
+        ],
+        "type": "object"
+      },
+      "WorkloadExit": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/GuestExit",
+            "description": "What the guest said."
+          },
+          {
+            "properties": {
+              "exited_at": {
+                "description": "When the broker received it.",
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "exited_at"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "`GuestExit` as the broker recorded it."
+      }
+    },
+    "securitySchemes": {
+      "bearer": {
+        "description": "An access token from the issuer the broker is configured to trust (for example Entra or Dex).",
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "description": "Request, read and release a sandbox. The sandbox and gateway APIs (SPIFFE mTLS) are not part of this document.",
+    "license": {
+      "identifier": "Apache-2.0",
+      "name": "Apache-2.0"
+    },
+    "title": "mediatore user API",
+    "version": "0.5.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/.well-known/jwks.json": {
+      "get": {
+        "operationId": "jwks",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "The public keys of the STS backend (a JWK Set)."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No STS backend is configured."
+          }
+        },
+        "summary": "The public keys of the STS backend.",
+        "tags": [
+          "probes"
+        ]
+      }
+    },
+    "/healthz": {
+      "get": {
+        "operationId": "healthz",
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The broker can reach its store."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The store is unreachable."
+          }
+        },
+        "summary": "Liveness: the broker can reach its store.",
+        "tags": [
+          "probes"
+        ]
+      }
+    },
+    "/v1/claims": {
+      "post": {
+        "description": "Creates an `AgentSandbox` for the caller in a namespace their groups admit. Exactly one of `pool_ref` and `pool_selector` names the pool (`pool_selector: {}` means any pool in the namespace). The body is checked before anything is created: a refusal leaves no resource and no stored credential.",
+        "operationId": "create_claim",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClaimRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClaimResponse"
+                }
+              }
+            },
+            "description": "The sandbox was created; the claim binds as the pool allows."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The body is malformed or names neither or both of pool_ref and pool_selector."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No bearer token, or one that does not validate."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The caller's groups do not admit the request (the group gate, the namespace, the policy)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The pool, the policy or the namespace is not found."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "A field is not acceptable (for example ttl_exceeds_maximum or an unknown issuer)."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "A path this broker does not implement; never a permissive default."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The store or the Kubernetes API cannot be reached."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Request a sandbox.",
+        "tags": [
+          "claims"
+        ]
+      }
+    },
+    "/v1/claims/{name}": {
+      "delete": {
+        "description": "Deletes the `AgentSandbox`; its finalizer retracts the registration entry, revokes the record and releases the claim.",
+        "operationId": "delete_claim",
+        "parameters": [
+          {
+            "description": "The sandbox's name.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The sandbox's namespace; a namespace the caller's groups do not admit answers `404`.",
+            "in": "query",
+            "name": "namespace",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The sandbox is deleted; its finalizer releases the claim."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No bearer token, or one that does not validate."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No such sandbox, or one the caller may not delete."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Deletion through the Kubernetes API is not available."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Delete a sandbox.",
+        "tags": [
+          "claims"
+        ]
+      },
+      "get": {
+        "description": "Only the sandbox's subject may read it, in a namespace their groups admit; a namespace they do not admit answers `404`, the same as no such sandbox.",
+        "operationId": "get_claim",
+        "parameters": [
+          {
+            "description": "The sandbox's name.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The sandbox's namespace; a namespace the caller's groups do not admit answers `404`.",
+            "in": "query",
+            "name": "namespace",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClaimResponse"
+                }
+              }
+            },
+            "description": "The sandbox's status."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No bearer token, or one that does not validate."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No such sandbox, or one the caller may not read (the two are not told apart)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The store or the Kubernetes API cannot be reached."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Read a sandbox's status.",
+        "tags": [
+          "claims"
+        ]
+      }
+    },
+    "/v1/claims/{name}/logs": {
+      "get": {
+        "description": "The sandbox's redacted output as NDJSON, for a sandbox created with `workload.logs: true`: a header line, each record or gap on its own line, and a last line `{\"end\": true, \"reason\": ...}`. With `follow` the stream stays open and a batch is sent when it is stored, until the claim ends, its record is swept or the reader goes. Without it the stored output is sent and the stream ends. Only the sandbox's subject reads it, and the broker's `logs.enabled` must be on.",
+        "operationId": "read_logs",
+        "parameters": [
+          {
+            "description": "The sandbox's name.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The sandbox's namespace.",
+            "in": "query",
+            "name": "namespace",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Keep the stream open and send each batch as it is stored.",
+            "in": "query",
+            "name": "follow",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Only records after this sequence number.",
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Only the newest this many records.",
+            "in": "query",
+            "name": "tail",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/x-ndjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogLine"
+                }
+              }
+            },
+            "description": "The workload's redacted output as NDJSON: a header, the records and gaps in sequence, an end line."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No bearer token, or one that does not validate."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "No such sandbox, or one the caller may not read."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The broker's logs.enabled is off."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The store cannot be read."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Read the workload's output.",
+        "tags": [
+          "claims"
+        ]
+      }
+    }
+  },
+  "tags": [
+    {
+      "description": "A sandbox request and its lifecycle.",
+      "name": "claims"
+    },
+    {
+      "description": "Liveness and the STS's public keys.",
+      "name": "probes"
+    }
+  ]
+}

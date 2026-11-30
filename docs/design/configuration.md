@@ -18,17 +18,17 @@ Every value in the example is a placeholder.
 | `listen` | `user`, `sandbox`: the two listener addresses | [Broker API](broker-api.md) |
 | `spire` | `workload_api_socket`; `entries.class_name` (the SPIRE Controller Manager's class) | [Identity and mTLS](identity-and-mtls.md) |
 | `issuers[]` | `url`, `backend`, `client_id`, `subject_claim`, `required_group`, `required_groups`, `allow_any_authenticated`, `groups_claim`, `session`, `entra`, `ca_file`, `subject_prefix` | [Issuers and audiences](issuers-and-audiences.md) |
-| `audiences[]` | `name`, `via`, `max_ttl`, `egress`, `rules`, `ca_file`, `secret_file`, `secret_header`, `secret_extra_headers`, `header`, `extra_headers`, `refresh`, `inject`, `credential`, `traps_body` (`match`, the default, or `skip`: ADR-0069) | [Issuers and audiences](issuers-and-audiences.md) |
+| `audiences[]` | `name`, `via`, `max_ttl`, `egress`, `rules`, `ca_file`, `secret_file`, `secret_header`, `secret_extra_headers`, `header`, `extra_headers`, `refresh`, `inject`, `credential`, `traps_body` (`match`, the default, or `skip`:) | [Issuers and audiences](issuers-and-audiences.md) |
 | `sts` | `issuer`, `kid`, `signing_key_file` | the token service |
 | `registries[]` | `host`, `username`, `password_file`, `reach` (`segment` or `relay`) | the pull ([The guest](guest.md)) |
 | `gateways`, `gateway_inject_port` | each gateway's sandbox address and data-plane port; the inject listener's own port | [The gateway](gateway.md), [Broker API](broker-api.md) |
 | `sandboxes` | `namespace`: where `POST /v1/claims` creates `AgentSandbox` resources; or `namespaces`: a map from a namespace to the groups whose members may claim there, and the issuers those groups are read from (the two are exclusive); `max_ttl_seconds`: the longest lifetime a claim may ask for (default `86400`, one day; positive); `declarative_issuers`: the issuers an `AgentSandbox` created through the Kubernetes API may name (default the one issuer, or none with two or more) | [Claims and reconcilers](claims-and-reconcilers.md) |
-| `watcher` | `resync_secs`, `resolve_timeout_secs`, `lease_duration_secs`; `x509pop_pools`: the pools, each as `<namespace>/<pool>`, whose machines attest with `x509pop` and never with a TPM (ADR-0049 decision 9; empty by default, every machine is `tpm`; an entry of another shape, or one listed twice, is a start error); `provider_namespace`: where a machine's `Provider` is read when the machine's own namespace holds none (decision 10; unset by default, read only for the machines of `x509pop_pools`). With `x509pop_pools` set, the Providers of every namespace are listed once per pass, two of them asserting different host CAs under one common name give neither's machines an entry, and every `Bound` claim is resolved through the machine its `status.virtualMachineRef` names; with it empty no machine and no Provider is read for a claim. The files of the SPIRE server's host CA bundle are checked with `mediatore x509pop-bundle check <file>...`, a subcommand of the same binary that needs no configuration | [Claims and reconcilers](claims-and-reconcilers.md), [the deploying guide](../guides/deploying.md#pools-whose-guests-have-no-vtpm-x509pop-adr-0049) |
-| `store` | `retention_secs` (at 900 or less the `no_record` class of ADR-0070 is not judged), `node_grace_secs`, `sealing` (`key_file` or `transit`) | [The store and the sealing](store-and-sealing.md) |
+| `watcher` | `resync_secs`, `resolve_timeout_secs`, `lease_duration_secs`; `x509pop_pools`: the pools, each as `<namespace>/<pool>`, whose machines attest with `x509pop` and never with a TPM (empty by default, every machine is `tpm`; an entry of another shape, or one listed twice, is a start error); `provider_namespace`: where a machine's `Provider` is read when the machine's own namespace holds none (decision 10; unset by default, read only for the machines of `x509pop_pools`). With `x509pop_pools` set, the Providers of every namespace are listed once per pass, two of them asserting different host CAs under one common name give neither's machines an entry, and every `Bound` claim is resolved through the machine its `status.virtualMachineRef` names; with it empty no machine and no Provider is read for a claim. The files of the SPIRE server's host CA bundle are checked with `mediatore x509pop-bundle check <file>...`, a subcommand of the same binary that needs no configuration | [Claims and reconcilers](claims-and-reconcilers.md), [the deploying guide](../guides/deploying.md#pools-whose-guests-have-no-vtpm-x509pop) |
+| `store` | `retention_secs` (at 900 or less the `no_record` tripwire class is not judged), `node_grace_secs`, `sealing` (`key_file` or `transit`) | [The store and the sealing](store-and-sealing.md) |
 | `token` | `rate_per_minute`: the per-claim limit on `POST /v1/token` | [Broker API](broker-api.md) |
-| `logs` | `enabled` (default `false`), `max_bytes` (the newest output kept per claim, 64 KiB to 4 MiB, default 1 MiB), `retention_secs` (default `store.retention_secs`): the workload output ring of ADR-0045, written only for a sandbox that opted in with `workload.logs` | [The store and the sealing](store-and-sealing.md), [the store guide](../guides/the-store.md#workload-output) |
-| `policy` | `trusted_keys[]`, `namespaces[]`, `egress` (`shadow` or `enforce`); `traps` (`off`, the default, `shadow` or `enforce`) and `traps_denied` (`loopback_port`, `private_range`, `unknown_host`, each `report`, the default, or `trip`): tripwires on the VM, ADR-0069; `eligibility` (`off`, the default, or `shadow`): whether each claim's requester holds one of the groups of the policy's signed v4 bundle, recorded in one log line and acted on nowhere, ADR-0066 (built in shadow only) | [Policy](policy.md), [Tripwires](../guides/tripwires.md), [The policy bundle](../guides/the-policy-bundle.md) |
-| `tripwires` | the twelve classes of ADR-0070 (`identity_shape`, `foreign_route`, `unknown_route`, `no_record`, `audience_outside_rendered`, `claim_never_issued`, `credential_outside_inject`, `deny_outside_rendered`, `gateway_port`, `gateway_output`, `pool_inbound`, `pool_output`), each `report` (the default) or `trip`; only `foreign_route`, `unknown_route` and `audience_outside_rendered` may be `trip` (`deny_outside_rendered` records only: the claim it names is the authorizer's word) | [Tripwires](../guides/tripwires.md#past-the-jail-the-twelve-classes-of-adr-0070) |
+| `logs` | `enabled` (default `false`), `max_bytes` (the newest output kept per claim, 64 KiB to 4 MiB, default 1 MiB), `retention_secs` (default `store.retention_secs`): the workload output ring, written only for a sandbox that opted in with `workload.logs` | [The store and the sealing](store-and-sealing.md), [the store guide](../guides/the-store.md#workload-output) |
+| `policy` | `trusted_keys[]`, `namespaces[]`, `egress` (`shadow` or `enforce`); `traps` (`off`, the default, `shadow` or `enforce`) and `traps_denied` (`loopback_port`, `private_range`, `unknown_host`, each `report`, the default, or `trip`): tripwires on the VM; `eligibility` (`off`, the default, or `shadow`): whether each claim's requester holds one of the groups of the policy's signed v4 bundle, recorded in one log line and acted on nowhere (built in shadow only) | [Policy](policy.md), [Tripwires](../guides/tripwires.md), [The policy bundle](../guides/the-policy-bundle.md) |
+| `tripwires` | the twelve tripwire classes (`identity_shape`, `foreign_route`, `unknown_route`, `no_record`, `audience_outside_rendered`, `claim_never_issued`, `credential_outside_inject`, `deny_outside_rendered`, `gateway_port`, `gateway_output`, `pool_inbound`, `pool_output`), each `report` (the default) or `trip`; only `foreign_route`, `unknown_route` and `audience_outside_rendered` may be `trip` (`deny_outside_rendered` records only: the claim it names is the authorizer's word) | [Tripwires](../guides/tripwires.md#past-the-jail-the-twelve-classes) |
 | `dev_mode` | `true` for a local run only | everywhere a peer identity could be read from a header |
 
 ## An example
@@ -51,7 +51,7 @@ issuers:
     session: { client_id: mediatore }       # claims from this issuer delegate a refresh token
 
 # The pool and the gateways. With `gateways` set, `registries[]` is refused: a registry is an
-# audience of `role: registry` the claim names, pulled through its proxy and a gateway (ADR-0063).
+# audience of `role: registry` the claim names, pulled through its proxy and a gateway.
 gateways: ["192.0.2.10:8443", "192.0.2.11:8443", "192.0.2.12:8443"]
 gateway_inject_port: 3133
 
@@ -91,15 +91,14 @@ policy:
     - { id: "notaio:v1", public_key: "<base64 of a 32-byte Ed25519 public key>" }
   namespaces: [sandboxes]
   egress: shadow
-logs:                                     # ADR-0045; off unless enabled
+logs:                                     # off unless enabled
   enabled: true
   max_bytes: 1048576
 ```
 
 ## Who may claim where
 
-An issuer states its login gate and the `sandboxes` section states where a person may create a sandbox
-([ADR-0046](../adr/0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)).
+An issuer states its login gate and the `sandboxes` section states where a person may create a sandbox (more details [here](../adr/0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)).
 
 ```yaml
 issuers:
@@ -127,12 +126,12 @@ sandboxes:
   empty or whitespace-padded entry and no repeat inside one entry. The same group may appear under several namespaces.
   An entry takes `groups` and `issuers`; a typo such as `group:` is a start error.
 - `issuers` on an entry lists the `issuers[].url` values whose tokens its groups are read from
-  ([ADR-0074](../adr/0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md)): a token of another issuer does not
+  (more details [here](../adr/0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md)): a token of another issuer does not
   qualify, whatever its groups, and gets the answer of a caller without the group. With two or more issuers every entry
   writes it; with one it is optional and read as that issuer.
 - `sandboxes.declarative_issuers` lists the issuers an `AgentSandbox` created through the Kubernetes API, not by
   `POST /v1/claims`, may name in `spec.subject.issuer`
-  ([ADR-0072](../adr/0072-a-hand-created-sandbox-names-only-an-issuer-its-creator-can-come-from.md)). Not written, it is the
+  (more details [here](../adr/0072-a-hand-created-sandbox-names-only-an-issuer-its-creator-can-come-from.md)). Not written, it is the
   one issuer when there is one and none when there are two or more, so adding a second issuer closes that path until it
   is written; `[]` closes it. A sandbox the broker created carries the annotation `mediatore.io/front-door: api`, which
   the admission policy reserves to the broker, and is not asked. Where the list leaves an issuer out, the broker proves
@@ -150,7 +149,7 @@ sandboxes:
   `AgentSandbox` is `Failed` before any claim exists. A policy's lease only narrows it. Zero or a value that is not a
   number of seconds is a start error. The default is the gateways' `TUNNEL_MAX_SECS` default, and the two are raised
   together. It is read when a claim is created: lowering it leaves the claims already bound to run to their TTL
-  ([ADR-0008](../adr/0008-agentsandbox-crd-owned-by-mediatore.md) decision 9, amended 2026-11-26).
+  (more details [here](../adr/0008-agentsandbox-crd-owned-by-mediatore.md)).
 
 ## What is refused at start
 
@@ -170,20 +169,20 @@ These rules live in `Config::parse` and the section types, so a bad file never r
   padded or repeated `groups`, or written together with `sandboxes.namespace`; and, outside `dev_mode`, a map on a broker
   with no Kubernetes front;
 - with two or more issuers, a namespace entry without `issuers`; on any entry an empty `issuers`, a value that is not an
-  `issuers[].url` byte for byte, or one listed twice (ADR-0074);
-- a `sandboxes.declarative_issuers` value that is not an `issuers[].url` byte for byte, or one listed twice (ADR-0072);
+  `issuers[].url` byte for byte, or one listed twice (more details [here](../adr/0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md));
+- a `sandboxes.declarative_issuers` value that is not an `issuers[].url` byte for byte, or one listed twice (more details [here](../adr/0072-a-hand-created-sandbox-names-only-an-issuer-its-creator-can-come-from.md));
 - a key the file spells wrongly at any level of `Config` and its sections, the top level included
   (`deny_unknown_fields`): a misspelt `sandboxes` is not silently the default;
 - an audience field the file spells wrongly (`deny_unknown_fields`): a misspelt `inject` must not fall back to the default;
 - a value of `policy.traps` other than `off`, `shadow` and `enforce`, an unknown class or value in `policy.traps_denied` or
   `tripwires`, and `policy.traps: enforce` under `policy.audience_definitions.mode: bundles`, where no audience can be
-  marked `traps_body: skip` (ADR-0069 decision 5);
+  marked `traps_body: skip` (more details [here](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md));
 - `policy.eligibility: enforce`, refused as `policy.eligibility: enforce is not built: ADR-0066 is built in shadow only;
-  set off or shadow`, and any value other than `off` and `shadow` (ADR-0066, amendment 1);
+  set off or shadow`, and any value other than `off` and `shadow`;
 - `trip` on a class of `tripwires` that records only: the four `segment` classes, the authorizer's two
   (`claim_never_issued`, `credential_outside_inject`), `deny_outside_rendered` (a claim named on the authorizer's word)
   and the two scoped to nothing (`identity_shape`, `no_record`), refused as `tripwires.<class>: trip is refused, this
-  class records only: ...` (ADR-0070 decisions 3, 5 and 6, as amended).
+  class records only: ...`.
 
 `store.retention_secs` is not refused at any value. At 900 seconds or less (the claim SVID's longest lifetime) the
 `no_record` class is not judged, since an honest claim released a moment ago would read as one, and the start log says
@@ -206,6 +205,5 @@ to the file, since a clean start does not show that a claim can be served (a `ga
 
 ## Read next
 
-ADR-0015 (the transit sealer), ADR-0017 (issuer profiles), ADR-0029 (registries on a routeless segment), ADR-0030 (the
-egress mode), ADR-0040, ADR-0041 and ADR-0043 (placed audiences), ADR-0069 and ADR-0070 (tripwires). Guides:
+Why it is built this way: the [decision records](../adr/0001-record-architecture-decisions.md). Guides:
 [Deploying](../guides/deploying.md), [Tripwires](../guides/tripwires.md).

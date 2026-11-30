@@ -55,7 +55,7 @@ the component that finishes the story.
 - [ADRs](adr/0001-record-architecture-decisions.md): every decision that shaped the trust
   boundaries, token shapes and SPIFFE ID scheme.
 - [Threat model](security/threat-model.md): the living STRIDE pass over every trust boundary,
-  re-verified after each implemented ADR.
+  re-verified after each implemented decision.
 - [NIST AI 800-1 crosswalk](security/nist-ai-800-1.md): which of NIST's practices for managing
   misuse risk mediatore covers, with the control for each, and the gaps.
 

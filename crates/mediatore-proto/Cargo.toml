@@ -22,6 +22,12 @@ thiserror.workspace = true
 x509-cert.workspace = true
 rustls.workspace = true   # the aws-lc-rs provider, installed by tls::ensure_provider (ADR-0007)
 webpki-roots.workspace = true
+# ADR-0083: the wire types of the user API derive `ToSchema` for the OpenAPI document; the guest and the
+# egress proxy do not enable it.
+utoipa = { workspace = true, optional = true }
+
+[features]
+openapi = ["dep:utoipa"]
 
 [dev-dependencies]
 serde_json.workspace = true

@@ -33,9 +33,9 @@ flowchart TB
   root --> envc
 
   gw["egress gateways<br/>control relay 3129, bundle leg 3131"]
-  vms["pool VMs"] -- "attest through the relay (ADR-0027)" --> gw
+  vms["pool VMs"] -- "attest through the relay" --> gw
   gw -- "8081 and the bundle endpoint" --> mgmt
-  mediatore["mediatore"] -- "ClusterStaticEntry via this cluster's API server (ADR-0006)" --> mgmt
+  mediatore["mediatore"] -- "ClusterStaticEntry via this cluster's API server" --> mgmt
 ```
 
 One trust domain across the tree. Nesting, not federation: federation (bundle

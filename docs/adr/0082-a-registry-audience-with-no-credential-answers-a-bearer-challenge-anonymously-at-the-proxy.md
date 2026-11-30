@@ -3,9 +3,9 @@
 
 # ADR-0082: A registry audience with no credential answers a Bearer challenge anonymously, at the proxy
 
-**Status:** Accepted and implemented 2026-11-29 (hermetic proof only: the proxy's tests against a fake
-registry and token host, `crates/mediatore-guest/src/egress.rs`; what a live run must still show is under
-*What must be proven*) · **Date:** 2026-11-29
+**Status:** Accepted and implemented 2026-11-29 (the proxy's tests against a fake registry and token host,
+`crates/mediatore-guest/src/egress.rs`); proven live on-prem 2026-11-30 (`docs/guides/testing.md`, *ADR-0082: an
+anonymous pull from a public mirror*) · **Date:** 2026-11-29
 
 Amends [ADR-0063](0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md)
 decisions 3 and 5 (what the pull listener does for a registry route that carries no credential)

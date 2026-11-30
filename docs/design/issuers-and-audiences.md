@@ -20,12 +20,12 @@ configuration and its cross-field rules). The guides [Issuers](../guides/issuers
 | `backend` | `sts` (mediatore signs its own tokens; the issuer is only for login) or `entra-obo` (Entra On-Behalf-Of) |
 | `client_id` | mediatore's client at this issuer, and the required `aud` |
 | `subject_claim` | the claim carrying the person's id: `oid` for Entra, `preferred_username` for Dex |
-| `required_groups`, `required_group`, `allow_any_authenticated` | the login gate, exactly one of the three: a list of groups of which the token must carry at least one (exact, case-sensitive; `required_group: X` is `[X]`), or `allow_any_authenticated: true` for no group gate, written down. An issuer with none, or more than one, does not start (ADR-0046) |
+| `required_groups`, `required_group`, `allow_any_authenticated` | the login gate, exactly one of the three: a list of groups of which the token must carry at least one (exact, case-sensitive; `required_group: X` is `[X]`), or `allow_any_authenticated: true` for no group gate, written down. An issuer with none, or more than one, does not start (more details [here](../adr/0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)) |
 | `groups_claim` | the claim that carries groups when it is not `groups` or `roles` |
-| `session` | present when a claim from this issuer must delegate a refresh token (ADR-0013); `client_secret_file` for a token endpoint that wants one |
+| `session` | present when a claim from this issuer must delegate a refresh token (more details [here](../adr/0013-dex-session-delegation.md)); `client_secret_file` for a token endpoint that wants one |
 | `entra` | present for `entra-obo`: the broker's own credential for the exchange (a key file, an OpenBao transit key, or a federated service-account token) |
 | `ca_file` | the CA that signs this issuer's certificate, for an issuer on a private PKI; discovery, the JWKS and token requests then trust exactly it |
-| `subject_prefix` | what the STS puts in front of this issuer's subject id in `sub`, such as `dex:` (1 to 31 of `a-z`, `0-9`, `.`, `_`, `-`, the first a letter or digit, then one `:`). Optional with one issuer: `sub` is then the bare id. With two or more issuers under an `sts`, every issuer needs one and no two may be equal, or the broker does not start (ADR-0071) |
+| `subject_prefix` | what the STS puts in front of this issuer's subject id in `sub`, such as `dex:` (1 to 31 of `a-z`, `0-9`, `.`, `_`, `-`, the first a letter or digit, then one `:`). Optional with one issuer: `sub` is then the bare id. With two or more issuers under an `sts`, every issuer needs one and no two may be equal, or the broker does not start (more details [here](../adr/0071-sub-qualified-by-issuer-when-the-broker-trusts-several.md)) |
 
 **One person, one `sub`.** A subject id is unique only inside the issuer that gave it: `octocat` at one issuer and
 `octocat` at another are two people. Inside the broker a person is always the pair of issuer and id (the claim's
@@ -33,13 +33,12 @@ owner check compares both). In a token the STS mints, a resource server usually 
 issuers `sub` is `<subject_prefix><id>` (`dex:octocat`, `google:octocat@example.com`) and `upstream_iss` still carries
 the issuer's URL. The prefix of a `sub` is everything up to and including the first `:`. `SubjectPrefixes`
 (`mediatore-sts/src/lib.rs`) checks the set at start and again when the STS is built, and the STS refuses to mint for
-an issuer without a prefix once any issuer has one. The same prefix qualifies each element of the token's `groups`
-(ADR-0073), from the same lookup, so a token never carries a qualified `sub` beside bare groups; the broker's own gates
+an issuer without a prefix once any issuer has one. The same prefix qualifies each element of the token's `groups` (more details [here](../adr/0073-groups-qualified-by-issuer-when-the-broker-trusts-several.md)), from the same lookup, so a token never carries a qualified `sub` beside bare groups; the broker's own gates
 and the namespace map compare the groups as the issuer spells them.
 
 **Validating a bearer** (`POST /v1/claims`): the issuer is known, the audience is mediatore's client, the signature
 verifies through the issuer's JWKS (cached for five minutes), the token is not expired, the subject claim is present,
-and the **group gate** passes (a token carrying one of `required_groups`, or `allow_any_authenticated: true`). Where a person may then create a sandbox is the namespace map, `sandboxes.namespaces`, checked on the same groups and read only from a token of an issuer the entry lists (ADR-0074; [Configuration](configuration.md)). Failures are `IdpError` variants (`UnknownIssuer`, `Invalid`, `Forbidden`, and for a session `SessionRevoked`,
+and the **group gate** passes (a token carrying one of `required_groups`, or `allow_any_authenticated: true`). Where a person may then create a sandbox is the namespace map, `sandboxes.namespaces`, checked on the same groups and read only from a token of an issuer the entry lists ([Configuration](configuration.md)). Failures are `IdpError` variants (`UnknownIssuer`, `Invalid`, `Forbidden`, and for a session `SessionRevoked`,
 `Upstream` and `Credential`).
 
 **A session.** For an issuer with a `session`, the caller delegates its refresh token with the claim. The broker seals
@@ -58,13 +57,13 @@ federated service-account token.
 `AudienceConfig` (`config.rs`) is one downstream service a claim may ask for. `via` says where its credential comes
 from, and `inject` says where it is placed:
 
-| `via` | The credential is | Defined in |
-| --- | --- | --- |
-| `sts` | a token mediatore mints, an RFC 8693 token with the person as `sub` (qualified by the issuer's `subject_prefix` when one is set, ADR-0071) and the claim identity in `act` | ADR-0003, `mediatore-sts` |
-| `entra-obo` | an Entra token for the audience's resource, from the claim's Entra session | ADR-0016 |
-| `secret` | an operator-held credential read from a mounted file at start (ADR-0032); not a person's | ADR-0032 |
-| `delegated` | the **person's own** credential, delegated with the claim and sealed per audience | ADR-0035, ADR-0041 |
-| `none` | nothing: the workload reaches the host through the proxy with no credential; the route, rules and CA still apply | ADR-0025 decision 8 |
+| `via` | The credential is |
+| --- | --- |
+| `sts` | a token mediatore mints, an RFC 8693 token with the person as `sub` (qualified by the issuer's `subject_prefix` when one is set) and the claim identity in `act` |
+| `entra-obo` | an Entra token for the audience's resource, from the claim's Entra session |
+| `secret` | an operator-held credential read from a mounted file at start (more details [here](../adr/0032-operator-held-credentials-as-an-audience-backend.md)); not a person's |
+| `delegated` | the **person's own** credential, delegated with the claim and sealed per audience |
+| `none` | nothing: the workload reaches the host through the proxy with no credential; the route, rules and CA still apply |
 
 The remaining fields describe the route the egress proxy and the gateway enforce:
 
@@ -79,8 +78,8 @@ The remaining fields describe the route the egress proxy and the gateway enforce
 | `refresh` | how the broker renews a delegated bearer from its refresh token; absent, the claim cannot outlast the bearer |
 | `credential` | `bearer` (default) or `basic` (a user name and secret, joined `user:secret`, placed as `Authorization: Basic`) |
 | `inject` | `proxy` (default) or `gateway` |
-| `traps_body` | `match` (default) or `skip`: whether the egress proxy looks for tripwire bait in the request bodies of this audience's routes ([ADR-0069](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 6). `skip` is for an audience whose bodies carry the agent's own conversation, a model API: an agent that read a bait file and quoted it to its model is discovering, not using. Under `skip` the headers, the path and the query are still matched. It reaches the proxy as `traps_body` on each route of `GET /v1/me` and changes nothing under `policy.traps: off`. Only for audiences defined in this file: a `SandboxAudience` bundle has no such mark yet, which is why `policy.traps: enforce` does not start under `audience_definitions.mode: bundles` |
-| `namespaces` | optional: a map from a namespace to its `rules` (a grant). Absent, the audience is usable from every namespace; present, only from the namespaces listed, and the top-level `rules` is the ceiling every grant must sit inside (ADR-0053, [Multi-tenant authorization](../guides/multi-tenant-authorization.md#6-which-audiences-a-namespace-may-use)) |
+| `traps_body` | `match` (default) or `skip`: whether the egress proxy looks for tripwire bait in the request bodies of this audience's routes (more details [here](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)). `skip` is for an audience whose bodies carry the agent's own conversation, a model API: an agent that read a bait file and quoted it to its model is discovering, not using. Under `skip` the headers, the path and the query are still matched. It reaches the proxy as `traps_body` on each route of `GET /v1/me` and changes nothing under `policy.traps: off`. Only for audiences defined in this file: a `SandboxAudience` bundle has no such mark yet, which is why `policy.traps: enforce` does not start under `audience_definitions.mode: bundles` |
+| `namespaces` | optional: a map from a namespace to its `rules` (a grant). Absent, the audience is usable from every namespace; present, only from the namespaces listed, and the top-level `rules` is the ceiling every grant must sit inside ([Multi-tenant authorization](../guides/multi-tenant-authorization.md#6-which-audiences-a-namespace-may-use)) |
 
 **Path rules are segment-wise globs.** A segment is exactly `*` (one segment), exactly `**` (zero or more), or a literal
 compared for equality. `*.git` is therefore a literal segment, not a pattern: the rule that admits
@@ -106,7 +105,7 @@ audience does not know is an error, never a silent default (`deny_unknown_fields
 
 The host of a gateway-placed audience counts as a registry the pool reaches (`Config::placed_registries`,
 `reachable_registries`). A claim whose image is on it must name that audience and delegate a credential for it, and its
-pull is placed at the gateway (ADR-0043); see [The guest](guest.md).
+pull is placed at the gateway (more details [here](../adr/0043-a-persons-registry-credential-is-placed-at-the-gateway-the-vm-never-sees-it.md)); see [The guest](guest.md).
 
 ## The STS and OpenBao
 
@@ -130,5 +129,4 @@ holds a key, only that leased capability to use one.
 
 ## Read next
 
-ADR-0003, ADR-0013, ADR-0015, ADR-0016, ADR-0017 (issuer profiles), ADR-0025 (the phantom token), ADR-0032, ADR-0035,
-ADR-0040, ADR-0041, ADR-0043, ADR-0046 (who may claim). Threat model TB-5 (to the issuer) and TB-10 (OpenBao). Guide: [Issuers](../guides/issuers.md).
+Why it is built this way: the [decision records](../adr/0001-record-architecture-decisions.md). Threat model TB-5 (to the issuer) and TB-10 (OpenBao). Guide: [Issuers](../guides/issuers.md).

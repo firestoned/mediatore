@@ -5,35 +5,33 @@
 
 !!! warning "Status: proposal, not built"
     Nothing on this page exists in the code yet. Names marked *(proposed)* are suggestions for the
-    ADRs this work needs, one in notaio and one here. Everything described as *today* was checked
+    decisions this work needs, one in notaio and one here. Everything described as *today* was checked
     against mediatore `main` and notaio `v0.8.0` (the tag `Cargo.toml` pins) on 2026-11-25. The
     plain-language version is [Who may use a policy: the overview](policy-subjects-overview.md).
 
-!!! note "Superseded in part by ADR-0066 (2026-11-26)"
-    [ADR-0066](../adr/0066-eligibility-by-group-from-the-signed-bundle.md) decides what this page
-    proposed, and differs from it. Where they disagree, ADR-0066 holds:
+!!! note "Superseded in part (2026-11-26)"
+    The decision that followed this proposal ([the decision record](../adr/0066-eligibility-by-group-from-the-signed-bundle.md))
+    differs from it, and where they disagree the decision holds:
 
     - the switch is `policy.eligibility: off | shadow | enforce`, default `off`, not
       `policy.subjects` (sections 4.1, 4.2 and 7);
     - the findings are `P015` (`policy_not_eligible`) and `P016` (`policy_without_subjects`), not
-      `P013` and `P014`, which the rejected ADR-0065 still defines (section 4.6);
+      `P013` and `P014` (section 4.6);
     - a refused claim is a `403`, the groups are not kept on the claim record, and a running claim
       is not checked again when it follows a new bundle (sections 4.3 to 4.5).
 
-    **Built in shadow only (2026-11-28).** ADR-0066 is accepted and built as
-    `policy.eligibility: off | shadow` (`enforce` is not built and does not start): each claim is
-    judged and recorded in one log line, nothing is refused. notaio's v4 `subjects` carries groups
-    only, no user subject and no issuer per group. See the ADR's amendments of 2026-11-28 and
+    **Built in shadow only (2026-11-28).** `policy.eligibility: off | shadow` is built (`enforce` is not
+    built and does not start): each claim is judged and recorded in one log line, nothing is refused.
+    notaio's v4 `subjects` carries groups only, no user subject and no issuer per group. See
     [the policy bundle guide](../guides/the-policy-bundle.md).
 
-    The producer side is notaio's ADR-0024 (the groups in the bundle) and ADR-0026 (bundle schema
-    v4 and its rollout: a verifier that reads v3 and v4 in one release, then
-    `NOTAIO_BUNDLE_SCHEMA` switches the producer), planned in notaio's roadmap 05.
+    The producer side is in notaio: the groups in the bundle, and bundle schema v4 with its rollout (a
+    verifier that reads v3 and v4 in one release, then `NOTAIO_BUNDLE_SCHEMA` switches the producer),
+    planned in notaio's roadmap 05.
 
-This page closes [ADR-0054](../adr/0054-which-policies-a-namespace-may-name.md) decision 7
-("eligibility by subject ... belongs with notaio's signed bundle, in an ADR of its own") and the
-accepted risk **R-54** in the [threat model](../security/threat-model.md). In notaio it is K7.2 and
-item D3 of its roadmap 00.
+This page closes the open question of which policies a namespace may name (more details
+[here](../adr/0054-which-policies-a-namespace-may-name.md)) and the accepted risk **R-54** in the
+[threat model](../security/threat-model.md). In notaio it is K7.2 and item D3 of its roadmap 00.
 
 ## 1. Today: four gates, and the one that is missing
 
@@ -42,8 +40,8 @@ A claim through the broker's front door passes four checks before a policy decid
 | # | Gate | Answers | Where it lives | Signed? |
 | --- | --- | --- | --- | --- |
 | 1 | Issuer gate | may this login use the broker at all | `issuers[].required_groups`, `crates/mediatore-entra/src/lib.rs` | no, the broker's config |
-| 2 | Namespace groups | may this login create sandboxes in namespace N | `sandboxes.namespaces`, `resolve_create` in `crates/mediatore-api/src/lib.rs` ([ADR-0046](../adr/0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)) | no, the broker's config |
-| 3 | Policy sources | which policy namespaces N may draw from | `policy.sources`, `PolicySources` in `crates/mediatore-claims/src/policy.rs` ([ADR-0054](../adr/0054-which-policies-a-namespace-may-name.md)) | no, the broker's config |
+| 2 | Namespace groups | may this login create sandboxes in namespace N | `sandboxes.namespaces`, `resolve_create` in `crates/mediatore-api/src/lib.rs` (more details [here](../adr/0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)) | no, the broker's config |
+| 3 | Policy sources | which policy namespaces N may draw from | `policy.sources`, `PolicySources` in `crates/mediatore-claims/src/policy.rs` (more details [here](../adr/0054-which-policies-a-namespace-may-name.md)) | no, the broker's config |
 | 4 | Policy resolves | the named policy has a verified, unexpired bundle in those sources | `admit_under_policy`, `crates/mediatore-api/src/lib.rs` | yes |
 | **5** | **Policy subjects** | **is this login in the groups the policy was written for** | **nowhere** | **no: not in the bundle** |
 
@@ -53,7 +51,7 @@ empty (`L010`, a warning, "nobody can claim a sandbox under this policy"). But
 `compile_content` in notaio's `crates/sandboxpolicy-core/src/evaluate.rs` never copies it.
 `BundleContent` (schema `sandbox.firestoned.io/bundle/v3`) holds `policy`, `profile`, `knobs`,
 `audiences`, `egress`, `tools`, `lease` and `budgets`, and no `subjects`. So the broker has nothing
-signed to check against, and ADR-0054 decision 7 rules out reading the unsigned `SandboxPolicy`
+signed to check against, and the namespace rules rule out reading the unsigned `SandboxPolicy`
 resource instead.
 
 ```mermaid
@@ -82,8 +80,8 @@ flowchart TB
 ### What the gap allows
 
 With `policy.audiences: enforce`, a policy grants reach: audiences, their endpoints and rules, the
-direct egress of [ADR-0030](../adr/0030-policy-egress-enforced-at-the-gateway.md), and the
-gateway-placed credentials of [ADR-0040](../adr/0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md).
+direct egress (more details [here](../adr/0030-policy-egress-enforced-at-the-gateway.md)), and the
+gateway-placed credentials (more details [here](../adr/0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)).
 Because gate 5 is missing, **everyone who passes gate 2 for namespace N can name every policy that N
 draws from.** Two concrete cases:
 
@@ -93,7 +91,7 @@ draws from.** Two concrete cases:
 - *Within one team.* `team-a` holds `prod-read` (written for `team-a-sre`) and `scratch` (written
   for `team-a-dev`). Every member of `team-a-dev` can claim under `prod-read`.
 
-The current mitigation (ADR-0054 open question 1, answered "split per tenant") fixes the first case
+The current mitigation (answered "split per tenant") fixes the first case
 by giving each tenant its own policy namespace. Nothing fixes the second.
 
 ## 2. The design in one picture
@@ -124,7 +122,7 @@ flowchart LR
 Add one field to `BundleContent` in notaio's `crates/sandboxpolicy-bundle/src/content.rs`:
 
 ```rust
-// sandboxpolicy-types: the same shape as the CRD's Subjects, with no kube dependency (ADR-0014).
+// sandboxpolicy-types: the same shape as the CRD's Subjects, with no kube dependency.
 pub struct Subjects {
     /// Identity provider group values that may claim under this policy. Sorted, no duplicates.
     /// Matched exactly and case-sensitively by the consumer. Empty means nobody.
@@ -140,8 +138,8 @@ pub struct BundleContent {
 }
 ```
 
-This changes the RFC 8785 canonical form, so per notaio's rules it is an **amendment to notaio
-ADR-0002 and a `SCHEMA` bump** to `sandbox.firestoned.io/bundle/v4`. `sandboxpolicy-types` gains
+This changes the RFC 8785 canonical form, so per notaio's rules it is an **amendment to notaio's
+bundle format and a `SCHEMA` bump** to `sandbox.firestoned.io/bundle/v4`. `sandboxpolicy-types` gains
 `Subjects` (it may not depend on `kube`, and this type does not need to).
 
 `compile_content` copies `spec.subjects.groups`, sorted and deduplicated, the same way it sorts
@@ -151,13 +149,13 @@ scopes and endpoints today.
 
 | In the bundle | Meaning | Why |
 | --- | --- | --- |
-| `subjects.groups: ["a", "b"]` | a login holding `a` or `b` may claim | any-of, as `required_groups` and namespace groups already are (ADR-0046 decision 1) |
+| `subjects.groups: ["a", "b"]` | a login holding `a` or `b` may claim | any-of, as `required_groups` and namespace groups already are (more details [here](../adr/0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)) |
 | `subjects.groups: []` | **nobody** may claim | fail closed. It is what `L010`'s message already says, and an empty list must never read as "open" |
 | no `subjects` at all (a v3 bundle) | **unknown**: the bundle predates the field | the consumer must tell "nobody" from "not stated" during the rollout (section 4.2) |
 
 ### 3.3 Composed policies
 
-notaio's composed policies (its ADR-0023, roadmap 04) already decide this: a composite's `subjects`
+notaio's composed policies (roadmap 04) already decide this: a composite's `subjects`
 are its own, never merged from its includes, and `L033` requires every group of the composite to be
 in every include's `subjects.groups`. The composite's own list is what gets signed. No new rule is
 needed.
@@ -168,7 +166,7 @@ needed.
   *Open question:* promote it to an error for policies with `publish: true`, since a published
   policy that nobody may use is almost always a mistake.
 - New *(proposed)*: refuse an empty string, leading or trailing whitespace, or a duplicate in
-  `subjects.groups`, with the same reasons as ADR-0046 decision 14. A stray space would make a group
+  `subjects.groups`, with the same reasons as the group gate. A stray space would make a group
   that matches nothing, and the author would not see why.
 
 ### 3.5 Versions and the floor
@@ -241,8 +239,7 @@ policy:
 | v4, `subjects.groups: []` | admitted, `P013` | refused |
 | v3, no `subjects` | admitted, `P014` *(proposed)* "the bundle predates subjects" | refused: unknown is not allowed |
 
-`subjects: enforce` only has an effect with `audiences: enforce`, the way `follow: enforce` does
-([ADR-0061](../adr/0061-a-running-claim-follows-a-new-bundle-only-while-it-is-still-inside-it.md)).
+`subjects: enforce` only has an effect with `audiences: enforce`, the way `follow: enforce` does (more details [here](../adr/0061-a-running-claim-follows-a-new-bundle-only-while-it-is-still-inside-it.md)).
 Without `audiences: enforce`, naming a policy grants nothing, so there is nothing to refuse.
 
 ### 4.3 The front door (API path)
@@ -282,9 +279,8 @@ sequenceDiagram
 
 **The refusal is `400 unknown_policy`, byte for byte the answer for a policy that does not exist.**
 A distinct `403 not_in_policy_subjects` would let anyone in a namespace list the policies in its
-sources and learn which ones they are excluded from. This follows ADR-0054 decision 4 (one answer
-for "elsewhere" and "nowhere") and ADR-0046 decision 6. The operator's log line says what happened:
-subject, namespace, policy, decision `denied`, reason `subjects`. As in ADR-0046 decision 13, it
+sources and learn which ones they are excluded from. This follows the rule of one answer for "elsewhere" and "nowhere". The operator's log line says what happened:
+subject, namespace, policy, decision `denied`, reason `subjects`. As for the group gate, it
 never logs the caller's group list.
 
 ### 4.4 The claim record keeps the matched group
@@ -299,7 +295,7 @@ pub policy_group: Option<String>,
 ```
 
 It stores **a value from the signed list**, not the caller's groups. It is a configuration value,
-the same choice ADR-0046 made for `matched_group` in its audit line. It serves three purposes:
+the same choice as `matched_group` in the group gate's audit line. It serves three purposes:
 the audit, the shadow verdict (section 4.6), and the follow check (section 4.5). It is
 `#[serde(default)]`, so records written before this field read as `None`.
 
@@ -309,7 +305,7 @@ replica. So the outcome needs a carrier that only the broker can write. It must 
 label or an annotation on the `AgentSandbox`, because the requester on the declarative path can
 write those. The existing precedent is the session the front door parks under the sandbox's UID, a
 Secret in the broker's own namespace (`park_session`, `crates/mediatore-api/src/lib.rs`). But a
-session is parked only when there is one to delegate. The ADR has to choose the carrier: a small
+session is parked only when there is one to delegate. The decision has to choose the carrier: a small
 broker-namespace Secret for every front-door claim, or a field on the parked object made universal.
 Either way, **a sandbox with no carrier was not checked**, and section 4.7 treats it that way.
 
@@ -319,7 +315,7 @@ The broker cannot re-check a person's groups after creation. Gateway asks, mints
 carry the claim's identity, not the person's token. What it *can* check is whether the group the
 claim was admitted under is still on the policy's list.
 
-ADR-0061 already decides when a running claim may follow a newer bundle: only "while it is still
+The rules already decide when a running claim may follow a newer bundle: only "while it is still
 inside it" (`serve_under`, `crates/mediatore-claims/src/follow.rs`). Add one condition:
 
 > the newer version's `subjects.groups` still contains the record's `policy_group`.
@@ -342,9 +338,8 @@ stateDiagram-v2
 ```
 
 What this does **not** cover: a person removed from group G *in the IdP*. Their running claim keeps
-serving until its TTL, which is the same accepted behaviour as ADR-0046's "a group removed from a
-namespace". Re-checking at the refresh of a delegated session
-([ADR-0035](../adr/0035-a-requesters-own-session-delegated-at-claim-time.md)) is possible, since
+serving until its TTL, which is the same accepted behaviour as "a group removed from a
+namespace". Re-checking at the refresh of a delegated session (more details [here](../adr/0035-a-requesters-own-session-delegated-at-claim-time.md)) is possible, since
 the refresh yields fresh groups, but it is a separate decision (open question 4).
 
 ### 4.6 Shadow findings
@@ -400,7 +395,7 @@ option B it proceeds with `subjects_checked: false`.
 | Token carries no groups claim (or the IdP left groups out of the token) | matches nothing, refused |
 | `subjects.groups: []` | refused |
 | v3 bundle, no `subjects` | refused, `P014` in shadow beforehand |
-| Group spelled differently by two connectors (`example-org:APP_TEAM` vs `APP_TEAM`) | refused unless the policy lists both. This is ADR-0046 decision 2's rule, and the policy author writes both |
+| Group spelled differently by two connectors (`example-org:APP_TEAM` vs `APP_TEAM`) | refused unless the policy lists both. This is the group gate's rule, and the policy author writes both |
 | Bundle expired or not yet read | the existing `unknown_policy` and `503 policy_not_synced`, unchanged |
 | Group removed from the policy while a claim runs | refused on the next ask under `follow: enforce` (section 4.5) |
 | Person removed from the group in the IdP while a claim runs | **not caught** until TTL (accepted, section 4.5) |
@@ -424,12 +419,12 @@ To be applied in the full pass once implemented, not before:
 
 | Repository | Item | Kind |
 | --- | --- | --- |
-| notaio | ADR: subjects in the signed bundle; amend ADR-0002; `SCHEMA` to `bundle/v4` | ADR |
+| notaio | decision record: subjects in the signed bundle; `SCHEMA` to `bundle/v4` | decision |
 | notaio | `Subjects` in `sandboxpolicy-types`, the field in `BundleContent`, `compile_content` copies it sorted | code, TDD |
 | notaio | verifier accepts v3 and v4 for one release | code, TDD |
 | notaio | lint for empty, padded and duplicate group values | lint rule and its weakening test |
 | notaio | threat-model mapping pass, `docs/air`, release | docs |
-| mediatore | ADR: eligibility by subject; amends ADR-0054 decision 7, ADR-0061, ADR-0026 | ADR, CALM |
+| mediatore | decision record: eligibility by subject | decision, CALM |
 | mediatore | bump the notaio pin; `policy.subjects` in `PolicySection` with `deny_unknown_fields` | code, TDD |
 | mediatore | front door check in `admit_under_policy`; `policy_group` and `subjects_checked` on `ClaimRecord` | code, TDD |
 | mediatore | `serve_under` condition; `P013`, `P014` in `shadow.rs` | code, TDD |
@@ -453,10 +448,10 @@ Test names, to be written first and failing *(proposed)*:
    *Recommendation:* A by default, with B available once notaio's admission policy exists.
 2. **The ceiling and subjects**: should Security approve *who* as well as *what* (section 3.6)?
    *Recommendation:* not in the first step.
-3. **`L010` as an error** for published policies? *Recommendation:* yes, in the notaio ADR.
+3. **`L010` as an error** for published policies? *Recommendation:* yes, in the notaio decision.
 4. **Re-check at refresh**: should a delegated session's refresh, which yields fresh groups, end a
-   claim whose person has left the matched group? *Recommendation:* a separate ADR. It touches
-   ADR-0035 and the session lifecycle, not the bundle.
+   claim whose person has left the matched group? *Recommendation:* a separate decision. It touches
+   delegated sessions and the session lifecycle, not the bundle.
 5. **A v3 bundle under `enforce`**: refuse (proposed) or treat it as "namespace only, as today"?
    *Recommendation:* refuse. "Not stated" must not read as "anyone", and the rollout order in
    section 4.1 makes v3 transient.
@@ -465,5 +460,4 @@ Test names, to be written first and failing *(proposed)*:
 
 [Policy](policy.md) for how bundles are admitted and enforced today,
 [The policy bundle, in shadow](../guides/the-policy-bundle.md) for operating it,
-[Multi-tenant authorization](../guides/multi-tenant-authorization.md) for gates 1 to 3, and
-ADR-0046, ADR-0054 and ADR-0061.
+[Multi-tenant authorization](../guides/multi-tenant-authorization.md) for gates 1 to 3.

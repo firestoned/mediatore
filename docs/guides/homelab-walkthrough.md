@@ -201,7 +201,7 @@ config:
       name: Kubernetes
       public: true
       redirectURIs: [http://localhost:8000, http://localhost:18000]
-    - id: mediatore                 # ADR-0013 decision 3: the CLI's public client
+    - id: mediatore                 # the CLI's public client
       name: mediatore
       public: true                  # Dex accepts any 127.0.0.1 port for a public client
 ```
@@ -335,7 +335,7 @@ mediatore/dev/kind/spire/render-server-conf-patch.sh spire/spire.yaml \
 kubectl apply -k spire
 kubectl -n spire-server rollout restart statefulset/spire-server   # the certificates are copied at start
 kubectl -n spire-server rollout status statefulset/spire-server
-kubectl -n spire-server exec spire-server-0 -c spire-server -- spire-server bundle show > bundle.pem   # only without a bundle endpoint (ADR-0037)
+kubectl -n spire-server exec spire-server-0 -c spire-server -- spire-server bundle show > bundle.pem   # only without a bundle endpoint
 ```
 
 The VM side is the VM image (more details [here](../adr/0023-sandbox-vm-image-kairos-derivative.md)):

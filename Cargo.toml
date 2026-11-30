@@ -135,6 +135,7 @@ aws-lc-rs    = "1"
 # Follows notaio: `sandboxpolicy-bundle` takes and returns `jiff::Timestamp`, so the major here is
 # the one that crate is built on (0.2 at notaio v0.9.1). The two move together, never jiff alone.
 jiff         = { version = "0.2", default-features = false, features = ["std", "serde"] }
+utoipa       = { version = "6", features = ["uuid", "jiff_0_2"] }   # the OpenAPI document of the user API (ADR-0083)
 
 
 # kubernetes. The kube major follows banlieue-api: two kube majors in one graph leave its

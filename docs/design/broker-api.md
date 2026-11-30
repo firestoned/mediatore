@@ -17,6 +17,9 @@ never sits behind a TLS-ending proxy: it is exposed as a TLS passthrough so the 
 
 ## Routes
 
+The user routes are also described as an OpenAPI document, generated from the code: see
+[the user API](../api/index.md).
+
 **User API** (`user_router`)
 
 | Route | Does |
@@ -24,33 +27,33 @@ never sits behind a TLS-ending proxy: it is exposed as a TLS passthrough so the 
 | `GET /healthz` | liveness |
 | `GET /.well-known/jwks.json` | the STS's public keys, when the STS backend is configured |
 | `POST /v1/claims` | request a sandbox (below) |
-| `GET /v1/claims/{name}` | the sandbox's status, mirrored from its `AgentSandbox`; only its subject may read it, in a namespace the caller's groups admit (`?namespace=`, ADR-0046: a namespace they do not admit answers `404`, the same as no such sandbox) |
+| `GET /v1/claims/{name}` | the sandbox's status, mirrored from its `AgentSandbox`; only its subject may read it, in a namespace the caller's groups admit (`?namespace=`: a namespace they do not admit answers `404`, the same as no such sandbox) |
 | `DELETE /v1/claims/{name}` | delete the `AgentSandbox` (`?namespace=` as for `GET`); the reconciler's finalizer does the rest |
-| `GET /v1/claims/{name}/logs` | the workload's output, for a sandbox created with `workload.logs: true` (ADR-0045): NDJSON, a header, the records and gaps in sequence (a record marked `partial` is a piece of a line that continues in the next record of its stream), an end line; a follower is sent a batch when it is stored, and reads at least every two seconds; `?follow=`, `?since=`, `?tail=`, `?namespace=` as for `GET`; the same subject and namespace checks; `501` unless the broker's `logs.enabled` |
+| `GET /v1/claims/{name}/logs` | the workload's output, for a sandbox created with `workload.logs: true` (more details [here](../adr/0045-a-sandbox-workloads-output-streamed-to-its-owner.md)): NDJSON, a header, the records and gaps in sequence (a record marked `partial` is a piece of a line that continues in the next record of its stream), an end line; a follower is sent a batch when it is stored, and reads at least every two seconds; `?follow=`, `?since=`, `?tail=`, `?namespace=` as for `GET`; the same subject and namespace checks; `501` unless the broker's `logs.enabled` |
 
 **Sandbox API** (`sandbox_router`)
 
 | Route | Called by | Does |
 | --- | --- | --- |
 | `GET /healthz` | anyone on the listener | liveness |
-| `POST /v1/nodes` | a pool VM | register the node: how it attested and its DMI UUID. A TPM node sends the top-level `ek_hash`; an x509pop node sends `attestation: {kind: x509pop, issuer_cn, subject_cn}` (ADR-0049 decision 8). The broker derives the node key from it and answers `403` unless the peer is `banlieue/node/<that key>`; an unknown kind or field, or an `x509pop` attestation beside a non-empty `ek_hash`, is `400 invalid_attestation`, and neither given is `400 invalid_ek_hash`. The first record under a node key stands: the same key under another DMI UUID is `409 duplicate_ek`, and under another agent ID (a key first registered under the other attestor) `409 node_identity_conflict`, with nothing changed and the line `node registration refused: the key is registered under another agent ID` in the broker's log (`NodeRecord::registration_conflict`, `crates/mediatore-store/src/lib.rs`, the one rule of both stores). An operator clears it by deleting the `SandboxNode` named by the key, once no live claim is bound to it |
+| `POST /v1/nodes` | a pool VM | register the node: how it attested and its DMI UUID. A TPM node sends the top-level `ek_hash`; an x509pop node sends `attestation: {kind: x509pop, issuer_cn, subject_cn}`. The broker derives the node key from it and answers `403` unless the peer is `banlieue/node/<that key>`; an unknown kind or field, or an `x509pop` attestation beside a non-empty `ek_hash`, is `400 invalid_attestation`, and neither given is `400 invalid_ek_hash`. The first record under a node key stands: the same key under another DMI UUID is `409 duplicate_ek`, and under another agent ID (a key first registered under the other attestor) `409 node_identity_conflict`, with nothing changed and the line `node registration refused: the key is registered under another agent ID` in the broker's log (`NodeRecord::registration_conflict`, `crates/mediatore-store/src/lib.rs`, the one rule of both stores). An operator clears it by deleting the `SandboxNode` named by the key, once no live claim is bound to it |
 | `GET /v1/me` | the guest, as the node | the claim bound to that node: workload, routes, gateways, registry credential. The guest writes the routes to files for the egress proxy, which then needs no route of its own to read them |
 | `POST /v1/me/report` | the guest | what the VM found: the image digest, the ruleset's hash, the host table |
-| `POST /v1/me/exit` | the guest | the workload ended under its restart policy; the broker releases the claim. For a claim a tripwire ended it writes nothing and deletes nothing (`204`), and outside `dev_mode` the `AgentSandbox` is deleted only after the record is read again and found untripped (ADR-0069 decision 9) |
-| `POST /v1/me/logs` | the guest, as the node | a batch of the workload's redacted output for a claim that opted in (ADR-0045): `204`, or `400` (malformed, or the claim did not opt in), `413`, `429` with `Retry-After: 1`, `501` unless `logs.enabled`; a node with no live claim is `204` and the batch dropped, except that a claim a tripwire ended is still taken from the node it was bound to for 60 s after the trip was recorded (`LOGS_AFTER_A_TRIP`, ADR-0069 decision 9) |
-| `POST /v1/me/trip` | the guest, as the node | the use of a tripwire on the VM (ADR-0069 decision 8): `501` under `policy.traps: off`; `403` for a peer that is not a registered node; `400 invalid_trip` for a body off in any part, nothing recorded; `429 too_many_trips` with `Retry-After: 1` past two reports a second per claim; `204`. Each new event is one `trip reported` audit line and an entry of the sandbox's `status.tripwires`; under `enforce` the first that ends the claim writes `tripped` on the record and releases the claim, keeping the `AgentSandbox`. A node with no claim may send `segment` events alone (ADR-0070); a `segment` event is an audit line only and is never put on a claim |
+| `POST /v1/me/exit` | the guest | the workload ended under its restart policy; the broker releases the claim. For a claim a tripwire ended it writes nothing and deletes nothing (`204`), and outside `dev_mode` the `AgentSandbox` is deleted only after the record is read again and found untripped (more details [here](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)) |
+| `POST /v1/me/logs` | the guest, as the node | a batch of the workload's redacted output for a claim that opted in (more details [here](../adr/0045-a-sandbox-workloads-output-streamed-to-its-owner.md)): `204`, or `400` (malformed, or the claim did not opt in), `413`, `429` with `Retry-After: 1`, `501` unless `logs.enabled`; a node with no live claim is `204` and the batch dropped, except that a claim a tripwire ended is still taken from the node it was bound to for 60 s after the trip was recorded (`LOGS_AFTER_A_TRIP`) |
+| `POST /v1/me/trip` | the guest, as the node | the use of a tripwire on the VM (more details [here](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)): `501` under `policy.traps: off`; `403` for a peer that is not a registered node; `400 invalid_trip` for a body off in any part, nothing recorded; `429 too_many_trips` with `Retry-After: 1` past two reports a second per claim; `204`. Each new event is one `trip reported` audit line and an entry of the sandbox's `status.tripwires`; under `enforce` the first that ends the claim writes `tripped` on the record and releases the claim, keeping the `AgentSandbox`. A node with no claim may send `segment` events alone (more details [here](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)); a `segment` event is an audit line only and is never put on a claim |
 | `POST /v1/token` | the egress proxy, as the claim | a token for one audience (below) |
 | `GET /v1/gateway/claims/{uid}` | a gateway only | what a claim may reach (the allowlist for tunnels) |
-| `POST /v1/gateway/claims/{uid}/credential` | a gateway only | the credential for a gateway-placed audience (ADR-0040) |
-| `POST /v1/gateway/decisions` | a gateway only | the gateway's tunnel and inject decisions, one `info` line each naming the gateway and the host: `204`, or `400 invalid_decisions` for a batch of the wrong shape, logged not at all (ADR-0062, Proposed); since ADR-0070 also `probes`, at most 64, one `gateway probe` line each, stored nowhere; `429 too_many_batches` with `Retry-After: 1` past 20 batches a second for one gateway identity, nothing of the batch logged or judged (`GATEWAY_BATCHES_PER_SECOND`); the denies of at most 4 batches judged at once (`MAX_JUDGING_BATCHES`), a batch beyond that answered as always and its denies not judged |
+| `POST /v1/gateway/claims/{uid}/credential` | a gateway only | the credential for a gateway-placed audience (more details [here](../adr/0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)) |
+| `POST /v1/gateway/decisions` | a gateway only | the gateway's tunnel and inject decisions, one `info` line each naming the gateway and the host: `204`, or `400 invalid_decisions` for a batch of the wrong shape, logged not at all (Proposed); also `probes`, at most 64, one `gateway probe` line each, stored nowhere; `429 too_many_batches` with `Retry-After: 1` past 20 batches a second for one gateway identity, nothing of the batch logged or judged (`GATEWAY_BATCHES_PER_SECOND`); the denies of at most 4 batches judged at once (`MAX_JUDGING_BATCHES`), a batch beyond that answered as always and its denies not judged |
 
-The gateway routes answer only the gateway authorizer's identity, `spiffe://<td>/gateway/authorizer` (ADR-0053); any
+The gateway routes answer only the gateway authorizer's identity, `spiffe://<td>/gateway/authorizer`; any
 other peer, the gateway's listeners, a node or a claim included, is refused.
 
 `GET /v1/claims/{name}` also carries `tripped` (the event that ended the claim) and `tripwires` (the latest folded
-events, at most 16) when a tripwire recorded anything (ADR-0069 decision 9); `ready` is false once tripped.
+events, at most 16) when a tripwire recorded anything (more details [here](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)); `ready` is false once tripped.
 
-### Refusals classified, answers unchanged (ADR-0070)
+### Refusals classified, answers unchanged (more details [here](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md))
 
 Every route of the sandbox router is listed once, with the one role that calls it honestly (`sandbox_routes`, pinned by a
 test that fails when a role gains a call). After a refusal is decided, and without changing a byte of it, the broker
@@ -61,7 +64,7 @@ routes, `deny_outside_rendered` from a decisions batch. Each is a folded `warn` 
 claim-scoped class set to `trip` in the `tripwires` section (`foreign_route`, `unknown_route`,
 `audience_outside_rendered`; `deny_outside_rendered` records only, being on the authorizer's word) ends its claim after
 the answer is sent. See
-[Tripwires](../guides/tripwires.md#past-the-jail-the-twelve-classes-of-adr-0070). Both routers' request span names the
+[Tripwires](../guides/tripwires.md#past-the-jail-the-twelve-classes). Both routers' request span names the
 method and the matched route template, never the URI (`request{method route}`).
 
 ## Who is the peer
@@ -79,19 +82,18 @@ needs a claim identity checks the SPIFFE ID's shape (`/banlieue/claim/<uid>`), a
 1. **The bearer.** Validated against the configured issuers: signature through the JWKS, expiry, audience, and the
    issuer's authorisation gate (one of `required_groups`, any of; `required_group`, its alias; or an explicit
    `allow_any_authenticated`). See [Issuers and audiences](issuers-and-audiences.md).
-2. **The namespace** (`resolve_create`, ADR-0046). With a namespace map, the body must name one (`400
+2. **The namespace** (`resolve_create`). With a namespace map, the body must name one (`400
    namespace_required`) that the token's groups admit (`403`); with a single namespace every caller past the gate
    claims there. Nothing is parked for a refusal.
-3. **`invalid_pool`.** Exactly one of `pool_ref` and `pool_selector` (ADR-0044); neither is never read as "any pool".
+3. **`invalid_pool`.** Exactly one of `pool_ref` and `pool_selector` (more details [here](../adr/0044-a-sandbox-selects-its-pool-by-label.md)); neither is never read as "any pool".
    `selection.strategy`, when present, is one of banlieue's `LongestReady`, `MostAvailable` and `Spread` or the body does
-   not parse (`422`, ADR-0047); absent stays absent on the sandbox and the claim.
+   not parse (`422`); absent stays absent on the sandbox and the claim.
 4. **`unknown_audience`.** Every audience the body names must be one the broker is configured to serve. Then, still
    before the image is parsed or a session is built, the lifetime: under `policy.audiences: enforce` a `ttl_seconds`
    above the policy's lease is `ttl_exceeds_policy`, and with or without a policy one above `sandboxes.max_ttl_seconds`
-   (one day unless configured) is **`ttl_exceeds_maximum`** (`refuse_above_maximum`; ADR-0008 decision 9, amended
-   2026-11-26). The smaller of the two bounds the claim.
+   (one day unless configured) is **`ttl_exceeds_maximum`** (`refuse_above_maximum`). The smaller of the two bounds the claim.
 5. **`invalid_workload_image`**, then **`registry_not_granted`.** The image must parse, and in an environment with
-   gateways its registry must be served by one of the claim's own audiences of `role: registry` (ADR-0063); the
+   gateways its registry must be served by one of the claim's own audiences of `role: registry` (more details [here](../adr/0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md)); the
    sentence names no other registry.
 6. **The session** (`session_for`). An issuer configured with a `session` requires the refresh token in the body
    (`session_required`); any other issuer refuses one (`session_unexpected`); an Entra issuer exchanges the caller's
@@ -123,10 +125,10 @@ limit (`Limiter`, `rate_limited`), then `issue_token` picks the backend for the 
 
 | Order | Backend | Source of the credential |
 | --- | --- | --- |
-| 1 | `delegated` | the person's own credential, opened from the claim's sealed envelope (ADR-0035) |
-| 2 | `secret` | an operator-held credential read at start from a mounted file (ADR-0032) |
-| 3 | `entra-obo` | the claim's Entra session, refreshed for the audience's resource (ADR-0016) |
-| 4 | `sts` | a token the broker mints itself, with an RFC 8693 `act` claim naming the claim (ADR-0003) |
+| 1 | `delegated` | the person's own credential, opened from the claim's sealed envelope (more details [here](../adr/0035-a-requesters-own-session-delegated-at-claim-time.md)) |
+| 2 | `secret` | an operator-held credential read at start from a mounted file (more details [here](../adr/0032-operator-held-credentials-as-an-audience-backend.md)) |
+| 3 | `entra-obo` | the claim's Entra session, refreshed for the audience's resource (more details [here](../adr/0016-entra-on-behalf-of.md)) |
+| 4 | `sts` | a token the broker mints itself, with an RFC 8693 `act` claim naming the claim (more details [here](../adr/0003-token-backends.md)) |
 
 For an issuer with a session the refresh runs under a per-claim lock, over the record as it is once the lock is held,
 because the previous refresh may have rotated the envelope or released the claim.
@@ -155,6 +157,5 @@ limiter and its judging permits), and `dev_mode`. It is built once in `crates/me
 
 ## Read next
 
-ADR-0008 (the front door), ADR-0013 and ADR-0035 (delegating a session or a credential), ADR-0040 and ADR-0041 (placing
-it at the gateway), ADR-0043 (the registry pull), ADR-0069 and ADR-0070 (tripwires). Threat model TB-1 (user to API), TB-6 (VM to sandbox API), TB-17
+Why it is built this way: the [decision records](../adr/0001-record-architecture-decisions.md). Threat model TB-1 (user to API), TB-6 (VM to sandbox API), TB-17
 (the gateway places a credential). Guide: [Requesting a sandbox](../guides/requesting-a-sandbox.md).

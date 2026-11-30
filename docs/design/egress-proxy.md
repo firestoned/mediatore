@@ -64,7 +64,7 @@ How a request leaves depends on the environment (`Dialer`):
 
 ### A gateway-placed route
 
-For `credential: gateway` (ADR-0040) the proxy keeps the checks (the rules, the foreign-credential refusal) and then:
+For `credential: gateway` (more details [here](../adr/0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)) the proxy keeps the checks (the rules, the foreign-credential refusal) and then:
 
 - strips the phantom and every credential header, so nothing a workload sent goes on;
 - sends the request in **origin form**, `Host` the audience's authority (without the port when it is 443), over the claim's
@@ -78,7 +78,7 @@ only for a claim that has such a route. See [The gateway](gateway.md).
 
 ## The pull listener
 
-When the claim's image is on a registry that is a gateway-placed audience (ADR-0043), the proxy binds a **second**
+When the claim's image is on a registry that is a gateway-placed audience (more details [here](../adr/0043-a-persons-registry-credential-is-placed-at-the-gateway-the-vm-never-sees-it.md)), the proxy binds a **second**
 loopback listener, the pull port, beside the workload's, **before** it prints its ready line:
 
 - it serves the **one registry host** the guest names, and nothing else (`not_the_pull_host` `404` for any other);
@@ -89,7 +89,7 @@ loopback listener, the pull port, beside the workload's, **before** it prints it
 The workload cannot reach this port: no jail rule lists it (see [The guest](guest.md)). The command-line options that add
 it (`--pull-listen`, `--pull-host`) are appended by the guest only for such a claim (`pull_args`).
 
-## Tripwires (ADR-0069)
+## Tripwires (more details [here](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md))
 
 Under `policy.traps` `shadow` or `enforce` the guest starts the proxy with `--trap-socket`. The proxy connects to the
 guest's socket, is handed the claim's decoy routes and bait values once (`GuestToProxy::Arm`), builds its matcher, answers
@@ -127,8 +127,8 @@ matched against no trap. See [Tripwires](../guides/tripwires.md).
 ## Running it
 
 Before it reads or binds anything, `egress::run` closes every socket family but unix and inet to itself
-(`seccomp::restrict_families`, `crates/mediatore-guest/src/seccomp.rs`; ADR-0049 decision 12): the family half of the
-jail's seccomp policy ([ADR-0051](../adr/0051-socket-families-and-io-uring-denied-to-the-workload-by-seccomp.md)),
+(`seccomp::restrict_families`, `crates/mediatore-guest/src/seccomp.rs`): the family half of the
+jail's seccomp policy (more details [here](../adr/0051-socket-families-and-io-uring-denied-to-the-workload-by-seccomp.md)),
 installed on every thread, irreversible, and proven on the spot by asking for a netlink and a vsock socket, which must
 both fail with `EAFNOSUPPORT`. The proxy runs beside the jail as the sandbox user and parses what the workload sends, and
 on a guest without a vTPM the host's signer answers whatever asks on the guest's vsock, so vsock is not a family this
@@ -156,5 +156,5 @@ two destinations), so a deployment moves the port when the broker or an audience
 
 ## Read next
 
-ADR-0025 (the phantom token), ADR-0027 and ADR-0028 (the gateway and the tunnel), ADR-0030, ADR-0040, ADR-0043 and ADR-0069. Threat model
+Why it is built this way: the [decision records](../adr/0001-record-architecture-decisions.md). Threat model
 TB-7 (the proxy to a downstream), TB-12 (the jail to the proxy), TB-13 (the forwarder to the gateway), TB-17. Roadmap 07.

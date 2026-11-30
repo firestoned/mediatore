@@ -59,6 +59,7 @@ use uuid::Uuid;
 mod audiences;
 mod classify;
 mod follow;
+pub mod openapi;
 pub mod trapslice;
 mod trip;
 pub mod tripwires;
@@ -855,6 +856,16 @@ impl IntoResponse for ApiError {
 }
 
 /// Health for probes: a broker that cannot reach its store is not ready (ADR-0012).
+#[utoipa::path(
+    get,
+    path = "/healthz",
+    summary = "Liveness: the broker can reach its store.",
+    tag = "probes",
+    responses(
+        (status = 200, description = "The broker can reach its store.", body = String, content_type = "text/plain"),
+        (status = 503, description = "The store is unreachable.", body = ErrorBody),
+    )
+)]
 async fn healthz(State(st): State<Shared>) -> Result<&'static str, ApiError> {
     st.store.ping().await.map_err(|e| {
         tracing::warn!(error = %e, "store unreachable");
@@ -868,6 +879,16 @@ async fn healthz(State(st): State<Shared>) -> Result<&'static str, ApiError> {
 }
 
 /// Public JWKS for the STS backend.
+#[utoipa::path(
+    get,
+    path = "/.well-known/jwks.json",
+    summary = "The public keys of the STS backend.",
+    tag = "probes",
+    responses(
+        (status = 200, description = "The public keys of the STS backend (a JWK Set).", body = serde_json::Value),
+        (status = 501, description = "No STS backend is configured.", body = ErrorBody),
+    )
+)]
 async fn jwks(State(st): State<Shared>) -> Result<Json<serde_json::Value>, ApiError> {
     st.sts
         .as_ref()
@@ -1044,6 +1065,25 @@ fn phase_of(rec: &ClaimRecord) -> ClaimPhase {
     }
 }
 
+#[utoipa::path(
+    post,
+    path = "/v1/claims",
+    summary = "Request a sandbox.",
+    description = "Creates an `AgentSandbox` for the caller in a namespace their groups admit. Exactly one of `pool_ref` and `pool_selector` names the pool (`pool_selector: {}` means any pool in the namespace). The body is checked before anything is created: a refusal leaves no resource and no stored credential.",
+    tag = "claims",
+    security(("bearer" = [])),
+    request_body = ClaimRequest,
+    responses(
+        (status = 201, description = "The sandbox was created; the claim binds as the pool allows.", body = ClaimResponse),
+        (status = 400, description = "The body is malformed or names neither or both of pool_ref and pool_selector.", body = ErrorBody),
+        (status = 401, description = "No bearer token, or one that does not validate.", body = ErrorBody),
+        (status = 403, description = "The caller's groups do not admit the request (the group gate, the namespace, the policy).", body = ErrorBody),
+        (status = 404, description = "The pool, the policy or the namespace is not found.", body = ErrorBody),
+        (status = 422, description = "A field is not acceptable (for example ttl_exceeds_maximum or an unknown issuer).", body = ErrorBody),
+        (status = 501, description = "A path this broker does not implement; never a permissive default.", body = ErrorBody),
+        (status = 503, description = "The store or the Kubernetes API cannot be reached.", body = ErrorBody),
+    )
+)]
 async fn create_claim(
     State(st): State<Shared>,
     headers: HeaderMap,
@@ -1275,8 +1315,10 @@ fn resolve_existing(
 }
 
 /// `?namespace=` on `GET` and `DELETE /v1/claims/{name}`.
-#[derive(serde::Deserialize, Default)]
+#[derive(serde::Deserialize, Default, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct NamespaceQuery {
+    /// The sandbox's namespace; a namespace the caller's groups do not admit answers `404`.
     namespace: Option<String>,
 }
 
@@ -1830,6 +1872,21 @@ async fn owned_claim(
     Ok(rec)
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/claims/{name}",
+    summary = "Read a sandbox's status.",
+    description = "Only the sandbox's subject may read it, in a namespace their groups admit; a namespace they do not admit answers `404`, the same as no such sandbox.",
+    tag = "claims",
+    security(("bearer" = [])),
+    params(("name" = String, Path, description = "The sandbox's name."), NamespaceQuery),
+    responses(
+        (status = 200, description = "The sandbox's status.", body = ClaimResponse),
+        (status = 401, description = "No bearer token, or one that does not validate.", body = ErrorBody),
+        (status = 404, description = "No such sandbox, or one the caller may not read (the two are not told apart).", body = ErrorBody),
+        (status = 503, description = "The store or the Kubernetes API cannot be reached.", body = ErrorBody),
+    )
+)]
 async fn get_claim(
     State(st): State<Shared>,
     headers: HeaderMap,
@@ -1855,6 +1912,21 @@ async fn get_claim(
     Ok(Json(resp))
 }
 
+#[utoipa::path(
+    delete,
+    path = "/v1/claims/{name}",
+    summary = "Delete a sandbox.",
+    description = "Deletes the `AgentSandbox`; its finalizer retracts the registration entry, revokes the record and releases the claim.",
+    tag = "claims",
+    security(("bearer" = [])),
+    params(("name" = String, Path, description = "The sandbox's name."), NamespaceQuery),
+    responses(
+        (status = 204, description = "The sandbox is deleted; its finalizer releases the claim."),
+        (status = 401, description = "No bearer token, or one that does not validate.", body = ErrorBody),
+        (status = 404, description = "No such sandbox, or one the caller may not delete.", body = ErrorBody),
+        (status = 501, description = "Deletion through the Kubernetes API is not available.", body = ErrorBody),
+    )
+)]
 async fn delete_claim(
     State(st): State<Shared>,
     headers: HeaderMap,
@@ -1913,12 +1985,17 @@ pub(crate) fn request_trace() -> RequestTrace {
 // ---------- the workload's output (ADR-0045) ----------
 
 /// `?follow=&since=&tail=&namespace=` on `GET /v1/claims/{name}/logs` (ADR-0045 decision 9).
-#[derive(serde::Deserialize, Default)]
+#[derive(serde::Deserialize, Default, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct LogsQuery {
+    /// The sandbox's namespace.
     namespace: Option<String>,
+    /// Keep the stream open and send each batch as it is stored.
     #[serde(default)]
     follow: bool,
+    /// Only records after this sequence number.
     since: Option<u64>,
+    /// Only the newest this many records.
     tail: Option<usize>,
 }
 
@@ -2034,6 +2111,22 @@ impl Outgoing {
 /// that widens it. `501` when the broker stores no output, `503` when the store cannot be read.
 /// Every read is one audit line before the first byte and one at the end, with counts and never
 /// a byte of the output (decision 10).
+#[utoipa::path(
+    get,
+    path = "/v1/claims/{name}/logs",
+    summary = "Read the workload's output.",
+    description = "The sandbox's redacted output as NDJSON, for a sandbox created with `workload.logs: true`: a header line, each record or gap on its own line, and a last line `{\"end\": true, \"reason\": ...}`. With `follow` the stream stays open and a batch is sent when it is stored, until the claim ends, its record is swept or the reader goes. Without it the stored output is sent and the stream ends. Only the sandbox's subject reads it, and the broker's `logs.enabled` must be on.",
+    tag = "claims",
+    security(("bearer" = [])),
+    params(("name" = String, Path, description = "The sandbox's name."), LogsQuery),
+    responses(
+        (status = 200, description = "The workload's redacted output as NDJSON: a header, the records and gaps in sequence, an end line.", body = mediatore_proto::LogLine, content_type = "application/x-ndjson"),
+        (status = 401, description = "No bearer token, or one that does not validate.", body = ErrorBody),
+        (status = 404, description = "No such sandbox, or one the caller may not read.", body = ErrorBody),
+        (status = 501, description = "The broker's logs.enabled is off.", body = ErrorBody),
+        (status = 503, description = "The store cannot be read.", body = ErrorBody),
+    )
+)]
 async fn read_logs(
     State(st): State<Shared>,
     headers: HeaderMap,

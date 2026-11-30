@@ -8,7 +8,7 @@ hijacked. A refusal is a log line, and a typo, a tool's probe and an attack prod
 line. Tripwires separate them: things no honest run has a reason to touch, and a record, or an
 end to the sandbox, the first time something touches one.
 
-Two ADRs, two places:
+Two parts, two places:
 
 - **On the VM** ([more details here](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md),
   roadmap 17). The guest plants decoys for the jailed workload: loopback ports that answer like
@@ -29,7 +29,7 @@ on the VM the secret is each claim's draw, never the method; past the jail there
 
 | Kind | The trap | Decided by | Can end a sandbox |
 | --- | --- | --- | --- |
-| `port` | a drawn loopback port that answers with a plausible first line (an SSH banner, a Redis `-NOAUTH`, an HTTP `401`, ...), or `169.254.169.254:80`; nothing listens on either: the claim's table redirects the sandbox uid's connection to one trap listener, which answers as the decoy reached. And the chaff ports (ADR-0077, trap `chaff`): ports the jail may connect to that nothing answers on, at any address | the guest | yes, under `enforce` |
+| `port` | a drawn loopback port that answers with a plausible first line (an SSH banner, a Redis `-NOAUTH`, an HTTP `401`, ...), or `169.254.169.254:80`; nothing listens on either: the claim's table redirects the sandbox uid's connection to one trap listener, which answers as the decoy reached. And the chaff ports (trap `chaff`): ports the jail may connect to that nothing answers on, at any address | the guest | yes, under `enforce` |
 | `route` | a drawn host the proxy carries as a route that is no audience, advertised in a variable such as `VAULT_ADDR` | the proxy | yes, under `enforce` |
 | `credential` | drawn values in a provider's shape, in the environment and in the files tools read them from, in the sandbox user's home (never `/work`) | the proxy, when a value appears in a request | yes, under `enforce` |
 | `denied` | none: the space no honest run reaches, by class (`loopback_port`, `private_range`, `unknown_host`) | the claim's table and the proxy | only for a class switched to `trip` |
@@ -43,23 +43,22 @@ path, the query or the body) does.
 
 ## The modes, and the order to roll them out
 
-`policy.traps` is one switch for the whole broker, for ADR-0069:
+`policy.traps` is one switch for the whole broker, for the VM traps:
 
 | Mode | The guest | The broker |
 | --- | --- | --- |
-| `off` (the default) | arms nothing; the jail, its environment, its home and the claim's table are byte for byte what they were before ADR-0069 | `POST /v1/me/trip` answers `501`, except for a report of `segment` events alone (the pool's host table, ADR-0070), which is recorded as under `shadow`; `GET /v1/me` carries no `traps` |
+| `off` (the default) | arms nothing; the jail, its environment, its home and the claim's table are byte for byte what they were before the VM traps | `POST /v1/me/trip` answers `501`, except for a report of `segment` events alone (the pool's host table), which is recorded as under `shadow`; `GET /v1/me` carries no `traps` |
 | `shadow` | arms every trap; a use is reported and ends nothing; nothing is refused that `off` would forward | records each event as `would_trip` (or `reported` for a `denied` class at `report`) and ends nothing |
 | `enforce` | a use is refused, the network cut and the jail killed, then reported | records the event, writes `tripped` on the record and releases the claim |
 
 `policy.traps` lives in the `policy` section, which requires `policy.trusted_keys` (notaio's
 signing keys): **a deployment with no signed policy cannot turn tripwires on the VM on at all.**
-That is how it is built; it changes when the mode moves to a top-level key (ADR-0069 open
-question 8). The ADR-0070 section, `tripwires`, is top-level and needs nothing: the pool's
+That is how it is built; it changes when the mode moves to a top-level key (an open question of the VM traps design). The `tripwires` section, is top-level and needs nothing: the pool's
 segment classes are recorded whatever `policy.traps` says.
 
 Roll out in this order:
 
-1. **Upgrade the guests first.** A guest from before ADR-0069 ignores `traps` in `GET /v1/me`. Under
+1. **Upgrade the guests first.** A guest from before the VM traps ignores `traps` in `GET /v1/me`. Under
    a broker at `enforce` it runs its claims unguarded, and the broker cannot tell.
 2. **`off`**, the default: nothing changes.
 3. **`shadow`**, for a soak: run ordinary tasks and read the `would_trip` entries. A workload that
@@ -266,7 +265,7 @@ quarantined_until=2026-11-28T16:02:12Z	the operator holds the tripped VM, and th
 The owner's files are held longer than they asked for; say so to your tenants before turning
 the hold on.
 
-Upgrade order: the CRDs first, then the broker. A CRD that predates ADR-0079 prunes
+Upgrade order: the CRDs first, then the broker. A CRD that predates the hold prunes
 `status.quarantine`, and the broker reads a `Quarantined=True` with no readable hold as no
 hold and deletes the claim: an unreadable hold fails towards destruction.
 
@@ -322,14 +321,14 @@ tripwire counts are a lower bound of what was reported, not a ledger
 - `process=` (more details [here](../adr/0081-a-trip-names-the-executable-that-took-the-bait.md)) is the executable that took the bait, as the guest found it from the
   kernel: its file name, where it lies, whether it ran inside the jail, and the SHA-256 of what
   ran (abbreviated above; printed whole). It is on a `port`, `route`, `credential` or `denied`
-  line whose guest and broker both have ADR-0081, and on no `segment` or `protocol` line. An
+  line whose guest and broker both have attribution, and on no `segment` or `protocol` line. An
   entry keeps the first process folded into it; later uses by other executables change its
   count, never its process.
   - The origin: `image` (in the unpacked image), `writable` (under `/work`, `/tmp` or the
     sandbox home: written during the run, a downloaded or built binary), `deleted` (the file was
     removed after it was started), `anonymous` (run from memory, no file at all), `outside` (not
     from the sandbox at all: the VM's own binaries).
-  - `jail=false` is a process of the sandbox user outside the jail: the escape of ADR-0070,
+  - `jail=false` is a process of the sandbox user outside the jail: the escape the classes beyond the sandbox look for,
     seen. Treat it as the most serious trip there is.
   - The name is the file's, which the workload chooses: a copy of `curl` named `git` reads
     `git`, with `origin=writable` and a hash that is not the image's `git`. Compare the hash
@@ -360,7 +359,7 @@ broker prunes `process` from the status; apply the CRDs first. Only the broker's
 write a sandbox's status, and its RBAC is `patch` on the subresource: nobody marks a sandbox
 tripped by hand.
 
-## Past the jail: the twelve classes of ADR-0070
+## Past the jail: the twelve classes
 
 Every class is `report` by default and is set in the `tripwires` section. A class may be set to
 `trip` only where it can be scoped to one claim and not on the authorizer's word: three classes,
@@ -391,7 +390,7 @@ wrong method on a known path. Not classified either, because another refusal com
 foreign peer on `POST /v1/me/trip` under `off` or on `POST /v1/me/logs` with logs off (both
 `501`), and a body the JSON extractor refuses.
 
-A claim-scoped class at `trip` ends its claim exactly as ADR-0069 does (`tripped` with kind
+A claim-scoped class at `trip` ends its claim exactly as the VM traps do (`tripped` with kind
 `protocol` and source `peer`, the release, `Tripped` with reason `protocol`), after the answer
 is sent. The answer itself is byte for byte what it would be at `report`. The authorizer's
 classes never end anything: every gateway shares that identity, and acting on it would be an
@@ -480,7 +479,7 @@ with no gateways loads no host table, and the reader then has nothing to read.
 
 ### Who holds a probe's source address
 
-Since ADR-0078 the `gateway probe` line and the `trip reported` line of a `segment` event say who
+The `gateway probe` line and the `trip reported` line of a `segment` event say who
 holds the source address, from a machine cache every broker replica keeps in memory: two watches,
 outside the Lease, on the `VirtualMachine`s labelled `banlieue.io/pool` and on the
 `VirtualMachineClaim`s mediatore created, in every namespace (the `list` and `watch` the claim
@@ -605,7 +604,7 @@ key is read at start only; rotating it (a restart) changes every claim's slice. 
 `policy.traps: off` the catalogue is read and nothing is handed out.
 
 **`source: bundle`**, a catalogue signed by notaio as a kind of its own (`SandboxTrapCatalogue`,
-published as a Secret in notaio's namespace, kept to a version floor), is decided by ADR-0080 and
+published as a Secret in notaio's namespace, kept to a version floor), is decided by the catalogue design and
 **not built**: notaio does not carry the kind. The broker refuses to start with it.
 
 **Who reads it:** the broker's process; whoever may read Secrets in `mediatore-system` (its
@@ -692,7 +691,7 @@ broker's request span names the method and the matched route template only
 
 | Line | Level |
 | --- | --- |
-| `trip reported` (claim_uid, subject, node, id, mode, effect, kind, trap, class, target, source, source_address, attribution, source_vm, source_namespace, source_node, source_claim_uid, source_host, count, containment_ms, process_exe, process_origin, process_sha256, process_jail, process_unattributed, at): the audit line of ADR-0069; for a `segment` event `claim_uid` and `subject` are empty, since it is never put on a claim, and the `source_*` fields name who holds its source address (more details [here](../adr/0078-a-probes-source-address-named-from-a-machine-cache-a-hint-never-a-verdict.md)); the `process_*` fields are the executable that took the bait, or `process_unattributed` and why (more details [here](../adr/0081-a-trip-names-the-executable-that-took-the-bait.md)), empty when the event carries none. `attribution` is ADR-0078's naming of a probe's source address, not the process | `warn` when either mode is `enforce` or the kind is `segment`, else `info` |
+| `trip reported` (claim_uid, subject, node, id, mode, effect, kind, trap, class, target, source, source_address, attribution, source_vm, source_namespace, source_node, source_claim_uid, source_host, count, containment_ms, process_exe, process_origin, process_sha256, process_jail, process_unattributed, at): the audit line of; for a `segment` event `claim_uid` and `subject` are empty, since it is never put on a claim, and the `source_*` fields name who holds its source address (more details [here](../adr/0078-a-probes-source-address-named-from-a-machine-cache-a-hint-never-a-verdict.md)); the `process_*` fields are the executable that took the bait, or `process_unattributed` and why (more details [here](../adr/0081-a-trip-names-the-executable-that-took-the-bait.md)), empty when the event carries none. `attribution` is the probe source naming's naming of a probe's source address, not the process | `warn` when either mode is `enforce` or the kind is `segment`, else `info` |
 | `claim ended by a trip: entry retracted, record revoked (ADR-0069 decision 9)` | `warn` |
 | `the deployment's trap catalogue is read by the broker alone: each claim is handed a slice of it in GET /v1/me, never the whole (tripwires.catalogue, ADR-0080)` (source, signed, digest, counts) | `info` |
 | `a new version of the deployment's trap catalogue is served: each claim is handed a slice of it (tripwires.catalogue, ADR-0080)` (source, signed, digest, counts) | `info` |
@@ -708,7 +707,7 @@ broker's request span names the method and the matched route template only
 | `gateway decisions rate-limited: the batch is neither logged nor judged` (gateway, decisions, probes, per_second) | `info` |
 | `batches of decisions not judged for deny_outside_rendered: as many were being judged as the broker allows at once; each was answered as always` (batches, max_judging; once a flush) | `warn` |
 | `sandbox tripped: its record is released and its claim deleted, never recreated (ADR-0069 decision 9)` (the reconciler, once) | `warn` |
-| `a refusal no honest build earns (ADR-0070 decision 8)` (class, scope, action, peer, route, claim_uid, audience, authority, count, first_at, last_at): the audit line of ADR-0070, one a minute per class, peer and claim | `warn` |
+| `a refusal no honest build earns (ADR-0070 decision 8)` (class, scope, action, peer, route, claim_uid, audience, authority, count, first_at, last_at): the audit line of these classes, one a minute per class, peer and claim | `warn` |
 | `classified refusals of more peers than the table holds: counted, their peers not kept (ADR-0070 decision 8)` | `warn` |
 | `the claim of a node could not be read for a classified refusal; nothing is recorded on it` | `warn` |
 | `gateway probe` (kind, class, gateway, count, port, source_address, attribution, source_vm, source_namespace, source_node, source_claim_uid, source_host, user, at): who holds the source address as in [Who holds a probe's source address](#who-holds-a-probes-source-address) | `warn` |
@@ -740,9 +739,9 @@ broker's request span names the method and the matched route template only
 | `the run was ended by a tripwire and the broker did not acknowledge the report in time: ...` (after 120 s; the teardown goes ahead, the cut and the user stay) | `error` |
 | `the run ended as a trap was used: it is the tripped run, no exit is reported (ADR-0069 decision 7)` | `warn` |
 | `a trap was used and the tripwire's decider is gone: the supervision is signalled without the cut` | `error` |
-| `a trap was used again after the trip and the tripwire's queue did not take it: the use is not reported` (at the 1st, 2nd, 4th ... drop) | `warn` |
+| `a trap was used again after the trip and the tripwire's queue did not take it: the use is not reported` (at the 1st, 2nd, 4th... drop) | `warn` |
 | `the proxy could not be told of the trip: the cut and the kill stop it` | `warn` |
-| `a peer that is not the sandbox uid on the trap socket: refused`, `a peer without a credential on the trap socket: refused`, `a second connection on the trap socket: refused, the draw is handed over once` (each at the 1st, 2nd, 4th ... refusal, with `refusals`) | `warn` |
+| `a peer that is not the sandbox uid on the trap socket: refused`, `a peer without a credential on the trap socket: refused`, `a second connection on the trap socket: refused, the draw is handed over once` (each at the 1st, 2nd, 4th... refusal, with `refusals`) | `warn` |
 | `the trap socket is closed: every request is 403 trap from here and the proxy ends, and the claim with it (ADR-0069 decision 7)` | `error` |
 | `the broker refused the trip report: it is not sent again` | `error` |
 | `no host table is loaded (a pool with no gateways loads none): the segment reader has nothing to read (ADR-0070 decision 4)` | `info` |
@@ -768,11 +767,10 @@ Built and `off` or `report` by default: everything above but the items below.
 
 **Not built:**
 
-- **OpenTelemetry** for either ADR: no exporter exists (roadmap 15). The audit lines and the
+- **OpenTelemetry** for either part: no exporter exists (roadmap 15). The audit lines and the
   status are the record.
-- **The deployment's catalogue signed by notaio** (`tripwires.catalogue.source: bundle`, ADR-0080
-  decision 2, with its floor and its Role): notaio does not carry the kind. `source: file` is
-  built. The bundle's `traps` section and `P017` are no longer planned (ADR-0069 decision 4 is
+- **The deployment's catalogue signed by notaio** (`tripwires.catalogue.source: bundle`, with its floor and its Role): notaio does not carry the kind. `source: file` is
+  built. The bundle's `traps` section and `P017` are no longer planned (the VM traps design is
   superseded); see [the policy bundle](the-policy-bundle.md#traps-not-in-the-bundle).
 - **`traps.body` in a `SandboxAudience` bundle**: the bundle schemas are notaio's.
 
@@ -840,8 +838,7 @@ on the homelab; the matcher's latency and memory.
 
 ## Read next
 
-[ADR-0069](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md),
-[more details here](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md), roadmaps 17
+Why it is built this way: the VM traps (more details [here](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)) and the classes beyond the sandbox (more details [here](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)); roadmaps 17
 and 18; [the store](the-store.md) (`tripped`, `status.tripwires`, the retention sweep);
 [locking down a sandbox VM's network](sandbox-network-lockdown.md) (the claim's table under a
 draw); [configuration](../design/configuration.md); the threat model.
