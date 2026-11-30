@@ -17,7 +17,7 @@ thing about its own claim, over the SVID it already holds.
 ## Context
 
 The guest supervises the jail until the claim's deadline and restarts the workload
-whenever it exits, whatever the status; only the confinement refusal (`125`, ADR-0024
+whenever it exits, whatever the status; only the confinement refusal (`125`, [the jail sandboxing](0024-landlock-inside-the-jail.md)
 decision 4) and the egress proxy's exit end the claim early. That was written for the
 agent that runs until it is told to stop. The live run of 2026-11-09 ran the other kind:
 the example research agent made one call to Claude, printed the answer and exited `0`,
@@ -64,7 +64,7 @@ recycled, the exit on record, with no one watching a log to delete the sandbox.
 
 - `RestartPolicy` and `Workload::restart`, `WorkloadExit` and `ClaimResponse::exit`
   (`crates/mediatore-proto`); `ClaimRecord::exit` and the `exit` column with its audit
-  twin (`crates/mediatore-store`, migration 6; since ADR-0034, the same day,
+  twin (`crates/mediatore-store`, migration 6; since [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md), the same day,
   `RecordStatus::exit` in `status.record`, `crates/mediatore-claims/src/kubestore.rs`);
   `SandboxWorkload::restart` and the
   rendered CRD (`crates/mediatore-claims`, `make crds`); `POST /v1/me/exit`

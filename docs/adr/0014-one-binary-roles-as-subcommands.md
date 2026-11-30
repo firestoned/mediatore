@@ -62,7 +62,7 @@ side (`guest` and `token`, sharing one `SandboxClient` over the node or claim SV
 client). Each exports its clap `Args` and a `run`, and the `mediatore` crate composes them.
 The `dev` feature lives on the `mediatore` crate and forwards to `mediatore-guest/dev`;
 `make dist`, the Dockerfile and the build workflow never enable it, so a release binary
-has no header path in any role (ADR-0007 decision 5 is unchanged). `mediatore-testkit`
+has no header path in any role ([the broker identity and mutual TLS](0007-broker-identity-and-spiffe-mtls.md) decision 5 is unchanged). `mediatore-testkit`
 stays a dev-dependency only.
 
 **3. One artifact.** `make dist` builds one static musl `mediatore` and that file is what
@@ -82,21 +82,21 @@ setuid and holds no secret, so the mount adds no authority inside the jail: `med
 serve` in there has no broker SVID, `mediatore guest` has no TPM and no root, and the
 Workload API socket yields the claim SVID only.
 
-   *Amended by [ADR-0023](0023-sandbox-vm-image-kairos-derivative.md): the pinned path is
+   *Amended by [the sandbox VM image](0023-sandbox-vm-image-kairos-derivative.md): the pinned path is
    `/usr/bin/mediatore`. On Kairos `/usr/local` is the persistent partition's mount point,
    so a binary baked there is hidden on an installed member; the immutable rootfs is where a
    pinned path belongs.*
 
-   *Amended 2026-10-30 by [ADR-0025](0025-phantom-token-egress-proxy.md) decision 5: the
+   *Amended 2026-10-30 by [the egress proxy](0025-phantom-token-egress-proxy.md) decision 5: the
    Workload API socket is no longer mounted into the jail and `SPIFFE_ENDPOINT_SOCKET` is
    not in its environment, so the binary yields no SVID there at all. The claim SVID is held
    by the egress proxy beside the jail; the binary stays mounted for `mediatore jail-exec`
-   (ADR-0024), and `mediatore token` inside the jail has no socket and no route.*
+   ([the jail sandboxing](0024-landlock-inside-the-jail.md)), and `mediatore token` inside the jail has no socket and no route.*
 
 **5. The node entry pins the new path, and the uid is what tells the roles apart.** The
 node entry's selectors become `unix:uid:0` and `unix:path:/usr/local/bin/mediatore`
-(`GUEST_AGENT_PATH`; `/usr/bin/mediatore` since ADR-0023 decision 2, 2026-10-27, which is
-what `crates/mediatore-spire/src/lib.rs` pins), amending ADR-0006's table. Because the
+(`GUEST_AGENT_PATH`; `/usr/bin/mediatore` since [the sandbox VM image](0023-sandbox-vm-image-kairos-derivative.md) decision 2, 2026-10-27, which is
+what `crates/mediatore-spire/src/lib.rs` pins), amending [the registration entries](0006-registration-entries-as-clusterstaticentry.md)'s table. Because the
 jailed workload can now present that same path, the `unix:uid:0` selector is the one that
 distinguishes the node from the jail; SPIRE requires every selector of an entry to match,
 as it always did, and the claim entry keeps `unix:user:<sb-user>`. A node entry declared
@@ -126,10 +126,10 @@ delete it and the next registration declares it with the new selector.
 - The Makefile loses the `guest` target and the guest image; `make dist`, `make kind-images`
   and `make e2e` build the one binary; the build workflow's artifact is
   `mediatore-linux-amd64-musl`.
-- ADR-0006's selector table reads `/usr/local/bin/mediatore`; the kind tiers start from a
+- [the registration entries](0006-registration-entries-as-clusterstaticentry.md)'s selector table reads `/usr/local/bin/mediatore`; the kind tiers start from a
   fresh cluster, so no entry there predates the change. (The table was not rewritten; it
   kept `/usr/local/bin/mediatore-guest` and carries an amendment note since 2026-11-17.
-  The path is `/usr/bin/mediatore` since ADR-0023.)
+  The path is `/usr/bin/mediatore` since [the sandbox VM image](0023-sandbox-vm-image-kairos-derivative.md).)
 - The guides, the CALM model, the README and the threat model name the subcommands
   (`mediatore guest`, `mediatore token`, `mediatore login`, `mediatore sandbox create`)
   instead of the old binaries; the threat model's TB-7 gains the row for the binary in the

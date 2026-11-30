@@ -58,10 +58,10 @@ What a trip under `enforce` does today, from the code:
 Three facts shape any quarantine:
 
 - **Everything of the claim is in RAM.** The sandbox filesystem is a tmpfs per claim
-  ([ADR-0021](0021-sandbox-filesystem-tmpfs-and-rootfs-from-the-registry.md),
+  ([the sandbox filesystem](0021-sandbox-filesystem-tmpfs-and-rootfs-from-the-registry.md),
   `crates/mediatore-guest/src/sandboxfs.rs`): the unpacked rootfs, `/work`, the home with the
   bait files, the egress proxy's state. The member's disk is the VM image (Kairos,
-  [ADR-0023](0023-sandbox-vm-image-kairos-derivative.md)) and the guest's journal. So a VM
+  [the sandbox VM image](0023-sandbox-vm-image-kairos-derivative.md)) and the guest's journal. So a VM
   **stopped with its disk keeps nothing a responder wants**: a power-off destroys the tmpfs.
 - **The guest wipes the tmpfs itself** (step 2), within about two minutes of the trip. A VM kept
   past that holds nothing either, whatever banlieue does.
@@ -70,7 +70,7 @@ Three facts shape any quarantine:
   `create` and `delete` (`deploy/base/rbac.yaml`): it can delete a claim early, never extend one.
   It has no verb on a `VirtualMachine`'s power state (`get`, `list`, `watch` only).
 
-And a fact about the trips themselves: ADR-0070's claim-scoped `protocol` classes at `trip` end
+And a fact about the trips themselves: [the tripwires beyond the sandbox](0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)'s claim-scoped `protocol` classes at `trip` end
 a claim through the same `end_claim`, decided by the broker. The guest is not told: its jail is
 not cut and its workload is not killed on the VM. Today the VM's destruction is what stops that
 workload. A quarantine that kept such a VM would keep a live workload.
@@ -151,7 +151,7 @@ workload. A quarantine that kept such a VM would keep a live workload.
    No annotation, route or CLI verb ends or extends a hold.
 
 8. **No new way into the VM.** The image gains no login, no `sshd`, no listener, no inbound
-   rule ([ADR-0010](0010-no-inbound-to-sandboxes.md)); the broker gains no route that reaches a
+   rule ([no inbound to sandboxes](0010-no-inbound-to-sandboxes.md)); the broker gains no route that reaches a
    VM. Inspection is with the access the operator already has at the host: the provider's
    console and the hypervisor's own tools (a memory dump, a snapshot) where the provider has
    them. Nothing about that access is mediatore's, and this ADR documents it for the runbook,
@@ -161,7 +161,7 @@ workload. A quarantine that kept such a VM would keep a live workload.
    `tripped.recorded_at`, the watcher retracts the member's node entry and declares none for it
    again while its claim's sandbox carries `status.quarantine` (`crates/mediatore-claims/src/watch.rs`,
    beside the node-entry declaration; `nodegc.rs` keeps its node record until the VM is gone, as
-   ADR-0039 says). The node SVID the guest holds then expires at its lifetime (the SPIRE
+   [the node collection](0039-a-node-leaves-the-register-when-its-vm-is-gone.md) says). The node SVID the guest holds then expires at its lifetime (the SPIRE
    server's default for a node entry, since the entry sets none) and cannot be renewed. A held
    VM's root, honest or not, then has no identity the broker, the relay or a gateway accepts.
    banlieue never binds the member again ("Bound once, ever"), so no claim can reach it.
@@ -176,7 +176,7 @@ workload. A quarantine that kept such a VM would keep a live workload.
 | Boundary | Threat | STRIDE | Control |
 | --- | --- | --- | --- |
 | TB-12 / TB-7 | A held VM's workload goes on acting (a second process, a timer) | T/I/E | Decision 2: nothing of the containment changes; the cut and the kill of every process of the uid come first, the user kept, the tmpfs remounted `noexec` and read-only. Decision 3: a trip the VM did not contain is never held |
-| TB-7 / TB-14 | A process that escaped to root before the trip uses the held VM (ADR-0070's actor) | E/I | Root's host table is unchanged (only the broker, the relay and the registry); decision 9 takes the node identity away after 60 s; decision 6 bounds how many such VMs exist; the hold is at most four hours and never past the claim's deadline. The residue is a new accepted risk: a compromised root keeps a VM, its CPU and its host-table reach, for the hold |
+| TB-7 / TB-14 | A process that escaped to root before the trip uses the held VM ([the tripwires beyond the sandbox](0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)'s actor) | E/I | Root's host table is unchanged (only the broker, the relay and the registry); decision 9 takes the node identity away after 60 s; decision 6 bounds how many such VMs exist; the hold is at most four hours and never past the claim's deadline. The residue is a new accepted risk: a compromised root keeps a VM, its CPU and its host-table reach, for the hold |
 | TB-6 | A held VM's guest, or a root impersonating it, calls the node routes | S/E | `claim_of_node_peer` already answers `404 no_claim` for a tripped record; decision 9 removes the identity itself; banlieue never rebinds the member |
 | TB-2 | The owner (who may be the attacker) deletes the sandbox to destroy the evidence | T/R | Decision 7: the finalizer holds the claim until `until`; only the operator's delete of the `VirtualMachineClaim` ends it |
 | TB-2 | Deliberate trips hold pool members until the pool is full | D | Decision 6 (`max_held`); a held member counts against the pool's `maxReplicas` (banlieue: "Hard ceiling on members of any phase, claimed ones included") |
@@ -199,7 +199,7 @@ workload. A quarantine that kept such a VM would keep a live workload.
   `Quarantined`; `GET /v1/me`'s `traps` gains `quarantine`. The CRD schema changes in both
   served versions. A CRD not yet upgraded prunes `status.quarantine`, which this build reads as
   no hold and deletes the claim: the upgrade order is the CRDs, then the broker.
-- The rollout order of ADR-0069 holds (guests first): an older guest wipes the tmpfs whatever
+- The rollout order of [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) holds (guests first): an older guest wipes the tmpfs whatever
   the broker says, and a hold of such a VM keeps nothing.
 - The threat-model pass adds a component behaviour (the guest's frozen tmpfs), an asset (the
   held VM and its contents), rows under TB-2, TB-6, TB-7, TB-9, TB-12 and TB-14, and an
@@ -217,8 +217,8 @@ workload. A quarantine that kept such a VM would keep a live workload.
 - **A disk or memory snapshot taken by mediatore**: needs a provider API mediatore does not
   call, and a store for the snapshot whose readers would be a new population.
 - **The guest copies the tmpfs to the broker**: the bait, the owner's files and anything the
-  workload wrote would leave the VM to a new store; ADR-0069 keeps every draw on the VM.
-- **Freezing the jail instead of killing it** (cgroup freezer): ADR-0069 decision 7 rejected
+  workload wrote would leave the VM to a new store; [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) keeps every draw on the VM.
+- **Freezing the jail instead of killing it** (cgroup freezer): [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 7 rejected
   it, and nothing here needs a process alive: the files are what is kept.
 - **A hold set per sandbox or per policy**: a tenant could set or avoid it.
 - **Extending the claim's deadline for the hold**: not possible through banlieue's API, and a
@@ -251,7 +251,7 @@ workload. A quarantine that kept such a VM would keep a live workload.
 
 ## Open questions
 
-1. **Is the need real?** ADR-0069 asked for quarantine only "if a responder's need for a live VM
+1. **Is the need real?** [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) asked for quarantine only "if a responder's need for a live VM
    proves real". Recommendation: accept this ADR as the design and build it only when an
    operator asks for it after a real `enforce` trip; until then the audit lines and the status
    are the record.
@@ -337,7 +337,7 @@ overturn:
 - **Not changed:** no route, no listener, no inbound rule, no new RBAC verb, no token shape, no
   SPIFFE ID. The CRD gains `status.quarantine` in both served versions (`make crds`).
 
-Proven 2026-11-28 on the build host: `cargo fmt`, `cargo deny` and the whole test suite green, and clippy clean in every file this ADR touched (the tree's `make check` then still failed on two lints in ADR-0081's work in progress);
+Proven 2026-11-28 on the build host: `cargo fmt`, `cargo deny` and the whole test suite green, and clippy clean in every file this ADR touched (the tree's `make check` then still failed on two lints in [the trip attribution](0081-a-trip-names-the-executable-that-took-the-bait.md)'s work in progress);
 the hermetic tests named under *What must be proven*, plus
 `only_a_contained_trip_with_the_hold_on_is_held`; the e2e
 `a_contained_trip_under_quarantine_ends_the_claim_at_once_and_keeps_its_vm`

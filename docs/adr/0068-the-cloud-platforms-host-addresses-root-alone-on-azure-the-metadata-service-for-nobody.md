@@ -38,7 +38,7 @@ repository). Two Azure facts collide with the tables this repository ships:
     do not admit the renewal.** The gateway's output policy is accept for every user its table does not
     name, `systemd-network` among them, so there the renewal already passes.
 
-  On a pool with gateways `image/host-quiet` removes the base's DHCP catch-all (ADR-0063 decision 8); on
+  On a pool with gateways `image/host-quiet` removes the base's DHCP catch-all ([the image pull through the proxy](0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md) decision 8); on
   Azure the deployment's own network file (DHCP on the synthetic NIC, the accelerated-networking VF left
   unmanaged) is what runs the client, so the renewal is the one DHCP packet a table decides.
 
@@ -46,7 +46,7 @@ Two more things the same address and its neighbour make true:
 
 - **The instance metadata service** (IMDS, `169.254.169.254`) hands out the VM's metadata and, with a
   managed identity, Entra tokens for it. Nothing in mediatore uses it. Today the pool table drops it by
-  policy, the gateway's Envoys are kept from all of link-local (ADR-0053 decision 6), but **root and the
+  policy, the gateway's Envoys are kept from all of link-local ([the authorizer identity](0053-the-gateways-authorizer-has-an-identity-of-its-own.md) decision 6), but **root and the
   daemons the gateway's table does not name reach it** (output policy accept). The same address is the
   metadata service on other clouds and on OpenStack.
 - **A gateway's Envoys could reach WireServer.** It is not in `egress_refused`: a claim's allowlisted name
@@ -108,14 +108,14 @@ Two more things the same address and its neighbour make true:
 5. **The gate is the hypervisor's word, and a false one is harmless.** The asset tag is set by the
    hypervisor, not by the image or the deployment. A hypervisor that sets Azure's tag elsewhere only admits
    root to an address that answers nothing there; guest root, which could flush any table anyway, is not
-   what the table bounds (ADR-0020 decision 7). The tag file is read once, at render, and is overridable
+   what the table bounds ([the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md) decision 7). The tag file is read once, at render, and is overridable
    (`CHASSIS_ASSET_TAG_FILE`) for tests only.
 
 ## Consequences
 
 - An Azure pool member can report ready, and keep its lease, under the host table; the sandbox uid and every
   daemon but `systemd-networkd` are kept from WireServer, and every uid from IMDS, by a rule a test pins.
-- The host table's hash differs on Azure: the guest's report (ADR-0029 decision 5) carries the Azure render's
+- The host table's hash differs on Azure: the guest's report ([the image pull on a routeless segment](0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md) decision 5) carries the Azure render's
   hash for an Azure member. Two renders per set of pool files, each pinned by `make host-table-test`.
 - `make host-table-test` exports a tag file that is absent, because a CI runner may itself be an Azure VM:
   a test that read the real sysfs file there would render the Azure table and fail for the wrong reason.

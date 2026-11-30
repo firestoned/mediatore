@@ -32,7 +32,7 @@ the design to start from, and is not built.)
 
 ## Context
 
-ADR-0034 made the `AgentSandbox` the claim record and its Secrets the sealed sessions. Three
+[the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md) made the `AgentSandbox` the claim record and its Secrets the sealed sessions. Three
 limits of that contract are known, and the fixes of 2026-11-19 narrowed each without closing it.
 
 **A write of a record has no precondition.** `ClaimStore::update_claim` takes a whole
@@ -46,7 +46,7 @@ follows writes a record decided before the release. The 15-second envelope sweep
 such a write leaves on a released record, which bounds the result and does not prevent it.
 `put_claim` and `revoke_claim` still write the Secrets before the status, so a failure between
 the two leaves the Secrets and the record disagreeing in the direction that keeps material.
-`PolicyFloor` has had the right shape since ADR-0034 decision 3: a write decided from a floor
+`PolicyFloor` has had the right shape since [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md) decision 3: a write decided from a floor
 that has moved is a `409` and a `Conflict`.
 
 **A record is believed because it is on a status.** The store reads `status.record` and takes it
@@ -61,7 +61,7 @@ they are decides whether a cryptographic check is worth its cost.
 **Every session envelope of a sandbox has one binding.** `ClaimRecord::seal_binding` is the
 sandbox UID, and `SealPurpose::Session` makes the sealing context that UID and nothing else
 (`crates/mediatore-store/src/seal.rs`). The issuer's session and each delegated credential
-(ADR-0035) of one sandbox are therefore sealed under the same context, and what tells them apart
+([the delegated session](0035-a-requesters-own-session-delegated-at-claim-time.md)) of one sandbox are therefore sealed under the same context, and what tells them apart
 is the Secret's name and its audience label, which are not authenticated. A delegation's
 `expires_at` is stored in clear beside the ciphertext and on the status, and the issue path
 bounds a credential by that clear value. A principal who can write Secrets in the broker's
@@ -142,7 +142,7 @@ alone, with no audience in it.
 
    - *What a release deletes is the session Secrets, not every Secret of the sandbox:
      `delete_sessions_of` selects by the sandbox UID label and the session label together (the
-     issuer's session and each delegation). The stored output segments of ADR-0045 carry the
+     issuer's session and each delegation). The stored output segments of [the workload output](0045-a-sandbox-workloads-output-streamed-to-its-owner.md) carry the
      sandbox UID too and are not credentials; they stay for `logs.retention_secs` as that ADR
      decided and go with the sweep (`delete_secrets_of`, `sweep_logs`). "No Secret of the sandbox
      exists" above reads "no session Secret".*
@@ -322,7 +322,7 @@ alone, with no audience in it.
    the tag byte keeps an audience of any spelling apart from the issuer's slot. It is the
    associated data of the local sealer and, in base64, the `context` parameter of the transit
    sealer's `encrypt` and `decrypt`, in place of the bare UID. An envelope of one audience does
-   not open as another's, nor as the issuer's session, nor the reverse; ADR-0052's output context
+   not open as another's, nor as the issuer's session, nor the reverse; [the sealed output](0052-a-sandbox-workloads-stored-output-sealed-per-batch-with-the-transit-key.md)'s output context
    is untouched and stays apart from all of them. The start-up probe of `TransitSealer::connect`
    gains the round trip and the three refusals, so a key that does not bind the slot stops the
    start. The API seals a delegation under its audience when it parks it, and the issue path
@@ -339,15 +339,15 @@ alone, with no audience in it.
    before this change an envelope that did not open was a `500`.*
 
 10. **A versioned format, so what is stored still opens.** `Sealed` gains `format`: absent or `1`
-    is the bare sandbox UID of ADR-0013, `2` is decision 9's context. Everything sealed from this
+    is the bare sandbox UID of [the Dex path](0013-dex-session-delegation.md), `2` is decision 9's context. Everything sealed from this
     change on is `2`; nothing seals `1` again (the helper that did is removed, so a call site
     that would is a compile error). A stored `1` is read as `1`. The issuer's session is sealed
-    again at every refresh (ADR-0013 decision 4) and becomes `2` at the claim's next issue. A
+    again at every refresh ([the Dex path](0013-dex-session-delegation.md) decision 4) and becomes `2` at the claim's next issue. A
     delegation is sealed once and never again, so a `1` stays a `1` until its claim ends, which
     bounds the old format by the claim's TTL. The marker is in clear and proves nothing by
     itself: a `2` marked `1`, or a `1` marked `2`, is opened under the wrong context and does not
     open. Reading `1` is removed in the release after the one that ships `2`, said in its notes,
-    like ADR-0034's cutover; from then on a `1` is `Rejected`.
+    like [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md)'s cutover; from then on a `1` is `Rejected`.
     Files: `crates/mediatore-store/src/seal.rs` (`Sealed`),
     `crates/mediatore-claims/src/kubestore.rs` (`envelope_data`, `envelope_of`, `session_secret`).
 
@@ -425,7 +425,7 @@ decision 8 and the restore are not controls: they are the accepted risks the pas
 - RBAC is unchanged: the broker already patches `agentsandboxes/status` and Secrets in its
   namespace, and a conditional patch needs no further verb. No OpenBao policy changes.
 - The CRD gains two optional fields under `status.record` (decision 7), in both served versions
-  with one schema (ADR-0049); `make crds` output is committed with the change.
+  with one schema ([the CRD versions](0049-agentsandbox-served-as-v1alpha1-and-v1beta1.md)); `make crds` output is committed with the change.
 - Stored envelopes keep opening across the upgrade (decision 10). No drain is needed for the
   envelopes; a record without decision 7's fields is read until its claim ends.
   *Amended 2026-11-19:* the upgrade itself has an order: the CRD first (decision 7's amendment),
@@ -473,13 +473,13 @@ decision 8 and the restore are not controls: they are the accepted risks the pas
   the store on the token path does not, and would pay a second read per issue. It would bind the
   claim UID to the sandbox and say nothing of the node or the deadline.
 - **For decision 8, a key held by the broker for MACs alone.** A second key to mount, rotate and
-  lose, in the process, when ADR-0015 exists to keep keys out of it.
+  lose, in the process, when [the transit sealer](0015-transit-sealer.md) exists to keep keys out of it.
 - **For decision 9, the audience inside the plaintext instead of the context.** It works, but
   the check then happens after the envelope is opened and depends on every reader remembering
   it. In the context, a wrong audience does not open at all.
 - **For decision 10, try format `2` and fall back to `1`.** Two sealer calls for every old
   envelope, and no moment at which `1` stops being accepted.
-- **For decision 10, no reader of both formats (drain at upgrade).** ADR-0052 could do that for
+- **For decision 10, no reader of both formats (drain at upgrade).** [the sealed output](0052-a-sandbox-workloads-stored-output-sealed-per-batch-with-the-transit-key.md) could do that for
   a release candidate's output. Sessions of running claims are not disposable in the same way,
   and the reader of `1` is the code that exists today.
 - **For decision 11, an expiry inside the issuer's session too.** Its stored expiry moves at the
@@ -547,7 +547,7 @@ Live, on the build host, since no fake shows what a real API server does with a 
 status patch on a custom resource:
 
 - the kind sandbox tier (`make kind-e2e-sandbox`, `dev/kind/sandbox-e2e.sh`), which has been the
-  store's tier since ADR-0034 removed `kind-e2e-store`: a status patch as the broker's
+  store's tier since [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md) removed `kind-e2e-store`: a status patch as the broker's
   ServiceAccount naming a stale resource version is a `409`; a released sandbox has no session
   Secret and a later update writes none; the record carries `sandboxUid`; the restart step still
   finds the record and redoes nothing;

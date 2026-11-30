@@ -36,8 +36,8 @@ injection, which stays roadmap 07 and its own ADR.
 
 ## Context
 
-ADR-0010 puts egress enforcement outside the guest, at a gateway, because guest root can
-flush the in-guest nftables table. banlieue ADR-0109 then fixed the shape of that
+[no inbound to sandboxes](0010-no-inbound-to-sandboxes.md) puts egress enforcement outside the guest, at a gateway, because guest root can
+flush the in-guest nftables table. A banlieue decision then fixed the shape of that
 gateway: three proxy VMs per environment, each with a routable `egress` interface and a
 `sandbox` interface on a layer 2 segment, IP forwarding off, the proxy terminating the
 sandbox's connection and opening a new one from its own address. It chose haproxy as a
@@ -52,16 +52,16 @@ facts make that too little for AgentSandbox:
 - A claim's permissions differ per subject and per policy (notaio's profiles, grants and
   ceilings). One list per environment cannot express them.
 - The workload already has an identity that names its claim:
-  `spiffe://<td>/banlieue/claim/<claim-uid>` (ADR-0004), issued by the SPIRE agent on the
+  `spiffe://<td>/banlieue/claim/<claim-uid>` ([the SPIFFE identity scheme](0004-spiffe-identity-scheme.md)), issued by the SPIRE agent on the
   VM to the `sb-` user. Nothing at the network edge uses it.
-- ADR-0020 left DNS open for the sandbox uid, recorded as threat-model R-12 and accepted
+- [the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md) left DNS open for the sandbox uid, recorded as threat-model R-12 and accepted
   "until the egress proxy answers names itself". Only a gateway that resolves names for
   the workload can close it.
 
 The software has to terminate mutual TLS with SPIFFE peer validation, take its own SVID
 and the trust bundle from a local SPIRE agent with rotation, authorize each tunnel on the
 caller's SPIFFE ID and the requested authority, resolve names itself, and leave room for
-credential injection later. banlieue ADR-0100 already assumes the shape on the VM side: a
+credential injection later. A banlieue decision already assumes the shape on the VM side: a
 forwarder in the sandbox carries the subject's outbound connections to the gateway under
 that identity.
 
@@ -73,16 +73,16 @@ that identity.
    address fixed by the image, one environment per segment and proxy set).
 
 2. **The gateway has its own SPIFFE identity.** Each gateway VM runs a SPIRE agent that
-   attests through the VM's vTPM (ADR-0018), like every sandbox. Envoy takes its SVID and
+   attests through the VM's vTPM ([TPM node attestation](0018-tpm-attestation-with-the-spiffe-plugin.md)), like every sandbox. Envoy takes its SVID and
    the trust bundle over SDS from that agent's Workload API socket (a local unix socket,
    no files on disk) and rotates without a restart. All three gateways hold
    `spiffe://<td>/gateway`, so a client verifies "a gateway of this environment" and not a
    particular VM. The registration entries are `ClusterStaticEntry` objects
-   (ADR-0006), applied by the platform team with the agent's SPIFFE ID as the parent;
+   ([the registration entries](0006-registration-entries-as-clusterstaticentry.md)), applied by the platform team with the agent's SPIFFE ID as the parent;
    the broker does not mint them, because a gateway is not a claim.
 
    *Amended 2026-11-19 by
-   [ADR-0053](0053-the-gateways-authorizer-has-an-identity-of-its-own.md): a gateway has
+   [the authorizer identity](0053-the-gateways-authorizer-has-an-identity-of-its-own.md): a gateway has
    two identities. The listeners (the tunnel Envoy and `envoy-inject`) keep
    `spiffe://<td>/gateway`, which is what a client verifies; the authorizer holds
    `spiffe://<td>/gateway/authorizer` as its client identity to the broker, and the route of
@@ -90,7 +90,7 @@ that identity.
    (`deploy/base/admission/clusterstaticentry-gateway.yaml`).*
 
 3. **The sandbox leg is mutual TLS carrying CONNECT.** A new role in the one binary,
-   `mediatore forward` (ADR-0014), runs in the VM as the claim's `sb-` user, listens on a
+   `mediatore forward` ([the one binary](0014-one-binary-roles-as-subcommands.md)), runs in the VM as the claim's `sb-` user, listens on a
    loopback port, and is the workload's only proxy (`HTTPS_PROXY`, `HTTP_PROXY` and
    `ALL_PROXY` point at it, set by the guest like the rest of the jail's environment). For
    each connection it fetches the claim SVID from the SPIRE agent, opens TLS 1.3 to a
@@ -108,13 +108,13 @@ that identity.
    which holds a short-lived, bounded cache of one answer per claim UID: the set of
    `host:port` pairs the claim may reach. A miss asks the broker over SPIFFE mTLS on a
    gateway-only route that accepts the peer `spiffe://<td>/gateway` and nobody else
-   (ADR-0007). The broker answers from the same evaluation that decides which audiences
-   the claim may mint tokens for: today `audiences[].egress` (ADR-0020 decision 2), and
+   ([the broker identity and mutual TLS](0007-broker-identity-and-spiffe-mtls.md)). The broker answers from the same evaluation that decides which audiences
+   the claim may mint tokens for: today `audiences[].egress` ([the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md) decision 2), and
    the notaio bundle when roadmap 04 and notaio M3 land. A released, expired or unknown
    claim gets `404`, and the cache entry is dropped on the answer. Broker unreachable and
    no cached answer is a deny. The cache never outlives the claim's deadline.
 
-   *Amended 2026-11-05 by [ADR-0030](0030-policy-egress-enforced-at-the-gateway.md)
+   *Amended 2026-11-05 by [the policy egress](0030-policy-egress-enforced-at-the-gateway.md)
    (decision 4): the answer is `audiences[].egress` and, with `policy.egress: enforce`, the
    verified notaio bundle's direct `egress[]` as well; the same `egress_of` feeds `/v1/me`.*
 
@@ -122,7 +122,7 @@ that identity.
    on its own `egress` interface and connects from its own address. The sandbox has no
    resolver to ask and no use for one.
 
-6. **The sandbox's ruleset names the gateways.** ADR-0020's table keeps its shape and
+6. **The sandbox's ruleset names the gateways.** [the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md)'s table keeps its shape and
    changes its set: for the `sb-` uid, output is accepted to the forwarder's loopback
    port, to the broker, and to the three gateways' `sandbox` addresses and listener port;
    established and related traffic as before; everything else is logged and dropped. The
@@ -154,7 +154,7 @@ that identity.
    - Envoy's admin interface is off, or on a unix socket in a directory only its
      user reads, never on a network interface.
    - The only services are Envoy, the SPIRE agent and `mediatore gateway`. No sshd.
-     Break-glass is the hypervisor console under RBAC (ADR-0010 decision 2).
+     Break-glass is the hypervisor console under RBAC ([no inbound to sandboxes](0010-no-inbound-to-sandboxes.md) decision 2).
    - Envoy runs with `NoNewPrivileges`, no capabilities (the listener uses an
      unprivileged port), a private `/tmp` and a read-only root.
    - An access log line per tunnel: time, claim SPIFFE ID, claim UID, authority, verdict
@@ -162,7 +162,7 @@ that identity.
      log forwarder. Never the payload, never a token.
 
    *Amended 2026-11-19 by
-   [ADR-0053](0053-the-gateways-authorizer-has-an-identity-of-its-own.md) decisions 5
+   [the authorizer identity](0053-the-gateways-authorizer-has-an-identity-of-its-own.md) decisions 5
    and 6: the host table gains an output chain keyed on the socket's owner
    (`image/gateway/nftables.conf.in`). Its default policy is `accept`; the authorizer, the relay
    and the agent are each held to their upstreams, both Envoys are refused loopback, the VM's own
@@ -178,23 +178,22 @@ that identity.
    a credential-injection listener) leave room for it without a change to this one.
 
    *Amended 2026-11-15 by
-   [ADR-0040](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md):
+   [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md):
    that ADR is the one reserved here. The injection is a third Envoy on the gateway,
    `envoy-inject`, its own process and user (`image/gateway/envoy/inject.yaml.in`,
    `image/gateway/systemd/envoy-inject.service`), under decision 8's hardening; still no
    TLS interception and no certificate authority.*
 
-10. **The gateway is image content, owned by whoever runs the environment (banlieue
-    ADR-0100, ADR-0097 decision 5).** A `VMImage` carries Envoy (version and checksum
-    pinned), the SPIRE agent and TPM plugin (ADR-0018), the `mediatore` binary, and
+10. **The gateway is image content, owned by whoever runs the environment (a banlieue decision, ADR-0097 decision 5).** A `VMImage` carries Envoy (version and checksum
+    pinned), the SPIRE agent and TPM plugin ([TPM node attestation](0018-tpm-attestation-with-the-spiffe-plugin.md)), the `mediatore` binary, and
     cloud-config layers that write the Envoy bootstrap, the units and the `sandbox`
     address. The three VMs are ordinary banlieue `VirtualMachine` objects with a
     two-interface `VMClass` (`egress` first, so it carries the static address and the
     default route; `sandbox` second, written by the image, ADR-0109 decisions 4 and 6),
-    placed one per failure domain (banlieue ADR-0098), on a `tpmEnabled` class like every
+    placed one per failure domain (a banlieue decision), on a `tpmEnabled` class like every
     VM from now on. banlieue gains no kind, no field and no controller.
 
-    *Amended 2026-11-26 by [ADR-0067](0067-the-vm-images-are-overlays-on-a-replaceable-base.md):*
+    *Amended 2026-11-26 by [the VM image overlays](0067-the-vm-images-are-overlays-on-a-replaceable-base.md):*
     `image/gateway/Dockerfile` is an overlay `FROM ${VM_BASE}`, the VM base image that carries
     Kairos, Debian 13, `tpm2-tools`, `qemu-guest-agent`, `nftables` and the purges for both
     VM images; the overlay adds Envoy, the agent, the plugin, the binary (from the mediatore
@@ -258,9 +257,9 @@ What roadmap 10 fixed within the decisions above, as it is built:
   pinned by digest. The ML-KEM question is answered: the pinned build negotiates
   X25519MLKEM768 with a client that offers nothing else, which is what `mediatore-tls`'s
   client config does.
-- **The forwarder is the egress proxy's dialer** (decisions 3 and 7, as ADR-0027 decision 8
+- **The forwarder is the egress proxy's dialer** (decisions 3 and 7, as [the control relay](0027-control-plane-relay-on-the-egress-gateway.md) decision 8
   placed it): `crates/mediatore-guest/src/forward.rs`, no `forward` subcommand. The proxy
-  of ADR-0025 already runs as the sandbox user outside the jail and is the one process
+  of [the egress proxy](0025-phantom-token-egress-proxy.md) already runs as the sandbox user outside the jail and is the one process
   holding the claim SVID, so the jail keeps its one loopback port and the proxy's upstream
   dial changes shape: when `GET /v1/me` lists gateways (the guest writes them beside the
   routes, `--gateways`), each upstream connection is TCP to a gateway, TLS 1.3 on the
@@ -282,40 +281,40 @@ What roadmap 10 fixed within the decisions above, as it is built:
   `crates/mediatore/tests/e2e_forward.rs` against a stand-in gateway on the production
   mTLS configuration, and in kind against the real one (`make kind-e2e-gateway`, the real
   proxy as a sidecar beside a workload with no socket).
-- **The sandbox's ruleset has two shapes** (decision 6, amending ADR-0020 decisions 2 to
+- **The sandbox's ruleset has two shapes** (decision 6, amending [the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md) decisions 2 to
   4; `crates/mediatore-guest/src/net.rs`, `Shape`). With gateways, the sandbox uid reaches
-  the broker, which is the control relay at a gateway's `sandbox` address (ADR-0027
+  the broker, which is the control relay at a gateway's `sandbox` address ([the control relay](0027-control-plane-relay-on-the-egress-gateway.md)
   decisions 3 and 6), the gateways' data-plane port and the egress proxy on loopback, all
   by address, and nothing else: no audience endpoint and no DNS rule at all, since the
   proxy tunnels every upstream and the gateway resolves the name (decision 5). A broker or
   a gateway given by name in that shape refuses the claim before it starts: the segment
   has no resolver, so the proxy could never have dialled it. Without a gateway (an older
-  environment, the dev loop, the kind tiers) the list is ADR-0020's: the broker, the
+  environment, the dev loop, the kind tiers) the list is [the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md)'s: the broker, the
   audiences' endpoints resolved at load, the proxy and DNS to the VM's resolvers, and the
   proxy dials directly. The guest takes the gateways from `GET /v1/me`, or from the pool's
-  bootstrap file `/etc/mediatore/gateways` when the broker lists none (ADR-0027 decision
+  bootstrap file `/etc/mediatore/gateways` when the broker lists none ([the control relay](0027-control-plane-relay-on-the-egress-gateway.md) decision
   4, `--gateways-file`), and logs which. Decision 3's `HTTPS_PROXY`, `HTTP_PROXY` and
-  `ALL_PROXY` are not set in the jail: the workload's proxy is ADR-0025's reverse proxy on
+  `ALL_PROXY` are not set in the jail: the workload's proxy is [the egress proxy](0025-phantom-token-egress-proxy.md)'s reverse proxy on
   `MEDIATORE_EGRESS_PROXY`, not a `CONNECT` proxy, and a `CONNECT` handler beside it would
   carry requests the audience's rules cannot see; that is a trust decision for roadmap 07
   if a workload ever needs a tool that speaks only `HTTPS_PROXY`.
-- **The gateway image is `image/gateway/`** (decisions 1, 2, 8 and 10; ADR-0027 decisions
-  1, 2, 5 and 9): the same Kairos base as the sandbox image (ADR-0023), Envoy's binary
+- **The gateway image is `image/gateway/`** (decisions 1, 2, 8 and 10; [the control relay](0027-control-plane-relay-on-the-egress-gateway.md) decisions
+  1, 2, 5 and 9): the same Kairos base as the sandbox image ([the sandbox VM image](0023-sandbox-vm-image-kairos-derivative.md)), Envoy's binary
   copied from the official image at the digest the kind tier runs, the one `mediatore`
   binary, the SPIRE agent and the TPM plugin, `nftables`, three service users (`envoy`,
-  `envoy-relay`, `mediatore-gateway`; four since ADR-0040, with `envoy-inject`,
+  `envoy-relay`, `mediatore-gateway`; four since [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md), with `envoy-inject`,
   `image/gateway/Dockerfile`), no sshd, forwarding off in `sysctl`
   (`image/gateway/sysctl/`). The bootstraps are templates in the image rendered at every
   unit start by `image/gateway/render` from two env files, the deployment's
   (`/etc/mediatore-gateway/env`: trust domain, ports, the relay's upstream addresses) and
   the VM's (`vm.env`: its sandbox address, delivered as the `VirtualMachine`'s `userData`,
-  since the three VMs share the image and its layers, banlieue ADR-0109 decision 6);
+  since the three VMs share the image and its layers, a banlieue decision decision 6);
   `dev/kind/gateway/envoy.yaml` is the data-plane template rendered with the tier's values
   and `make gateway-render-check` fails on drift, so the bootstrap proven in kind is the
   one the image carries. Units: `mediatore-gateway-network` (the sandbox interface, a
   networkd file in `/run`), `mediatore-gateway-nft` (the host table: default-drop input,
-  the data port and the two relay ports (four since ADR-0037 and ADR-0038, plus the inject
-  port of ADR-0040 where set, `image/gateway/nftables.conf.in`) on the sandbox interface
+  the data port and the two relay ports (four since [the SPIRE bundle fetch](0037-the-pool-fetches-its-spire-bundle-at-boot-through-the-relay.md) and [the registry leg](0038-the-pull-reaches-the-operators-registry-through-a-fourth-relay-leg.md), plus the inject
+  port of [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md) where set, `image/gateway/nftables.conf.in`) on the sandbox interface
   only, a per-source connection cap on the relay ports with a dynamic set, nothing new on
   egress, forward
   dropped), `envoy-gateway` (the data plane, user `envoy`, `NoNewPrivileges`, no
@@ -323,7 +322,7 @@ What roadmap 10 fixed within the decisions above, as it is built:
   `envoy-relay` (the control relay, user `envoy-relay`, the same hardening,
   `InaccessiblePaths=/run/spire`), `mediatore-gateway` (the authorizer on loopback); both
   Envoys `Require` the table and the interface, so no listener exists without them (since
-  ADR-0040 a third, `envoy-inject`, under the same rule).
+  [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md) a third, `envoy-inject`, under the same rule).
   `image/gateway/check.sh` proves all of it inside the built image on every pull request
   (`make gateway-image-check`), as `image/check.sh` does for the sandbox image; the Build
   workflow publishes it as `ghcr.io/firestoned/mediatore-gateway`, signed and attested,
@@ -370,7 +369,7 @@ What roadmap 10 fixed within the decisions above, as it is built:
   the upstream saw the bearer. A request without `Authorization` beside it was forwarded
   bare, as decision 3 of the egress proxy says, and reached the upstream without one: a
   workload that wants the credential asks for it. Two operational facts from the run:
-  the CLI spends the delegated refresh token on each claim (ADR-0013), so a claim is
+  the CLI spends the delegated refresh token on each claim ([the Dex path](0013-dex-session-delegation.md)), so a claim is
   preceded by a login; and the broker's `audiences[].max_ttl` must not exceed the bundle's
   `ttlSeconds` or every sandbox reports `P002` (the default is 900 s).
 
@@ -379,7 +378,7 @@ What roadmap 10 fixed within the decisions above, as it is built:
 - **Identity reaches the network edge.** Each tunnel is attributable to a claim, and
   revoking a claim (release, expiry, a failed group gate) stops new tunnels within the
   authorizer's cache bound and ends the SVID's usefulness at its own expiry, which the
-  broker already bounds (ADR-0004).
+  broker already bounds ([the SPIFFE identity scheme](0004-spiffe-identity-scheme.md)).
 - **R-12 closes in the design.** The sandbox uid can no longer query a resolver, so DNS
   is not a covert channel from the workload. What remains is the gateway's own
   resolution of an allowed authority, bounded by the allowlist, and the claim's name in
@@ -395,13 +394,13 @@ What roadmap 10 fixed within the decisions above, as it is built:
 - **The broker gains a route and a dependency.** A gateway-only listener or route, and
   the claim-egress answer. An outage degrades to cached answers, then to deny. New claims
   cannot egress while the broker is down, which is consistent with `/v1/token` already
-  being a `503` that revokes nothing (ADR-0015).
+  being a `503` that revokes nothing ([the transit sealer](0015-transit-sealer.md)).
 - **New code:** the forwarder and `mediatore gateway` in `crates/mediatore` (the forwarder
-  a module of `mediatore-guest` inside the egress proxy, per ADR-0027 decision 8, and a
+  a module of `mediatore-guest` inside the egress proxy, per [the control relay](0027-control-plane-relay-on-the-egress-gateway.md) decision 8, and a
   new crate for the authorizer), `Me::gateways`
   in `mediatore-proto`, the gateway route in `mediatore-api`, the ruleset change in
   `crates/mediatore-guest/src/net.rs`. A kustomize or image fragment for the gateway VM
-  lives under `image/`. banlieue ADR-0109 gets an amendment; nothing else in banlieue
+  lives under `image/`. A banlieue decision gets an amendment; nothing else in banlieue
   changes.
 - **Envoy's TLS stack decides what the sandbox leg can offer.** The broker's sandbox leg
   is X25519MLKEM768 only (threat model R-8's reference). The gateway offers it first if
@@ -413,7 +412,7 @@ What roadmap 10 fixed within the decisions above, as it is built:
   - haproxy as in ADR-0109 (no identity: one list for every claim);
   - identity by source address (addresses are drawn from a pool and recycled; an address
     names a VM, never a claim, and a malicious guest chooses its own);
-  - a gateway in the cluster (ADR-0009 decision 2 and 4: the segment never routes to a
+  - a gateway in the cluster ([the VM and Kubernetes split](0009-kubernetes-orchestrates-vms-run-agents.md) decision 2 and 4: the segment never routes to a
     cluster);
   - a gateway per claim or per VM (the point is one place outside the guest; a sandbox
     that could run its own gateway could skip it);
@@ -427,7 +426,7 @@ What roadmap 10 fixed within the decisions above, as it is built:
   enforces the broker's evaluation of it, which keeps the claim-to-profile binding in
   one place but means the gateway trusts the broker. If notaio wants the gateway to be a
   verifier too, the authorizer links `sandboxpolicy-bundle` and the broker sends the
-  claim's resolved binding with the answer. Decide with notaio ADR-0003's gateway item.
+  claim's resolved binding with the answer. Decide with a notaio decision's gateway item.
 - **How the log leaves the gateway** (the platform's collector, a syslog target) and who
   reads it.
 - ~~**The allowlist's cache bound** and the answer format between the authorizer and the

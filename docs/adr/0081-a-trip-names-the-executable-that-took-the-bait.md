@@ -31,7 +31,7 @@ A trip event today names `kind`, `trap` or `class`, `target`, `source` (`drawn` 
 and, under `enforce`, `containment_ms` (`TripEvent`, `crates/mediatore-proto/src/trip.rs`). It
 does not say which process took the bait. A responder reading `credential github` on a sandbox
 running Claude Code cannot tell `node` from a package's `postinstall` script, nor a process in
-the jail from one of the sandbox uid that is outside it (ADR-0070's escape, R-16).
+the jail from one of the sandbox uid that is outside it ([the tripwires beyond the sandbox](0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)'s escape, R-16).
 
 What each decider knows at its verdict, from the code:
 
@@ -40,7 +40,7 @@ What each decider knows at its verdict, from the code:
   loopback). `accept()` returns the client's address and port (the code discards it today), and
   `SO_ORIGINAL_DST` gives the decoy reached. The listener notes the trip **before a byte is read
   or written**; a connection that names no decoy is closed at once, a named one is answered for
-  at most `ANSWER_WITHIN`. `SO_PEERCRED` does not exist for TCP; ADR-0069 decision 2's first
+  at most `ANSWER_WITHIN`. `SO_PEERCRED` does not exist for TCP; [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 2's first
   amendment records that a `NETLINK_SOCK_DIAG` lookup "loses a client that connects and closes
   at once", which is why the uid is now guaranteed by the table instead.
 - **A route or credential trap** (`Traps::tell`, `crates/mediatore-guest/src/egress.rs`). The
@@ -69,7 +69,7 @@ Roadmap 16 wants the same chain (peer address, socket inode, holders, identity) 
 module, the identity being "`/proc/<pid>/exe` and the SHA-256 of its content, compared with
 digests the guest computes when it unpacks the verified image", an interpreter being "the
 identity of every script it runs", and "the script path from argv is logged, never matched".
-It is not started, and its ADR is not written (its text still names ADR-0066, a number since
+It is not started, and its ADR is not written (its text still names [the eligibility by group](0066-eligibility-by-group-from-the-signed-bundle.md), a number since
 taken by "eligibility by group from the signed bundle").
 
 ## Decision
@@ -102,14 +102,14 @@ taken by "eligibility by group from the signed bundle").
    - **`denied`**: best effort. At each read of the sets, a new destination is looked up among
      the sandbox uid's `SYN_SENT` sockets to it; one identity found is recorded, none or several
      is `gone` or `ambiguous`.
-   - **`protocol` and `segment`** (ADR-0070): no process on a VM is named; the field is absent.
+   - **`protocol` and `segment`** ([the tripwires beyond the sandbox](0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)): no process on a VM is named; the field is absent.
 
 3. **What is recorded: the executable's identity, small and kernel-sourced.** A new optional
    `process` on `TripEvent` (`TripProcess`, `crates/mediatore-proto/src/trip.rs`), exactly one
    of:
    - **attributed**: `{ "exe": <basename>, "origin": <origin>, "sha256": <hex>, "jail": <bool> }`
      - `exe`: the basename of `/proc/<pid>/exe`'s target, 1 to 63 of `[A-Za-z0-9._+-]`, else
-       `invalid`; and `invalid` when the guest's matcher finds a bait value in it (ADR-0069
+       `invalid`; and `invalid` when the guest's matcher finds a bait value in it ([the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)
        decision 12). Never the directory, never argv, `comm`, the environment, the working
        directory or the pid.
      - `origin`: where the executable lies, a closed set: `image` (in the unpacked rootfs,
@@ -120,7 +120,7 @@ taken by "eligibility by group from the signed bundle").
      - `sha256`: of the executed file, read through the descriptor opened in decision 1, at
        most 512 MiB; absent when larger or not done within `ATTRIBUTE_WITHIN`.
      - `jail`: whether the holder's PID namespace is the jail's (`/proc/<pid>/ns/pid` against
-       the jail's init, which the supervision knows). `false` is ADR-0070's escape, seen.
+       the jail's init, which the supervision knows). `false` is [the tripwires beyond the sandbox](0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)'s escape, seen.
    - **unattributed**: `{ "unattributed": <reason> }`, a closed set: `gone` (no holder: the
      client closed, or the socket was not found), `late` (the kill came first), `ambiguous`
      (holders of more than one SHA-256, as roadmap 16 treats them), `unreadable` (the scan's
@@ -137,8 +137,8 @@ taken by "eligibility by group from the signed bundle").
    The fold key stays `(kind, trap, class, target)`: an attribution never splits an entry, so a
    workload cannot grow the status by running many binaries. Never in OpenTelemetry: `exe` is a
    name the workload chooses (roadmap 15 I-4), and the hash is an identity the owner's
-   workload controls; the span's attributes are ADR-0069 decision 11's. It answers the second
-   half of ADR-0069's question: **`source` is unchanged** (it says whose value the *target*
+   workload controls; the span's attributes are [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 11's. It answers the second
+   half of [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)'s question: **`source` is unchanged** (it says whose value the *target*
    is); the process is a field of its own, on `port`, `route`, `credential` and `denied` events.
 
 5. **Sent only to a broker that takes it.** `TripEvent` denies unknown fields, so an older
@@ -187,11 +187,11 @@ taken by "eligibility by group from the signed bundle").
   jail, for a record. Revisit if roadmap 16 needs it for enforcement.
 - **eBPF on `connect`**: a new privileged mechanism and a loader in the guest, for a field.
 - **argv, or `argv[0]`**: chosen by the workload, often long, and where tokens are passed on
-  command lines; ADR-0069 decision 12 forbids what may carry bait in a log.
+  command lines; [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 12 forbids what may carry bait in a log.
 - **The full path**: under `/work` it is the owner's directory names, workload-chosen and
   unbounded; the basename and `origin` say what a responder needs.
 - **Freezing the uid (`SIGSTOP`, the cgroup freezer) until attribution is done**: delays the
-  kill, and ADR-0069 decision 7 rejected freezing.
+  kill, and [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 7 rejected freezing.
 - **The proxy attributing its own clients**: it runs as the sandbox uid, which a non-dumpable
   workload hides from; and it must stay the least privileged component on the VM.
 
@@ -267,7 +267,7 @@ taken by "eligibility by group from the signed bundle").
    `<sandbox root>/rootfs` image, elsewhere under the sandbox root writable, anything else
    outside). The decoy listener holds the accepted connection until the holders were looked
    up, also one it does not answer. The proxy sends `peer_port` (zero, and absent on the wire,
-   when not known). A chaff port's use (ADR-0077, a `port` event read from the chain like
+   when not known). A chaff port's use ([the chaff ports](0077-chaff-ports-a-probe-of-the-ports-the-jail-admits-is-a-use.md), a `port` event read from the chain like
    `denied`) is attributed as `denied` is, by its port among `SYN_SENT` sockets, any address.
 3. **The record.** As decided. `jail` is true only when every holder is in the jail. Proven
    live: a shell whose children inherit the socket (`while true; do sleep 1; done` after

@@ -16,11 +16,11 @@ does change what a gateway lets through, so the threat-model pass is part of don
 
 The gateway decides each `CONNECT` from one allowlist per claim, which the broker computes in
 `egress_of` (`crates/mediatore-api/src/lib.rs`): the union of the `egress` endpoints of the
-claim's audiences, from the broker's configuration (ADR-0020 decision 2). A `SandboxPolicy`
+claim's audiences, from the broker's configuration ([the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md) decision 2). A `SandboxPolicy`
 also declares direct `egress[]`: hosts the sandbox may reach that are not the API of any
 audience (an artifact repository, a source host, a model API). notaio compiles them into the
 signed bundle as `host:port` entries, and the policy repository's lint holds them inside the
-Security-approved ceiling. ADR-0026 verifies that bundle and compares it with the broker's
+Security-approved ceiling. [the policy bundles](0026-notaio-bundles-verified-in-shadow.md) verifies that bundle and compares it with the broker's
 configuration in shadow. Check `P006` reports the entries the broker "has no way to provide".
 
 So today a reviewed, signed, ceiling-checked policy cannot make the gateway admit its own
@@ -33,7 +33,7 @@ build time, outside this repository, which is what this ADR retires on the broke
    - The audience endpoints, exactly as today.
    - The direct `egress[]` of the claim's policy bundle, only when that bundle is **usable**:
      it is in the reflector's cache (so it passed the signature check, the version floor and
-     the Misplaced check of ADR-0026 decision 4) and is unexpired now.
+     the Misplaced check of [the policy bundles](0026-notaio-bundles-verified-in-shadow.md) decision 4) and is unexpired now.
 
    A claim whose bundle is missing, stale (past `notAfter`), dropped or never verified gets the
    audience endpoints only, never the direct egress. Nothing about a bundle can reduce the
@@ -41,16 +41,16 @@ build time, outside this repository, which is what this ADR retires on the broke
    (`P010`) gets the audience endpoints only. The union is sorted and deduplicated, as the
    audience endpoints are.
 
-2. **Which bundle is a claim's.** The claim record holds the policy's `uid` (ADR-0026 decision
+2. **Which bundle is a claim's.** The claim record holds the policy's `uid` ([the policy bundles](0026-notaio-bundles-verified-in-shadow.md) decision
    6), not its name. The broker finds the bundle by that `uid` among the cached bundles and
    uses the **current** bundle, not the version the claim was created under: a policy that
    tightens narrows the egress of the sandboxes running under it on the gateway's next ask
-   (at most the gateway's fresh-plus-stale bound, ADR-0028 decision 4), and the version floor
+   (at most the gateway's fresh-plus-stale bound, [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) decision 4), and the version floor
    guarantees the current bundle is never older than one the broker already accepted. A `uid`
    held by no cached bundle is "missing", per decision 1. No migration: the record already
    has what is needed.
 
-   *Amended 2026-11-19 by [ADR-0054](0054-which-policies-a-namespace-may-name.md) (decisions
+   *Amended 2026-11-19 by [the policy namespaces](0054-which-policies-a-namespace-may-name.md) (decisions
    1 and 2 here): what is served is bounded by the record's sources at the time it is served.
    The bundle found by `uid` is usable only when its signed namespace is one of the
    namespaces the record's namespace draws its policies from, under the configuration the
@@ -63,17 +63,17 @@ build time, outside this repository, which is what this ADR retires on the broke
 
 3. **Only entries the gateway can enforce exactly are served.** An entry is served when it is
    `host:port` with a DNS host name: no IP literal, no wildcard, a port, matched by the
-   gateway on exact equality as every other entry is (ADR-0028 decision 4). An entry that
+   gateway on exact equality as every other entry is ([the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) decision 4). An entry that
    fails this is not served, and is logged with the policy and the reason, never
    reinterpreted. An entry with non-empty `rules` (a policy that allows only some calls
    there) is **not served**: the gateway sees an authority, not a path (no interception,
-   ADR-0028 decision 9), so serving it would allow more than the policy says. It is logged
+   [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) decision 9), so serving it would allow more than the policy says. It is logged
    and stays a finding until an ADR on interception exists. This keeps the rule that
    an unimplemented path fails closed.
 
 4. **A switch, per environment, defaulting to shadow.** The `policy` section gains
    `egress: shadow | enforce`, default `shadow`. It is the broker's own configuration,
-   reviewed with the deployment, like the trusted keys (ADR-0026 decision 2); never cluster
+   reviewed with the deployment, like the trusted keys ([the policy bundles](0026-notaio-bundles-verified-in-shadow.md) decision 2); never cluster
    state. In `shadow` the broker serves today's answer and logs, per ask whose answer would
    differ, the policy, the bundle version and the entries it would have added (hosts and
    ports only, no tokens). In `enforce` it serves the union. Without a `policy` section
@@ -84,10 +84,10 @@ build time, outside this repository, which is what this ADR retires on the broke
 5. **`/v1/me` and the gateway answer stay one list.** `egress_of` feeds both the guest's
    ruleset and the gateway's answer, and its comment says they must agree. They keep
    agreeing: the same function, the same switch. On a gateway-era pool the ruleset names the
-   gateways, not the endpoints (ADR-0028 decision 6), so the extra entries change what the
+   gateways, not the endpoints ([the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) decision 6), so the extra entries change what the
    gateway admits and nothing the guest's firewall admits.
 
-6. **`P006` follows the switch.** While the switch is `shadow` it is reported as ADR-0026
+6. **`P006` follows the switch.** While the switch is `shadow` it is reported as [the policy bundles](0026-notaio-bundles-verified-in-shadow.md)
    says. In `enforce` the broker can provide the entries, so `P006` is not reported for
    entries it serves; an entry it refuses under decision 3 is reported by a new code,
    `P007` ("the bundle holds a direct egress entry the broker does not serve", with the
@@ -134,7 +134,7 @@ own change; this ADR does not touch it.
   tier wrote by hand that day that the guest did not: a route for the direct entry. `/v1/me`
   rendered routes from the claim's audiences only, so on a gateway-era pool the jail had no
   way to ask the proxy for a direct egress host even once the gateway admitted it. Closed the
-  same day by ADR-0025 decision 8 (roadmap 07): in `enforce`, `/v1/me` renders a route per
+  same day by [the egress proxy](0025-phantom-token-egress-proxy.md) decision 8 (roadmap 07): in `enforce`, `/v1/me` renders a route per
   served entry with no audience and `credential: none`, the proxy drops the phantom there and
   forwards bare; `served_direct_egress` feeds the routes and the gateway's answer alike, so
   decision 5 holds for the routes too. The tier's direct route is now that shape.
@@ -147,7 +147,7 @@ own change; this ADR does not touch it.
 
 - A reviewed, signed policy can drive the gateway. Review of an egress change moves to the
   policy repository, where the ceiling lint already runs.
-- The bundle becomes load-bearing at the gateway before it is at admission. ADR-0026's
+- The bundle becomes load-bearing at the gateway before it is at admission. [the policy bundles](0026-notaio-bundles-verified-in-shadow.md)'s
   warning applies: the trusted keys and the reflector's RBAC are now part of the trust
   boundary for egress. The threat model gets a full pass.
 - Every cached-bundle expiry or drop now shrinks a live claim's reach (to the audience
@@ -160,7 +160,7 @@ own change; this ADR does not touch it.
 
 ## Alternatives considered
 
-- **Enforce with no switch.** Rejected for the reason of ADR-0026: the first evidence of a
+- **Enforce with no switch.** Rejected for the reason of [the policy bundles](0026-notaio-bundles-verified-in-shadow.md): the first evidence of a
   surprise would be a blocked sandbox.
 - **Use the bundle version recorded on the claim.** Rejected: a tightened policy would not
   narrow running sandboxes.

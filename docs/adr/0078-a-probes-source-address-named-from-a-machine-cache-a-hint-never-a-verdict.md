@@ -19,7 +19,7 @@ is never put on a claim) exactly as they are.
 
 ## Context
 
-Two host tables report probes of the sandbox segment (ADR-0070 decision 4):
+Two host tables report probes of the sandbox segment ([the tripwires beyond the sandbox](0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md) decision 4):
 
 - a gateway's input drop counts a new TCP connection from the sandbox interface to a port it does
   not serve (`gateway_port`), keeping the source address in the set `probe_sources`; the
@@ -35,19 +35,19 @@ gateway's line read `gateway_port ... source_address=<segment host>`: the operat
 from outside mediatore, that the address was the host's own bridge. With many pool members the
 address alone tells nobody which member, node or claim the connection came from.
 
-ADR-0070 deferred the mapping because the API replicas held no machines: the claim watcher does,
+[the tripwires beyond the sandbox](0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md) deferred the mapping because the API replicas held no machines: the claim watcher does,
 on the Lease holder only (`crates/mediatore-claims/src/watch.rs`), and a list at the Kubernetes
 API on the decisions route would let any holder of the authorizer's identity drive API reads.
 
 What the cluster already says: banlieue's `VirtualMachine.status.addresses` carries the member's
 `InternalIP`, and `status.heldAddresses` the static addresses its infrastructure was applied with
-(banlieue ADR-0083); `status.tpmEndorsementCertificates` gives a TPM member's EK hash, which is its
+(a banlieue decision); `status.tpmEndorsementCertificates` gives a TPM member's EK hash, which is its
 node key; a `VirtualMachineClaim` mediatore created (`app.kubernetes.io/managed-by=mediatore`)
 names its machine in `status.virtualMachineRef`, and its `metadata.uid` is the claim UID. The
 broker's ServiceAccount already holds `get`, `list` and `watch` on both, cluster-wide
 (`deploy/base/rbac.yaml`).
 
-A source address on a shared segment can be forged (ADR-0070 decision 5). Whatever this ADR names
+A source address on a shared segment can be forged ([the tripwires beyond the sandbox](0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md) decision 5). Whatever this ADR names
 is the word of the packet's sender, read through a table that may lag.
 
 ## Decision
@@ -68,7 +68,7 @@ is the word of the packet's sender, read through a table that may lag.
    parsed as an IP, an IPv4-mapped IPv6 address read as IPv4, anything that does not parse
    dropped); its node key, the EK hash of its endorsement certificates for a TPM member, and none
    for a member of a pool in `watcher.x509pop_pools`, whose key needs its Provider's CA, which the
-   cache does not hold (its EK is never consulted, as ADR-0049 decision 9 says); and its bound
+   cache does not hold (its EK is never consulted, as [the x509pop attestation](0049-a-guest-without-a-vtpm-attests-with-x509pop-and-a-certificate-its-host-signs.md) decision 9 says); and its bound
    claim, the UID of the one managed claim in phase `Bound`, not being deleted, whose
    `status.virtualMachineRef` names it in its own namespace (two such claims name none). Nothing
    else of either object is kept.
@@ -101,7 +101,7 @@ is the word of the packet's sender, read through a table that may lag.
 6. **Attribution never changes an answer, ends nothing and is on no claim.** The route answers
    are computed before and without it, byte for byte. It is not a class, has no action and is
    not configurable to `trip`; a `segment` event stays `report` and is never put on a claim
-   (ADR-0070 decisions 5 and 8), so the matched claim's `status.tripwires`, its record and its
+   ([the tripwires beyond the sandbox](0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md) decisions 5 and 8), so the matched claim's `status.tripwires`, its record and its
    summary are not touched, and the fold of `protocol` events is not touched. The matched claim
    UID is a field of the audit line, `source_claim_uid`, distinct from the line's `claim_uid`
    (which stays empty for a `segment` event).
@@ -137,12 +137,12 @@ is the word of the packet's sender, read through a table that may lag.
   controllers keeping theirs: two more watch connections per replica at the API server.
 - A member of an `x509pop` pool is named without a node ID (decision 2); its bound claim still
   names it.
-- ADR-0070 open question 4 (a condition on the source's `AgentSandbox` after several reports) has
+- [the tripwires beyond the sandbox](0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md) open question 4 (a condition on the source's `AgentSandbox` after several reports) has
   its precondition, but is not decided here: nothing is written anywhere on an attribution.
 
 ## Alternatives rejected
 
-- **A list at the Kubernetes API per probe**: ADR-0070's reason for deferring; any holder of the
+- **A list at the Kubernetes API per probe**: [the tripwires beyond the sandbox](0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)'s reason for deferring; any holder of the
   authorizer's identity would drive API reads.
 - **The cache in the claim watcher**: it runs on the Lease holder alone, and the routes are served
   by every replica.
@@ -150,7 +150,7 @@ is the word of the packet's sender, read through a table that may lag.
   address is exactly the case the cache cannot settle.
 - **Reading the store for the node or the claim**: one store read per probe on a route a forged
   segment drives, for what the watched objects already say.
-- **Putting an attributed event on the matched claim**: reverses ADR-0070's amendment of
+- **Putting an attributed event on the matched claim**: reverses [the tripwires beyond the sandbox](0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)'s amendment of
   2026-11-27 for the same reason it was made: a forger would write onto someone else's claim.
 
 ## What must be proven

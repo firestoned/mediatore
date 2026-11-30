@@ -46,17 +46,17 @@ repository and then works on it) has two choices today, both bad:
 
 What already exists and shapes the answer:
 
-- **A bundle is verified and resolved alone.** `BundleCache::resolve` (ADR-0054) answers for one
+- **A bundle is verified and resolved alone.** `BundleCache::resolve` ([the policy namespaces](0054-which-policies-a-namespace-may-name.md)) answers for one
   name in the namespace's sources: `Found`, `NotFound`, `Ambiguous`, `NotRead`. Nothing here
   needs to change to resolve several.
 - **A bundle's content has two kinds of parts.** Named, keyed parts: `audiences` (by `name`),
   `egress` (by `endpoint`), `tools` (by `name`). And sandbox-wide parts that exist once per
   sandbox: `profile`, `knobs`, `lease`, `budgets`. Composition means a different thing for each.
 - **Audiences are already checked twice.** Each audience the claim names must be configured on
-  the broker for the sandbox's namespace (ADR-0053, `audiences_in`), and the grant in the bundle
+  the broker for the sandbox's namespace ([the namespace-scoped audience](0053-an-audience-scoped-to-namespaces-each-with-its-own-rules.md), `audiences_in`), and the grant in the bundle
   must cover what the broker would serve (`shadow::compare_with`, P001 to P005). Neither check
   cares which bundle the grant came from.
-- **The record keeps one policy.** `policy_uid` and `bundle_version`, and since ADR-0061
+- **The record keeps one policy.** `policy_uid` and `bundle_version`, and since [the bundle follow rule](0061-a-running-claim-follows-a-new-bundle-only-while-it-is-still-inside-it.md)
   `rendered` with one bundle version and one payload digest. `serve_under` compares one
   `current` with one `rendered`.
 - **`lease.maxConcurrent` is not enforced by the broker today.** Nothing reads it.
@@ -72,7 +72,7 @@ What already exists and shapes the answer:
    spec stays immutable. `POST /v1/claims` takes `policy_refs` beside `policy_ref` with the same
    exclusivity, and `mediatore sandbox create --policy` becomes repeatable, in the order given.
 
-2. **Each name resolves alone, under ADR-0054, before anything is composed.** Every name in the
+2. **Each name resolves alone, under [the policy namespaces](0054-which-policies-a-namespace-may-name.md), before anything is composed.** Every name in the
    list must resolve to `Found` in the sandbox namespace's sources. Any `NotFound` or
    `Ambiguous` refuses the sandbox under `enforce` with the code of that name (P011, P012),
    naming which entry of the list failed; any `NotRead` holds it. A list that names the same
@@ -106,7 +106,7 @@ What already exists and shapes the answer:
    and what it means is in the knobs.
 
 5. **Composition is the operator's choice, per sandbox namespace, off by default.**
-   `policy.max_policies` (default `1`) and the same key on a `policy.sources` entry (ADR-0054
+   `policy.max_policies` (default `1`) and the same key on a `policy.sources` entry ([the policy namespaces](0054-which-policies-a-namespace-may-name.md)
    decision 2, whose struct entry was made for a later narrowing like this one). A list longer
    than the namespace's limit is refused before anything resolves (`P014`,
    `too_many_policies`). With the default, nothing changes for any existing deployment: a
@@ -116,10 +116,10 @@ What already exists and shapes the answer:
    claim record, written at creation like `policy_uid` today. `policy_uid` and
    `bundle_version` keep the first entry's values, so a replica from before this ADR serves
    the claim under its first policy alone: narrower, never wider, which is the safe side of a
-   mixed rollout. `rendered` (ADR-0061 decision 2) keeps the list of `{uid, version, payload
+   mixed rollout. `rendered` ([the bundle follow rule](0061-a-running-claim-follows-a-new-bundle-only-while-it-is-still-inside-it.md) decision 2) keeps the list of `{uid, version, payload
    digest}` and the routes and egress as the guest took them from the composite.
 
-7. **Following a newer bundle follows the composite.** `serve_under` (ADR-0061 decision 3)
+7. **Following a newer bundle follows the composite.** `serve_under` ([the bundle follow rule](0061-a-running-claim-follows-a-new-bundle-only-while-it-is-still-inside-it.md) decision 3)
    takes the `Composite` of the current bundles of the recorded uids, in the recorded order.
    The admission leg holds when every name still resolves to its recorded `uid` and decision 4
    still holds; the rendered leg is unchanged, against the composite. A new version of any one
@@ -131,10 +131,10 @@ What already exists and shapes the answer:
    the policy that supplied the part it is about. P013 and P014 are new codes, reported under
    `shadow` and refusing under `enforce`, like P011 and P012.
 
-9. **What is not composed.** Group eligibility (ADR-0046, and the policy's `groups` once the
+9. **What is not composed.** Group eligibility ([the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md), and the policy's `groups` once the
    broker reads them): the requester must be eligible for **every** policy of the list, never
    any one of them. `lease.maxConcurrent`, when the broker enforces it, counts the sandbox
-   against every policy of the list. The audience configuration of ADR-0053 is unchanged: an
+   against every policy of the list. The audience configuration of [the namespace-scoped audience](0053-an-audience-scoped-to-namespaces-each-with-its-own-rules.md) is unchanged: an
    audience must be configured for the namespace whichever policy grants it.
 
 ## Consequences

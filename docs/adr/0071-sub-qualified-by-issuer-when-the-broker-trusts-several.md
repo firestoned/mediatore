@@ -20,7 +20,7 @@ broker's own notion of a person is the pair: `Subject { issuer, id }`
 
 A subject id is unique only inside the issuer that gave it. `octocat` at a Dex in front of GitHub
 and `octocat` at a second Dex in front of a company directory are two people. Two issuers that both
-use `subject_claim: email` (Google and Auth0, the two profiles of ADR-0017) overlap by construction:
+use `subject_claim: email` (Google and Auth0, the two profiles of [the issuer profiles](0017-issuer-profiles.md)) overlap by construction:
 the same address can be an account at each.
 
 The token the STS mints (`mint_at`, `crates/mediatore-sts/src/lib.rs`) wrote the bare id as `sub`
@@ -48,7 +48,7 @@ carries the issuer, so none of them changes:
 | The user in the guest | `sb-` and a hash of `issuer \| id` (`Subject::sandbox_username`) |
 | `GET /v1/me` and every token answer to the guest | the whole `Subject` |
 | An Entra On-Behalf-Of token | minted by Entra for its own subject; the broker writes no `sub` |
-| Group gates (the issuer's, the namespace map's) | evaluated on the groups of the token of the issuer that was validated; the spelling question is ADR-0046's |
+| Group gates (the issuer's, the namespace map's) | evaluated on the groups of the token of the issuer that was validated; the spelling question is [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)'s |
 
 The one place a subject left the broker without its issuer attached to the identifying claim was
 the STS token. That is what this ADR changes.
@@ -133,7 +133,7 @@ the STS token. That is what this ADR changes.
 
 7. **The start says which form `sub` takes.** One `info` line per issuer under an `sts`: its
    `subject_prefix`, or that `sub` is the bare id. Five audit lines of the user API that named a
-   subject without a claim or sandbox UID beside it (the two policy-source lines of ADR-0054 and
+   subject without a claim or sandbox UID beside it (the two policy-source lines of [the policy namespaces](0054-which-policies-a-namespace-may-name.md) and
    the three On-Behalf-Of lines) now carry `issuer` as well; the others name a claim UID or a
    sandbox, which resolves to one record.
 
@@ -174,8 +174,8 @@ payload.
   issuer should set one from the first day. The broker cannot check a history it does not keep.
 - **A subject space that overlaps inside one issuer is not this ADR's.** One issuer that federates
   several directories under one `subject_claim` decides what its ids mean; the choice of
-  `subject_claim` is ADR-0017's.
-- `IssuerConfig` rejects unknown keys (ADR-0046 decision 17), so a broker older than this ADR
+  `subject_claim` is [the issuer profiles](0017-issuer-profiles.md)'s.
+- `IssuerConfig` rejects unknown keys ([the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) decision 17), so a broker older than this ADR
   refuses a file with `subject_prefix`: the configuration follows the broker, never the reverse.
 - The kind tiers' broker trusts two issuers under an `sts`, so its fixture carries prefixes
   (`example:`, `dex:`) and the Dex tier's token check expects `dex:octocat`.

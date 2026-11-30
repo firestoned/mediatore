@@ -18,7 +18,7 @@ which the threat model absorbs (TB-1, TB-6 and TB-9 rows, R-38 and R-39).
 
 `mediatore sandbox create` starts a workload and the only result a requester can read back is
 the exit code (`status.record.exit`, reported by the guest with `POST /v1/me/exit`,
-ADR-0033 decision 2; `crates/mediatore-guest/src/report.rs`, handler `exit` in
+[the one-shot workload](0033-a-one-shot-workload-the-restart-policy-and-the-claim-released-when-it-is-done.md) decision 2; `crates/mediatore-guest/src/report.rs`, handler `exit` in
 `crates/mediatore-api/src/lib.rs`). Nothing captures what the jailed workload prints. The
 guest spawns `nsjail` with the inherited stdio (`crates/mediatore-guest/src/supervise.rs`,
 `tokio::process::Command::new("nsjail")` with no `Stdio` set), so stdout and stderr land on the
@@ -26,19 +26,19 @@ VM console and nowhere else; the operator's testing guide says as much (the work
 only visible on the VM console). A one-shot agent (`restart: never`) whose answer is its
 output is therefore unusable by anyone but an operator with console access to the hypervisor.
 
-The shape of the answer is constrained from outside. banlieue ADR-0082 gives a sandbox no
+The shape of the answer is constrained from outside. A banlieue decision gives a sandbox no
 inbound access, so there is no exec, attach or logs-over-the-network into the VM, and mediatore
 does not ask for one. The channel that exists is the one the guest already uses: node SVID
 mTLS to the broker's sandbox API (`POST /v1/me/report`, `POST /v1/me/exit`, `GET /v1/me`),
-outbound from the VM through the control relay (ADR-0027; ADR-0029, ADR-0037).
+outbound from the VM through the control relay ([the control relay](0027-control-plane-relay-on-the-egress-gateway.md); [the image pull on a routeless segment](0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md), [the SPIRE bundle fetch](0037-the-pool-fetches-its-spire-bundle-at-boot-through-the-relay.md)).
 
 The data is hazardous in a way the exit code is not. A workload is handed credentials in
-several forms (the phantom token it presents to the egress proxy, ADR-0025 and
-[ADR-0040](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md);
+several forms (the phantom token it presents to the egress proxy, [the egress proxy](0025-phantom-token-egress-proxy.md) and
+[the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md);
 environment values the requester asked for; tokens the egress proxy fetched for it with
-`POST /v1/token`, since ADR-0025 decision 5 the jail has no route to the broker), and a
+`POST /v1/token`, since [the egress proxy](0025-phantom-token-egress-proxy.md) decision 5 the jail has no route to the broker), and a
 workload, or a library it calls in debug mode, can print them. The broker also keeps its
-records in the Kubernetes API (ADR-0034), where an object is capped near 1 MiB by etcd and
+records in the Kubernetes API ([the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md)), where an object is capped near 1 MiB by etcd and
 every write is replicated, so unbounded output cannot simply be appended to the claim.
 
 ## Decision
@@ -113,7 +113,7 @@ leaves the VM.
    overlong one after, so a secret inside a line is caught however the pipe was read; a PEM
    block is dropped from its `BEGIN` line on, until its `END` line or the end of the output,
    since a partial key must not leak. The tokens the egress proxy obtains from the broker
-   (`POST /v1/token`) are not in the literal set: since ADR-0025 they live in the proxy's
+   (`POST /v1/token`) are not in the literal set: since [the egress proxy](0025-phantom-token-egress-proxy.md) they live in the proxy's
    process and never in the guest's, and handing them to the guest for matching would be a
    second holder of every downstream token. They are caught by shape (a JWT, an
    `Authorization` value), which covers what the configured backends issue; an opaque
@@ -130,7 +130,7 @@ leaves the VM.
    readable only by the principal the credentials were issued for) and decision 4 (a cap and a
    TTL). A secret that escapes redaction reaches the claim's owner, who is already entitled to
    the claim's credentials, and the broker's Secrets, which are already the broker's trust
-   domain (ADR-0034 decision 2). The threat model records that as an accepted risk (R-38) with a
+   domain ([the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md) decision 2). The threat model records that as an accepted risk (R-38) with a
    *Revisit when* of "output is readable by anyone but the owner". Proof: the unit tests of
    `redact.rs` (each rule, the PEM case, the short-value exemption, a secret containing
    another) and of `logs.rs` (a known phantom fed through the reader is absent from the queued
@@ -172,7 +172,7 @@ leaves the VM.
    response carries the dropped byte count). A batch over 256 KiB is refused `413`, and a node
    is limited to one batch per second per claim (`429` with `Retry-After: 1`; the guest honours
    it), so a workload cannot turn the broker into a write amplifier. The TTL is
-   `logs.retention_secs` (default: the ended claim's retention window of ADR-0034,
+   `logs.retention_secs` (default: the ended claim's retention window of [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md),
    `store.retention_secs`); the leader's resync sweeps expired output (`Watcher::resync`,
    `crates/mediatore-claims/src/watch.rs`, calling `sweep_logs`). Output of a live claim cannot
    outlive the claim's deadline plus that window. The ring is behind a trait, `LogStore`
@@ -222,9 +222,9 @@ leaves the VM.
    The broker writes the output to a ring of Secrets in its own namespace, named by the
    sandbox's UID and a segment number, labelled with the claim's UID and a kind label, each an
    owner reference to the `AgentSandbox` so they are garbage-collected with it (as the session
-   Secret is, ADR-0034 decision 2). A segment is at most 64 KiB, the ring has `max_bytes / 64
+   Secret is, [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md) decision 2). A segment is at most 64 KiB, the ring has `max_bytes / 64
    KiB` of them at most, and the broker appends to the open segment, rolls to a new one at the
-   limit and deletes the oldest beyond the cap. A write conflict (two replicas, ADR-0034's
+   limit and deletes the oldest beyond the cap. A write conflict (two replicas, [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md)'s
    leader and followers both accept the node's calls) is retried on `resourceVersion`. Writes
    are batched by the guest (decision 1), so a claim causes at most one object write about
    every 2 seconds, bounded again by the rate limit of decision 4. Reasons, against the
@@ -239,7 +239,7 @@ leaves the VM.
    - Not broker memory: the broker runs two replicas (`deploy/base/deployment.yaml`) and the
      owner's read may land on the replica that did not take the write; a restart loses it.
    - Not a database, an object store or a PVC: each is a new dependency, exactly what
-     ADR-0034 removed.
+     [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md) removed.
    The cost is real and accepted: etcd holds up to 4 MiB per live claim at the ceiling and
    about 1 MiB at the default, at one write per two seconds while the workload prints. The
    defaults are sized for a one-shot agent's output, not for a build log; a workload that
@@ -253,21 +253,21 @@ leaves the VM.
    counted in 64 KiB steps, never less than what went.
    *Amended 2026-11-20: a chatty claim now costs up to two object writes a second where it
    cost one about every 2 seconds, bounded by the rate limit of decision 4 as amended. Each
-   accepted batch is still sealed and stored before it is acknowledged (ADR-0052,
+   accepted batch is still sealed and stored before it is acknowledged ([the sealed output](0052-a-sandbox-workloads-stored-output-sealed-per-batch-with-the-transit-key.md),
    unchanged), so the cost is that many transit calls and that many Secret updates per
    printing claim, and one sealed blob per batch in the open segment. A claim that prints
    little writes little: the leading edge of decision 1 changes when a batch leaves, not
    how many there are for sparse output.*
 
 7. **Released claims, and no tail in `status.record`.** Releasing a claim (the owner's
-   `DELETE`, the deadline, a workload exit under ADR-0033) does not delete the output: the
-   `AgentSandbox` is held for the retention window (ADR-0034 decision 1), the Secrets live as
+   `DELETE`, the deadline, a workload exit under [the one-shot workload](0033-a-one-shot-workload-the-restart-policy-and-the-claim-released-when-it-is-done.md)) does not delete the output: the
+   `AgentSandbox` is held for the retention window ([the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md) decision 1), the Secrets live as
    long as it does, and the owner can read the output of a finished claim until then, which is
    the whole point for a one-shot workload. When the `AgentSandbox` is garbage-collected so are
    the Secrets; the leader's sweep also removes any orphan by its kind label. A late batch
    after release (the guest flushing as the claim ends) is accepted from the bound node until
    the claim is released and answered `204` and dropped after, like a late exit
-   (ADR-0033 decision 2). No bounded tail goes into `status.record` or `WorkloadExit`: status
+   ([the one-shot workload](0033-a-one-shot-workload-the-restart-policy-and-the-claim-released-when-it-is-done.md) decision 2). No bounded tail goes into `status.record` or `WorkloadExit`: status
    is readable by far more principals than the owner (see decision 6), the redaction caveat
    makes copying output into the widest-readable object the wrong place to be wrong, and the
    store above already serves the post-mortem. The exit code stays the only workload result on
@@ -333,7 +333,7 @@ leaves the VM.
      A batch for a claim that did not opt in is `400 logs_not_requested`.
    - **User API (user token, same audience and gate as the other user routes):**
      `GET /v1/claims/{name}/logs?follow={bool}&since={seq}&tail={n}` (and `namespace`, as the
-     other claim routes, ADR-0046), answered as `application/x-ndjson`: the first line a
+     other claim routes, [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)), answered as `application/x-ndjson`: the first line a
      `LogHeader { truncated_before: u64, claim_phase }`, then one `LogRecord` or `LogGap` per
      line in sequence, and a last line `{"end": true, "reason": "claim_ended" | "ttl" |
      "client"}` when the stream finishes (`LogLine`, `crates/mediatore-proto`, is the union
@@ -387,7 +387,7 @@ leaves the VM.
     claim's UID, outside the resource; `status.record.exit` is unchanged; `banlieue-api`
     types, the `VirtualMachineClaim` and the pool are untouched. The only deploy change is in
     mediatore's own manifests: the broker's Role already creates, updates, lists, watches and
-    deletes Secrets in its namespace (ADR-0034), so the new label and segment names need no new
+    deletes Secrets in its namespace ([the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md)), so the new label and segment names need no new
     verb; the guide states which broker release the node routes need (an older broker answers
     `404`, which the guest treats as off).
 
@@ -395,7 +395,7 @@ leaves the VM.
 
 - A requester can run `mediatore sandbox create --logs ... && mediatore sandbox logs -f <claim>`,
   and read a finished one-shot workload's output for the retention window. Nothing about inbound
-  access to the sandbox changes (banlieue ADR-0082): the VM only initiates, over the channel
+  access to the sandbox changes (a banlieue decision): the VM only initiates, over the channel
   it already has.
 - New code: `Workload.logs`, `LogBatch`, `LogRecord`, `LogGap`, `LogEntry`, `LogHeader`,
   `LogEndLine`, `LogLine`, `LogStream` and the limits (`crates/mediatore-proto`); the capture,
@@ -425,14 +425,14 @@ leaves the VM.
   workload; a durable or long-term log; any admin or cross-subject read.
 - Rejected:
   - **Exec, attach or a logs endpoint on the VM**, a pull from the broker into the sandbox:
-    contradicts banlieue ADR-0082 (no inbound) and adds an inbound credential to the pool.
+    contradicts a banlieue decision (no inbound) and adds an inbound credential to the pool.
   - **A pty for the workload** (exact interleaving): the workload sees a terminal (colour,
     buffering and prompts change), the stream tag is lost, and the jail's confinement of the
     controlling terminal is a new surface.
   - **Redaction at the broker only**: the broker never holds the phantom or the delegated
     secrets in a form it can match, and the VM-to-broker hop would carry the unredacted data.
   - **The guest writing the output to the `AgentSandbox` status**: the node has no Kubernetes
-    identity and should not get one (ADR-0033 rejected the same), and see decision 6.
+    identity and should not get one ([the one-shot workload](0033-a-one-shot-workload-the-restart-policy-and-the-claim-released-when-it-is-done.md) rejected the same), and see decision 6.
   - **A tail in `status.record`**: decision 7.
   - **Broker memory, a PVC, a database or an object store** as the store: decision 6.
   - **A role that lets operators or admins read through the API**: it would be a standing

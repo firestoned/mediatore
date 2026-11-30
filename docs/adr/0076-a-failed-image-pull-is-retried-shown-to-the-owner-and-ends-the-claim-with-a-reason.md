@@ -23,7 +23,7 @@ owner saw nothing in `mediatore sandbox logs`, and each claim ended only at its 
 
 What the guest did on a failed pull (`crates/mediatore-guest/src/guest.rs`, `serve_claim`):
 
-- the pull was one attempt, bounded by ADR-0063 decision 9 (a 10 s connect, a 60 s idle read, a
+- the pull was one attempt, bounded by [the image pull through the proxy](0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md) decision 9 (a 10 s connect, a 60 s idle read, a
   900 s whole pull);
 - its error was returned from `mediatore guest`, which exited with a failure. systemd
   (`Restart=on-failure`, `image/systemd/mediatore-guest.service`) started it again five seconds
@@ -32,7 +32,7 @@ What the guest did on a failed pull (`crates/mediatore-guest/src/guest.rs`, `ser
 - the error went to the VM's journal only. The owner's output stream starts with the workload, so
   a claim that never got a workload shows nothing;
 - the proxy's pull listener sends each request through one gateway. A connect failure there
-  already fails over to the next (ADR-0028 decision 7), but a refusal does not: decision 7 reads a
+  already fails over to the next ([the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) decision 7), but a refusal does not: decision 7 reads a
   `4xx` as the environment's verdict, "since every gateway would answer the same". That is not
   true of every refusal: the authorizer of a gateway that cannot reach the broker answers
   `403 broker_unreachable`, a condition of that gateway alone.
@@ -48,11 +48,11 @@ never ran. Putting a made-up code there would overload a field the owner reads a
    cut there. The waits are 5 s after the first failure and 15 s after the second; a wait that
    would end past the budget is not waited, and that failure is the last. Before each attempt
    after the first, the rootfs and the staging directory are emptied (a link removed as a link,
-   never followed). The connect and idle bounds of ADR-0063 decision 9 are unchanged and apply
+   never followed). The connect and idle bounds of [the image pull through the proxy](0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md) decision 9 are unchanged and apply
    to each attempt (`crates/mediatore-guest/src/pull.rs`).
 
 2. **Each failed attempt is one line on the claim's output stream, from a closed set.** When the
-   claim asked for its output (`workload.logs`, ADR-0045), shipping starts before the pull, and
+   claim asked for its output (`workload.logs`, [the workload output](0045-a-sandbox-workloads-output-streamed-to-its-owner.md)), shipping starts before the pull, and
    each failed attempt queues one stderr record written entirely by the guest:
    `mediatore: image pull attempt N of M from <registry> failed (<kind>); retrying in S s`, or
    `...; giving up: the claim ends`. The kind is one of `unreachable`, `timeout`, `refused`,
@@ -71,7 +71,7 @@ never ran. Putting a made-up code there would overload a field the owner reads a
    the attempts and the kind. When the broker took the exit, `mediatore guest` stops without a
    failure, so systemd does not start it again to pull for a claim being released. When it did
    not, the guest fails as before: systemd starts it again, and the claim's deadline is still the
-   bound. A trip during the pull is a trip: no exit is sent (ADR-0069 decision 9).
+   bound. A trip during the pull is a trip: no exit is sent ([the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 9).
 
 4. **`POST /v1/me/exit` gains an optional `reason`.** `GuestExit.reason`:
    `{"kind": "pull_failed", "attempts": N, "error": "<kind>"}`, a closed set with no free text,
@@ -95,7 +95,7 @@ never ran. Putting a made-up code there would overload a field the owner reads a
    random start. The workload's path is unchanged: its bodies are streamed and cannot be
    replayed, and decision 7's reading stands there.
 
-6. **The workload's restarts are not touched.** ADR-0033's restart policy is the supervisor's
+6. **The workload's restarts are not touched.** [the one-shot workload](0033-a-one-shot-workload-the-restart-policy-and-the-claim-released-when-it-is-done.md)'s restart policy is the supervisor's
    and starts after the pull; nothing here retries a workload.
 
 ## Consequences
@@ -105,7 +105,7 @@ never ran. Putting a made-up code there would overload a field the owner reads a
   in `mediatore sandbox logs`.
 - A transient failure (one gateway restarting, a registry `503`) costs a retry instead of the
   claim.
-- A claim without `workload.logs` gets no lines (ADR-0045 is opt-in); the reason on the claim is
+- A claim without `workload.logs` gets no lines ([the workload output](0045-a-sandbox-workloads-output-streamed-to-its-owner.md) is opt-in); the reason on the claim is
   its only signal.
 - A pull through the gateways can now ask every gateway once per request when all refuse: at
   most the gateway count in requests to the authorizers, per pull request.
@@ -119,7 +119,7 @@ never ran. Putting a made-up code there would overload a field the owner reads a
   the same record, for one more reason.
 - **Retrying until the claim's deadline**: what the crash loop did; the owner waits for nothing.
 - **Following a refusal at the next gateway on the workload's path too**: its bodies cannot be
-  replayed, and that is ADR-0028's decision to reopen, not this one's.
+  replayed, and that is [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md)'s decision to reopen, not this one's.
 
 ## What must be proven
 

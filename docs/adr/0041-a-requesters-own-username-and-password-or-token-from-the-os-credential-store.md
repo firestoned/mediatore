@@ -18,11 +18,11 @@ Changes no SPIFFE ID, no entry shape, no route shape. Adds one credential shape,
 ## Context
 
 Two upstreams the sandbox must reach want a person's own credential, and neither is an OAuth bearer
-of the kind ADR-0035 delegates:
+of the kind [the delegated session](0035-a-requesters-own-session-delegated-at-claim-time.md) delegates:
 
 | Upstream | How a person authenticates | What the sandbox needs to present |
 | --- | --- | --- |
-| `ghe.example.com` | Entra (the broker's Entra backend, ADR-0016, already exists) | a bearer, or a token minted On-Behalf-Of |
+| `ghe.example.com` | Entra (the broker's Entra backend, [the Entra path](0016-entra-on-behalf-of.md), already exists) | a bearer, or a token minted On-Behalf-Of |
 | `git.home.example` | LDAP for the web UI; for Git over HTTPS the host refuses the password (`Password authentication is not available for Git operations`, `403`) and wants a personal access token or an SSH key; `401` with no credential | HTTP Basic with a user name and a personal access token (decision 7, amended) |
 
 Measured 2026-11-15 on mediatore 0.2.6 with the `gitserver` policy: a request from the jail reaches
@@ -34,7 +34,7 @@ Three questions follow, and this ADR answers each:
 1. What may the CLI read on the requester's machine? A browser's cookie store is the tempting
    source (the person is already signed in) and is refused (decision 6).
 2. Where does a secret that mediatore itself asks for live between runs?
-3. What does the sandbox hold? Nothing: the credential is placed at the gateway (ADR-0040), and a
+3. What does the sandbox hold? Nothing: the credential is placed at the gateway ([the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)), and a
    password in particular must never reach a pool VM.
 
 ## Decision
@@ -43,41 +43,41 @@ Three questions follow, and this ADR answers each:
    gains `credential: bearer | basic` (default `bearer`, so nothing changes for an existing
    audience). `basic` places `Authorization: Basic base64(user:secret)`, where `secret` is a
    password or a personal access token; the broker does not say which and never parses it. `header`
-   defaults to `authorization` and `extra_headers` keeps its meaning (ADR-0035 decision 1). A `basic`
+   defaults to `authorization` and `extra_headers` keeps its meaning ([the delegated session](0035-a-requesters-own-session-delegated-at-claim-time.md) decision 1). A `basic`
    audience has no `refresh` block: there is nothing to renew, and the delegation lives as long as
    the claim (the check `delegation_expires_first` does not apply; the claim's TTL bounds it).
 
 2. **A `basic` audience is gateway-placed, always.** `inject: gateway` is required for `credential: basic`
-   and the configuration refuses `inject: proxy` with it (ADR-0040 decision 1 gives the whole rule set:
+   and the configuration refuses `inject: proxy` with it ([the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md) decision 1 gives the whole rule set:
    exact `host:port`, `rules`, no wildcard, `max_ttl` at most 300). The reason is the credential's value:
    a password is reusable well past one claim and is likely the person's login for other systems, so the
-   rule ADR-0035 accepts for a bearer ("the jail sees the phantom, the proxy holds the real token",
-   ADR-0025) is not enough here. The proxy-placed shape puts the credential in a process on the pool
+   rule [the delegated session](0035-a-requesters-own-session-delegated-at-claim-time.md) accepts for a bearer ("the jail sees the phantom, the proxy holds the real token",
+   [the egress proxy](0025-phantom-token-egress-proxy.md)) is not enough here. The proxy-placed shape puts the credential in a process on the pool
    VM; for `basic` that is refused. Under `inject: gateway` the pool VM never holds it, and a request
-   from the jail for that audience carries no `Authorization` the client set (ADR-0040 decision 4
+   from the jail for that audience carries no `Authorization` the client set ([the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md) decision 4
    overwrites it).
 
 3. **The delegation carries a user name and a secret.**
    `delegations: [{ audience, username, secret, pending? }]` for a `basic` audience. Each secret field
-   is a `Secret` the API never echoes and `Debug` never prints (ADR-0035 decision 2). The user name is
+   is a `Secret` the API never echoes and `Debug` never prints ([the delegated session](0035-a-requesters-own-session-delegated-at-claim-time.md) decision 2). The user name is
    not secret but is sealed in the same envelope, so a claim's identity at the upstream is not
    readable from the Secret. Sealing, the `pending` handshake, the `PUT
    /v1/claims/{name}/delegations/{audience}` completion, the grace period, the fail-closed refusals and
-   the one-envelope-per-delegation Secret are ADR-0035 decisions 2 and 3 unchanged. In the transit
-   shape (ADR-0015) the plaintext is sealed on the requester's machine and the broker never sees it
-   until the gateway asks (ADR-0040 decision 2: `POST /v1/gateway/claims/{uid}/credential`, which opens
+   the one-envelope-per-delegation Secret are [the delegated session](0035-a-requesters-own-session-delegated-at-claim-time.md) decisions 2 and 3 unchanged. In the transit
+   shape ([the transit sealer](0015-transit-sealer.md)) the plaintext is sealed on the requester's machine and the broker never sees it
+   until the gateway asks ([the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md) decision 2: `POST /v1/gateway/claims/{uid}/credential`, which opens
    the envelope, returns a `GatewayCredential` holding the header as a `Secret`, and logs one line
    with the claim, audience and subject, never the value).
 
 4. **The CLI has three sources for a `basic` delegation, tried in a fixed order and never mixed.**
    `mediatore sandbox create --delegate gitserver=<source>`, where `<source>` is one of the existing
-   `env:<NAME>` and `file:<path>` (ADR-0035 decision 6) and these new ones:
+   `env:<NAME>` and `file:<path>` ([the delegated session](0035-a-requesters-own-session-delegated-at-claim-time.md) decision 6) and these new ones:
 
    | Source | Reads | Notes |
    | --- | --- | --- |
    | `store` (the default for a `basic` audience, then `prompt`) | mediatore's own item in the OS credential store | macOS Keychain, Windows Credential Manager, Secret Service (libsecret) on Linux |
    | `prompt` | the terminal | user name on one line, secret read with echo off, from a TTY only |
-   | `env:<NAME>` / `file:<path>` | as ADR-0035; for `basic`, `env:` names two variables `<NAME>_USER` and `<NAME>` and `file:` a file of `user` then `secret` | for CI and for a host with no credential store |
+   | `env:<NAME>` / `file:<path>` | as [the delegated session](0035-a-requesters-own-session-delegated-at-claim-time.md); for `basic`, `env:` names two variables `<NAME>_USER` and `<NAME>` and `file:` a file of `user` then `secret` | for CI and for a host with no credential store |
 
    With no source given the order is `store`, then `prompt`, then an error that names the other two.
    It stops at the first source that has a value and never falls through after a refusal by the
@@ -100,15 +100,15 @@ Three questions follow, and this ADR answers each:
    as absent: it deletes it and goes on to `prompt`. The ceiling, 21600 seconds, is a constant; the
    setting may only lower it. A secret on a laptop is a long-lived credential for as long as it sits
    there, and the six hours bounds that to a working day's morning or afternoon. **macOS is the first
-   and only platform built** (the Keychain, through the `security` tool as ADR-0035 does for the
+   and only platform built** (the Keychain, through the `security` tool as [the delegated session](0035-a-requesters-own-session-delegated-at-claim-time.md) does for the
    Claude item); Windows and Linux report "no credential store" and fall to `prompt` and
-   `env:`/`file:` until someone who runs them tests it. The CLI reads the store through the platform API (`security` on macOS as ADR-0035 already does
+   `env:`/`file:` until someone who runs them tests it. The CLI reads the store through the platform API (`security` on macOS as [the delegated session](0035-a-requesters-own-session-delegated-at-claim-time.md) already does
    for the Claude item, the Credential Manager API on Windows, the Secret Service over D-Bus on
    Linux), writes nothing to its own session file (which keeps the issuer's session only), and logs
    the source's name, never a value.
 
    *Amended 2026-11-16 by
-   [ADR-0043](0043-a-persons-registry-credential-is-placed-at-the-gateway-the-vm-never-sees-it.md)
+   [the person registry credential](0043-a-persons-registry-credential-is-placed-at-the-gateway-the-vm-never-sees-it.md)
    (decision 5): the item records the claim's TTL and its age limit is the lesser of six hours
    and that TTL (`crates/mediatore-client/src/delegate.rs`); an item saved before this change
    keeps the six hours.*
@@ -128,7 +128,7 @@ Three questions follow, and this ADR answers each:
      the cookie path skips all of them.
 
    When a person wants single sign-on to the upstream, the way is the upstream's own OAuth or an
-   Entra On-Behalf-Of (ADR-0016), where the browser is used to sign in and mediatore receives a token
+   Entra On-Behalf-Of ([the Entra path](0016-entra-on-behalf-of.md)), where the browser is used to sign in and mediatore receives a token
    it was granted, as `mediatore login` already does for the issuer.
 
 7. **The secret is a password where the host accepts one, and a personal access token where it does not (amended 2026-11-15).**
@@ -159,7 +159,7 @@ Three questions follow, and this ADR answers each:
    with no advice attached (not built, see Implementation notes).
 
 8. **The gateway places it as `Authorization: Basic`, over the fixed route, and nothing else.** The
-   authorizer's inject answer (ADR-0040 decision 4) gains the `basic` form: it builds the header
+   authorizer's inject answer ([the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md) decision 4) gains the `basic` form: it builds the header
    value as `Basic ` plus base64 of `user:secret`, sets it with `OVERWRITE_IF_EXISTS_OR_ADD`, and
    removes the other credential-bearing headers (`x-api-key`, and `authorization` when the route's
    header is another) as today. A user name containing `:` is refused at the claim (`400
@@ -171,7 +171,7 @@ Three questions follow, and this ADR answers each:
 
 9. **A `basic` audience is its own SandboxPolicy audience, with its own group.** Entra's and LDAP's
    audiences are two audiences (`ghe`, `gitserver`), each with its own `subjects.groups`, so a
-   person in the Entra group has no access to the LDAP upstream by that fact (ADR-0035 and the policy
+   person in the Entra group has no access to the LDAP upstream by that fact ([the delegated session](0035-a-requesters-own-session-delegated-at-claim-time.md) and the policy
    model, unchanged). The `ExposureCeiling` for the audience lists the one `host:port` and nothing
    else, and widening it needs a Security approval in a separate pull request, as for every ceiling.
 
@@ -183,7 +183,7 @@ Three questions follow, and this ADR answers each:
 - The credential store item is mediatore's own. A person can see it in their Keychain, Credential
   Manager or `seahorse`, and remove it with `mediatore logout`. If it is never saved, nothing
   persists on the machine beyond the claim.
-- A claim for a `basic` audience needs the gateway's inject path (ADR-0040) to be live. Until it is,
+- A claim for a `basic` audience needs the gateway's inject path ([the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)) to be live. Until it is,
   the broker refuses such an audience at start (decision 2), so the configuration cannot be written
   into a shape that places a password on a pool VM.
 - `--delegate` now takes a source per audience kind, and the CLI's existing `claude-code`, `env:` and
@@ -199,15 +199,15 @@ Three questions follow, and this ADR answers each:
   credential, no consent.
 - **A `--password` flag.** It lands in shell history and in `ps`. Refused in decision 4.
 - **Keep the secret in the CLI's own session file.** That file keeps the issuer's session only
-  (ADR-0035 decision 6); mixing audiences there would let one upstream's secret travel with another's.
-- **An operator-held shared account for `gitserver` (`via: secret`, ADR-0032).** Works with no CLI
+  ([the delegated session](0035-a-requesters-own-session-delegated-at-claim-time.md) decision 6); mixing audiences there would let one upstream's secret travel with another's.
+- **An operator-held shared account for `gitserver` (`via: secret`, [the operator-held credential](0032-operator-held-credentials-as-an-audience-backend.md)).** Works with no CLI
   change, and attributes every clone to one account in the upstream's own log; a person's own
-  identity is the requirement (ADR-0035 context). Kept as the lab shape for a read-only mirror.
+  identity is the requirement ([the delegated session](0035-a-requesters-own-session-delegated-at-claim-time.md) context). Kept as the lab shape for a read-only mirror.
 - **Place a `basic` credential at the guest's proxy.** The password would live in a process on the
   pool VM; refused in decision 2.
-- **Delegate the LDAP password to the broker in plaintext and let it seal.** Allowed by ADR-0035 only
+- **Delegate the LDAP password to the broker in plaintext and let it seal.** Allowed by [the delegated session](0035-a-requesters-own-session-delegated-at-claim-time.md) only
   in the local sealer shape; for `basic` the transit shape is required when the broker offers one, so
-  the plaintext path is not chosen by the client (the same rule as ADR-0035 decision 2).
+  the plaintext path is not chosen by the client (the same rule as [the delegated session](0035-a-requesters-own-session-delegated-at-claim-time.md) decision 2).
 
 ## Implementation notes (2026-11-15, branch `feat/basic-credential-adr-0041`, merged as #121 and released in v0.2.8)
 
@@ -262,7 +262,7 @@ Not proven live: the macOS Keychain source and `logout` (a save was confirmed on
 later `logout --audience` reported `no credential saved ... remains`; why the item was already
 gone is not explained, and whether a successful claim removes it is unchecked), the user-id refusal, and the
 header form against a host that accepts the password. These are implemented and unit-tested (see
-Implementation notes). The ADD cycle (ADR-0040 decision 10) is the
+Implementation notes). The ADD cycle ([the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md) decision 10) is the
 order: write the failing tests (a `basic` audience refused with `inject: proxy`; a user name with `:`
 refused; `Basic` header built and the client's `Authorization` overwritten; the store source returns
 nothing on a non-TTY with no store; the cookie path does not exist), then the code.
@@ -270,10 +270,10 @@ nothing on a non-TTY with no store; the cookie path does not exist), then the co
 ## Open questions
 
 1. **Entra shape for `ghe.example.com`: decided to try On-Behalf-Of first, then the login's own token.**
-   The first attempt is ADR-0016's Entra On-Behalf-Of, minted by the broker from the requester's
+   The first attempt is [the Entra path](0016-entra-on-behalf-of.md)'s Entra On-Behalf-Of, minted by the broker from the requester's
    issuer session: no new CLI source and no credential on the requester's machine beyond the login. If the
    app registration does not allow OBO for the GitHub Enterprise audience, the fallback is to delegate
-   the token the login itself yielded (ADR-0013 and ADR-0035: the issuer session, then a bearer per claim
+   the token the login itself yielded ([the Dex path](0013-dex-session-delegation.md) and [the delegated session](0035-a-requesters-own-session-delegated-at-claim-time.md): the issuer session, then a bearer per claim
    for a `delegated` audience). The fallback needs a check before it is built: that the token's
    audience and scopes are the upstream's, not the issuer's own, since delegating a token meant for
    the issuer widens what the sandbox can do. For the operator to confirm which the app registration
@@ -294,4 +294,4 @@ nothing on a non-TTY with no store; the cookie path does not exist), then the co
    (Done 2026-11-15: TB-18 new, A-25 new, R-30 to R-32 new, R-28 narrowed, the stamp bumped;
    `docs/security/threat-model.md`.)
 5. **Kerberos.** `proxy.home.example:8080` wants Kerberos, not Basic. It is a different shape and has
-   its own ADR: [ADR-0042](0042-the-corporate-forward-proxy-through-a-kerberos-holder-on-the-gateway.md).
+   its own ADR: [the corporate forward proxy](0042-the-corporate-forward-proxy-through-a-kerberos-holder-on-the-gateway.md).

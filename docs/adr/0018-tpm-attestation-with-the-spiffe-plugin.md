@@ -22,7 +22,7 @@ ADRs and [ADR-0004](0004-spiffe-identity-scheme.md) define.
 
 ## Context
 
-ADR-0004 and ADR-0006 built the identity scheme on the SPIRE TPM attestor: a pool VM's
+[the SPIFFE identity scheme](0004-spiffe-identity-scheme.md) and [the registration entries](0006-registration-entries-as-clusterstaticentry.md) built the identity scheme on the SPIRE TPM attestor: a pool VM's
 agent is `spiffe://<td>/spire/agent/tpm/<sha256 of the EK's PKIX DER>`, the watcher
 computes the same hash from the certificate banlieue publishes, and the node and claim
 entries name that agent as their parent. Roadmap 02 then planned to build a SPIRE server
@@ -33,7 +33,7 @@ Measured on 2026-10-22, three things changed that plan:
 - The Bloomberg repository was archived in May 2025. Its maintained continuation is
   `spiffe/spire-tpm-plugin` (v1.11.3 at the time of writing): same code, same hash
   (`GetPubHash` is SHA-256 over `x509.MarshalPKIXPublicKey` of the EK, which is what
-  ADR-0006 says and `mediatore_proto::ek` computes), same agent ID, static binaries
+  [the registration entries](0006-registration-entries-as-clusterstaticentry.md) says and `mediatore_proto::ek` computes), same agent ID, static binaries
   published as images under `ghcr.io/spiffe/`.
 - SPIRE loads an external plugin from a path and refuses it unless the binary's SHA-256
   matches `plugin_checksum`. The plugin therefore needs no custom server image: a pinned
@@ -73,7 +73,7 @@ anchors with no intermediates, so the root alone refuses every VM (the first liv
 the kind tier of 2026-10-24, found this; the ADR first said the root). Collecting them is
 the operator's step, documented; a new hypervisor is a new key in the ConfigMap and a
 restart of the server. The hash allowlist
-(`hash_path`) is not configured: a VM's EK is born with the VM (banlieue ADR-0045), so
+(`hash_path`) is not configured: a VM's EK is born with the VM (a banlieue decision), so
 there is no hash to know in advance, and the CA route is what makes the fleet open to
 new members without touching the server. A fleet-wide swtpm CA shared by every host
 would reduce the bundle to one certificate and is a change on the hosts, not here;
@@ -88,8 +88,8 @@ verifies their checksums, so the image builder (banlieue's, roadmap 06) takes th
 `dist/` like the `mediatore` binary. The agent's systemd unit grants the `tss` group and
 the TPM character devices and nothing else.
 
-   *Amended 2026-10-27 by [ADR-0023](0023-sandbox-vm-image-kairos-derivative.md) and
-   2026-11-14 by [ADR-0037](0037-the-pool-fetches-its-spire-bundle-at-boot-through-the-relay.md):*
+   *Amended 2026-10-27 by [the sandbox VM image](0023-sandbox-vm-image-kairos-derivative.md) and
+   2026-11-14 by [the SPIRE bundle fetch](0037-the-pool-fetches-its-spire-bundle-at-boot-through-the-relay.md):*
    as built, `plugin_cmd` is `/usr/lib/spire/tpm_attestor_agent` (the immutable rootfs of
    the image this repository builds, `image/Dockerfile`), `agent.conf` is written to
    `/etc/spire/agent.conf` by the deployment's cloud-config layer, and the trust bundle is
@@ -100,13 +100,13 @@ the TPM character devices and nothing else.
 
 **4. PVE mode stays off.** The plugin's Proxmox extension binds an agent to a Proxmox VM
 id through a host hook; banlieue's providers run libvirt and Cloud Hypervisor, whose VMs
-are identified by the EK alone (ADR-0004), so `pve { enabled = false }` and the server
+are identified by the EK alone ([the SPIFFE identity scheme](0004-spiffe-identity-scheme.md)), so `pve { enabled = false }` and the server
 takes no `pve` block.
 
 **5. What the identities rest on is unchanged.** The agent ID, the hash, the entry
-shapes and the admission policy of ADR-0006 stand; this ADR changes which plugin runs
+shapes and the admission policy of [the registration entries](0006-registration-entries-as-clusterstaticentry.md) stand; this ADR changes which plugin runs
 and what signs the EK, not what mediatore writes or checks. The watcher still binds only
-by the EK banlieue mirrored (ADR-0011), and a VM whose EK certificate chains to no
+by the EK banlieue mirrored ([the claim watcher](0011-claim-watcher.md)), and a VM whose EK certificate chains to no
 configured host CA never becomes an agent, let alone a node.
 
 ## Alternatives considered
@@ -123,7 +123,7 @@ configured host CA never becomes an agent, let alone a node.
 - **SPIRE's built-in `tpm_devid`**: attests a DevID certificate provisioned onto the TPM
   by a CA the operator runs, which needs a provisioning step per VM that nothing in the
   pool lifecycle has.
-- **Keylime**: full measured-boot attestation and a registrar; more than ADR-0006's
+- **Keylime**: full measured-boot attestation and a registrar; more than [the registration entries](0006-registration-entries-as-clusterstaticentry.md)'s
   "this vTPM" needs today, and R-6 records the gap as accepted.
 
 ## Consequences
@@ -139,7 +139,7 @@ configured host CA never becomes an agent, let alone a node.
 - Still outside this repository: the VM image build (banlieue-imagebuilder, roadmap 06),
   the SPIRE manifests the component patches (the operator's, rendered once), and the
   acceptance on libvirt (roadmap 02). (Since then: the image is built here,
-  `image/Dockerfile` and `make guest-image`, ADR-0023, 2026-10-27; the libvirt acceptance
+  `image/Dockerfile` and `make guest-image`, [the sandbox VM image](0023-sandbox-vm-image-kairos-derivative.md), 2026-10-27; the libvirt acceptance
   ran 2026-10-31, roadmap 02 and roadmap 06. The SPIRE manifests stay the operator's.)
 - The kind tier exercises the component the way the cluster does: `dev/kind/spire` is
   SPIRE's distribution rendered once (`make kind-spire-render`), the component included,

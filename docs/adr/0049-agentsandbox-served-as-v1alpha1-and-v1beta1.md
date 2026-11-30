@@ -10,14 +10,14 @@ decisions 1 and 3 and its cut-over consequence; ADR-0048 decisions 2, 4 and 5 st
 
 ## Context
 
-ADR-0048 renamed the version from `mediatore.io/v1alpha1` to `mediatore.io/v1beta1` and
+[the v1beta1 API](0048-agentsandbox-served-as-v1beta1.md) renamed the version from `mediatore.io/v1alpha1` to `mediatore.io/v1beta1` and
 stopped serving the old name, so a manifest naming `v1alpha1` is refused with `no matches for
 kind "AgentSandbox" in version "mediatore.io/v1alpha1"`. That breaks every declarative
 requester written before the rename (a manifest, a GitOps repository, a CI job, a client pinned
 to an earlier release) on the day the CRD is applied, and it made the upgrade of a cluster with
 the old CRD a delete-and-reapply. Erick's decision, 2026-11-18: both versions are served.
 
-The two versions have the same schema: ADR-0048 changed the name and nothing else, and its
+The two versions have the same schema: [the v1beta1 API](0048-agentsandbox-served-as-v1beta1.md) changed the name and nothing else, and its
 decision 4 (fields added optional, never removed or renamed) keeps it that way. A Kubernetes
 CRD whose versions share a schema needs no conversion webhook: with conversion strategy `None`
 the API server rewrites `apiVersion` and passes the object through unchanged.
@@ -44,11 +44,11 @@ the API server rewrites `apiVersion` and passes the object through unchanged.
    compares the two.
 
 4. **Owner references stay `v1beta1`.** They are taken from the type
-   (`AgentSandbox::api_version`, ADR-0048 decision 3). Garbage collection resolves an owner by
+   (`AgentSandbox::api_version`, [the v1beta1 API](0048-agentsandbox-served-as-v1beta1.md) decision 3). Garbage collection resolves an owner by
    UID through any served version, so a claim owned by a sandbox created as `v1alpha1` is
    collected the same way.
 
-5. **The schemas never diverge.** ADR-0048 decision 4 now binds both versions: a field added
+5. **The schemas never diverge.** [the v1beta1 API](0048-agentsandbox-served-as-v1beta1.md) decision 4 now binds both versions: a field added
    to the type is added to both, because there is one type. A change that cannot be the same
    for both names is either the retirement of `v1alpha1` or a conversion webhook, each under its
    own ADR. Retiring `v1alpha1` takes a storage-version migration first, because a cluster
@@ -58,11 +58,11 @@ the API server rewrites `apiVersion` and passes the object through unchanged.
 
 - **Wire compatible again for declarative requesters.** A manifest naming `v1alpha1` is
   admitted, governed by the same policy, reconciled, and answered with a deprecation warning.
-  `POST /v1/claims` is unchanged, as under ADR-0048.
+  `POST /v1/claims` is unchanged, as under [the v1beta1 API](0048-agentsandbox-served-as-v1beta1.md).
 - **The cut-over is an apply.** A cluster with the `v1alpha1`-only CRD applies the new one
   directly: `status.storedVersions` may keep listing `v1alpha1` because the CRD still names
   it, and any `v1alpha1` object left is served as `v1beta1` through strategy `None`. The
-  delete-and-apply and the stored-versions patch in ADR-0048's consequences are no longer
+  delete-and-apply and the stored-versions patch in [the v1beta1 API](0048-agentsandbox-served-as-v1beta1.md)'s consequences are no longer
   needed. A cluster that already took the `v1beta1`-only CRD (the core cluster, 2026-11-18)
   applies the new one the same way.
 - **The broker is unchanged.** Its watches and writes use `v1beta1`; only the CRD and the

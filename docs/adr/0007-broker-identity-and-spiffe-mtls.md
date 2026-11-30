@@ -51,7 +51,7 @@ Three questions had to be answered precisely, because each is a one-way door for
 threat model.
 
 **Where does mediatore run?** As a `Deployment` in `banlieue-system` on the management
-cluster (ADR-0005), two replicas, ServiceAccount `mediatore`, UID 65532, read-only root
+cluster ([the SPIRE topology](0005-spire-topology.md)), two replicas, ServiceAccount `mediatore`, UID 65532, read-only root
 filesystem, all capabilities dropped, `RuntimeDefault` seccomp, no `hostPath`
 (`deploy/base/deployment.yaml`). That spec is admissible under the Pod Security Standard
 `restricted`, and this ADR keeps it so.
@@ -88,7 +88,7 @@ image selectors. The deployed agent verifies the kubelet's serving certificate
 (`skip_kubelet_verification: false`, threat model TB-4). A `ClusterSPIFFEID` maps those
 selectors to `spiffe://<td>/mediatore`. On the VM, the `unix` workload attestor identifies
 the guest agent by `unix:uid:0` and path, and the jailed workload by `unix:user:sb-…`
-(ADR-0004).
+([the SPIFFE identity scheme](0004-spiffe-identity-scheme.md)).
 
 ## Decision
 
@@ -100,7 +100,7 @@ socket name; configuration, `spire.workload_api_socket`). No `hostPath`, no side
 PEM on any volume. The `ClusterSPIFFEID` (`deploy/base/clusterspiffeid.yaml`) selects
 namespace `banlieue-system`, pod label `app.kubernetes.io/name: mediatore`, and adds
 `workloadSelectorTemplates` `k8s:sa:mediatore` and `k8s:container-name:mediatore`, with
-`ttl: 1h`, `className` set, and **no** `admin` (ADR-0006).
+`ttl: 1h`, `className` set, and **no** `admin` ([the registration entries](0006-registration-entries-as-clusterstaticentry.md)).
 
 ```mermaid
 flowchart TB
@@ -148,9 +148,9 @@ rebuilt on every rotation the source reports; a rotation that fails to build kee
 previous config, which expires on its own.
 
 *Amended 2026-11-19 by
-[ADR-0053](0053-the-gateways-authorizer-has-an-identity-of-its-own.md) decision 3:* beside
+[the authorizer identity](0053-the-gateways-authorizer-has-an-identity-of-its-own.md) decision 3:* beside
 node and claim identities the authorizer admits `spiffe://<td>/gateway/authorizer`, exactly, for
-the two gateway routes alone; the listeners' `spiffe://<td>/gateway`, admitted since ADR-0028,
+the two gateway routes alone; the listeners' `spiffe://<td>/gateway`, admitted since [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md),
 no longer completes a handshake (`sandbox_authorizer`, `crates/mediatore-api/src/lib.rs`), other
 than while the transition switch `accept_plain_gateway_identity` is on. Since the same day a
 connection on this listener is ended at the peer certificate's `notAfter` (`lifetime_left`,
@@ -177,8 +177,8 @@ point them at another broker). SNI and hostnames carry no trust. Both binaries h
 `--dev-spiffe-id` path only under a `dev` cargo feature that `make e2e` enables and the
 release build does not.
 
-*Amended 2026-10-15 by [ADR-0014](0014-one-binary-roles-as-subcommands.md) and 2026-10-30
-by [ADR-0025](0025-phantom-token-egress-proxy.md) decision 5:* `sandbox-token` is
+*Amended 2026-10-15 by [the one binary](0014-one-binary-roles-as-subcommands.md) and 2026-10-30
+by [the egress proxy](0025-phantom-token-egress-proxy.md) decision 5:* `sandbox-token` is
 `mediatore token`, the one binary bind-mounted read-only into the jail. The agent socket is
 no longer in `JailSpec`: the claim SVID is held by the egress proxy beside the jail, the
 jail reaches the proxy's loopback port and nothing else, and `SPIFFE_ENDPOINT_SOCKET` and
@@ -258,7 +258,7 @@ SVIDs.
 | VM / jail → sandbox API | Dev header injected from the network | S | Header read only under `dev_mode`; `dev_mode` refused unless the listener is loopback (decision 3) |
 | VM / jail → sandbox API | Broker impersonated to a guest (rogue listener on the segment) | S | Guests accept only `spiffe://<td>/mediatore`, verified against the bundle the VM agent delivered (decision 5); no hostname trust |
 | VM / jail → sandbox API | Harvest-now-decrypt-later on issued tokens in flight | I | X25519MLKEM768 via `aws-lc-rs` (decision 6) |
-| VM / jail → sandbox API | Revoked claim's SVID still valid for its TTL | E | Entry deleted on release (ADR-0006); store refuses `/v1/token` for a revoked claim immediately (existing `is_live`); claim SVID TTL 1 h bounds an offline agent (amended 2026-10-30 by ADR-0027 decision 7: at most 15 minutes) |
+| VM / jail → sandbox API | Revoked claim's SVID still valid for its TTL | E | Entry deleted on release ([the registration entries](0006-registration-entries-as-clusterstaticentry.md)); store refuses `/v1/token` for a revoked claim immediately (existing `is_live`); claim SVID TTL 1 h bounds an offline agent (amended 2026-10-30 by [the control relay](0027-control-plane-relay-on-the-egress-gateway.md) decision 7: at most 15 minutes) |
 | pod → agent socket (new) | Another pod obtains the broker SVID | S/E | Agent attests the caller by pod via a kubelet whose certificate it verifies; `ClusterSPIFFEID` requires ns, label, SA and container name; creating a pod with SA `mediatore` in `banlieue-system` is RBAC-gated (deployment; cluster admin trusted, §9) |
 | pod → agent socket | Broker SVID or key read from disk | I | Never on disk: in-memory `X509Source`; read-only root filesystem; no sidecar (decision 1) |
 | node → pod (CSI) | CSI driver or agent compromised on a node | E | Same tier as the kubelet, which already holds every pod's SA token on that node: no new authority; both DaemonSets come from the hardened chart (deployment) |
@@ -294,4 +294,4 @@ SVIDs.
   depends on DNS, SNI or an ingress certificate.
 - `dev_mode` becomes strictly local. The `make e2e` demo keeps working on loopback.
 - The threat model's R-1 and the dev-header residue are deleted, not weakened, once the
-  code lands; the stamp moves to ADR-0007.
+  code lands; the stamp moves to [the broker identity and mutual TLS](0007-broker-identity-and-spiffe-mtls.md).

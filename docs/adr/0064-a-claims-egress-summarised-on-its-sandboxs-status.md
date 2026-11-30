@@ -18,7 +18,7 @@ record (`status.record`). It changes what the store writes, which is why it is a
 
 ## Context
 
-ADR-0062 gives the broker one line per gateway decision: which gateway (as it named itself)
+[the gateway decision reports](0062-the-gateway-reports-its-decisions-to-the-broker.md) gives the broker one line per gateway decision: which gateway (as it named itself)
 decided which claim's tunnel or inject request, to which authority, with which verdict. The
 broker logs the line and keeps nothing. A reader of the broker's log can answer "where did this
 claim go"; nobody else can.
@@ -32,22 +32,22 @@ record says nothing about egress.
 
 What already exists and shapes the answer:
 
-- **The `AgentSandbox` is the claim's record and is already watched.** ADR-0034 put the record on
+- **The `AgentSandbox` is the claim's record and is already watched.** [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md) put the record on
   its status; the reconciler mirrors the claim's phase, node and addresses there. Every client
   that may `get` the sandbox (its owner, a namespace reader the cluster grants, an administrator)
   already sees all of it, through the API server's RBAC, with `watch` for free.
 - **Only the broker writes that status.** `deploy/base/admission/agentsandbox-status.yaml` admits
   a write of `agentsandboxes/status` from the broker's ServiceAccount alone, whatever a Role
   grants, for both served versions.
-- **Writes of the record are conditional.** ADR-0057 decision 2: an update names the
+- **Writes of the record are conditional.** [the claim record](0057-a-claims-record-written-by-compare-and-set-and-bound-to-its-sandbox.md) decision 2: an update names the
   `resourceVersion` it read and loses with a `409` to any write that moved the object. Its callers
   retry through `modify_claim`, at most `MODIFY_ATTEMPTS` (4) times. The reconciler's mirror
   writes without a precondition and never names `record`.
 - **Two replicas.** `deploy/base/deployment.yaml` runs the broker with `replicas: 2`. A gateway's
-  batches reach either. The `AgentSandbox` controller runs on the Lease holder only (ADR-0011);
+  batches reach either. The `AgentSandbox` controller runs on the Lease holder only ([the claim watcher](0011-claim-watcher.md));
   the store's claim lookup (`sandbox_of_claim`, `crates/mediatore-claims/src/kubestore.rs`) runs
   on both, from a hint cache and, on a miss, a cluster-wide list by the claim UID label.
-- **The reported authority is the workload's choice.** ADR-0062 decision 5 checks its shape (at
+- **The reported authority is the workload's choice.** [the gateway decision reports](0062-the-gateway-reports-its-decisions-to-the-broker.md) decision 5 checks its shape (at
   most 261 bytes of the characters a `host[:port]` holds), not its value. A workload that sends
   `CONNECT` to ten thousand hosts produces ten thousand distinct authorities.
 - **Roadmap 15 decided how components are joined.** By the claim UID (`mediatore.claim.uid`) on
@@ -59,16 +59,16 @@ What already exists and shapes the answer:
 
 ## Decision
 
-1. **The broker folds each accepted decision into a summary on the claim's sandbox.** ADR-0062
+1. **The broker folds each accepted decision into a summary on the claim's sandbox.** [the gateway decision reports](0062-the-gateway-reports-its-decisions-to-the-broker.md)
    decision 5 stands as written up to the `204` and the log line. After them, each decision of an
    accepted batch is also handed to a fold, a per-replica map from claim UID to a pending
    summary. The `204` is returned before the fold is touched, and handing a decision to it never
-   waits: the fold is behind a bounded queue, as the gateway's reporter is (ADR-0062 decision 4),
+   waits: the fold is behind a bounded queue, as the gateway's reporter is ([the gateway decision reports](0062-the-gateway-reports-its-decisions-to-the-broker.md) decision 4),
    and a full queue drops the decision and counts it. The log line stays the record; the summary
    is a view of it.
 
 2. **The shape.** One optional field, `status.egress`, on the one `AgentSandbox` type, so on
-   `v1beta1` and `v1alpha1` alike (ADR-0049 decision 2):
+   `v1beta1` and `v1alpha1` alike ([the x509pop attestation](0049-a-guest-without-a-vtpm-attests-with-x509pop-and-a-certificate-its-host-signs.md) decision 2):
 
    ```yaml
    status:
@@ -96,7 +96,7 @@ What already exists and shapes the answer:
 
    - An entry's key is `(gateway, kind, authority, audience, verdict, reason)`; two decisions with
      the same key are one entry. `audience` is in the key because one authority can match more
-     than one route; it is absent where ADR-0062 omits it (a tunnel, an inject with no route).
+     than one route; it is absent where [the gateway decision reports](0062-the-gateway-reports-its-decisions-to-the-broker.md) omits it (a tunnel, an inject with no route).
      `reason` is absent on an allow.
    - `count` is the number of decisions folded into the entry, saturating at 2^53 - 1. `firstAt`
      and `lastAt` are the smallest and the largest `at` among them, as the gateway stamped it.
@@ -106,10 +106,10 @@ What already exists and shapes the answer:
      while zero.
    - `updatedAt` is when the broker last wrote the summary, on its own clock. A reader compares
      it with now to tell a quiet claim from a broker that stopped folding.
-   - `served` from ADR-0062 (where the allowlist came from) is not carried: it is the gateway's
+   - `served` from [the gateway decision reports](0062-the-gateway-reports-its-decisions-to-the-broker.md) (where the allowlist came from) is not carried: it is the gateway's
      cache behaviour, not the claim's egress, and it would split entries for no reader.
    - The list's order is `lastAt` descending, then the key; a reader must not depend on more.
-   - No count of decisions lost before the broker heard of them: ADR-0062 counts a gateway's
+   - No count of decisions lost before the broker heard of them: [the gateway decision reports](0062-the-gateway-reports-its-decisions-to-the-broker.md) counts a gateway's
      queue drops per gateway, not per claim, and sends the count nowhere but the gateway's log
      (open question 1). The summary is therefore a lower bound on the claim's egress, never a
      complete record.
@@ -123,7 +123,7 @@ What already exists and shapes the answer:
    most two writes per claim per five seconds with two replicas, and at most forty a second from
    the broker as a whole, whatever the gateways send. Nothing on the gateway's path, the
    decision's path or the request's path waits for any of it. `egress_summary.enabled: false`
-   turns the fold off and leaves ADR-0062 exactly as it was.
+   turns the fold off and leaves [the gateway decision reports](0062-the-gateway-reports-its-decisions-to-the-broker.md) exactly as it was.
 
 4. **Bounded: 32 entries, and a workload cannot grow the object.** When a decision's key is not
    in a summary that already holds 32 entries:
@@ -135,13 +135,13 @@ What already exists and shapes the answer:
    claim's policy lets through, so they are the stable part of the picture. Refusals are where a
    workload chooses the bytes, so a workload spraying hosts churns the refusals and shows the
    most recent ones, while `overflow` grows and says how much is not shown. The object's growth is
-   bounded by the entry count and ADR-0062's field limits: under 16 KiB in the worst case. The
+   bounded by the entry count and [the gateway decision reports](0062-the-gateway-reports-its-decisions-to-the-broker.md)'s field limits: under 16 KiB in the worst case. The
    same rule applies to a pending summary and to the merge of decision 5. The fold as a whole
    holds pending summaries for at most `egress_summary.max_claims` (default 4096) claims per
    replica; a decision for a claim past that is dropped and counted.
 
 5. **Concurrency: compare-and-set on the resource version, re-read and re-merge.** A write is
-   ADR-0057 decision 2's shape, applied to `status.egress` alone: read the sandbox, merge the
+   [the claim record](0057-a-claims-record-written-by-compare-and-set-and-bound-to-its-sandbox.md) decision 2's shape, applied to `status.egress` alone: read the sandbox, merge the
    replica's pending summary into the stored `status.egress` (counts add, `firstAt` is the
    minimum, `lastAt` the maximum, `overflow` adds, then decision 4's bound), and send a status
    merge patch that names `metadata.resourceVersion` as read and `status.egress` and nothing else.
@@ -153,7 +153,7 @@ What already exists and shapes the answer:
    once a minute while it is not zero, at `warn`, without claim UIDs.
 
    The record's writers and the mirror never name `egress`, and the fold never names `record`,
-   the mirror's fields, or anything else. A unit test pins all three patches, as ADR-0057
+   the mirror's fields, or anything else. A unit test pins all three patches, as [the claim record](0057-a-claims-record-written-by-compare-and-set-and-bound-to-its-sandbox.md)
    decision 5 pins the mirror's.
 
 6. **A claim the broker cannot place is dropped; its log line stays.** The fold finds the sandbox
@@ -164,7 +164,7 @@ What already exists and shapes the answer:
    (`finalize_sandbox`, `crates/mediatore-claims/src/sandbox.rs`) is not raced for a view. A
    released record whose sandbox still exists keeps its summary and still takes the decisions
    that arrive late (a gateway's batch is up to two seconds behind): that is the end of the
-   claim's story, and the fold does not touch the record. In every case ADR-0062's log line has already been written.
+   claim's story, and the fold does not touch the record. In every case [the gateway decision reports](0062-the-gateway-reports-its-decisions-to-the-broker.md)'s log line has already been written.
 
 7. **The reconciler does not wake for it.** A status write is an event on the `AgentSandbox`
    watch, and the controller has no filter today (`crates/mediatore-claims/src/watch.rs`), so
@@ -172,17 +172,17 @@ What already exists and shapes the answer:
    that drops an event whose object differs from the last one seen only in `status.egress` and
    `metadata.resourceVersion` (and `managedFields`). Whatever else changes still reconciles.
 
-   *Amended 2026-11-27: [ADR-0069](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)
+   *Amended 2026-11-27: [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)
    decision 9 built a compare-and-set status write and this filter first, for `status.tripwires`
    (`crates/mediatore-claims/src/kubestore.rs`, `watch.rs`); this ADR reuses both when it is
    implemented.*
 
 8. **The CRD gains the field, optional, in both served versions, with its bounds in the
    schema.** `status.egress` is added to `AgentSandboxStatus` (`crates/mediatore-claims/src/sandbox.rs`)
-   and rendered into `deploy/base/crds/mediatore.io_agentsandboxes.yaml`, which by ADR-0049
+   and rendered into `deploy/base/crds/mediatore.io_agentsandboxes.yaml`, which by [the x509pop attestation](0049-a-guest-without-a-vtpm-attests-with-x509pop-and-a-certificate-its-host-signs.md)
    decision 2 copies it into `v1alpha1`. The schema states `maxItems: 32` and
    `x-kubernetes-list-type: atomic` on `routes` (the list is written whole), `maxLength` on each
-   string as ADR-0062 decision 5 limits it, the two enums, and `minimum: 0` on the counts. It is
+   string as [the gateway decision reports](0062-the-gateway-reports-its-decisions-to-the-broker.md) decision 5 limits it, the two enums, and `minimum: 0` on the counts. It is
    additive and optional: an older broker leaves it absent and an older reader ignores it. The
    admission policy is unchanged: it already admits the broker alone to the status. No RBAC
    changes.
@@ -199,7 +199,7 @@ What already exists and shapes the answer:
    from its readers narrows their grant to the sandbox, as it would for the record.
 
 10. **The summary is attribution, not proof.** `gateway` is what a gateway said its name is
-    (ADR-0062 decision 3), `firstAt` and `lastAt` are its clock, and anything holding the
+    ([the gateway decision reports](0062-the-gateway-reports-its-decisions-to-the-broker.md) decision 3), `firstAt` and `lastAt` are its clock, and anything holding the
     authorizer identity may report decisions that were not made. The summary decides nothing:
     no reconcile, no verdict, no token reads it, and a unit test pins that the store's record
     reader (`record_of`) never reads it. The complete record of a decision is the gateway's
@@ -234,12 +234,12 @@ What already exists and shapes the answer:
   `every_secs` or lowers `writes_per_sec`; one that wants none sets `enabled: false`.
 - **More conflicts for the record's writers.** Each fold moves the resource version, so a
   `report`, an `exit`, a `refresh_session` or a bind decided just before it loses with a `409`
-  and decides again (ADR-0057 decision 5). At one fold per five seconds per replica the second
+  and decides again ([the claim record](0057-a-claims-record-written-by-compare-and-set-and-bound-to-its-sandbox.md) decision 5). At one fold per five seconds per replica the second
   attempt almost always lands; a refresh that loses four times answers `503 record_busy` as it
-  does today. ADR-0057 accepted that the mirror moves the version; this adds a second such
-  writer, and the tests of ADR-0057 decision 6 gain a case with a fold landing between a read
+  does today. [the claim record](0057-a-claims-record-written-by-compare-and-set-and-bound-to-its-sandbox.md) accepted that the mirror moves the version; this adds a second such
+  writer, and the tests of [the claim record](0057-a-claims-record-written-by-compare-and-set-and-bound-to-its-sandbox.md) decision 6 gain a case with a fold landing between a read
   and a write.
-- **A false report now writes state.** ADR-0062's "a false report changes no verdict and no
+- **A false report now writes state.** [the gateway decision reports](0062-the-gateway-reports-its-decisions-to-the-broker.md)'s "a false report changes no verdict and no
   state" no longer holds in full: a holder of the authorizer identity can put up to 32 entries of
   well-formed attribution into the status of any claim whose UID it knows, at the rate of
   decision 3. It cannot touch the record, the mirror's fields, or any other object (decision 5's
@@ -264,13 +264,13 @@ What already exists and shapes the answer:
 
 ## Alternatives rejected
 
-- **A read route on the broker (`GET /v1/gateway/decisions`, or a stream, or ADR-0062 open
+- **A read route on the broker (`GET /v1/gateway/decisions`, or a stream, or [the gateway decision reports](0062-the-gateway-reports-its-decisions-to-the-broker.md) open
   question 1's `GET /v1/claims/{name}/egress`).** It needs a place to keep decisions, and with
   two replicas each holds half: a reader must ask both or see half, and a restart empties it. It
   needs an authorization rule of its own (owner, namespace, administrator) that RBAC on the
   sandbox already is, a new route on TB-1 to defend, and for "live" a long-lived connection per
   viewer. Recess already watches the sandbox.
-- **An external log collector.** ADR-0062 already leaves it to operations, and it remains a good
+- **An external log collector.** [the gateway decision reports](0062-the-gateway-reports-its-decisions-to-the-broker.md) already leaves it to operations, and it remains a good
   way to keep the complete record. It is not mediatore's: a deployment without one has no view,
   the owner never has one, and Recess would need credentials to a system outside the cluster's
   RBAC.
@@ -312,7 +312,7 @@ What already exists and shapes the answer:
 - The patch scope: the fold's patch names only `status.egress` and the resource version; the
   mirror's and the record's patches never name `egress`; `record_of` never reads it.
 - A fold landing between a record writer's read and write makes that writer decide again and
-  succeed (ADR-0057 decision 6's suite, both stores).
+  succeed ([the claim record](0057-a-claims-record-written-by-compare-and-set-and-bound-to-its-sandbox.md) decision 6's suite, both stores).
 - The event filter: a sandbox changed only in `status.egress` is not reconciled; one changed
   elsewhere is.
 - An unknown claim UID costs one list per 60 seconds, however many decisions name it; a deleting
@@ -322,14 +322,14 @@ What already exists and shapes the answer:
 
 ## Open questions
 
-1. **Losses the broker never hears of.** A gateway's queue drops (ADR-0062 decision 4) are
+1. **Losses the broker never hears of.** A gateway's queue drops ([the gateway decision reports](0062-the-gateway-reports-its-decisions-to-the-broker.md) decision 4) are
    counted per gateway and logged there. Carrying a per-claim drop count in the batch (a
    `dropped` map in `GatewayDecisions`) would let the summary say how incomplete it is, at the
-   cost of a per-claim counter on the gateway and a change to ADR-0062 decision 2. Left out until
+   cost of a per-claim counter on the gateway and a change to [the gateway decision reports](0062-the-gateway-reports-its-decisions-to-the-broker.md) decision 2. Left out until
    a reader needs it; the summary is a lower bound either way.
 2. **Defaults under load.** Five seconds and twenty writes a second are a guess for tens of busy
    claims. The kind tier should measure the API server's cost at a few hundred before the
    defaults are accepted.
-3. **A gateway's identity of its own** (ADR-0062 open question 2) would make `gateway`
+3. **A gateway's identity of its own** ([the gateway decision reports](0062-the-gateway-reports-its-decisions-to-the-broker.md) open question 2) would make `gateway`
    authenticated rather than claimed. Nothing here depends on it; the field would keep its name
    and shape.

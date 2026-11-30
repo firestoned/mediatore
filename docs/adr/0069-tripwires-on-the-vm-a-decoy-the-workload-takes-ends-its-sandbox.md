@@ -52,7 +52,7 @@ host table as it is (decision 13).
 The jail's allowlist bounds where a hijacked workload can go. It does not say whether the
 workload is hijacked. Today a refusal is a log line in three places (the jail chain's
 `mediatore-sandbox drop:` kernel line, the egress proxy's `404` and `401`, the gateway's deny of
-ADR-0062), and a typo, a tool's probe and an attack produce the same line. Nothing acts on one.
+[the gateway decision reports](0062-the-gateway-reports-its-decisions-to-the-broker.md)), and a typo, a tool's probe and an attack produce the same line. Nothing acts on one.
 
 A decoy separates them. No honest run of a task has a reason to connect to a service it was not
 told about, to call an internal API nobody configured, or to send a credential it was never
@@ -65,13 +65,13 @@ What already exists and shapes the answer:
   proxy as `http://127.0.0.1:<port>/<host>/<path>`; a `CONNECT` is `405`; the proxy makes the
   upstream TLS itself (`crates/mediatore-guest/src/egress.rs`). The proxy is the one place that
   sees headers and bodies before they leave.
-- **The VM can already end its claim.** `POST /v1/me/exit` (ADR-0033), under the node's SVID,
+- **The VM can already end its claim.** `POST /v1/me/exit` ([the one-shot workload](0033-a-one-shot-workload-the-restart-policy-and-the-claim-released-when-it-is-done.md)), under the node's SVID,
   writes the exit on the record by compare-and-set
-  ([ADR-0057](0057-a-claims-record-written-by-compare-and-set-and-bound-to-its-sandbox.md)) and
+  ([the claim record](0057-a-claims-record-written-by-compare-and-set-and-bound-to-its-sandbox.md)) and
   releases the claim: entry retracted first, record revoked, `VirtualMachineClaim` deleted
   (`release` in `crates/mediatore-claims/src/lib.rs`).
 - **The guest is root outside the jail; the jail's network is one nftables table keyed by the
-  sandbox uid** ([ADR-0020](0020-jail-network-nftables-keyed-by-sandbox-uid.md),
+  sandbox uid** ([the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md),
   `crates/mediatore-guest/src/net.rs`), loaded in one `nft -f` transaction. The egress proxy runs
   as the sandbox uid outside the jail, so a drop of that uid's traffic cuts the jail and the proxy
   together, and leaves the guest's own path to the broker alone.
@@ -84,7 +84,7 @@ What already exists and shapes the answer:
   values (I-4), no new route from a pool VM (I-8), the audit line as the record and OTel as a copy
   that may lose data (I-12), no claim UID as a metric label (I-14). Its export ADR (the exporter,
   the collector's SPIFFE ID) is not written yet.
-- **ADR-0064 put a bounded, workload-influenced summary on the `AgentSandbox` status** and showed
+- **[the egress summary](0064-a-claims-egress-summarised-on-its-sandboxs-status.md) put a bounded, workload-influenced summary on the `AgentSandbox` status** and showed
   how: a separate status field, written by compare-and-set apart from the record, bounded so a
   workload cannot grow the object, readable by whoever may `get` the sandbox.
 
@@ -142,7 +142,7 @@ What already exists and shapes the answer:
 
    A file trap (tripping on read) is rejected: it fires on every agent that greps its home.
 
-   *Amended 2026-11-28, by [ADR-0077](0077-chaff-ports-a-probe-of-the-ports-the-jail-admits-is-a-use.md): the `port` row gains the chaff ports, 16 to 32 a
+   *Amended 2026-11-28, by [the chaff ports](0077-chaff-ports-a-probe-of-the-ports-the-jail-admits-is-a-use.md): the `port` row gains the chaff ports, 16 to 32 a
    claim, admitted by Landlock beside the decoys, with nothing listening, nothing redirected
    and nothing answering. The sandbox uid's new TCP connection to one, at any address and in
    either family, is the use: the claim's table drops it and counts it by port in the set
@@ -223,8 +223,8 @@ What already exists and shapes the answer:
    outside the jail and never by the proxy, which is handed the drawn result only. Readers of the
    policy repository can read the catalogue: that is accepted (Consequences).
 
-   *Amended 2026-11-27: the code is `P017`. `P013` and `P014` are the rejected ADR-0065's and
-   `P015` and `P016` are ADR-0066's (`docs/design/policy-subjects.md`). And the section is not
+   *Amended 2026-11-27: the code is `P017`. `P013` and `P014` are the rejected [the policy order](0065-a-sandbox-under-several-policies-the-first-named-wins.md)'s and
+   `P015` and `P016` are [the eligibility by group](0066-eligibility-by-group-from-the-signed-bundle.md)'s (`docs/design/policy-subjects.md`). And the section is not
    built: the bundle's schema is notaio's (`sandboxpolicy-bundle`, pinned by tag in the workspace
    `Cargo.toml`), whose `BundleContent` is a closed struct that the verifier recomputes the
    content digest from, so nothing can be added to a bundle from this repository. What is built
@@ -232,7 +232,7 @@ What already exists and shapes the answer:
    of one; `GET /v1/me` carries no catalogue, and a draw is made from the seeds, the generated
    and the derived entries. Revisit when a notaio release carries a `traps` section.*
 
-   *Superseded 2026-11-28 by [ADR-0080](0080-the-deployments-trap-catalogue-read-by-the-broker-alone-each-claim-handed-a-slice.md), accepted that day: the catalogue is not a section of the
+   *Superseded 2026-11-28 by [the trap catalogue](0080-the-deployments-trap-catalogue-read-by-the-broker-alone-each-claim-handed-a-slice.md), accepted that day: the catalogue is not a section of the
    policy bundle and is not asked of notaio, and `P017` is dropped from the plan. The catalogue
    is an object of its own, read by the broker alone, and `GET /v1/me` carries a per-claim slice
    of it, with the entries that collide with the claim's routes left out (which replaces
@@ -244,11 +244,11 @@ What already exists and shapes the answer:
    refuses the broker at start. The broker serves the mode in `GET /v1/me`; the guest arms
    nothing under `off`. Under `shadow` every trap is armed and every use is reported as
    `would_trip`, and nothing is ended. Under `enforce` a use ends the sandbox (decision 7).
-   `off` is the default, unlike ADR-0030's `shadow`, because arming traps changes the environment
+   `off` is the default, unlike [the policy egress](0030-policy-egress-enforced-at-the-gateway.md)'s `shadow`, because arming traps changes the environment
    and the home directory of every workload, which an operator turns on deliberately. The rollout
    is `off`, then `shadow` with the false-positive soak of roadmap 17, then `enforce`. Under
    `enforce`, a guest that cannot arm its traps does not report ready
-   ([ADR-0019](0019-guestready-after-attestation-and-registration.md)), so a sandbox never runs
+   ([the guest ready signal](0019-guestready-after-attestation-and-registration.md)), so a sandbox never runs
    believing it is guarded when it is not.
 
    *Amended 2026-11-27, two changes.*
@@ -356,7 +356,7 @@ What already exists and shapes the answer:
       path to the broker is root's and untouched.
    3. **The guest kills the jail's process tree** (`SIGKILL` to the jail's PID namespace).
       Freezing for inspection is not done (Alternatives rejected).
-   4. **The logs** collected under [ADR-0045](0045-a-sandbox-workloads-output-streamed-to-its-owner.md)
+   4. **The logs** collected under [the workload output](0045-a-sandbox-workloads-output-streamed-to-its-owner.md)
       are flushed with a final line naming the trap, within two seconds.
    5. **The guest reports** (decision 8), retrying with capped backoff until the broker answers
       `204` or the VM is gone. Containment never waits on the report: a guest that cannot reach
@@ -421,7 +421,7 @@ What already exists and shapes the answer:
    - *Measured again on the merged tree, the same way (a debug build, a throwaway namespace):
      `containment_ms` 54, every process of the sandbox uid gone 242 ms after the verdict, and
      256 ms with the broker unreachable.*
-   *Amended 2026-11-28 by [ADR-0079](0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md), accepted and implemented that day: with
+   *Amended 2026-11-28 by [the tripped VM hold](0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md), accepted and implemented that day: with
    `tripwires.quarantine.hold_secs` above zero the guest is handed `traps.quarantine: true`, and
    the teardown after a trip keeps the claim's tmpfs mounted, remounted read-only, `nosuid`,
    `nodev` and `noexec`, and removes nothing (`supervise::teardown_held`, `sandboxfs::freeze`).
@@ -475,7 +475,7 @@ What already exists and shapes the answer:
      too_many_trips` with `Retry-After: 1` past two reports a second per claim (a node with no
      claim is keyed by the first 128 bits of its EK hash, and a refused body spends nothing);
      `204`. A release that fails after a trip is `500 internal` with a fixed detail.*
-   - *A report from a registered node with no claim must hold `segment` events alone (ADR-0070
+   - *A report from a registered node with no claim must hold `segment` events alone ([the tripwires beyond the sandbox](0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)
      decision 8), else it is dropped whole, `204`.*
    - *The guest retries a report with backoff from 250 ms to 30 s (honouring `Retry-After` up
      to 30 s) until it is acknowledged; `501` and `404` are final answers and the report is
@@ -484,7 +484,7 @@ What already exists and shapes the answer:
      kept, the rest counted and logged.*
    - *A `denied` event's `count` is packets (a SYN and its retransmissions), as is a `segment`
      event's.*
-   - *The pool VM's segment reports (ADR-0070 decision 4) say `mode: shadow` and are given up
+   - *The pool VM's segment reports ([the tripwires beyond the sandbox](0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md) decision 4) say `mode: shadow` and are given up
      after three attempts: they end nothing whatever they say.*
 
    *Amended 2026-11-27, after the fix round: a `credential` event's target is the host `invalid`
@@ -499,16 +499,16 @@ What already exists and shapes the answer:
      `shadow`: claim UID, subject, mode, kind, trap, target, source, count, containment. This is
      the record (roadmap 15 I-12).
    - **The record**, under `enforce` only: `tripped` (the first event's id, time, kind, trap,
-     target and source) written by compare-and-set (ADR-0057 decision 2) before the release. A
-     record with `tripped` set is never restarted (ADR-0033's restart policy does not apply), its
+     target and source) written by compare-and-set ([the claim record](0057-a-claims-record-written-by-compare-and-set-and-bound-to-its-sandbox.md) decision 2) before the release. A
+     record with `tripped` set is never restarted ([the one-shot workload](0033-a-one-shot-workload-the-restart-policy-and-the-claim-released-when-it-is-done.md)'s restart policy does not apply), its
      token is refused at `POST /v1/token`, and a second trip report for it is `204` and recorded
      on the status only. Then the release, as `exit` does it.
-   - **The status**, `status.tripwires`, on the `AgentSandbox` beside ADR-0064's `status.egress`,
+   - **The status**, `status.tripwires`, on the `AgentSandbox` beside [the egress summary](0064-a-claims-egress-summarised-on-its-sandboxs-status.md)'s `status.egress`,
      in both served versions: the events' fields (never `id`), with `firstAt`, `lastAt` and
      `count` folded per `(kind, trap, target)`, at most 16 entries with `overflow` beyond, the
      oldest `shadow` entry evicted first and an `enforce` entry never. Written by the same
-     compare-and-set and re-merge as ADR-0064 decision 5, a patch that names `status.tripwires`
-     alone; the controller's watch filter of ADR-0064 decision 7 also ignores it. Read by whoever
+     compare-and-set and re-merge as [the egress summary](0064-a-claims-egress-summarised-on-its-sandboxs-status.md) decision 5, a patch that names `status.tripwires`
+     alone; the controller's watch filter of [the egress summary](0064-a-claims-egress-summarised-on-its-sandboxs-status.md) decision 7 also ignores it. Read by whoever
      may `get` the sandbox.
    - **The condition** `Tripped=True` on the `AgentSandbox`, reason the kind, message the trap
      and target. The reconciler does not claim again for a tripped sandbox until its spec changes
@@ -525,7 +525,7 @@ What already exists and shapes the answer:
      retracted, the record revoked); the reconciler then deletes the `VirtualMachineClaim` and
      marks the sandbox `Failed` with `Tripped=True` and `status.reason` `tripped: <kind>`. The
      reconciler never deletes it, but its record is released, so the retention sweep
-     (ADR-0034 decision 4) deletes the `AgentSandbox` `store.retention_secs` after the release,
+     ([the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md) decision 4) deletes the `AgentSandbox` `store.retention_secs` after the release,
      its `status.tripwires` and its condition with it, as for any ended claim; after that only
      the audit lines remain. (Corrected 2026-11-27 by the maintainer's decision: the first
      wording, "stays until its owner deletes it", was not what the code does.)*
@@ -534,10 +534,10 @@ What already exists and shapes the answer:
      never gets a second VM") and its spec is immutable, so "does not claim again" is already
      true of every sandbox and neither rule has anything to act on. Revisit when a sandbox can
      claim more than once.*
-   - *The status write and the watch filter are built here, not borrowed: ADR-0064 is not
+   - *The status write and the watch filter are built here, not borrowed: [the egress summary](0064-a-claims-egress-summarised-on-its-sandboxs-status.md) is not
      implemented. The write is a compare-and-set patch that names `status.tripwires` and the
      resource version it read, merged again on a conflict; the filter keeps an event that
-     differs only in `status.tripwires` from the reconciler. ADR-0064 reuses both. An entry
+     differs only in `status.tripwires` from the reconciler. [the egress summary](0064-a-claims-egress-summarised-on-its-sandboxs-status.md) reuses both. An entry
      carries what it did (`would_trip`, `reported`, `tripped`), and the eviction is by that: an
      entry that ended the claim is never evicted.*
    - *The dedupe on `id` is per replica. The status never carries `id`, so a retry that lands
@@ -608,11 +608,11 @@ What already exists and shapes the answer:
      release never waits on a status write; a release that fails still folds, then answers the
      error.*
    - *A `segment` event is never put on a claim, a node's live claim included: it is one audit
-     line at `warn` with no claim and no subject, never folded (ADR-0070 decision 8, amended;
+     line at `warn` with no claim and no subject, never folded ([the tripwires beyond the sandbox](0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md) decision 8, amended;
      `segment_events_from_a_node_with_a_live_claim_are_never_put_on_its_summary`). A report of
      `segment` events alone is no mode mismatch
      (`a_segment_report_under_an_enforce_broker_is_no_mode_mismatch`).*
-   *Amended 2026-11-28 by [ADR-0079](0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md), accepted and implemented that day: the
+   *Amended 2026-11-28 by [the tripped VM hold](0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md), accepted and implemented that day: the
    reconciler deletes the `VirtualMachineClaim` at once unless the hold is on, the record's
    `tripped.contained` is true (a node's `port`, `route`, `credential` or `denied` event with
    `containment_ms`), the claim states a deadline not yet reached, and fewer than `max_held`
@@ -621,7 +621,7 @@ What already exists and shapes the answer:
    hours) and the claim's deadline; the owner's delete and the retention sweep wait for it. The
    claim's end does not change: `tripped`, the release, the fold, all at once, as above.*
 
-   *Amended 2026-11-28 by [ADR-0081](0081-a-trip-names-the-executable-that-took-the-bait.md), accepted and implemented that day: an event of kind
+   *Amended 2026-11-28 by [the trip attribution](0081-a-trip-names-the-executable-that-took-the-bait.md), accepted and implemented that day: an event of kind
    `port`, `route`, `credential` or `denied` may carry an optional `process`, the executable
    that took the bait as the guest (root) found it from the connection's socket: its basename
    (1 to 63 of `A-Za-z0-9._+-`, `invalid` otherwise or when it holds a bait value), its origin
@@ -643,7 +643,7 @@ What already exists and shapes the answer:
     in a host).
 
     *Amended 2026-11-27: Landlock inside the jail admits a TCP connect to the ports the guest
-    lists and no other (`--connect-port`, `crates/mediatore-guest/src/jail.rs`, ADR-0024), and
+    lists and no other (`--connect-port`, `crates/mediatore-guest/src/jail.rs`, [the jail sandboxing](0024-landlock-inside-the-jail.md)), and
     until now that was the proxy's port alone. A connect to any other port fails in the syscall
     and reaches neither the chain nor a listener. Landlock stays as it is; only the drawn decoy
     ports are added (and port 80 with the metadata decoy). So `loopback_port` and
@@ -660,7 +660,7 @@ What already exists and shapes the answer:
     them. Proven live: a connect to a closed loopback port that Landlock does not admit fails
     in the syscall and trips nothing, even with `loopback_port` at `trip`.*
 
-    *Amended 2026-11-28, by [ADR-0077](0077-chaff-ports-a-probe-of-the-ports-the-jail-admits-is-a-use.md): Landlock also admits the claim's chaff ports, and
+    *Amended 2026-11-28, by [the chaff ports](0077-chaff-ports-a-probe-of-the-ports-the-jail-admits-is-a-use.md): Landlock also admits the claim's chaff ports, and
     the chaff rule comes before the `denied` rules, so a chaff port is never `loopback_port` or
     `private_range`; at a public address, where a dropped connection was no class, it is now a
     `port` use. The ports below 1024, the seeds and the ports common tools try on their own are
@@ -712,31 +712,31 @@ What already exists and shapes the answer:
     method and the matched route template only (`request{method route}`, `(unknown)` for the
     fallback). And the `accept_plain_gateway_identity` warning logged the raw path segment; it
     now logs it only when it parses as a UUID. Every bait value also joins the redaction set
-    of the workload's output (ADR-0045), so a workload that prints its environment ships no
+    of the workload's output ([the workload output](0045-a-sandbox-workloads-output-streamed-to-its-owner.md)), so a workload that prints its environment ships no
     bait. The canary scans log lines, the record and the status; nothing is exported.*
 
 13. **The metadata decoy is a redirect in the sandbox uid's table, not an address on `lo`.**
-    ADR-0068 decision 3 makes `169.254.169.254` nobody's: a drop for every uid in the pool VM's host
+    [the cloud host addresses](0068-the-cloud-platforms-host-addresses-root-alone-on-azure-the-metadata-service-for-nobody.md) decision 3 makes `169.254.169.254` nobody's: a drop for every uid in the pool VM's host
     table on Azure, and the default drop elsewhere. Putting the address on `lo` would carry every
-    uid's packets to it out through loopback, past that rule, and change ADR-0068 for root and the
-    daemons. Instead the claim's table (ADR-0020) gains a `nat` output rule keyed on the sandbox uid
+    uid's packets to it out through loopback, past that rule, and change [the cloud host addresses](0068-the-cloud-platforms-host-addresses-root-alone-on-azure-the-metadata-service-for-nobody.md) for root and the
+    daemons. Instead the claim's table ([the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md)) gains a `nat` output rule keyed on the sandbox uid
     alone, `meta skuid <uid> ip daddr 169.254.169.254 tcp dport 80 dnat to 127.0.0.1:<drawn port>`,
-    and its filter chain admits that loopback port. Every other uid still meets ADR-0068's drop. The
+    and its filter chain admits that loopback port. Every other uid still meets [the cloud host addresses](0068-the-cloud-platforms-host-addresses-root-alone-on-azure-the-metadata-service-for-nobody.md)'s drop. The
     rule is in the ruleset the guest renders and hashes (`net.rs`), so it is in the hash reported on
-    `POST /v1/me/report` (ADR-0029 decision 5), and it is absent when the draw did not pick the
+    `POST /v1/me/report` ([the image pull on a routeless segment](0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md) decision 5), and it is absent when the draw did not pick the
     metadata decoy.
 
     *Amended 2026-11-27: the hash the guest reports is the public one, of the render with the
     decoy ports and the redirect rule left out (`Ruleset::public_sha256`). The hash of the whole
     text would give the draw away: its only unknowns are two to five ports, so whoever reads
     `report.sandbox_ruleset_sha256` (the claim's owner, through `GET /v1/claims/{name}`) could
-    search for them offline, against decision 3. ADR-0029 decision 5's comparison still covers
+    search for them offline, against decision 3. [the image pull on a routeless segment](0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md) decision 5's comparison still covers
     every other rule.*
 
     *Amended 2026-11-27, at implementation: the public hash leaves out everything a draw adds,
     not only the decoy ports and the redirect: also the `denied4` and `denied6` sets and their
     two rules, and the rule that keeps other uids off the decoys. It equals the hash the same
-    claim has under `off`, and ADR-0029's comparison does not cover those lines. The redirect's
+    claim has under `off`, and [the image pull on a routeless segment](0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md)'s comparison does not cover those lines. The redirect's
     chain is `type nat hook output priority -100` (`nft` takes the name `dstnat` on the
     prerouting hook only), and the metadata decoy is drawn only where a route to the address
     exists: with no route a connect fails before any hook. Proven live in a throwaway
@@ -750,7 +750,7 @@ What already exists and shapes the answer:
   `fresh_secs`) does not matter: the VM's network is already cut.
 - **What it does not catch.** A workload that touches only what it was given and sends data out
   only through its own allowed routes, untransformed bait aside, trips nothing. That remains the
-  allowlist's job (ADR-0025, ADR-0030) and, inside a route, roadmap 16's. The `credential` traps
+  allowlist's job ([the egress proxy](0025-phantom-token-egress-proxy.md), [the policy egress](0030-policy-egress-enforced-at-the-gateway.md)) and, inside a route, roadmap 16's. The `credential` traps
   mostly catch generic attacks (malicious packages and injected prompts that scrape any
   environment for `AKIA…`), which is most of them; a mediatore-aware attacker who knows a sandbox
   never holds a real credential ignores them and is left with `port`, `route`, derived decoys and
@@ -776,7 +776,7 @@ What already exists and shapes the answer:
   `crates/mediatore/tests/jail_exec_live.rs`). So the jail cannot list the decoy ports, but it
   can tell that traps are armed: accepted (R-94). The connect-port list is still unreadable.*
 
-  *Amended 2026-11-28: the follow-up is built, [ADR-0077](0077-chaff-ports-a-probe-of-the-ports-the-jail-admits-is-a-use.md). The admitted ports are now the
+  *Amended 2026-11-28: the follow-up is built, [the chaff ports](0077-chaff-ports-a-probe-of-the-ports-the-jail-admits-is-a-use.md). The admitted ports are now the
   proxy's, the decoys, 80 with the metadata decoy, and 16 to 32 chaff ports, any connection to
   which trips, so a sweep that tells admitted ports from refused ones by their errors is a use at
   its first chaff port. The limit narrows and does not close: a probe that fails before any
@@ -805,11 +805,11 @@ What already exists and shapes the answer:
   *Amended 2026-11-27: not yet measured. No figure for the matcher's latency or memory is
   recorded.*
 - **More writes.** One record write and one status write per trip; under `shadow`, at most one
-  status write per claim per batch, bounded as ADR-0064's are.
+  status write per claim per batch, bounded as [the egress summary](0064-a-claims-egress-summarised-on-its-sandboxs-status.md)'s are.
 - **The policy repository's readers can read the deployment catalogue.** They can narrow what an
   attacker would avoid, but not tell which entries a sandbox drew. Accepted, and recorded in the
   threat model with a *Revisit when* (a separate, narrower-read source for the catalogue).
-  *Amended 2026-11-28: superseded with decision 4 by [ADR-0080](0080-the-deployments-trap-catalogue-read-by-the-broker-alone-each-claim-handed-a-slice.md). The catalogue is in no
+  *Amended 2026-11-28: superseded with decision 4 by [the trap catalogue](0080-the-deployments-trap-catalogue-read-by-the-broker-alone-each-claim-handed-a-slice.md). The catalogue is in no
   policy bundle; its readers are the broker's process, the Secret in the broker's namespace and
   the operator's source, and root on one pool VM reads one claim's slice.*
 - **Shadow mode shows part of a live sandbox's draw** to whoever may `get` the sandbox and, for
@@ -818,7 +818,7 @@ What already exists and shapes the answer:
   nothing is exported, so only readers of the sandbox see it; and a tripped sandbox shows it
   until the retention sweep deletes the object (decision 9).*
 - **Workload-chosen strings reach the status** (`denied` and credential-route targets), within
-  the host grammar and the 16-entry bound, as ADR-0064 accepted for refused authorities.
+  the host grammar and the 16-entry bound, as [the egress summary](0064-a-claims-egress-summarised-on-its-sandboxs-status.md) accepted for refused authorities.
 - **The threat-model pass is owed** before this is accepted, and touches: §2 (the guest's trap
   listeners, the proxy's matcher), §3 (the draw as an asset held on the VM; the trip record and
   status), TB-6 (the new route), TB-12 (the proxy reading bodies), TB-2 and TB-9 (the new status
@@ -847,7 +847,7 @@ What already exists and shapes the answer:
 - **Quarantine (the VM kept frozen for inspection).** A compromised VM kept running is a risk of
   its own, and the log stream, the audit line and the status hold the record. Left as an open
   question with a hard upper bound if it ever returns.
-  *Revisited 2026-11-28 by [ADR-0079](0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md): the VM held running and cut, its files
+  *Revisited 2026-11-28 by [the tripped VM hold](0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md): the VM held running and cut, its files
   read-only, for at most four hours, off by default, for a trip the VM contained only.*
 - **Trap knowledge in OTel without the audit line**, or the workload's targets as span
   attributes. Roadmap 15 I-12 and I-4.
@@ -860,7 +860,7 @@ What already exists and shapes the answer:
   differ, counts stay in bounds; every generated credential passes its provider's offline check;
   the matcher catches each encoding and alignment, never forwards a complete value, and holds back
   no more than the longest pattern; the `traps.body: skip` routes match headers only; the trip
-  report's validation; the record and status patches name only their fields (as ADR-0064 pins).
+  report's validation; the record and status patches name only their fields (as [the egress summary](0064-a-claims-egress-summarised-on-its-sandboxs-status.md) pins).
 - Live in `crates/mediatore/tests/jail_exec_live.rs` on the build host: every drawn port trips
   from the jail; a closed loopback port trips when its class is `trip`; after a trip nothing from
   the sandbox uid leaves and no jail process remains, within the recorded figure; containment
@@ -926,7 +926,7 @@ What already exists and shapes the answer:
   avoids every seed still trips within 6 probes at worst, 1.59 on average (reading the seeds
   avoids 19.5% of the traps); with the seeds alone, 6 at worst and 1.81 on average (42.6%
   avoided). The live number is owed, and needs a deployment catalogue, which needs notaio.* *Amended
-  2026-11-28: it no longer needs notaio; ADR-0080's `source: file` provides a deployment
+  2026-11-28: it no longer needs notaio; [the trap catalogue](0080-the-deployments-trap-catalogue-read-by-the-broker-alone-each-claim-handed-a-slice.md)'s `source: file` provides a deployment
   catalogue, and the number is to be measured again with slices.*
 - A red-team check: a script that reads this repository's seeds and avoids every one still trips
   within a bounded number of probes on a sandbox with a deployment catalogue; the number recorded.
@@ -940,16 +940,16 @@ What already exists and shapes the answer:
    *Amended 2026-11-27: moot while the annotation is struck (decision 9).*
 2. Whether a separate, narrower-read source for the deployment catalogue is worth its cost.
    *Amended 2026-11-28: proposed in
-   [ADR-0080](0080-the-deployments-trap-catalogue-read-by-the-broker-alone-each-claim-handed-a-slice.md),
+   [the trap catalogue](0080-the-deployments-trap-catalogue-read-by-the-broker-alone-each-claim-handed-a-slice.md),
    which would supersede decision 4.*
-   *Amended 2026-11-28: answered yes; ADR-0080 is accepted and supersedes decision 4.*
+   *Amended 2026-11-28: answered yes; [the trap catalogue](0080-the-deployments-trap-catalogue-read-by-the-broker-alone-each-claim-handed-a-slice.md) is accepted and supersedes decision 4.*
 3. Quarantine, if a responder's need for a live VM proves real. *Amended 2026-11-28: proposed
-   in [ADR-0079](0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md).*
-   *Amended 2026-11-28: answered; ADR-0079 is accepted and implemented, off by default.*
+   in [the tripped VM hold](0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md).*
+   *Amended 2026-11-28: answered; [the tripped VM hold](0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md) is accepted and implemented, off by default.*
 4. Whether roadmap 16's attribution should add the tripping binary to the event, and under which
    `source`. *Amended 2026-11-28: proposed in
-   [ADR-0081](0081-a-trip-names-the-executable-that-took-the-bait.md).*
-   *Amended 2026-11-28: answered yes; ADR-0081 is accepted and implemented. The executable is a
+   [the trip attribution](0081-a-trip-names-the-executable-that-took-the-bait.md).*
+   *Amended 2026-11-28: answered yes; [the trip attribution](0081-a-trip-names-the-executable-that-took-the-bait.md) is accepted and implemented. The executable is a
    field of its own, `process`, on `port`, `route`, `credential` and `denied` events; `source`
    is unchanged (it says whose value the target is).*
 5. *Added 2026-11-27.* The `traps` section and `traps.body` in notaio's bundles (decisions 4 and
@@ -958,7 +958,7 @@ What already exists and shapes the answer:
    `private_range` see more (decision 10). *Amended 2026-11-27: the maintainer's follow-up is
    an ADR for chaff ports, admitted by Landlock with nothing listening, any use of which
    trips, which also answers the limit stated under "What it does not catch". *Answered
-   2026-11-28 by [ADR-0077](0077-chaff-ports-a-probe-of-the-ports-the-jail-admits-is-a-use.md).**
+   2026-11-28 by [the chaff ports](0077-chaff-ports-a-probe-of-the-ports-the-jail-admits-is-a-use.md).**
 7. *Added 2026-11-27.* A record at the broker of a body the proxy refused because it could not
    scan it (decision 6, amended): it needs a change to the wire types, such as a `denied`
    class of its own.
@@ -967,5 +967,5 @@ What already exists and shapes the answer:
 
 The actors past the jail (a process outside it holding the claim SVID, root on a pool VM, a
 compromised gateway process) are
-[ADR-0070](0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)'s, which adds the
+[the tripwires beyond the sandbox](0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)'s, which adds the
 kinds `protocol` and `segment` and the source `peer` to decisions 2 and 8.

@@ -22,7 +22,7 @@ the identities of [ADR-0004](0004-spiffe-identity-scheme.md) or what the jail mo
 
 ## Context
 
-`workload.image` has been an OCI reference since ADR-0008, and every guide says the guest
+`workload.image` has been an OCI reference since [the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md), and every guide says the guest
 unpacks it into `/mnt/sandbox/rootfs`. The guest did not: `guest.rs` required a rootfs to
 be there already and refused the claim otherwise ("unpacking is not wired yet"). A pool
 member therefore ran nothing unless its image had been baked with the workload inside,
@@ -34,8 +34,8 @@ bound, no `nosuid`, no `nodev`, world-traversable, wiped by `remove_dir_all` at 
 write to `/work` at all.
 
 What the guest can rely on: it runs as root on a Kairos member whose disk is the image's
-(ADR-0019), the member is destroyed when the claim ends (banlieue owns the lifecycle,
-ADR-0008 decision 9), one claim binds to one member, and the member reaches the broker
+([the guest ready signal](0019-guestready-after-attestation-and-registration.md)), the member is destroyed when the claim ends (banlieue owns the lifecycle,
+[the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md) decision 9), one claim binds to one member, and the member reaches the broker
 and the segment's egress but holds no credential for anything else. What the guest cannot
 rely on: a container runtime in the VM (none is baked, and none should be, the jail is
 `nsjail`), or the image being small.
@@ -50,7 +50,7 @@ rely on: a container runtime in the VM (none is baked, and none should be, the j
    `nsjail`'s own mount namespace, where the mount point's mode is irrelevant. Inside it
    `rootfs/` is root's, mode 0755, and `work/` belongs to the sandbox user, mode 0700, so
    `/work` is writable by exactly the uid the jail runs as. *Amended 2026-10-31:* the mode
-   was 0700 until the live proof, where the egress proxy of ADR-0025, the sandbox user's
+   was 0700 until the live proof, where the egress proxy of [the egress proxy](0025-phantom-token-egress-proxy.md), the sandbox user's
    process outside the jail, could not reach its routes and phantom files in `egress/`
    under that root; the execute bits for group and other are what it needs, and the
    mount point itself is in the image (`install -d /mnt/sandbox`, `image/Dockerfile`),
@@ -61,7 +61,7 @@ rely on: a container runtime in the VM (none is baked, and none should be, the j
 2. **The guest pulls the image itself, over HTTPS, with the distribution API.** No
    `skopeo`, `umoci` or `podman` in the VM: the guest speaks the OCI distribution
    protocol with the `reqwest` it already has, roots from WebPKI (`webpki-roots`, the
-   rustls on aws-lc-rs of ADR-0007), as an anonymous client that follows the registry's
+   rustls on aws-lc-rs of [the broker identity and mutual TLS](0007-broker-identity-and-spiffe-mtls.md)), as an anonymous client that follows the registry's
    bearer challenge (`WWW-Authenticate: Bearer realm=…,service=…,scope=…`) once. It
    fetches the manifest with both OCI and Docker media types accepted, selects
    `linux/<the member's architecture>` from an index, and downloads the layers in
@@ -88,16 +88,16 @@ rely on: a container runtime in the VM (none is baked, and none should be, the j
    or through a symbolic link, is an error, not a skip: the image is refused. setuid,
    setgid and sticky bits are dropped (the mount is `nosuid` as well), device nodes and
    fifos are skipped (`nodev`), ownership is not preserved (root owns the rootfs; the
-   jail runs one uid, as the read-only chroot of ADR-0014), extended attributes are not
+   jail runs one uid, as the read-only chroot of [the one binary](0014-one-binary-roles-as-subcommands.md)), extended attributes are not
    unpacked. Hard links and symbolic links are kept; the jail's chroot resolves them
    inside.
 
 5. **The pull is root's, before the ruleset.** The sequence is: user, mount, rootfs,
    ruleset, jail. The registry is a destination of the guest's, not the workload's, so
-   nothing in the sandbox uid's chain of ADR-0020 admits it. The root egress chain of
+   nothing in the sandbox uid's chain of [the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md) admits it. The root egress chain of
    roadmap 06 will have to admit the registry, which is now a known input to that item.
-   *Done 2026-11-04 by ADR-0029 (`image/host-table` admits the declared registries to uid
-   0, read from `/etc/mediatore/registries`) and 2026-11-15 by ADR-0038 (the relay's
+   *Done 2026-11-04 by [the image pull on a routeless segment](0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md) (`image/host-table` admits the declared registries to uid
+   0, read from `/etc/mediatore/registries`) and 2026-11-15 by [the registry leg](0038-the-pull-reaches-the-operators-registry-through-a-fourth-relay-leg.md) (the relay's
    registry leg, to uid 0 alone).*
 
 6. **Any failure fails the claim before the jail.** An unreachable registry, a refused
@@ -113,7 +113,7 @@ rely on: a container runtime in the VM (none is baked, and none should be, the j
    by the broker is a roadmap 06 follow-up; the shape it needs (the broker returns it on
    `GET /v1/me`, the guest uses it once and keeps nothing) is a token-shape change and
    gets its own ADR. *Done as
-   [ADR-0022](0022-registry-pull-credentials-from-the-broker.md).*
+   [the registry pull credentials](0022-registry-pull-credentials-from-the-broker.md).*
 
 ## Consequences
 
@@ -123,11 +123,11 @@ rely on: a container runtime in the VM (none is baked, and none should be, the j
   sequence of decision 5 and no longer asks for a pre-populated rootfs. Two crates enter
   the graph: `tar` and `flate2` (its Rust back end), both permissive.
 - The image needs nothing new: `mount` and `umount` are util-linux, and the pull is the
-  one binary's. ~~The segment's firewall (ADR-0010 decision 4) must let the members reach
+  one binary's. ~~The segment's firewall ([no inbound to sandboxes](0010-no-inbound-to-sandboxes.md) decision 4) must let the members reach
   the registry, which [the deploying guide](../guides/deploying.md) now lists beside the
   broker and the audiences' endpoints.~~ *Amended 2026-11-04 by
-  [ADR-0029](0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md): the
-  segment of banlieue ADR-0109 routes nowhere, so a gateway-era pool pulls from a registry
+  [the image pull on a routeless segment](0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md): the
+  segment of a banlieue decision routes nowhere, so a gateway-era pool pulls from a registry
   on the segment, declared on both sides, and nothing else; the guest trusts the mirror's
   CA beside the Mozilla roots when told (`MEDIATORE_REGISTRY_CA`).*
 - Tests: the reference grammar, the mount arguments and the layout are unit-tested; the

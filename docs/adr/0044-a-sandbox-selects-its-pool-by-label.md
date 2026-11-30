@@ -22,14 +22,13 @@ before claiming, with no view of capacity: in a namespace with several interchan
 empty pool while its neighbour holds Ready members. Erick's requirement, 2026-11-16: a claim
 is made across all the namespace's pools unless the requester narrows it.
 
-banlieue ADR-0132 (2026-11-16) gives the claim what this needs:
+A banlieue decision (2026-11-16) gives the claim what this needs:
 
 - `spec.poolRef` becomes optional beside a new `spec.poolSelector`, a `LabelSelector`
   matched against `VirtualMachinePool` labels in the claim's namespace; exactly one of the
   two, enforced by CEL on the claim (`has(self.poolRef) != has(self.poolSelector)`);
 - `poolSelector: {}` is the explicit spelling of "any pool in this namespace"; a claim with
-  neither field is refused, never read as "any" (the "never all by default" rule of banlieue
-  ADR-0130 and ADR-0131);
+  neither field is refused, never read as "any" (the "never all by default" rule of a banlieue decision and ADR-0131);
 - the controller ranks the members of every matched pool as one set and records the pool
   the bound member came from in `status.poolRef`;
 - `Pending` gains the reason `NoPoolMatches` beside `PoolNotFound` and `NoMemberAvailable`.
@@ -76,12 +75,12 @@ In Rust, `VirtualMachineClaimSpec.pool_ref` is now `Option<LocalObjectReference>
    pool or prints the selector.
 
 6. **The namespace boundary does not move.** A selector is matched in the sandbox's
-   namespace, which is the claim's (ADR-0008: `sandboxes.namespace` in `mediatore.yaml`),
+   namespace, which is the claim's ([the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md): `sandboxes.namespace` in `mediatore.yaml`),
    because banlieue matches it there. Who may claim from a pool is still the namespace RBAC
-   question of ADR-0008 decision 5 and banlieue ADR-0047 decision 10; a selector can reach
+   question of [the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md) decision 5 and a banlieue decision decision 10; a selector can reach
    no pool a `poolRef` in the same namespace could not already name.
 
-   *Amended by [ADR-0046](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) (2026-11-17):* the claim's namespace is no longer always
+   *Amended by [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) (2026-11-17):* the claim's namespace is no longer always
    `sandboxes.namespace`; with `sandboxes.namespaces` set it is the one the caller names and is
    in the groups of. For a request through the broker, "who may claim" is that per-namespace group
    check; the Kubernetes RBAC answer stands for the declarative path. A selector and a `poolRef`
@@ -106,9 +105,9 @@ In Rust, `VirtualMachineClaimSpec.pool_ref` is now `Option<LocalObjectReference>
   banlieue tree before the tag existed.
 - **A pool's labels now steer sandboxes.** Whoever may edit a pool's labels can move it into
   or out of a selector. That principal can already edit the pool's template and image, so
-  this adds no power (banlieue ADR-0132); the threat model records it.
+  this adds no power (a banlieue decision); the threat model records it.
 - **Not done here.** The CLI does not offer `matchExpressions`; selection across namespaces,
   weighting and locality are banlieue's to decide first, and none is decided. *2026-11-18:*
-  banlieue ADR-0135 decided the ranking among the matched pools' members, and
-  [ADR-0047](0047-a-sandbox-chooses-its-member-by-strategy.md) carries that choice,
+  a banlieue decision decided the ranking among the matched pools' members, and
+  [the member selection](0047-a-sandbox-chooses-its-member-by-strategy.md) carries that choice,
   `spec.selection.strategy`, the same way this ADR carries the selector.

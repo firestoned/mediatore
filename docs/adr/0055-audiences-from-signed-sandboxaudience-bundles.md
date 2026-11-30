@@ -30,15 +30,15 @@ What is true today, read in the source:
   once (`crates/mediatore/src/main.rs`). Adding an audience, rotating a credential or narrowing a
   rule is a broker rollout.
 - **The definition is unsigned.** Everything else on the authorization path is verified: the
-  grant comes from notaio's signed bundle (ADR-0026, ADR-0053 phase 2), the ceiling is signed by
-  Security (notaio ADR-0015). The definition is trusted from whoever can write one ConfigMap.
-- **The definition is global.** One list for every namespace; ADR-0053 phase 1 scoped a shared
+  grant comes from notaio's signed bundle ([the policy bundles](0026-notaio-bundles-verified-in-shadow.md), ADR-0053 phase 2), the ceiling is signed by
+  Security (a notaio decision). The definition is trusted from whoever can write one ConfigMap.
+- **The definition is global.** One list for every namespace; [the namespace-scoped audience](0053-an-audience-scoped-to-namespaces-each-with-its-own-rules.md) phase 1 scoped a shared
   definition per namespace, but a team cannot bring a credential of its own.
 
 The platform this serves is one where each team runs its own delivery: a team that pushes images
 to its registry with a service id it already holds in its own OpenBao should be able to use that
 credential from its sandboxes without the platform team holding it, and without a restart of
-anything. notaio ADR-0020 defines `SandboxAudience`, platform or team by namespace, and signs it.
+anything. A notaio decision defines `SandboxAudience`, platform or team by namespace, and signs it.
 This ADR is how the broker reads it.
 
 ## Decision
@@ -59,10 +59,10 @@ This ADR is how the broker reads it.
    `sandboxes.namespace`) and in every policy namespace (`policy.namespaces`: a team audience is
    granted by a policy of its own namespace, and the watcher reconciles a sandbox wherever it is
    created), with a reflector beside the one that reads policy bundles and under the same `Role`. An envelope is admitted
-   only if it verifies under notaio ADR-0002 decision 5 with the audience payload type
+   only if it verifies under a notaio decision decision 5 with the audience payload type
    (`application/vnd.firestoned.sandboxaudience.bundle.v1+json`), a trusted key, the schema, the
    digest, the lifetime and a version floor kept per audience namespace and name with the rules of
-   notaio ADR-0008, persisted like the policy floor: under notaio's floor name `audience/<name>`,
+   a notaio decision, persisted like the policy floor: under notaio's floor name `audience/<name>`,
    which no policy name can take, and in the Kubernetes store as a `PolicyFloor` named `aud-` and a
    hash of the namespace and that name (one label with no dot, where every policy floor's name has
    one), whose spec a read checks against the floor asked for. **The CRD is never read**; nor is any field of
@@ -80,7 +80,7 @@ This ADR is how the broker reads it.
    later one, never assumed present. Every reader asks `catalog.resolve(namespace, name)`: a team audience of that name in that namespace,
    else a platform audience of that name, else none. Both present is a refusal, never resolved by
    order, and logged with the two namespaces. notaio refuses one side of every collision on a name
-   or an endpoint (`L024`, `L025`; notaio ADR-0020 decision 6 as amended 2026-11-21), by each
+   or an endpoint (`L024`, `L025`; a notaio decision decision 6 as amended 2026-11-21), by each
    audience's standing: a new audience (never published) always loses and refuses nothing; a
    changed one (published, then edited) gives way to a stable one; of two changed audiences of
    different tenants the platform's is kept and the team's refused; two of the same kind, or two
@@ -96,9 +96,9 @@ This ADR is how the broker reads it.
    the gateway's allowlist and its inject routes, and the shadow comparison.
 
 3. **A team audience is locked to its namespace, here as at notaio.** It resolves only for a
-   claim whose record namespace (`ClaimRecord.namespace`, ADR-0046 decision 9) is the audience's
+   claim whose record namespace (`ClaimRecord.namespace`, [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) decision 9) is the audience's
    namespace, and is granted only by a bundle of a policy in that same namespace: a policy reached
-   through `policy.sources` (ADR-0054) may grant platform audiences, never another namespace's
+   through `policy.sources` ([the policy namespaces](0054-which-policies-a-namespace-may-name.md)) may grant platform audiences, never another namespace's
    team audience. An audience outside that reads as one that does not exist (`unknown_audience`,
    `audience <a> is not configured`), so a refusal tells a tenant nothing about another tenant's
    audiences.
@@ -116,14 +116,14 @@ This ADR is how the broker reads it.
    a zero `maxTtlSeconds`; each with one `warn` line naming the audience and the rule, never the
    reference. An endpoint shared with another audience visible from the same namespace is refused
    when resolved, for both audiences and from that namespace (decision 2). A `secretRef` or `caRef` carries no namespace
-   (notaio ADR-0020) and the broker resolves it in the audience's own namespace, whatever the
+   (a notaio decision) and the broker resolves it in the audience's own namespace, whatever the
    bundle says elsewhere. A platform audience must come from `platform_namespace` and nowhere
    else.
 
-   *Amended 2026-11-28 (notaio v0.9.1, its ADR-0022): a definition's `role` is read. A
+   *Amended 2026-11-28 (notaio v0.9.1, its [the registry pull credentials](0022-registry-pull-credentials-from-the-broker.md)): a definition's `role` is read. A
    `role: registry` definition must name at least one endpoint and have at least one rule, every
    one `GET` or `HEAD` under `/v2/` (notaio's `L037`), or it is not taken (`L037`); taken, it is
-   a registry audience exactly as ADR-0063 has one in the file.*
+   a registry audience exactly as [the image pull through the proxy](0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md) has one in the file.*
 
    notaio publishes audience bundles only once `NOTAIO_AUDIENCE_PLATFORM_NAMESPACE` is set; until
    then it reconciles no `SandboxAudience` and policies behave as before. So a deployment turns
@@ -142,7 +142,7 @@ This ADR is how the broker reads it.
      `resourceNames` would grant every Secret in the namespace, so the component ships a name that
      matches nothing and each overlay replaces the list.
    - **`openbao`** (platform audiences only): a KV v2 read (`GET /v1/<mount>/data/<path>`) with the
-     identity the broker already uses for OpenBao (ADR-0015, Kubernetes auth), configured under
+     identity the broker already uses for OpenBao ([the transit sealer](0015-transit-sealer.md), Kubernetes auth), configured under
      `policy.audience_definitions.openbao` (`url`, `ca_file`, `role`, `auth_mount`, `token_file`,
      `https` outside `dev_mode`), under a policy that grants `read` on the platform's audience paths
      and nothing else. The login happens at start, so a wrong URL, CA or role stops the start.
@@ -152,34 +152,34 @@ This ADR is how the broker reads it.
      refusing) until a read succeeds; a source that changed drops the old value at once. Each
      transition is logged once, with the audience and the kind of failure (`not found`, `denied`,
      `unavailable`, `malformed`), never the Secret's name, the path or the value. The value is held
-     as ADR-0032 holds one (a type that prints redacted, never logged, never in a bundle or a
+     as [the operator-held credential](0032-operator-held-credentials-as-an-audience-backend.md) holds one (a type that prints redacted, never logged, never in a bundle or a
      route); it is not zeroized when replaced.
    - Under `shadow` the credentials are read too and only the outcome is logged, so the RBAC and
      the OpenBao policy are proven before `bundles` serves from them.
 
 6. **Placement, format and rules are the definition's.** `placement` decides gateway or proxy
-   (ADR-0040), `format` bearer or basic (ADR-0041), `header` and `extraHeaders` what is set. The
+   ([the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)), `format` bearer or basic ([the requester credential](0041-a-requesters-own-username-and-password-or-token-from-the-os-credential-store.md)), `header` and `extraHeaders` what is set. The
    definition's `rules` are the ceiling every grant must sit inside (ADR-0053 phase 2's effective
    grant, with the definition in the place of the file's top-level `rules`). For a platform audience
    that ceiling is the platform's; for a team audience it is the team's, and the independent bound
    is Security's `ExposureCeiling`, which must cover the definition's endpoints for any policy that
-   grants it (notaio ADR-0020 decision 8).
+   grants it (a notaio decision decision 8).
    A grant's `endpoints` must be a subset of the definition's and an empty list reaches nothing;
    its `rules` must sit inside the definition's and an empty list means the definition's (notaio
    `L028` refuses a wider grant; the broker filters what is outside, as `effective_grant` does
    today, so neither side alone is trusted).
    Until the platform namespace and a claim's own namespace have completed their first list, the
    catalog cannot say an audience is missing: the API answers `503 audiences_not_synced` and the
-   watcher holds the sandbox, as it does for unread policy bundles (ADR-0054 decision 4).
+   watcher holds the sandbox, as it does for unread policy bundles ([the policy namespaces](0054-which-policies-a-namespace-may-name.md) decision 4).
 
    Not served yet, and refused at admission with `NotBuilt` rather than served without it: a
    definition with a `caRef` (no CA ConfigMap is read yet) and an operator-held credential in
-   `basic` format. ADR-0043's check that a sandbox pulling from a gateway-placed registry names
+   `basic` format. [the person registry credential](0043-a-persons-registry-credential-is-placed-at-the-gateway-the-vm-never-sees-it.md)'s check that a sandbox pulling from a gateway-placed registry names
    that registry's audience is derived from `audiences[]` and is not made under `bundles`; the
    pull fails later instead.
 
 7. **What a running claim sees.** A change reaches a claim at its next use: its next token, its
-   next `GET /v1/me`, the gateway's next ask after its fresh window (ADR-0028). An audience
+   next `GET /v1/me`, the gateway's next ask after its fresh window ([the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md)). An audience
    withdrawn, expired or no longer resolvable is gone at that point: no token, no route, the
    gateway refusing; the claim itself is not released, as ADR-0053 decision 12 has it for a grant.
 
@@ -198,7 +198,7 @@ This ADR is how the broker reads it.
 9. **Deprecated, then removed.** `audiences[]` in `mediatore.yaml`, with ADR-0053 phase 1's
    `namespaces` map and `secret_file`, is deprecated by this ADR: kept under `config` and `shadow`,
    refused under `bundles`, removed in a later release once `bundles` is the default. Registries
-   keep their place in the file until ADR-0063 (with gateways, a registry is an audience marked
+   keep their place in the file until [the image pull through the proxy](0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md) (with gateways, a registry is an audience marked
    `role: registry`); the ADR-0060 named here on 2026-11-20 was never written.
 
 10. **Start checks and logs.** `shadow` and `bundles` require `policy.trusted_keys` and
@@ -211,12 +211,12 @@ This ADR is how the broker reads it.
 | Threat | STRIDE | Control (to be built) |
 | --- | --- | --- |
 | An audience definition changed by whoever can write an object in the cluster | T/E | Only signed bundles are read (decision 1); the CRD is never read |
-| A policy bundle replayed as an audience bundle, or the reverse | S/T | The payload type is checked before the signature (notaio ADR-0002 decision 5); DSSE signs the type |
-| An old definition replayed after a tightening | T | The version floor per audience, persisted (notaio ADR-0008) |
+| A policy bundle replayed as an audience bundle, or the reverse | S/T | The payload type is checked before the signature (a notaio decision decision 5); DSSE signs the type |
+| An old definition replayed after a tightening | T | The version floor per audience, persisted (a notaio decision) |
 | A team audience used from another namespace, or granted by a mapped policy | E | Decision 3, at every reader through `AudienceCatalog::resolve` |
 | A team audience shadows a platform audience's name | S/T | `resolve` refuses both present (decision 2) |
 | A team audience points the broker at another team's or the platform's credential | I/E | Decision 4: same-namespace `secretRef` only, OpenBao refused for teams; RBAC `resourceNames` per namespace (decision 5) |
-| A team audience opens egress Security did not approve | E | Security's ceiling over the definition's endpoints (notaio ADR-0020 decision 8); the grant is still required |
+| A team audience opens egress Security did not approve | E | Security's ceiling over the definition's endpoints (a notaio decision decision 8); the grant is still required |
 | Two audiences on one endpoint, so the gateway places the wrong credential | I | Both refused at `resolve` from every namespace that sees both (decisions 2 and 4) |
 | The broker reads every Secret in a team namespace | I | `Role` with `resourceNames`, created at onboarding, never by the broker |
 | A credential source fails and the audience serves an old credential forever | T/D | Two refresh periods, then unusable (decision 5) |
@@ -235,7 +235,7 @@ This ADR is how the broker reads it.
 - **New dependencies and RBAC**: a notaio release with `SandboxAudience` and its pin here; a KV
   read on OpenBao; `get`/`list`/`watch` on named Secrets in team namespaces. No write verb is
   added.
-- **The largest refactor of the API crate since ADR-0034**: every per-audience map becomes the
+- **The largest refactor of the API crate since [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md)**: every per-audience map becomes the
   catalog. The tests that build `AppState` gain a catalog builder in `mediatore-testkit`.
 - **CALM:** a relationship from the watcher to the audience bundles, the credential reads (Secrets,
   OpenBao KV) as flows, the audience node's source. **Threat model:** a full pass after

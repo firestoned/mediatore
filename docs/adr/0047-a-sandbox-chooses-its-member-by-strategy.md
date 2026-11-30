@@ -15,14 +15,14 @@ selector.
 
 ## Context
 
-With ADR-0044 a sandbox claims across every pool its selector matches, and banlieue picks the
+With [the pool selection](0044-a-sandbox-selects-its-pool-by-label.md) a sandbox claims across every pool its selector matches, and banlieue picks the
 member: Ready and unclaimed, current image revision first, then the one Ready longest. That
 order has no notion of where a member runs. In a namespace whose pools sit on several hosts
 (one per host, as in the homelab), claims drain whichever host holds the longest-Ready
 members, and a person who holds several sandboxes may find them all on one host, so one host's
 failure takes all of their work.
 
-banlieue ADR-0135 (released in banlieue v0.5.10) gives the claim a choice:
+A banlieue decision (released in banlieue v0.5.10) gives the claim a choice:
 
 - `spec.selection` is an optional struct on `VirtualMachineClaimSpec` with one field,
   `strategy`, an enum: `LongestReady` (the default, and the order every claim used before),
@@ -55,9 +55,9 @@ opposite of `Spread`, is named in banlieue's ADR as a later candidate and does n
 
 2. **An absent `selection` stays absent.** mediatore writes no default: a sandbox or a request
    without one produces a claim without one, which banlieue reads as `LongestReady`, the
-   order every claim had before. This differs from ADR-0044 decision 2 on purpose: an omitted
+   order every claim had before. This differs from [the pool selection](0044-a-sandbox-selects-its-pool-by-label.md) decision 2 on purpose: an omitted
    pool was refused because "neither" and "any" are different requests, but an omitted
-   strategy has one meaning, written down in banlieue ADR-0135 decision 1, and is what every
+   strategy has one meaning, written down in a banlieue decision decision 1, and is what every
    existing sandbox already means. No sandbox or request written so far changes behaviour.
 
 3. **`ClaimRequest` carries `selection: Option<Selection>`, `Selection.strategy` a
@@ -65,7 +65,7 @@ opposite of `Spread`, is named in banlieue's ADR as a later candidate and does n
    the proto crate is shared with the client and the guest and depends on nothing of kube's;
    the broker converts them when it creates the sandbox (`claim_selection_of`,
    `crates/mediatore-claims/src/sandbox.rs`). The values are spelled as banlieue spells them
-   (`LongestReady`, `MostAvailable`, `Spread`), as ADR-0044 spells the selector's operators,
+   (`LongestReady`, `MostAvailable`, `Spread`), as [the pool selection](0044-a-sandbox-selects-its-pool-by-label.md) spells the selector's operators,
    so a body, a sandbox and a claim read the same. A body naming a strategy the broker does
    not know fails to parse and is refused with `422` before anything is created; the broker
    never maps an unknown value to a default.
@@ -75,16 +75,16 @@ opposite of `Spread`, is named in banlieue's ADR as a later candidate and does n
    not a default the CLI invents.
 
 5. **The outcome is on the claim, not duplicated.** Which strategy chose the member and from
-   which domain is the message of the claim's `Bound` condition (banlieue ADR-0135 decision 6),
+   which domain is the message of the claim's `Bound` condition (a banlieue decision decision 6),
    readable with `kubectl` by whoever can read the claim. `AgentSandboxStatus` and
    `ClaimResponse` gain nothing: banlieue added no status field, and parsing a condition's
    message to mirror it would be a contract on prose. If banlieue later records the choice in
-   a field, mirroring it is an amendment to this ADR, as `status.poolRef` was to ADR-0008.
+   a field, mirroring it is an amendment to this ADR, as `status.poolRef` was to [the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md).
    The reconciler's and the API's "claim created" log lines name the strategy, or `default`.
 
 6. **The namespace boundary and the pool boundary do not move.** A strategy orders the
    members a pool selector or a `poolRef` already reaches, inside the sandbox's namespace
-   (ADR-0044 decision 6, as amended by ADR-0046). It cannot reach a member, a pool or a host
+   ([the pool selection](0044-a-sandbox-selects-its-pool-by-label.md) decision 6, as amended by [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)). It cannot reach a member, a pool or a host
    the request could not already be bound to; it only says which of them first. `Spread`
    reads the subject's own members (the annotations a bind writes), never another subject's,
    so no strategy lets one requester learn where another's sandboxes run.
@@ -110,7 +110,7 @@ opposite of `Spread`, is named in banlieue's ADR as a later candidate and does n
 - **The core cluster's banlieue admission policy moves with it.** banlieue's claim-subject
   `ValidatingAdmissionPolicy` of v0.5.10 is what makes `spec.selection` immutable on the claim
   and lets a claim carrying it be updated at all; an older policy denies the update. Upgrading
-  the core cluster to banlieue v0.5.10 re-applies that policy with the CRDs, as ADR-0044
+  the core cluster to banlieue v0.5.10 re-applies that policy with the CRDs, as [the pool selection](0044-a-sandbox-selects-its-pool-by-label.md)
   already requires for v0.5.9.
 - **A requester chooses placement among what they could already have.** `Spread` and
   `MostAvailable` let a requester influence which host their member comes from, inside the

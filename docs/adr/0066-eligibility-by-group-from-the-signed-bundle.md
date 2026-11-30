@@ -20,7 +20,7 @@ broker applies, so the threat-model pass is part of done.
 ## Context
 
 A policy's `spec.subjects.groups` says which identity provider groups may claim a sandbox under it.
-Nothing reads it. ADR-0054 decision 7 says so in as many words: "Nothing in the tree reads a policy's
+Nothing reads it. [the policy namespaces](0054-which-policies-a-namespace-may-name.md) decision 7 says so in as many words: "Nothing in the tree reads a policy's
 subjects." Until it is read, **whoever may place a sandbox in a namespace may name every policy that
 namespace draws from.** The two gates that exist are exact and independent of any policy:
 
@@ -30,17 +30,17 @@ namespace draws from.** The two gates that exist are exact and independent of an
 That is coarse. An operator that wants one namespace's members to hold a read-only policy and a
 subset to hold a read-write one has no way to say so.
 
-ADR-0054 gave the reasons the check must not read the `SandboxPolicy` object: it is unsigned cluster
-state. The groups have to arrive in the signed bundle. notaio ADR-0024 puts them there, in bundle
+[the policy namespaces](0054-which-policies-a-namespace-may-name.md) gave the reasons the check must not read the `SandboxPolicy` object: it is unsigned cluster
+state. The groups have to arrive in the signed bundle. A notaio decision puts them there, in bundle
 schema v4.
 
-A policy composed of others (notaio ADR-0023) is one policy to the broker: its `subjects` are its
+A policy composed of others (a notaio decision) is one policy to the broker: its `subjects` are its
 own, signed as the effective content, and notaio refuses a composite whose groups are wider than any
 include's (`L033`) before it signs. So the broker never combines lists and never reads an include.
 
 What stays as it is, and why:
 
-- **Matching is exact and case-sensitive** (ADR-0046 decision 2, `groups_intersect`). A group's
+- **Matching is exact and case-sensitive** ([the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) decision 2, `groups_intersect`). A group's
   spelling is the connector's: one group is `NAME` through LDAP or Entra and `org:NAME` through
   GitHub. Normalising would make two groups of different organisations the same group.
 - **The declarative path.** A sandbox created straight through the Kubernetes API is governed by
@@ -51,7 +51,7 @@ What stays as it is, and why:
 1. **A mode, `policy.eligibility: off | shadow | enforce`, default `off`.** `off` is today's behaviour,
    byte for byte: nothing is read or checked. `shadow` evaluates the rule and logs the finding without
    refusing. `enforce` refuses. Each environment moves on its own, shadow first, as `policy.egress`
-   and `policy.audiences` do (ADR-0030). A value outside the three is a start error, never a default.
+   and `policy.audiences` do ([the policy egress](0030-policy-egress-enforced-at-the-gateway.md)). A value outside the three is a start error, never a default.
 
 2. **The rule, at claim creation.** The requester must hold at least one of the policy's groups, by
    `groups_intersect` against the groups the broker already has (`Validated.groups`, the same source as
@@ -63,17 +63,17 @@ What stays as it is, and why:
      does no composition and checks no include.
 
 3. **Only a v4 bundle can carry the answer, and a bundle without it is never open.** The verifier
-   accepts schema v3 and v4 (notaio ADR-0024 decision 6: consumers first). Under `enforce`, a policy
+   accepts schema v3 and v4 (a notaio decision decision 6: consumers first). Under `enforce`, a policy
    whose verified bundle is v3, so with no `subjects`, refuses the claim with `P016`
    (`policy_without_subjects`); under `shadow` it reports `P016`. A missing list is never read as
-   permission. The floor (ADR-0008, ADR-0026 decision 4) already refuses a replayed older version,
+   permission. The floor ([the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md), [the policy bundles](0026-notaio-bundles-verified-in-shadow.md) decision 4) already refuses a replayed older version,
    because notaio keeps the version monotonic across the schema change.
 
 4. **Spelling is unchanged.** A policy lists each spelling it wants to admit, exactly as the namespace
-   map does (ADR-0046 decision 2). No prefix is stripped. The broker never guesses what a connector
+   map does ([the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) decision 2). No prefix is stripped. The broker never guesses what a connector
    meant. A bare group does not match its prefixed twin, and the reverse.
 
-5. **What a refusal says.** `403`, with a body that names no group and no policy's list, as ADR-0046
+5. **What a refusal says.** `403`, with a body that names no group and no policy's list, as [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)
    does for the issuer gate. The finding in `shadow` and the log line in `enforce` carry the policy's
    name and namespace and the requester's subject, never the groups of either side.
 
@@ -98,12 +98,12 @@ What stays as it is, and why:
 
    Both are reported under `shadow` and refuse under `enforce`.
 
-*Note of 2026-11-27, from [ADR-0074](0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md)
+*Note of 2026-11-27, from [the namespace issuers](0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md)
 decision 8 (implemented that day):* a group name is unique only inside the issuer that gave it.
 This ADR reads a policy's `subjects.groups`, names with no issuer, on the requester's token. It
 runs after the namespace gate, so the token's issuer is already one the namespace's entry
 lists; where the entry lists one issuer that is sufficient, and where it lists several the
-bundle's names are read from each, as ADR-0074 decision 4 says of the map. That is the floor this
+bundle's names are read from each, as [the namespace issuers](0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md) decision 4 says of the map. That is the floor this
 ADR inherits. Whether a bundle should carry an issuer per group is decided here, with notaio's
 schema, before this ADR is implemented.
 
@@ -127,7 +127,7 @@ from the text above, these amendments say how, and they win.
 
 2. **What notaio's schema v4 carries (notaio v0.9.0, `sandboxpolicy-bundle`).** `content.subjects`
    is `Option<Subjects>`, and `Subjects` is `{ groups: Vec<String> }` (`members.rs`): identity
-   provider group names, sorted, matched exactly, `[]` meaning nobody (notaio ADR-0024 decision 1).
+   provider group names, sorted, matched exactly, `[]` meaning nobody (a notaio decision decision 1).
    It holds **no user subject and no issuer per group.** So:
    - eligibility is by group only; there is no "by subject" rule to build;
    - the question of the 2026-11-27 note is answered by the schema: a bundle's group carries no
@@ -138,21 +138,21 @@ from the text above, these amendments say how, and they win.
      judged (`P016`), never as open.
    - a v3 bundle is read as before and is not judged (`P016`), as decision 3 says for `shadow`.
 
-3. **The spelling: the upstream's, unchanged (decision 4, ADR-0073 decision 4, ADR-0074).** The
+3. **The spelling: the upstream's, unchanged (decision 4, [the qualified groups](0073-groups-qualified-by-issuer-when-the-broker-trusts-several.md) decision 4, [the namespace issuers](0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md)).** The
    requester's groups are `Validated.groups`, the groups of the validated token byte for byte: the
    same list the issuer gate and the namespace gate read. The `subject_prefix` is never added or
-   stripped: ADR-0073 qualifies groups in the tokens the broker mints and nowhere else ("the
+   stripped: [the qualified groups](0073-groups-qualified-by-issuer-when-the-broker-trusts-several.md) qualifies groups in the tokens the broker mints and nowhere else ("the
    broker's own decisions keep the upstream spelling"), and this is one of the broker's own
    decisions. A bundle listing `dex:team-a` does not match a Dex token's `team-a`, nor the reverse.
    The check runs after the namespace gate, so under `sandboxes.namespaces` the token's issuer is
-   one the entry lists (ADR-0074 decision 1), and a name listed by the bundle is read from each of
-   those issuers (ADR-0074 decision 4). Under the single-namespace form there is no per-namespace
+   one the entry lists ([the namespace issuers](0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md) decision 1), and a name listed by the bundle is read from each of
+   those issuers ([the namespace issuers](0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md) decision 4). Under the single-namespace form there is no per-namespace
    issuer list, and a bundle's name is read from every issuer the broker trusts: recorded as a
    residual in the threat model until the bundle carries an issuer per group or `enforce` is built.
    The line names the token's issuer beside the subject, so the operator sees which issuer matched.
 
 4. **What is recorded, and where.** At the front door (`create_claim`), after the namespace gate
-   and the check of ADR-0054 decision 4, before a session is built: one line per claim request,
+   and the check of [the policy namespaces](0054-which-policies-a-namespace-may-name.md) decision 4, before a session is built: one line per claim request,
    `policy eligibility decision (ADR-0066, shadow): recorded, nothing refused`, carrying
    `eligibility` (`eligible`, `not_eligible`, `not_judged`), `code` (`P015` for not eligible,
    `P016` for a bundle without subjects, else `none`), `reason` for a request not judged
@@ -168,13 +168,13 @@ from the text above, these amendments say how, and they win.
    (`crates/mediatore-api/src/lib.rs`).
 
 5. **Decision 5, for the line.** The line names the one group of the policy's list the requester
-   holds, as ADR-0046 decision 13's namespace audit line names the configured group it matched: a
+   holds, as [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) decision 13's namespace audit line names the configured group it matched: a
    value of the signed bundle, never the requester's list. A "not eligible" line names no group and
    carries `policy_groups` instead, so `policy_groups=0` reads as the empty list (nobody, decision
    2). The refusal body of decision 5 is not built.
 
 6. **Decision 7, the declarative path, recorded as not judged.** A sandbox created through the
-   Kubernetes API (no front-door mark, ADR-0072 decision 3) is recorded by the reconciler before its
+   Kubernetes API (no front-door mark, [the declarative issuers](0072-a-hand-created-sandbox-names-only-an-issuer-its-creator-can-come-from.md) decision 3) is recorded by the reconciler before its
    claim exists, with `path=declarative` and `reason=no_groups` (or `v3_bundle`): the broker holds
    no creator groups there. A sandbox the front door created is judged at the front door only and
    never again by the reconciler.
@@ -183,7 +183,7 @@ from the text above, these amendments say how, and they win.
    (`crates/mediatore-claims/src/sandbox.rs`).
 
 7. **No metric.** The broker has no metrics facility: roadmap 15's OpenTelemetry foundations are
-   not built. The log line is the signal, as ADR-0069 decision 11 and ADR-0070 have it for trips;
+   not built. The log line is the signal, as [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 11 and [the tripwires beyond the sandbox](0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md) have it for trips;
    a counter by `eligibility` and `code` (both enums) joins roadmap 15's schema when it exists.
 
 8. **Bounded.** The check walks the bundle's list (bounded by notaio) against the token's groups,
@@ -196,11 +196,11 @@ from the text above, these amendments say how, and they win.
 | Threat | STRIDE | Control |
 | --- | --- | --- |
 | A requester names a policy they are not eligible for | E | Decision 2, in addition to the issuer and namespace gates |
-| The list is read from unsigned cluster state | T/E | Decision 3 and notaio ADR-0024: only from the verified bundle |
+| The list is read from unsigned cluster state | T/E | Decision 3 and a notaio decision: only from the verified bundle |
 | A bundle with no subjects is read as open | E | Decision 3: `P016`, refused under `enforce`, never permissive |
 | An empty list admits everyone | E | Decision 2: empty means nobody |
 | A group of another organisation matches by prefix | S/E | Decision 4: exact, no normalising, both spellings listed |
-| An older bundle with wider groups is replayed | T | The version floor, monotonic across the schema change (notaio ADR-0024 decision 4) |
+| An older bundle with wider groups is replayed | T | The version floor, monotonic across the schema change (a notaio decision decision 4) |
 | The refusal body reveals who may use a policy | I | Decision 5: no group in any body or line |
 | An unset or mistyped mode weakens a deployment on upgrade | T | Decision 1: default `off` is today's behaviour; an unknown value does not start |
 | The declarative path is mistaken for covered | E | Decision 7: stated in the ADR, the guide and the threat model; behaviour unchanged |
@@ -214,13 +214,13 @@ from the text above, these amendments say how, and they win.
 - The rollout order is fixed: the broker is upgraded first (it accepts v3 and v4), then notaio
   publishes v4, then the mode moves to `shadow`, then `enforce` after the log has been read.
 - Two refusal codes, one mode key and a section in `docs/guides/the-policy-bundle.md`.
-- No change to notaio beyond its ADR-0024, and none to the token, the SPIFFE ID or the store.
+- No change to notaio beyond its [the jail sandboxing](0024-landlock-inside-the-jail.md), and none to the token, the SPIFFE ID or the store.
 
 ## Alternatives considered
 
-- **Read `spec.subjects` from the SandboxPolicy object.** Unsigned and cluster-writable (ADR-0054).
+- **Read `spec.subjects` from the SandboxPolicy object.** Unsigned and cluster-writable ([the policy namespaces](0054-which-policies-a-namespace-may-name.md)).
 - **A second list of policies and groups in `mediatore.yaml`.** Two documents that disagree.
-- **Normalise connector prefixes.** Merges groups of different organisations (ADR-0046).
+- **Normalise connector prefixes.** Merges groups of different organisations ([the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)).
 - **Patterns in a policy's groups.** Makes a spelling a parameter of a signed grant; exact lists
   generated by the operator give the same reach.
 - **Cover the declarative path by mirroring groups into an object an admission policy can read.**

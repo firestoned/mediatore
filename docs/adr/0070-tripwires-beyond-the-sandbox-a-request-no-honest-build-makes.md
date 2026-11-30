@@ -43,15 +43,15 @@ it classifies is one that is refused today, and stays refused in the same words.
 
 ## Context
 
-ADR-0069's traps live on the VM and are decided by the guest and the egress proxy. That is right
+[the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)'s traps live on the VM and are decided by the guest and the egress proxy. That is right
 for the workload and wrong for anything stronger, because the stronger actors are exactly those
 for whom the guest and the proxy are no longer in the way:
 
-| Actor | Holds | ADR-0069 sees it |
+| Actor | Holds | [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) sees it |
 | --- | --- | --- |
 | A process of the sandbox uid outside the jail (an escape, R-16) | the claim SVID through the agent's socket, the phantom, the routes file | only if it goes back through the proxy |
 | Root on a pool VM | the node SVID, the claim SVID, the draw, the guest's own reporting | no: it can skip or silence both deciders |
-| A compromised gateway process (R-20, R-27) | the listeners' SVID (A-21) or the authorizer's (A-28) | no: the gateway holds no trap, by ADR-0069 decision 1 |
+| A compromised gateway process (R-20, R-27) | the listeners' SVID (A-21) or the authorizer's (A-28) | no: the gateway holds no trap, by [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 1 |
 | Whoever can have SPIRE issue an identity the broker did not declare (A-7, TB-3) | an SVID of the trust domain | no |
 | Whoever holds the broker's reach at the API server (A-11, R-46) | the store | no, and not here either (Alternatives rejected) |
 
@@ -69,9 +69,9 @@ What already exists and shapes the answer:
   `crates/mediatore-api/src/lib.rs`). The handlers answer `403 forbidden` to a peer of the wrong
   kind (`claim_of_node_peer`, `require_gateway_authorizer`), `unknown_audience` to an audience
   the claim does not have, `404` to a claim the store does not hold (`claim_egress`). The gateway
-  reports each deny with its authority (ADR-0062). Each is one log line that reads the same
+  reports each deny with its authority ([the gateway decision reports](0062-the-gateway-reports-its-decisions-to-the-broker.md)). Each is one log line that reads the same
   whether the cause is a release racing a request or a stolen SVID.
-- **The broker records what each guest was handed.** `status.record.rendered` (ADR-0061, A-32)
+- **The broker records what each guest was handed.** `status.record.rendered` ([the bundle follow rule](0061-a-running-claim-follows-a-new-bundle-only-while-it-is-still-inside-it.md), A-32)
   holds the routes and destinations `GET /v1/me` answered. An honest proxy refuses a host outside
   its routes with `404` on the VM and never dials a gateway for it. So the broker can tell a
   gateway deny an honest proxy could have caused (a route the claim rendered, narrowed since by a
@@ -87,14 +87,14 @@ What already exists and shapes the answer:
   who read a Secret.
 - **All gateways share one authorizer identity** (A-28), so the broker cannot tell which gateway
   asked, and a class that acted on that identity would act on every gateway at once.
-- **mediatore is open source**, as ADR-0069 says. Nothing below depends on a list being secret:
+- **mediatore is open source**, as [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) says. Nothing below depends on a list being secret:
   there is no list. The trap is the whole space outside what the code does.
 
 ## Decision
 
 1. **Past the jail the trap is the request no honest build makes.** No bait is planted in the
    control plane and no decoy listens anywhere. The broker, and the host tables of the gateway
-   and the pool VM, classify refusals they already make. ADR-0069 property 5 (the denied space
+   and the pool VM, classify refusals they already make. [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) property 5 (the denied space
    trips) is the whole design here, because here the honest space is closed and small.
 
 2. **A trip changes no answer.** The tripping request gets the status, code and body the route
@@ -113,11 +113,11 @@ What already exists and shapes the answer:
    | `audience_outside_rendered` | `POST /v1/token` names an audience that is in no route of the claim's `rendered` | claim |
    | `claim_never_issued` | the authorizer asks about a uid the store holds no record of, live or ended | authorizer |
    | `credential_outside_inject` | the authorizer asks for a credential for an audience that is not gateway-placed for that claim | authorizer |
-   | `deny_outside_rendered` | a gateway reports (ADR-0062) a tunnel or inject deny for a claim whose authority is in no route or destination of that claim's `rendered` | claim |
+   | `deny_outside_rendered` | a gateway reports ([the gateway decision reports](0062-the-gateway-reports-its-decisions-to-the-broker.md)) a tunnel or inject deny for a claim whose authority is in no route or destination of that claim's `rendered` | claim |
 
    What is deliberately not a class, because an honest run produces it: a request for a claim
    released moments ago; an audience or a route that was rendered and that a newer bundle no
-   longer allows (ADR-0061's follow, which already refuses and records); `no_claim` for a node
+   longer allows ([the bundle follow rule](0061-a-running-claim-follows-a-new-bundle-only-while-it-is-still-inside-it.md)'s follow, which already refuses and records); `no_claim` for a node
    that is not bound yet; a malformed body. `no_record` needs an ended claim's record to outlive
    its SVID, so the broker refuses to start when `store.retention_secs` is not above the claim
    SVID's lifetime (`MAX_CLAIM_SVID_TTL`, fifteen minutes; the default retention is an hour).
@@ -129,7 +129,7 @@ What already exists and shapes the answer:
      `deny_outside_rendered` look only at a record that has one and record nothing otherwise. A
      deployment with no `policy` section gets neither class.*
    - *`no_record` has two honest sources: a node removed from the register after
-     `store.node_grace_secs` (ADR-0039) while its guest still polls `GET /v1/me`, and a restore
+     `store.node_grace_secs` ([the node collection](0039-a-node-leaves-the-register-when-its-vm-is-gone.md)) while its guest still polls `GET /v1/me`, and a restore
      of the datastore. The class is `report` only (decision 6), and the runbook names both.*
    - *There is no retention refusal (this bullet replaces the one written earlier the same day,
      which said it applied outside `dev_mode`), by the maintainer's decision: any
@@ -165,7 +165,7 @@ What already exists and shapes the answer:
 
    *Amended 2026-11-27, after the fix round: the batches whose denies are judged are bounded.
    `POST /v1/gateway/decisions` takes at most 20 batches a second per gateway identity, a burst
-   of 20, one bucket for the authorizer's identity and one for the listeners' (where ADR-0053's
+   of 20, one bucket for the authorizer's identity and one for the listeners' (where [the authorizer identity](0053-the-gateways-authorizer-has-an-identity-of-its-own.md)'s
    switch admits it), past which it answers `429 too_many_batches` with `Retry-After: 1` and
    logs and judges nothing of the batch (`GATEWAY_BATCHES_PER_SECOND`,
    `crates/mediatore-api/src/tripwires.rs`); a body refused as malformed spends nothing. An
@@ -226,7 +226,7 @@ What already exists and shapes the answer:
      and a workload's own dropped connection is counted where the host table's chain runs
      first. So "root or daemons" above does not hold, and a `pool_output` during a claim proves
      nothing about anything outside the jail. On Azure the drop of the metadata address keeps
-     its own rule (ADR-0068) and is not in `pool_output`.*
+     its own rule ([the cloud host addresses](0068-the-cloud-platforms-host-addresses-root-alone-on-azure-the-metadata-service-for-nobody.md)) and is not in `pool_output`.*
    - *Each read is `nft -j -n reset`, one command per process (two `reset set` in one process
      fail on nftables 1.1.3), so no state is kept and nothing is read twice; the two resets are
      separate dumps, so a remainder may be off by a packet. Measured on the build host: one
@@ -265,7 +265,7 @@ What already exists and shapes the answer:
    - **A claim** (`foreign_route` and `unknown_route` under a claim identity,
      `audience_outside_rendered`, `deny_outside_rendered`). The claim SVID is in hands other than
      the proxy's code. Under `trip`: `tripped` is written on the record and the claim is released
-     exactly as ADR-0069 decision 9 does, the `Tripped` condition set with reason `protocol`.
+     exactly as [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 9 does, the `Tripped` condition set with reason `protocol`.
      There is no containment on the VM to wait for, since the guest may be what was bypassed; the
      entry is retracted, the broker refuses the revoked claim at once, the gateways within
      `fresh_secs`, and banlieue destroys the VM when the `VirtualMachineClaim` goes.
@@ -285,7 +285,7 @@ What already exists and shapes the answer:
 
 7. **`tripwires` in the broker's configuration: each class `report` or `trip`, `report` by
    default.** There is no `off` and no `shadow`: recording arms nothing and changes no workload's
-   environment (the reason ADR-0069 decision 5 defaults to `off` does not apply), and `report` is
+   environment (the reason [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 5 defaults to `off` does not apply), and `report` is
    what `shadow` would be. An unknown class, an unknown value, or `trip` on a class that decision
    5 or 6 holds to `report` refuses the broker at start. A claim-scoped class moves to `trip`
    only after its soak (roadmap 18) shows it silent across a version-skewed rollout, which is the
@@ -296,7 +296,7 @@ What already exists and shapes the answer:
    set it to `trip`, and then a version-skewed guest that calls a route an older broker lacks
    ends its own claim. That is the soak's reason to exist; nothing in the code stops it. What
    would change it: a scope of its own for the class in the wire types, or a start-up
-   refusal. The start logs the mode of ADR-0069 and one `warn` line for each class at `trip`
+   refusal. The start logs the mode of [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) and one `warn` line for each class at `trip`
    (`a class at trip: an event of this class ends the claim it is scoped to (policy.traps_denied,
    tripwires)`). The section needs no `policy` section: unlike `policy.traps`, it is a
    top-level key.*
@@ -309,16 +309,16 @@ What already exists and shapes the answer:
      query, a header, a body or a token, and for `unknown_route` nothing the peer chose at all.
      Repeats of one `(class, peer)` fold into a count per minute, in a table of at most 1024
      peers with an overflow counter, so a peer cannot grow the log.
-   - **The status**, for a claim-scoped event: an entry in ADR-0069's `status.tripwires` with
+   - **The status**, for a claim-scoped event: an entry in [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)'s `status.tripwires` with
      `kind: protocol`, `trap` the class, `source: peer`, and the target where the audit line has
      one. Same bound, same compare-and-set, same eviction.
-   - **A `segment` event** reaches the broker in a `probes` list on ADR-0062's batch from a
+   - **A `segment` event** reaches the broker in a `probes` list on [the gateway decision reports](0062-the-gateway-reports-its-decisions-to-the-broker.md)'s batch from a
      gateway, and on `POST /v1/me/trip` from a pool VM, which for `kind: segment` alone is
      accepted from a registered node with no claim. Each carries the class, the time, a count,
      the port, and for the inbound classes the source address, which the broker maps to a node
      where the `VirtualMachine` reports that address and records unattributed where it does not.
-     Both channels keep their bounds; ADR-0062's stays lossy.
-   - **OpenTelemetry**, under roadmap 15's invariants and its exporter as in ADR-0069 decision
+     Both channels keep their bounds; [the gateway decision reports](0062-the-gateway-reports-its-decisions-to-the-broker.md)'s stays lossy.
+   - **OpenTelemetry**, under roadmap 15's invariants and its exporter as in [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision
      11: `mediatore.trips` gains the two kinds and a `class` label (an enum, so the series count
      stays fixed). A peer-chosen audience or authority is never exported (I-4).
 
@@ -331,7 +331,7 @@ What already exists and shapes the answer:
      unattributed. The API replicas hold no cache of machines (the watcher does), so the
      mapping would be a list at the Kubernetes API on a route that any holder of the
      authorizer's identity can drive. Revisit when the broker's API side has a machine cache.*
-   - *The OpenTelemetry part is not built, as ADR-0069 decision 11's amendment says: no
+   - *The OpenTelemetry part is not built, as [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 11's amendment says: no
      exporter exists.*
 
    *Amended 2026-11-27, at implementation (`crates/mediatore-api/src/classify.rs`), accepted
@@ -380,7 +380,7 @@ What already exists and shapes the answer:
    report whose every event is `segment` goes on exactly as under `shadow` (the peer must be a
    registered node, the per-claim or per-node limit of two reports a second holds, one audit
    line at `warn` per event, never put on a claim, nothing ended), and any other body, a report
-   with an ADR-0069 event in it or no report at all, is the `501` it was, whoever sent it
+   with an [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) event in it or no report at all, is the `501` it was, whoever sent it
    (`trip::trip`, `crates/mediatore-api/src/trip.rs`;
    `a_segment_only_report_under_off_is_accepted_as_an_audit_line_and_nothing_more`,
    `a_report_with_any_adr_0069_event_under_off_is_still_501_and_nothing_is_recorded`,
@@ -390,7 +390,7 @@ What already exists and shapes the answer:
    `501` under `off`, unclassified; one that is `segment` alone is refused as under `shadow`.*
 
    *Amended 2026-11-28 by
-   [ADR-0078](0078-a-probes-source-address-named-from-a-machine-cache-a-hint-never-a-verdict.md):
+   [the probe source naming](0078-a-probes-source-address-named-from-a-machine-cache-a-hint-never-a-verdict.md):
    the source address is now named, where exactly one holder is known, from a machine cache every
    replica keeps by watching the pool members and the managed claims (no API read on either
    route). The `gateway probe` line and the `trip reported` line of a `segment` event gain
@@ -400,7 +400,7 @@ What already exists and shapes the answer:
    else of this decision changes: the event is still on no claim (its `claim_uid` stays empty),
    folded nowhere, `report` only, and no answer of either route changes.*
 
-9. **Never log what the peer sent.** ADR-0069 decision 12 holds here: the canary test plants a
+9. **Never log what the peer sent.** [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 12 holds here: the canary test plants a
    token, a path and a header on every classified route and asserts none appears in a log line,
    a status or an exported signal.
 
@@ -440,13 +440,13 @@ What already exists and shapes the answer:
   socket family but netlink is what bounds it.* *Amended again 2026-11-27, after the fix round:
   one setup step of the unit, a fixed `install -d` of its directory, runs as root (decision 4,
   amended).*
-- **ADR-0069 and ADR-0062 are amended** (the enums, a node without a claim on the trip route for
-  `segment` alone, the `probes` list). ADR-0069 is still Proposed (*amended 2026-11-27: accepted
-  that day, with this ADR*); ADR-0062 is accepted, and its
+- **[the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) and [the gateway decision reports](0062-the-gateway-reports-its-decisions-to-the-broker.md) are amended** (the enums, a node without a claim on the trip route for
+  `segment` alone, the `probes` list). [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) is still Proposed (*amended 2026-11-27: accepted
+  that day, with this ADR*); [the gateway decision reports](0062-the-gateway-reports-its-decisions-to-the-broker.md) is accepted, and its
   R-68 (a report is the word of whoever holds the authorizer's identity) is why
   `deny_outside_rendered` starts at `report` (*amended 2026-11-27, after the fix round: and
   stays there, decision 3, amended*). This ADR's claim-scoped
-  `trip` needs ADR-0069's record, status and condition; its audit lines and metrics need neither.
+  `trip` needs [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)'s record, status and condition; its audit lines and metrics need neither.
 - **The threat-model pass is owed** and touches TB-6 (the classes as detection rows beside the
   refusals they classify), TB-13, TB-14 and TB-17 (the gateway's counters and the reader), TB-15
   (the pool VM's), §7, and §8: R-16, R-20 and R-27 gain a detection that narrows none of them,
@@ -466,17 +466,17 @@ What already exists and shapes the answer:
   control this repository cannot cite as existing. A decoy the broker could watch for writes
   would have to be skipped by every reader of the store, in the component that is the system of
   record. The exposure a decoy would address is R-46, and its answer is the authenticated record
-  ADR-0057 decision 8 deferred, not a trap. *Revisit when* that MAC is built, or a deployment
+  [the claim record](0057-a-claims-record-written-by-compare-and-set-and-bound-to-its-sandbox.md) decision 8 deferred, not a trap. *Revisit when* that MAC is built, or a deployment
   wants a documented audit-policy fragment for named decoys.
 - **A honey audience.** Any audience outside what the claim rendered already trips
   (`audience_outside_rendered`); a named decoy adds a list to avoid and nothing else.
 - **A canary SPIFFE identity** (an entry on every node for a user no honest process runs as,
-  which trips when presented). It changes the SPIFFE ID scheme (ADR-0004) and the entries a node
+  which trips when presented). It changes the SPIFFE ID scheme ([the SPIFFE identity scheme](0004-spiffe-identity-scheme.md)) and the entries a node
   gets, for an actor who already holds the node and claim SVIDs and has no reason to prefer a
   third. Kept as open question 3.
 - **A replayed phantom at the gateway.** The phantom is swapped only on the VM's loopback and is
   worthless anywhere else (A-18); matching it at the gateway would put a per-claim secret on the
-  shared component, which ADR-0069 rejected for bait and which holds here.
+  shared component, which [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) rejected for bait and which holds here.
 - **Decoy listeners on the segment** (a honeypot VM in the pool, or decoy ports on a gateway's
   sandbox address). A listener that completes a handshake cannot be framed by a forged source,
   which the drop counters can. But it is a new parser on the most hostile segment, on the
@@ -541,11 +541,11 @@ What already exists and shapes the answer:
    `credential_outside_inject` and `gateway_output` a scope something could act on.
 3. Bait outside the jail on the pool VM (a decoy route in the proxy's file that the jail is never
    told about, a canary identity), for the escaped process that reads before it acts. It belongs
-   to ADR-0069's draw if it is built.
+   to [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)'s draw if it is built.
 4. Whether `pool_inbound` reports from several VMs naming one source should raise a condition on
    that source's `AgentSandbox`, and at what count. *Amended 2026-11-27: it needs the mapping of
    a source address to a node first, deferred (decision 8).* *Amended 2026-11-28: that mapping exists
-   (ADR-0078), as a hint on the line; the condition is still not decided, and nothing is written
+   ([the probe source naming](0078-a-probes-source-address-named-from-a-machine-cache-a-hint-never-a-verdict.md)), as a hint on the line; the condition is still not decided, and nothing is written
    on an attribution.*
 5. *Added 2026-11-27.* A scope of its own for `unknown_route`, or a start-up refusal, so that it
    cannot be set to `trip` while version skew is its known honest source (decision 7, amended).

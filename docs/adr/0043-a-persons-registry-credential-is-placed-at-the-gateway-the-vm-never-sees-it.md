@@ -21,7 +21,7 @@ shorter life for the stored envelope.
 A private repository on the operator's Artifactory answers the anonymous `GET /v2/` with `401` and a
 Bearer challenge whose realm is on a second host (observed 2026-11-15). So an image in it cannot be pulled
 by the pool as things are: the pull is anonymous unless the broker hands the guest a credential
-(ADR-0022), and the way ADR-0022 does that has two properties this deployment now refuses:
+([the registry pull credentials](0022-registry-pull-credentials-from-the-broker.md)), and the way [the registry pull credentials](0022-registry-pull-credentials-from-the-broker.md) does that has two properties this deployment now refuses:
 
 1. **The credential is an operator-held file in a Kubernetes Secret volume** (`registries[].password_file`,
    threat model A-16). The operator's rule, 2026-11-15: a user name and password, or anything like
@@ -40,10 +40,10 @@ What the code does today, so the decisions below are about a real starting point
   (`crates/mediatore-guest/src/image.rs`), which answers a Bearer challenge itself by fetching a token from
   the challenge's realm with the credential presented there.
 - The gateway's inject listener accepts only a **claim** identity (`spiffe://<td>/banlieue/claim/...`),
-  and the claim's SVID is issued to the claim's `sb-` user, not to root (ADR-0040 decision 2).
+  and the claim's SVID is issued to the claim's `sb-` user, not to root ([the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md) decision 2).
 - A person's own secret already travels from the requester to the broker in the claim body, sealed there
   with OpenBao transit under a key derived from the claim's UID, stored only as ciphertext, and placed at
-  the gateway on request, proven live on v0.2.9 against a real host with a token (ADR-0041, "What was
+  the gateway on request, proven live on v0.2.9 against a real host with a token ([the requester credential](0041-a-requesters-own-username-and-password-or-token-from-the-os-credential-store.md), "What was
   proven").
 
 ## Decision
@@ -52,20 +52,20 @@ What the code does today, so the decisions below are about a real starting point
    audience (`audiences[]`: `via: delegated`, `credential: basic`, `inject: gateway`, the registry's
    host and port as the one `egress` entry, `rules` that admit only the read paths of the registry API,
    a `max_ttl` of at most 300 seconds), and the claim names it by delegating a credential for it
-   (`--delegate <audience>=prompt`, or a `delegations` entry in `POST /v1/claims`, ADR-0041). The broker
+   (`--delegate <audience>=prompt`, or a `delegations` entry in `POST /v1/claims`, [the requester credential](0041-a-requesters-own-username-and-password-or-token-from-the-os-credential-store.md)). The broker
    treats the host of such an audience as a registry the pool can reach, and refuses a claim whose image is on
    it unless the claim names that audience (the reconciler's `refuse`), where a `delegated` audience already
-   refuses a claim that carries no credential for it (ADR-0035). A claim may also name that audience for other
+   refuses a claim that carries no credential for it ([the delegated session](0035-a-requesters-own-session-delegated-at-claim-time.md)). A claim may also name that audience for other
    requests to the host; the ADR does not require the image to be on it. A registry that is not such an audience
-   keeps ADR-0022's behaviour (anonymous, or the operator's credential).
+   keeps [the registry pull credentials](0022-registry-pull-credentials-from-the-broker.md)'s behaviour (anonymous, or the operator's credential).
 
 2. **The pull's requests go to the gateway and the credential is placed there, never on the VM.** For a
    registry that is a placed audience the guest's puller sends each request in origin form to a gateway's
    inject port, `Host` the registry's, with no credential, as the egress proxy does for a placed route
-   (ADR-0040 decision 7), and streams the response. The gateway adds what the registry accepts, and the
+   ([the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md) decision 7), and streams the response. The gateway adds what the registry accepts, and the
    VM never holds the secret **or anything derived from it**:
    - if the registry accepts `Authorization: Basic` on its `/v2/` requests, the gateway places that, as it
-     does for ADR-0041's audience; or
+     does for [the requester credential](0041-a-requesters-own-username-and-password-or-token-from-the-os-credential-store.md)'s audience; or
    - if it insists on a Bearer, the authorizer does the realm's token exchange itself (Basic at the
      realm, a scoped Bearer back), keeps the Bearer in its cache like any placed credential (threat model
      A-24: at most 60 seconds, never past the claim), and the inject Envoy places `Bearer`.
@@ -89,7 +89,7 @@ What the code does today, so the decisions below are about a real starting point
 
 4. **The stored envelope lives only as long as it is useful, and is deleted, not blanked.** The credential is
    sealed with OpenBao transit under the claim's derived key and stored only as ciphertext in the claim's
-   Secret (ADR-0034), as today. Two changes:
+   Secret ([the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md)), as today. Two changes:
    - when the claim is released, the broker **deletes** that Secret object. Today it nulls `key_id`,
      `nonce` and `ciphertext` and leaves an empty marker; the marker's job (a released claim cannot be
      used again) moves to the `AgentSandbox` status record, which already says the claim is released;
@@ -101,18 +101,18 @@ What the code does today, so the decisions below are about a real starting point
      whose interval is minutes. A use after the instant is refused by the credential route as before. The cost is
      deliberate: a claim's TTL counts from bind, the envelope's from creation, so a claim that waited for a VM loses
      the credential for that long at its end, and one that waited its whole TTL never gets it (it fails closed);
-   - the issuer's own session (the login's refresh token, ADR-0013) is **not** bounded this way: it renews the
+   - the issuer's own session (the login's refresh token, [the Dex path](0013-dex-session-delegation.md)) is **not** bounded this way: it renews the
      claim's tokens for the claim's whole life and is already deleted at release; whether to bound it too is for
      the operator.
 
-5. **The CLI keeps the credential no longer than the claim.** ADR-0041 decision 5's six hours become the
+5. **The CLI keeps the credential no longer than the claim.** [the requester credential](0041-a-requesters-own-username-and-password-or-token-from-the-os-credential-store.md) decision 5's six hours become the
    least of six hours and the claim's `--ttl`: the saved item's age limit is the claim's TTL, the prompt
    says so ("keep it for the claim's TTL, 15 minutes? [y/N]", default no), and an item older than that is
    deleted and refused. `mediatore logout --audience` is unchanged.
 
 6. **No credential in a Kubernetes Secret in the clear, ever, and none held by an operator for a person.**
    This deployment does not use `registries[].password_file` or `via: secret` for a person's credential.
-   ADR-0022's mechanism is left in the code for a deployment that accepts it, and whether to retire it is
+   [the registry pull credentials](0022-registry-pull-credentials-from-the-broker.md)'s mechanism is left in the code for a deployment that accepts it, and whether to retire it is
    open question 3; nothing in this ADR extends it.
 
 7. **The interface is the claim body, so a requester with no CLI is served.** `POST /v1/claims` already
@@ -123,8 +123,8 @@ What the code does today, so the decisions below are about a real starting point
 ## Consequences
 
 - **The VM and the sandbox never hold the person's secret, and never hold a registry token derived from
-  it.** This closes the one place ADR-0040's "the pool never holds it" did not reach (the pull, which
-  ADR-0022 handled on the VM).
+  it.** This closes the one place [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)'s "the pool never holds it" did not reach (the pull, which
+  [the registry pull credentials](0022-registry-pull-credentials-from-the-broker.md) handled on the VM).
 - **The gateway carries image bytes.** The layers of a private image stream through the inject Envoy
   (`INJECT_STREAM_IDLE_SECS`, `INJECT_MAX_STREAM_SECS` apply), where today the registry leg is a plain
   layer 4 relay. Large images lengthen a claim's start and add load to a gateway; the limits and the cost
@@ -139,16 +139,16 @@ What the code does today, so the decisions below are about a real starting point
   port is the existing rule sets' behaviour, to be shown on a pool member with a connect attempt from the
   jail.
 - **A bigger broker surface to delete things.** The broker deletes Secret objects it created (it already
-  has the RBAC for Secrets in its own namespace, ADR-0034); no new permission.
+  has the RBAC for Secrets in its own namespace, [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md)); no new permission.
 - **The token the registry mints (option 2's second branch) is a new credential in the authorizer's
   cache.** It is bounded like A-24 (60 seconds, never past the claim) and is the registry's, scoped to the
   repository and the pull.
-- **A personal access token is still the shape on a host that refuses passwords** (ADR-0041 decision 7);
+- **A personal access token is still the shape on a host that refuses passwords** ([the requester credential](0041-a-requesters-own-username-and-password-or-token-from-the-os-credential-store.md) decision 7);
   the same two limits apply (R-30).
 
 ## Alternatives rejected
 
-- **Hand the guest the credential for one pull (ADR-0022's shape, with a per-claim person's credential).**
+- **Hand the guest the credential for one pull ([the registry pull credentials](0022-registry-pull-credentials-from-the-broker.md)'s shape, with a per-claim person's credential).**
   The secret would sit in root's memory on the pool VM. Refused by the operator's rule that the VM never
   sees it.
 - **Place only the token request at the gateway and let the guest pull with the Bearer it gets back.** The
@@ -167,7 +167,7 @@ What the code does today, so the decisions below are about a real starting point
 
 Before the implementation of 2026-11-16 ("Implementation notes" below), nothing of this ADR was built. One thing was measured: a registry that challenges with Bearer took Basic on
 `GET /v2/` and on a manifest (open question 1). What it reuses was proven live on 2026-11-15 on mediatore 0.2.9, broker, three
-gateways and the CLI (ADR-0041, "What was proven"): a person's secret delegated in the claim body, sealed
+gateways and the CLI ([the requester credential](0041-a-requesters-own-username-and-password-or-token-from-the-os-credential-store.md), "What was proven"): a person's secret delegated in the claim body, sealed
 with transit, issued to the gateway for five minutes, placed as `Authorization: Basic`, the upstream
 answering `200`, and removed from the authorizer's memory about ten seconds after the workload exited.
 
@@ -236,7 +236,7 @@ Not built, or not shown:
    decision.
 4. **Cost of streaming layers through the gateway.** The inject Envoy's stream limits, a gateway's
    memory and bandwidth for a multi-gigabyte image, and whether blobs a registry redirects to another
-   host (a cloud store) work at all (the registry leg's limit in ADR-0038 applies: one that redirects layers
+   host (a cloud store) work at all (the registry leg's limit in [the registry leg](0038-the-pull-reaches-the-operators-registry-through-a-fourth-relay-leg.md) applies: one that redirects layers
    to a host the route does not list fails the pull). First half answered 2026-11-15: a `HEAD` of a layer
    with Basic got `200` and no redirect, so that layer is served by the registry's own host. A `GET` was not
    tried (a registry can answer `HEAD` directly and redirect the `GET`); a one-byte ranged `GET` with no

@@ -38,17 +38,17 @@ more kinds than IP:
   gateways (the dev loop, a pool before its gateways) the chain admits UDP and TCP port 53
   to the VM's resolvers, and a name is data (R-12 as it stands).
 - `io_uring` can issue socket operations (`IORING_OP_SOCKET`, kernel 6.11 and later; the
-  image of [ADR-0023](0023-sandbox-vm-image-kairos-derivative.md) runs 6.12) without
+  image of [the sandbox VM image](0023-sandbox-vm-image-kairos-derivative.md) runs 6.12) without
   going through the `socket` syscall, so a filter on `socket` alone is bypassed by it. It
   is also a standing source of kernel vulnerabilities, and no agent workload needs it.
 
-The workload does not need any of these. By [ADR-0025](0025-phantom-token-egress-proxy.md)
+The workload does not need any of these. By [the egress proxy](0025-phantom-token-egress-proxy.md)
 decision 5 it connects to the egress proxy's loopback TCP port and to nothing else, and it
 resolves no names of its own (the proxy, outside the jail, does). What it needs is
 `AF_UNIX` (the Workload API socket, local IPC, language runtimes) and `AF_INET` or
 `AF_INET6` stream sockets to that one port.
 
-The question [ADR-0024](0024-landlock-inside-the-jail.md) rejected was a syscall
+The question [the jail sandboxing](0024-landlock-inside-the-jail.md) rejected was a syscall
 allowlist per image: unwritable once, blind to paths and ports. This is a different
 filter. It is a **denylist of three things** (socket families, socket types, io_uring)
 that is the same for every image because it describes what the workload is, not what
@@ -82,7 +82,7 @@ the image runs.
      (amended at implementation):** a filter cannot tell a process of the jail from
      another, and refusing it outright would break a debugger on the workload's own
      children. It stays with the PID namespace and the `subset=pid` `/proc` of
-     [ADR-0036](0036-proc-inside-the-jail-the-workloads-own-processes-only.md), and Yama's
+     [the jail process view](0036-proc-inside-the-jail-the-workloads-own-processes-only.md), and Yama's
      scope behind them.
    - Two filters, installed in turn, so the two errnos do not depend on the kernel's
      precedence between filters: the family filter (`EAFNOSUPPORT`) and the rest
@@ -92,7 +92,7 @@ the image runs.
      is refused. A process of another ABI (the 32-bit compat entry) is refused by the
      filter's architecture check.
    - Anything else is allowed (`DEFAULT ALLOW`). This is deliberate: a default-deny
-     policy needs a syscall table per runtime and image, which ADR-0024 refused.
+     policy needs a syscall table per runtime and image, which [the jail sandboxing](0024-landlock-inside-the-jail.md) refused.
 
 3. **Applied by the `nono` library if it offers the filter, otherwise by nsjail's own
    `--seccomp_string` (a Kafel policy the guest renders), and by a new crate in neither
@@ -119,7 +119,7 @@ the image runs.
    only, `default-features = false`, plus `libc` for the syscall numbers.
 
 4. **Fail closed, with the same exit.** A kernel without seccomp-bpf, or a filter that
-   fails to load, is an error before the argv and exits 125 (ADR-0024 decision 4): no
+   fails to load, is an error before the argv and exits 125 ([the jail sandboxing](0024-landlock-inside-the-jail.md) decision 4): no
    restart, teardown, the claim bound with no workload until its deadline. Not a
    dev-mode path. On a platform without seccomp the role refuses outright, as it does
    without Landlock.
@@ -127,7 +127,7 @@ the image runs.
 5. **No claim-level exceptions in this ADR.** There is no `allow_udp` or `allow_vsock`
    on the claim. A legitimate case (a workload that must do its own DNS, say) is an
    ADR that adds a declared, audited exception to the plan, never a default, as
-   ADR-0024 said of bind ports.
+   [the jail sandboxing](0024-landlock-inside-the-jail.md) said of bind ports.
 
 6. **The plan carries it as data.** `Plan` in `crates/mediatore-guest/src/confine.rs`
    (or the nsjail spec, per decision 3) holds the filter as a plain value pinned by unit
@@ -141,7 +141,7 @@ the image runs.
   users) fall back to epoll, which is their documented behaviour; a hard dependency on
   io_uring is a bug in the workload under this model, recorded in the guide.
 - A workload that resolves names through the libc resolver (`getaddrinfo` for a name that
-  is not in `/etc/hosts`) now fails in the jail, in the direct shape too. By ADR-0025 it
+  is not in `/etc/hosts`) now fails in the jail, in the direct shape too. By [the egress proxy](0025-phantom-token-egress-proxy.md) it
   addresses the proxy on loopback; `/etc/hosts` and numeric addresses keep working. If
   an image's client insists on resolving the proxy's name, the fix is a hosts entry the
   guest writes, not a UDP exception.
@@ -151,7 +151,7 @@ the image runs.
   - R-12: narrowed again, the workload's own UDP is closed in both shapes; the direct
     shape's remaining resolver use is the proxy's.
   - R-13: unchanged for root (the filter binds the workload, not guest root, which is
-    outside all three layers, ADR-0020 decision 7).
+    outside all three layers, [the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md) decision 7).
   - TB-6 or the jail's boundary row: one more layer named; the Mermaid diagram needs no
     new node, since the filter is a property of the existing jail process.
   - The header stamp is bumped with the ADR range.
@@ -214,17 +214,17 @@ inherits all of it. A run where the filter cannot load exits 125.
 
 ## Alternatives rejected
 
-- **A default-deny syscall allowlist.** ADR-0024's reason stands: a table per runtime and
+- **A default-deny syscall allowlist.** [the jail sandboxing](0024-landlock-inside-the-jail.md)'s reason stands: a table per runtime and
   image nobody can write once.
 - **nono's own seccomp network filters, or the nono CLI as supervisor.** The CLI needs
-  `/proc` mediation and a delegated cgroup (ADR-0024); the policy here is three denials
+  `/proc` mediation and a delegated cgroup ([the jail sandboxing](0024-landlock-inside-the-jail.md)); the policy here is three denials
   the guest renders itself.
 - **Relying on dropped capabilities and nftables alone.** That is today's state, and it
   leaves vsock to a rule nothing checks. A bound that holds only because a flag is absent
   is not a control.
 - **A vsock rule in the host table (`image/host-table`).** nftables does not see vsock.
   Only the hypervisor, provider-side, can bound it for guest root; that is a request to
-  the providers (ADR-0009, ADR-0010), tracked separately, and does not replace a
+  the providers ([the VM and Kubernetes split](0009-kubernetes-orchestrates-vms-run-agents.md), [no inbound to sandboxes](0010-no-inbound-to-sandboxes.md)), tracked separately, and does not replace a
   filter on the workload.
 - **A claim field to opt into UDP or vsock now.** No consumer exists; adding it would be
   a permissive path with no test demanding it (fail closed).

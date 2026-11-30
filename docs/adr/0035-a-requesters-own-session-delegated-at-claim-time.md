@@ -27,7 +27,7 @@ shape (ADR-0034 decision 2, one envelope per delegation) and one condition on th
 ## Context
 
 The requirement is a person's own Claude session inside the sandbox: Claude Code in the
-jail, running under that person's subscription, as it does on their machine. ADR-0032
+jail, running under that person's subscription, as it does on their machine. [the operator-held credential](0032-operator-held-credentials-as-an-audience-backend.md)
 gave the jail Claude through an operator-held API key: one key for every subject, paid for
 by the operator, attributed only in the broker's log. That is the lab's shape, not the
 person's. What a person has locally is what `claude login` left in Claude Code's credential
@@ -40,13 +40,13 @@ long-lived OAuth token meant for headless use, read by Claude Code from
 
 The obvious way, the one this ADR exists to refuse, is to copy that store into the jail:
 the session file mounted, or the token in the jail's environment. It works in five
-minutes and reopens the finding ADR-0025 closed (R-3): a credential inside the hostile
+minutes and reopens the finding [the egress proxy](0025-phantom-token-egress-proxy.md) closed (R-3): a credential inside the hostile
 process, good for the account's whole scope and life, usable from anywhere it is
 exfiltrated to, and revocable at the claim's end only by the person logging out
 everywhere. The threat model's first assumption is that the agent will be steered; a
 subscription-wide token is the prize that steering is for.
 
-What the architecture already has is the shape that fits. ADR-0013 lets a person delegate
+What the architecture already has is the shape that fits. [the Dex path](0013-dex-session-delegation.md) lets a person delegate
 a refresh token to the broker at claim time; the broker seals it with the sandbox's UID,
 refreshes it before every issue, and the proxy places what it minted. The only differences
 here are that the session is for an audience rather than the issuer, that the upstream is
@@ -54,7 +54,7 @@ Anthropic rather than Dex, and that the refresh endpoint is Anthropic's own OAut
 whose location is not documented and has moved; so refreshing is a configured thing, and
 phase 2.
 
-One more thing the architecture has is the transit sealer (ADR-0015): when the broker's
+One more thing the architecture has is the transit sealer ([the transit sealer](0015-transit-sealer.md)): when the broker's
 sealing key lives in OpenBao, an envelope is `transit/encrypt` under a derived key with the
 sandbox's UID as the context, and anyone OpenBao lets encrypt can produce one. That anyone
 can be the requester. The plaintext then never crosses the leg from the CLI to the broker
@@ -64,10 +64,10 @@ log records which person sealed a session for which sandbox, under their own ide
 which the broker's log cannot say. The one thing in the way is that the context, the
 sandbox UID, is Kubernetes' and does not exist until the sandbox does.
 
-Two boundaries this bends, named plainly. First, ADR-0003's and ADR-0025's rule that a
+Two boundaries this bends, named plainly. First, [the two token backends](0003-token-backends.md)'s and [the egress proxy](0025-phantom-token-egress-proxy.md)'s rule that a
 credential the workload could spend is never the person's: here it is, for the one upstream
 where the person's subscription is the point. It still never enters the jail. Second,
-ADR-0032 decision 7 named workload identity federation (the broker's STS token exchanged
+[the operator-held credential](0032-operator-held-credentials-as-an-audience-backend.md) decision 7 named workload identity federation (the broker's STS token exchanged
 for a short-lived Anthropic token) as the end state; a subscription session has no
 federation path, so this is a second interim beside the operator key, not a replacement
 for that end state. The delegated session is for the person's own Claude Code in the jail:
@@ -79,7 +79,7 @@ one to another workload is the operator's misuse, not a thing the broker can tel
 1. **A fourth backend, `via: delegated`: the audience's credential comes from the requester,
    per claim.** `audiences[].via: delegated` names an audience whose bearer is delegated in
    the claim request and placed by the proxy; `header` (default `authorization`) and
-   `extra_headers` say where it goes and what travels beside it, as ADR-0032's
+   `extra_headers` say where it goes and what travels beside it, as [the operator-held credential](0032-operator-held-credentials-as-an-audience-backend.md)'s
    `secret_header` and `secret_extra_headers` do. The broker holds no credential for it
    between claims. Never an issuer's backend; the configuration refuses it there.
 
@@ -109,15 +109,15 @@ one to another workload is the operator's misuse, not a thing the broker can tel
    `crates/mediatore-claims/src/kubestore.rs`; the label carries the name), labelled
    `mediatore.io/sandbox-uid`, `mediatore.io/session` and `mediatore.io/audience`, owned by
    the `AgentSandbox` as the
-   issuer's session Secret is (ADR-0034 decision 2), claimed by the reconciler with the
+   issuer's session Secret is ([the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md) decision 2), claimed by the reconciler with the
    record, emptied on release and revocation, deleted by the retention sweep. The record
    type has no plaintext field; nothing of it is logged beyond the audience and the expiry.
    Who seals it depends on the broker's sealer:
 
    - With the local sealer (`sealing.key_file`) the CLI sends the plaintext delegation in
      the claim over TLS and the broker seals it, as it seals the issuer's refresh token
-     today (ADR-0013).
-   - With the transit sealer (`sealing.transit`, ADR-0015) the CLI seals it itself:
+     today ([the Dex path](0013-dex-session-delegation.md)).
+   - With the transit sealer (`sealing.transit`, [the transit sealer](0015-transit-sealer.md)) the CLI seals it itself:
      `transit/encrypt/<key>` on the operator's OpenBao, `context` the sandbox UID, and sends
      the `vault:vN:…` ciphertext as the envelope (`key_id` `transit:<mount>/<key>`, no
      nonce, the ciphertext as returned); the broker stores what it received and opens it at
@@ -134,7 +134,7 @@ one to another workload is the operator's misuse, not a thing the broker can tel
      to any logged-in requester and reveals no secret.
 
    *Amended 2026-11-16 by
-   [ADR-0043](0043-a-persons-registry-credential-is-placed-at-the-gateway-the-vm-never-sees-it.md)
+   [the person registry credential](0043-a-persons-registry-credential-is-placed-at-the-gateway-the-vm-never-sees-it.md)
    (decision 4): the Secret is deleted at release, not emptied (the released marker is the
    `AgentSandbox` status record), and the envelope's `expires_at` is bounded by the claim's
    creation plus its `ttl_seconds` (`parked_expiry`, `crates/mediatore-api/src/lib.rs`), swept
@@ -144,12 +144,12 @@ one to another workload is the operator's misuse, not a thing the broker can tel
 4. **`POST /v1/token` opens the envelope and the proxy places it.** For a `delegated`
    audience the response is the delegated bearer, `header` and `extra_headers` as
    configured, `expires_at` the earlier of the delegation's own expiry and the claim's
-   deadline; the proxy keeps it for at most `max_ttl` (ADR-0025) and asks again. Revocation
+   deadline; the proxy keeps it for at most `max_ttl` ([the egress proxy](0025-phantom-token-egress-proxy.md)) and asks again. Revocation
    empties the envelope and every later ask is `403 claim_revoked`, as for any backend;
    the upstream session itself is the person's to end.
 
    *Amended 2026-11-15 by
-   [ADR-0040](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)
+   [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)
    (decision 4): for an audience with `inject: gateway` the envelope is opened for the
    gateway's authorizer, over the gateway-only credential route, and the gateway places it;
    the guest's proxy forwards the phantom and never sees the credential.*
@@ -185,7 +185,7 @@ one to another workload is the operator's misuse, not a thing the broker can tel
    `CLAUDE_CODE_OAUTH_TOKEN=$MEDIATORE_TOKEN` and
    `ANTHROPIC_BASE_URL=$MEDIATORE_EGRESS_PROXY/api.anthropic.com`, so it sends
    `Authorization: Bearer <phantom>` and its own `anthropic-beta` header, and the proxy
-   swaps the phantom for the delegated bearer on the route (ADR-0025 decision 3). An example
+   swaps the phantom for the delegated bearer on the route ([the egress proxy](0025-phantom-token-egress-proxy.md) decision 3). An example
    image carrying Claude Code with that entrypoint joins `examples/`.
 
 8. **The shadow comparison treats it as an audience.** A `delegated` audience is in the
@@ -208,13 +208,13 @@ one to another workload is the operator's misuse, not a thing the broker can tel
 
 | Threat | Category | Control |
 | --- | --- | --- |
-| The delegation read from the wire, in transit from the CLI | I | TLS to the user API as for the issuer's refresh token (ADR-0013); sent once, in the claim body, never in a query or a header; in the transit shape it is ciphertext already, bound to the sandbox UID |
+| The delegation read from the wire, in transit from the CLI | I | TLS to the user API as for the issuer's refresh token ([the Dex path](0013-dex-session-delegation.md)); sent once, in the claim body, never in a query or a header; in the transit shape it is ciphertext already, bound to the sandbox UID |
 | The broker's claim path holding the plaintext | I | in the transit shape it never does: the envelope arrives sealed and is opened at token time alone; in the local shape it is sealed before the record is written and never logged |
 | A requester's OpenBao token stolen from the desktop | E | encrypt-only policy on the one transit key, a `jwt` role bound to the broker's client id and the requesters' group, a short TTL; it can seal envelopes and read none, and the derived key voids an envelope on any other sandbox |
 | A pending delegation never completed, or completed by someone else | D/S | `DelegationsPending` blocks the bind; the grace releases the sandbox as failed; the `PUT` is accepted from the claim's subject alone, for a pending audience alone, once |
-| The delegation at rest in etcd | I | a `Sealed` envelope only, key id, nonce, AES-256-GCM with the sandbox UID as associated data, the key with the local sealer or in OpenBao transit; an envelope copied onto another sandbox's Secret does not open (ADR-0012, ADR-0034 TB-9) |
-| The bearer read from the proxy's memory on the member | I | the proxy runs as the sandbox user outside the jail, keeps the bearer for at most `max_ttl`, and the member is destroyed with the claim (ADR-0025, ADR-0021) |
-| The jailed workload spends the bearer elsewhere | E | it never has it: the phantom is what the jail holds, the proxy forwards only to the audience's endpoints under the audience's rules through a gateway authorized on the claim (ADR-0025, ADR-0028) |
+| The delegation at rest in etcd | I | a `Sealed` envelope only, key id, nonce, AES-256-GCM with the sandbox UID as associated data, the key with the local sealer or in OpenBao transit; an envelope copied onto another sandbox's Secret does not open ([the sealed store](0012-persistent-store.md), [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md) TB-9) |
+| The bearer read from the proxy's memory on the member | I | the proxy runs as the sandbox user outside the jail, keeps the bearer for at most `max_ttl`, and the member is destroyed with the claim ([the egress proxy](0025-phantom-token-egress-proxy.md), [the sandbox filesystem](0021-sandbox-filesystem-tmpfs-and-rootfs-from-the-registry.md)) |
+| The jailed workload spends the bearer elsewhere | E | it never has it: the phantom is what the jail holds, the proxy forwards only to the audience's endpoints under the audience's rules through a gateway authorized on the claim ([the egress proxy](0025-phantom-token-egress-proxy.md), [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md)) |
 | A delegation replayed for another sandbox or after release | S | the envelope opens for its sandbox UID alone; `take` flips the Secret to `claimed` once; release and revocation empty it; the sweep deletes it |
 | The broker's log leaking the token | I | the audience, the expiry and the subject are logged; the token, the refresh token and the envelope never (the rule every backend obeys) |
 | A refresh endpoint substituted by configuration | T | `https` only; the operator's value, reviewed with the overlay; a refresh error is `503` on the request that needed it and revokes nothing |
@@ -228,7 +228,7 @@ one to another workload is the operator's misuse, not a thing the broker can tel
   `expires_at: Option<Timestamp>` (jiff's), `pending: bool`), `ClaimResponse.sandbox_uid`,
   `DelegationEnvelope` for the `PUT` (`key_id`, `ciphertext`, `expires_at`), the
   `GET /v1/delegations` answer (the sealer kind, the OpenBao address, mount and key);
-  `TokenResponse` unchanged (ADR-0032 already carries `header` and `extra_headers`).
+  `TokenResponse` unchanged ([the operator-held credential](0032-operator-held-credentials-as-an-audience-backend.md) already carries `header` and `extra_headers`).
   `crates/mediatore-entra`: `Backend::Delegated`. `crates/mediatore`: `via: delegated`,
   `header`, `extra_headers`, `refresh { token_endpoint, client_id, scope }`; refused on an
   issuer; `token_endpoint` must be `https` outside `dev_mode`.
@@ -269,4 +269,4 @@ one to another workload is the operator's misuse, not a thing the broker can tel
   shape: the homelab broker on the transit sealer, OpenBao's requester door on the tailnet,
   the two-step claim, the live run again with the envelope sealed on the desktop and
   OpenBao's audit line beside the broker's; (3) refresh, once the endpoint is known and
-  configured; federation stays ADR-0032 decision 7's roadmap item for API usage.
+  configured; federation stays [the operator-held credential](0032-operator-held-credentials-as-an-audience-backend.md) decision 7's roadmap item for API usage.

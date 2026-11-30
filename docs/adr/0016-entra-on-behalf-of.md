@@ -16,9 +16,9 @@ Roadmap 04, fourth slice. Implements the `entra-obo` half of
 
 ## Context
 
-ADR-0003 chose two backends: Dex-shaped issuers get mediatore's own STS, Entra gets
+[the two token backends](0003-token-backends.md) chose two backends: Dex-shaped issuers get mediatore's own STS, Entra gets
 On-Behalf-Of, because only OBO can produce a token a downstream Entra-protected API will
-accept as "this user, through mediatore". ADR-0013 built the Dex half and left the Entra
+accept as "this user, through mediatore". [the Dex path](0013-dex-session-delegation.md) built the Dex half and left the Entra
 half as accepted risk R-2: an `entra-obo` audience answers `501`, and a claim from an Entra
 login has no session to refresh, so a revocation at Entra does not reach it.
 
@@ -56,7 +56,7 @@ access token is the OBO assertion: mediatore exchanges it at the issuer's token 
 with `requested_token_use=on_behalf_of` and `scope=offline_access <resource>/.default`,
 where the resource is the first `entra-obo` audience the request names, or mediatore's own
 `client_id` when it names none. The refresh token in the response is the session; it is
-sealed and parked under the sandbox UID exactly as a delegated Dex session (ADR-0013
+sealed and parked under the sandbox UID exactly as a delegated Dex session ([the Dex path](0013-dex-session-delegation.md)
 decision 2), and nothing else from the response is kept. A refusal (`invalid_grant`,
 `interaction_required`, `consent_required`) is `403 session_refused` with Entra's error
 code, and no sandbox is created; an outage, a credential problem (`invalid_client`) or any
@@ -83,7 +83,7 @@ non-Entra issuer is refused at claim creation (`400 audience_needs_entra`) and a
 
 **3. The lifetime of an OBO token is Entra's.** mediatore reports Entra's `expires_in` as
 `expires_at` and does not cache or re-issue: every issue is an exchange, bounded by the
-per-claim rate limit (ADR-0013 decision 5). ADR-0003's fifteen-minute cap applies to the
+per-claim rate limit ([the Dex path](0013-dex-session-delegation.md) decision 5). [the two token backends](0003-token-backends.md)'s fifteen-minute cap applies to the
 tokens mediatore signs; the lifetime of a token Entra signs for a downstream is the
 tenant's token lifetime policy, and the threat model's R-3 says so. The roadmap's
 "15-minute re-issue cap" is therefore "no re-issue at all".
@@ -95,7 +95,7 @@ tenant's token lifetime policy, and the threat model's R-3 says so. The roadmap'
   and the certificate registered on the app registration. The homelab shape.
 - `transit` with `certificate_file`: an RSA key in OpenBao transit (`sign` with PSS and
   SHA-256, the salt the hash's length), reached with the same Kubernetes login as the
-  transit sealer (ADR-0015); the certificate was issued for that key (OpenBao's
+  transit sealer ([the transit sealer](0015-transit-sealer.md)); the certificate was issued for that key (OpenBao's
   `transit/keys/<key>/csr` signs a request without releasing it). The work shape: the
   credential that lets mediatore act as itself at Entra never enters the process.
 - `token_file`: a projected ServiceAccount token presented as the assertion itself, for

@@ -35,7 +35,7 @@ already the operator's channel for every other secret the broker holds (the STS 
 sealing key, the Entra credential: files from Secret volumes, read at start).
 
 The channel to the guest exists: `GET /v1/me` is answered over the mutual-TLS session of
-the node that holds the claim, and only that node can ask for that claim (ADR-0007, the
+the node that holds the claim, and only that node can ask for that claim ([the broker identity and mutual TLS](0007-broker-identity-and-spiffe-mtls.md), the
 node SVID, the claim bound to the node by its EK). It already carries the subject, the
 workload and the egress endpoints.
 
@@ -93,7 +93,7 @@ workload and the egress endpoints.
 - Rejected: the credential on the `AgentSandbox` spec (a secret in a resource GitOps
   commits and the API server stores; the requester is not who publishes the image); a
   Kubernetes pull Secret read by the broker (`secrets` RBAC for the broker, which has
-  none, and a second channel beside the config volume; since ADR-0034, 2026-11-09, the
+  none, and a second channel beside the config volume; since [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md), 2026-11-09, the
   broker holds a namespaced Role on Secrets for its own sealed sessions,
   `deploy/base/rbac.yaml`, and still reads no pull Secret); a file in the pool image (on
   every disk, rotated by rebaking); the broker pulling and serving the image itself (a

@@ -25,13 +25,13 @@ transit sealer are the next slices of the same roadmap.
 `POST /v1/token` mints an STS token for any audience on a live record, from the record
 alone. Nothing upstream is consulted: a user removed from the GitHub organisation, or
 whose Dex session was revoked, keeps getting tokens until the claim's TTL. That is
-accepted risk R-2, and the gap ADR-0003 named.
+accepted risk R-2, and the gap [the two token backends](0003-token-backends.md) named.
 
 Closing it needs an upstream session mediatore can exercise: a refresh token. Three
 things had to be decided.
 
 **Whose refresh token, and how it reaches mediatore.** The person logs in at Dex with a
-CLI. ADR-0008 moved the request onto an `AgentSandbox` resource, which must never carry
+CLI. [the sandbox CRD](0008-agentsandbox-crd-owned-by-mediatore.md) moved the request onto an `AgentSandbox` resource, which must never carry
 a credential, and the store record for the request does not exist until the reconciler
 creates the claim. So the credential needs its own path from the API call to the record.
 
@@ -60,7 +60,7 @@ UID in the same request, after the resource exists; a sealing or store failure d
 the resource and fails the request. When the reconciler creates the record it takes the
 session row (read and delete, one transaction) and the envelope becomes
 `ClaimRecord::refresh`, with the new `sandbox_uid` column recording which UID opens it.
-This revises ADR-0012 decision 3 on one point: the associated data is the sandbox UID,
+This revises [the sealed store](0012-persistent-store.md) decision 3 on one point: the associated data is the sandbox UID,
 the one identifier that exists at every stage, not the claim UID. A session whose sandbox
 is refused, fails before a claim exists, or is deleted is removed by the reconciler;
 sessions older than one hour with no record to go to are swept at resync. Under
@@ -77,7 +77,7 @@ does), so an agent with its own Dex client keeps working for login; delegation n
 token to mediatore and forgets it: Dex rotates refresh tokens, so after the first refresh
 by mediatore the CLI's copy would be dead anyway. A second claim is a second login.
 
-*Amended 2026-10-15 by [ADR-0014](0014-one-binary-roles-as-subcommands.md):* there is no
+*Amended 2026-10-15 by [the one binary](0014-one-binary-roles-as-subcommands.md):* there is no
 `mediatore-cli`. The commands are `mediatore login` and `mediatore sandbox create`
 (with `sandbox get`, `sandbox delete` and `session`), subcommands of the one binary
 (`crates/mediatore-client`, flattened into `crates/mediatore/src/main.rs`).
@@ -111,7 +111,7 @@ from inside the cluster.
 ## Consequences
 
 - `crates/mediatore-cli` is new: `login`, `claim`, `get`, `delete`, `status`. It depends
-  on `mediatore-proto` only. (Since ADR-0014 the crate is `crates/mediatore-client` and
+  on `mediatore-proto` only. (Since [the one binary](0014-one-binary-roles-as-subcommands.md) the crate is `crates/mediatore-client` and
   the commands are `login`, `sandbox create|get|delete` and `session`.)
 - `crates/mediatore-entra`: `IssuerConfig.session`, `Validator::refresh` (token endpoint
   from discovery, cached with the JWKS), `IdpError::SessionRevoked` distinct from
@@ -119,7 +119,7 @@ from inside the cluster.
 - `crates/mediatore-store`: migration `0002` adds `claims.sandbox_uid` and the `sessions`
   table on both engines; `ClaimStore` gains `put_session`, `take_session`,
   `delete_session` and `sweep_sessions`; the conformance suite covers them on all three
-  backends. (Superseded 2026-11-09 by ADR-0034 decision 2: no migrations and no engines;
+  backends. (Superseded 2026-11-09 by [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md) decision 2: no migrations and no engines;
   the sealed session is a Secret owned by its sandbox, and the store trait's session
   methods work on it.)
 - `crates/mediatore-api`: `ClaimRequest.refresh_token`, the delegation in `create_claim`
@@ -131,5 +131,5 @@ from inside the cluster.
 - Threat model: TB-1 gains the delegation rows, TB-5 the refresh rows, TB-6 the rate
   limit and the refusal row; R-2 narrows to the Entra half.
 - A claim from a session issuer costs one upstream round trip per token (at most
-  `rate_per_minute` per claim), which is the price ADR-0003 chose for revocation that
+  `rate_per_minute` per claim), which is the price [the two token backends](0003-token-backends.md) chose for revocation that
   propagates.

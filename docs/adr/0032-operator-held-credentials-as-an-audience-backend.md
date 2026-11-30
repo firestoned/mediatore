@@ -27,10 +27,10 @@ The workload side costs nothing: the SDKs and Claude Code read `ANTHROPIC_BASE_U
 `ANTHROPIC_AUTH_TOKEN`, so the jail is given
 `ANTHROPIC_BASE_URL=$MEDIATORE_EGRESS_PROXY/api.anthropic.com` and
 `ANTHROPIC_AUTH_TOKEN=$MEDIATORE_TOKEN`, and sends `Authorization: Bearer <phantom>` like
-every other tool ([ADR-0025](0025-phantom-token-egress-proxy.md) decision 3). What is
+every other tool ([the egress proxy](0025-phantom-token-egress-proxy.md) decision 3). What is
 missing is on the broker's side: something to swap the phantom for, and a way to say which
 header it goes in. The one thing that must not happen is the obvious shortcut: the key in
-the image, or in the jail's environment. ADR-0025 closed R-3 by taking every credential out
+the image, or in the jail's environment. [the egress proxy](0025-phantom-token-egress-proxy.md) closed R-3 by taking every credential out
 of the hostile process; a key handed to the workload reopens it for the one API that
 matters most to an agent.
 
@@ -65,7 +65,7 @@ account there.
    `extra_headers`; `token_type` is `Bearer` when the header is `authorization` and
    `Header` otherwise. The proxy's cache keeps the header with the token.
 
-3. **The phantom may be presented where the credential will go.** ADR-0025 decision 3
+3. **The phantom may be presented where the credential will go.** [the egress proxy](0025-phantom-token-egress-proxy.md) decision 3
    recognised the phantom in `Authorization: Bearer` alone, and `judge` looked at no other
    header. On a route whose audience is `via: secret` with a header other than
    `authorization`, the phantom is recognised in that header too (a tool reading
@@ -73,7 +73,7 @@ account there.
    it forwards on every route, phantom or not, before setting its own on a credentialed one:
    a value that is not the phantom is `401 unknown_credential`, exactly as a foreign bearer
    is. The same rule applies to `authorization` already. A header the proxy does not own
-   passes through, as before. This closes a gap decision 3 of ADR-0025 left: a workload
+   passes through, as before. This closes a gap decision 3 of [the egress proxy](0025-phantom-token-egress-proxy.md) left: a workload
    could carry a key of its own in a header the proxy never read.
 
 4. **Lifetime and revocation.** The credential does not expire with the claim; the proxy's
@@ -103,7 +103,7 @@ account there.
 7. **Not decided here.** The federation exchange (decision 0 of a later ADR: the STS token
    exchanged at the upstream's token endpoint for a short-lived, attributed one; Anthropic
    first); per-subject credentials (a Secret per subject, or the subject bringing one at
-   claim time, which ADR-0013 deliberately does not do); the proxy rewriting request bodies
+   claim time, which [the Dex path](0013-dex-session-delegation.md) deliberately does not do); the proxy rewriting request bodies
    (a credential inside a JSON body is not placed by this ADR).
 
 ## Consequences
@@ -129,5 +129,5 @@ account there.
   operator's cap; revisit when the federation exchange exists.
 - Rejected: the key in the jail's environment or the image (R-3 reopened for the API an
   agent uses most); a per-claim derived key (Anthropic issues none); the proxy terminating
-  the API's TLS to read bodies (ADR-0025's reasons stand); storing the credential in the
+  the API's TLS to read bodies ([the egress proxy](0025-phantom-token-egress-proxy.md)'s reasons stand); storing the credential in the
   store (it is configuration, the Secret is its home).

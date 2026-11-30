@@ -23,7 +23,7 @@ The in-guest agent (`mediatore-guest`) and the workload CLI (`sandbox-token`) li
 repository too, sharing `mediatore-proto`, because their wire contract changes in lockstep
 with the server.
 
-*Amended 2026-10-15 by [ADR-0014](0014-one-binary-roles-as-subcommands.md):* the guest
+*Amended 2026-10-15 by [the one binary](0014-one-binary-roles-as-subcommands.md):* the guest
 agent and the workload CLI are no longer separate executables. One `mediatore` binary
 carries every role as a subcommand (`crates/mediatore/src/main.rs`, `enum Cmd`): the guest
 is `mediatore guest`, the workload's command is `mediatore token`.
@@ -32,5 +32,5 @@ is `mediatore guest`, the workload's command is `mediatore token`.
 
 - banlieue keeps its supply-chain scope and assurance level; mediatore gets a stricter one.
 - Schema drift is caught at compile time by the pin, not at runtime.
-- Three binaries, one version, one release (amended 2026-10-15 by ADR-0014: one binary,
+- Three binaries, one version, one release (amended 2026-10-15 by [the one binary](0014-one-binary-roles-as-subcommands.md): one binary,
   one version, one release).

@@ -50,7 +50,7 @@ in the server image, signed, at `/usr/bin/mediatore`.
    `COPY --from=` their images (the mediatore image, `spiffe/spire-agent`, the TPM
    attestor plugin, Envoy for the gateway) and nsjail from its pinned-commit build stage, as
    before. What the sandbox overlay still installs with apt is its own: `curl` and
-   `ca-certificates` for the bundle fetch (ADR-0037) and the two libraries nsjail links. The
+   `ca-certificates` for the bundle fetch ([the SPIRE bundle fetch](0037-the-pool-fetches-its-spire-bundle-at-boot-through-the-relay.md)) and the two libraries nsjail links. The
    users, units, sysctl files, `qemu-ga.conf`, templates, datasource stage and the
    `systemctl enable`/`mask` lines stay in the overlays, unchanged.
 
@@ -93,8 +93,7 @@ in the server image, signed, at `/usr/bin/mediatore`.
   site-built overlay is `MEDIATORE_IMG`.
 - A pull request's image check no longer reads the GitHub Actions cache: the plain Docker
   builder has none. The nsjail build stage runs on every PR (about two minutes).
-- Cloud-specific OS work belongs in a base, not an overlay. Neither image carries banlieue
-  ADR-0163 decision 3's Azure requirements today (customData from the provisioning disk,
+- Cloud-specific OS work belongs in a base, not an overlay. Neither image carries a banlieue decision decision 3's Azure requirements today (customData from the provisioning disk,
   the report to WireServer, the accelerated-networking VF left unconfigured, no QEMU guest
   agent on Hyper-V, logging to `/dev/kmsg`); the guide says so, and an Azure base, or
   additions to this one, are their own change.

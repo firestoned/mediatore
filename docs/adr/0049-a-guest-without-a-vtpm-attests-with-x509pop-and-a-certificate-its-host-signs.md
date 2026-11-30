@@ -16,7 +16,7 @@ TPM device, so there is no endorsement key to attest with.
 
 ## Context
 
-The identity scheme of ADR-0004 and ADR-0006 hangs on one fact about the TPM attestor: a
+The identity scheme of [the SPIFFE identity scheme](0004-spiffe-identity-scheme.md) and [the registration entries](0006-registration-entries-as-clusterstaticentry.md) hangs on one fact about the TPM attestor: a
 pool VM's agent ID is `spiffe://<td>/spire/agent/tpm/<sha256 of the EK public key>`, which
 the control plane can compute from the EK certificate banlieue publishes, **before the guest
 boots**, so the node entry (`ClusterStaticEntry`, parent = that agent ID) is declared in
@@ -25,11 +25,11 @@ must keep that property.
 
 Three constraints, one of them new:
 
-1. **No SPIRE admin identity, and no token minting (ADR-0006 Decision 1).** `join_token`,
+1. **No SPIRE admin identity, and no token minting ([the registration entries](0006-registration-entries-as-clusterstaticentry.md) Decision 1).** `join_token`,
    the obvious attestor for a guest with no hardware root, needs a join token created through
    the server's admin API. A first design for this class did exactly that (a broker minting a
    token per guest; the transport over vsock was built and tested). It conflicts with
-   ADR-0006: a component that can create tokens can mint an agent identity for any alias.
+   [the registration entries](0006-registration-entries-as-clusterstaticentry.md): a component that can create tokens can mint an agent identity for any alias.
    That attestor is not used.
 2. **A compromised hypervisor must not be able to choose another host's guest's identity.**
    The TPM design has this property (an EK hash cannot be chosen; a forged EK certificate
@@ -68,13 +68,13 @@ attestor.
 ### 1. A guest with no vTPM attests with `x509pop`
 
 `NodeAttestor "x509pop"` on the server, with the per-host CAs as its `ca_bundle_path`
-(assembled as ADR-0018 assembles the TPM bundle: the trust anchors are the hypervisors').
+(assembled as [TPM node attestation](0018-tpm-attestation-with-the-spiffe-plugin.md) assembles the TPM bundle: the trust anchors are the hypervisors').
 The in-guest agent keeps its place (a host-side agent cannot tell mediatore from the jailed
-workload, so the `unix:path` selector of ADR-0023 still needs an agent inside the guest) and
+workload, so the `unix:path` selector of [the sandbox VM image](0023-sandbox-vm-image-kairos-derivative.md) still needs an agent inside the guest) and
 its configuration changes only in the node attestor block and in
 `discover_workload_path = true`.
 
-ADR-0006 is unchanged: mediatore holds no SPIRE admin identity, mints no token, and never
+[the registration entries](0006-registration-entries-as-clusterstaticentry.md) is unchanged: mediatore holds no SPIRE admin identity, mints no token, and never
 connects to the SPIRE server. The capability to mint an agent identity exists, and it is the
 per-host CA key (Decision 4), not a server-side call.
 
@@ -98,7 +98,7 @@ fields are restricted to the path-segment alphabet.
 
 *Amended 2026-11-26: a second rule carries the confinement, and it was not written here. The
 server's template renders the common name of the leaf's immediate issuer
-([ADR-0050](0050-host-trust-anchors-roots-in-the-bundle-and-a-short-lived-intermediate-per-host.md)'s
+([the host trust anchors at scale](0050-host-trust-anchors-roots-in-the-bundle-and-a-short-lived-intermediate-per-host.md)'s
 prototype table), so "a CA can mint only IDs under its own name" holds only for a CA that
 cannot make another CA: one free to sign a CA could sign one carrying another host's name.
 **Every CA in the bundle, and the host CA a node entry is rendered from, must therefore carry
@@ -109,7 +109,7 @@ not a CA, or a CA with no path length or one above zero, naming it
 (`refuse_unconfined_ca`; units `a_bundle_ca_that_may_sign_further_cas_or_is_no_ca_is_refused`,
 `a_host_ca_that_may_sign_further_cas_or_is_no_ca_gives_no_attestation`). So no node entry is
 declared under the name of a host whose CA is not so constrained: whoever creates a host's
-signing CA must set the path length, or that host's guests do not attest. ADR-0050, if it is
+signing CA must set the path length, or that host's guests do not attest. [the host trust anchors at scale](0050-host-trust-anchors-roots-in-the-bundle-and-a-short-lived-intermediate-per-host.md), if it is
 accepted, replaces the rule with its own (roots in the bundle, the path length of zero on each
 host's intermediate) and this check moves with it.*
 
@@ -123,7 +123,7 @@ listens on that guest's own vsock socket, so the peer is the guest by constructi
 
 ### 4. The per-host CA is created at install and held by the provider
 
-Like the per-host EK CA of banlieue ADR-0065, a per-host signing CA is created once, as the
+Like the per-host EK CA of a banlieue decision, a per-host signing CA is created once, as the
 provider's user, when the host is installed; its certificate (public) is what an operator adds
 to the server's bundle when onboarding the host. The key never leaves the host and is readable
 only by the provider. A compromised provider can mint certificates for its own host's
@@ -133,18 +133,18 @@ have had.
 ### 5. Certificates are renewed in the guest, over vsock, before they expire
 
 A guest unit, before the agent starts, makes the key (if absent) and the CSR and requests a
-certificate on vsock port 1025 (banlieue ADR-0137 Decision 6, ADR-0146 Decision 2); it fails
+certificate on vsock port 1025 (a banlieue decision Decision 6, ADR-0146 Decision 2); it fails
 closed: no certificate, no agent, with retry and backoff as the prototype showed. A second
 loop renews at half the remaining life, with the same key, so the node ID is unchanged. A
 renewal that keeps failing ends the agent one SVID lifetime after the certificate's expiry:
 fail closed, as for any lost root of trust.
 
 *Amended 2026-11-24.* The helper is the `mediatore` binary the guest already runs
-(ADR-0014), as a role of its own, `mediatore node-cert`, in `mediatore-guest`, written in
+([the one binary](0014-one-binary-roles-as-subcommands.md)), as a role of its own, `mediatore node-cert`, in `mediatore-guest`, written in
 Rust with no subprocess: no `openssl`, no Python, nothing in the image that the other roles
 do not already need. The prototype's shell helper is not carried forward. A minimal or
-read-only guest root (banlieue ADR-0142's shared microvm root) has no interpreter to add,
-and the host's half is pure Rust for the same reason (banlieue ADR-0143 Decision 6).
+read-only guest root (a banlieue decision's shared microvm root) has no interpreter to add,
+and the host's half is pure Rust for the same reason (a banlieue decision Decision 6).
 
 - **Two modes, two units.** `mediatore node-cert fetch` is the oneshot the agent's unit
   `Requires=` and is ordered after: it obtains a certificate or exits non-zero, so the agent
@@ -173,8 +173,7 @@ and the host's half is pure Rust for the same reason (banlieue ADR-0143 Decision
   The guest does not check the subject: it does not name itself (Decision 3), and the
   server's chain verification and the declared node entry are the checks that count.
 - **Lifetime is the host's.** The signer chooses the validity, bounded by the host install
-  to between five minutes and seven days (`--attestation-certificate-ttl`, banlieue
-  ADR-0146 Decision 5). The guest reads `notAfter` from what it received and renews at half
+  to between five minutes and seven days (`--attestation-certificate-ttl`, a banlieue decision Decision 5). The guest reads `notAfter` from what it received and renews at half
   of what remains; it asks for no lifetime and has no setting for one. The fraction, one
   half, matches the agent's own re-attestation cadence (*What the prototype showed*).
 - **Backoff respects the host's rate limit.** The signer accepts a bounded number of
@@ -203,16 +202,15 @@ oversized request or a malformed CSR is refused without a reply. The provider ne
 certificate request body.
 
 *Amended 2026-11-24.* The answer is the PEM leaf **followed by the host CA's chain**, up to
-but not including the root, when the host CA was signed by an upstream PKI (banlieue
-ADR-0146 Decision 7, the signer's `ca-chain.pem`); for a self-signed host CA it is the leaf
+but not including the root, when the host CA was signed by an upstream PKI (a banlieue decision Decision 7, the signer's `ca-chain.pem`); for a self-signed host CA it is the leaf
 alone, which is the original case. The guest writes the reply's certificates, leaf first,
 as its agent's certificate bundle, and the agent presents the rest as intermediates, so the server's bundle
-can hold the root and not one entry per host (ADR-0050). The guest caps the reply, as the
+can hold the root and not one entry per host ([the host trust anchors at scale](0050-host-trust-anchors-roots-in-the-bundle-and-a-short-lived-intermediate-per-host.md)). The guest caps the reply, as the
 host caps the request.
 
 ### 7. The node key is the SHA-256 of the agent ID
 
-ADR-0006's entry names, SPIFFE IDs and the admission policy all take a 64 lowercase hex "node
+[the registration entries](0006-registration-entries-as-clusterstaticentry.md)'s entry names, SPIFFE IDs and the admission policy all take a 64 lowercase hex "node
 key", which for a TPM node is its EK hash. An `x509pop` node has no EK, so its key is the hex
 SHA-256 of its agent ID (`x509pop/<issuer CN>/<subject CN>`). It is deterministic, has the
 shape the admission policy already accepts, changes only when the issuer or subject CN does
@@ -225,13 +223,13 @@ compares the peer's node SPIFFE ID with `naming.node_id(key)`, which this key sa
 then derives the stored agent ID with `naming.agent_id(key)`, which hard-codes the TPM path
 (`/spire/agent/tpm/<key>`), and `bind` in `mediatore-claims` does the same. For an `x509pop`
 node that agent ID is wrong, so its claim lookup would miss. The registration needs to carry
-the attestation; [ADR-0050](0050-host-trust-anchors-roots-in-the-bundle-and-a-short-lived-intermediate-per-host.md)
+the attestation; [the host trust anchors at scale](0050-host-trust-anchors-roots-in-the-bundle-and-a-short-lived-intermediate-per-host.md)
 Decision 6 (Proposed) designs that, so it is not built here.
 
-*Amended 2026-11-27: it is built here. ADR-0050 decision 6 depends on nothing else in that ADR
+*Amended 2026-11-27: it is built here. [the host trust anchors at scale](0050-host-trust-anchors-roots-in-the-bundle-and-a-short-lived-intermediate-per-host.md) decision 6 depends on nothing else in that ADR
 (the roots, the intermediates and the enrolment are about where a host's CA comes from, not
 about what a guest says when it registers), so it is taken into this ADR as decisions 8 to 11
-and ADR-0050 keeps the rest, still Proposed.*
+and [the host trust anchors at scale](0050-host-trust-anchors-roots-in-the-bundle-and-a-short-lived-intermediate-per-host.md) keeps the rest, still Proposed.*
 
 ### 8. The registration carries the attestation
 
@@ -275,13 +273,13 @@ when that file is missing or has no single common name on either side.
 ### 9. Which machines are `x509pop` is the operator's statement, per pool
 
 banlieue publishes no attestor: a Cloud Hypervisor guest may have both a vTPM and a subject
-(banlieue ADR-0146 decision 1: the image chooses). `NodeAttestation` is "chosen explicitly,
+(a banlieue decision decision 1: the image chooses). `NodeAttestation` is "chosen explicitly,
 never guessed from which data is present", so the choice needs a statement, and it is the
 broker's configuration: `watcher.x509pop_pools`, a list of `<namespace>/<pool>`. A machine of
 a listed pool gets an `x509pop` node entry and no TPM one; every other machine is `tpm`, as
 today. A listed machine with no `attestationSubject`, or whose Provider has no usable host CA,
 gets no entry at all and its claim is never bound (fail closed): the claim is failed with the
-reason, as ADR-0011 decision 3 fails any claim that cannot be resolved, at once when the
+reason, as [the claim watcher](0011-claim-watcher.md) decision 3 fails any claim that cannot be resolved, at once when the
 Provider or the subject is unusable and at `watcher.resolve_timeout_secs` when something is
 only missing yet. It never falls back to its EK. With the list empty, no machine and no
 Provider is read at all.
@@ -302,7 +300,7 @@ model records it.
 
 The watcher finds a machine's Provider by `status.scheduled.providerName` in the machine's
 namespace, and only when that namespace holds no Provider at all, in
-`watcher.provider_namespace` if set (banlieue ADR-0133 decision 1's rule, taken literally: a
+`watcher.provider_namespace` if set (a banlieue decision decision 1's rule, taken literally: a
 namespace with Providers of its own is never looked past). It reads `spec.attestation.hostCa.inline` and nothing else: a
 `configMapRef` or `secretRef` is refused with a message naming the Provider, because resolving
 one needs `get` on ConfigMaps or Secrets in every namespace a Provider may live in, and the
@@ -327,7 +325,7 @@ entry, in any listed pool. Two things hold it, and they are told apart
   (`a_missing_provider_holds_the_x509pop_collection_whatever_the_machines_age`);
 - a listed machine that itself still lacks something (no `attestationSubject`, not placed)
   holds only while it is young: its `metadata.creationTimestamp` is less than the node grace
-  ago (`store.node_grace_secs`, the grace the node collection of ADR-0039 already gives a
+  ago (`store.node_grace_secs`, the grace the node collection of [the node collection](0039-a-node-leaves-the-register-when-its-vm-is-gone.md) already gives a
   young node; `Watcher::is_young`). A machine with no creation timestamp is not young. Past
   the grace it is a machine that never got there, or one only labelled into a listed pool:
   it does not hold, and is logged at info, `an x509pop machine older than the node grace
@@ -372,7 +370,7 @@ policy is applied.
 The host's signer answers whatever asks on the guest's vsock (decision 3: the peer is the
 guest by construction), so on a guest of this class the set of processes that can open an
 `AF_VSOCK` socket is part of the node identity's trust base. The jailed workload could never
-([ADR-0051](0051-socket-families-and-io-uring-denied-to-the-workload-by-seccomp.md)'s family filter). The egress
+([the seccomp filter](0051-socket-families-and-io-uring-denied-to-the-workload-by-seccomp.md)'s family filter). The egress
 proxy runs outside the jail as the sandbox user and had no such limit. It now installs that
 same family filter on all its threads before it reads or binds anything
 (`seccomp::restrict_families`, called first in `egress::run`), proves it by asking for a
@@ -384,12 +382,12 @@ guest itself is root and keeps vsock for its ready report.
 ## Consequences
 
 - A Firecracker guest has a node identity with no new privileged component and no change to
-  ADR-0006. An agent restart works (`reattestable` is true), which `join_token` could not do.
+  [the registration entries](0006-registration-entries-as-clusterstaticentry.md). An agent restart works (`reattestable` is true), which `join_token` could not do.
 - The node entry's parent for this class is computed from two control-plane values: the
-  issuer CN of the host's CA and the subject CN, the machine's UID. banlieue ADR-0143
+  issuer CN of the host's CA and the subject CN, the machine's UID. A banlieue decision
   (Accepted) designs both: the **administrator** asserts the host's CA on the Provider
   (`spec.attestation.hostCa`, a single certificate, never discovered from the host, as
-  banlieue ADR-0049 Decision 10 requires for any trust anchor) and the machine's status
+  a banlieue decision Decision 10 requires for any trust anchor) and the machine's status
   publishes the subject (`attestationSubject`), mirrored onto the claim. Until they
   exist, a `firecracker` pool member cannot be bound.
 - The trust bundle now has a lifecycle per host: onboarding a host adds its CA (with a unique
@@ -417,7 +415,7 @@ guest itself is root and keeps vsock for its ready report.
   machine's Provider is not found, without bound, or while a listed machine younger than the
   node grace has no subject or placement yet, and no longer: decision 10), the guest's re-read of its certificate's names before every
   registration attempt, and `mediatore x509pop-bundle check`. The host signer is built on the banlieue side for Cloud Hypervisor
-  (banlieue ADR-0146, `banlieue-attestation-ca`), where the helper was proven first, and
+  (a banlieue decision, `banlieue-attestation-ca`), where the helper was proven first, and
   Firecracker reuses it unchanged. Settled 2026-11-24: the lifetime is the host's and the
   renewal fraction one half (Decision 5). Threat model: the pass was done on 2026-11-27
   (TB-19, A-34 to A-38, R-71 to R-77). Proven in kind against a real SPIRE server and agent
@@ -431,6 +429,6 @@ guest itself is root and keeps vsock for its ready report.
   `mediatore x509pop-bundle check` runs, for the operator before the ConfigMap is applied and
   in the kind tier, and nothing enforces it on a live server: mediatore has no
   bundle-rendering code, the watcher's rival check sees Providers and not the bundle, and
-  ADR-0050 moves uniqueness to the issuer; threat model R-73);
+  [the host trust anchors at scale](0050-host-trust-anchors-roots-in-the-bundle-and-a-short-lived-intermediate-per-host.md) moves uniqueness to the issuer; threat model R-73);
   how a host retires a CA without orphaning live guests; that the entries policy cannot hold an
   `x509pop` node entry's key to its parent (decision 11, R-71).

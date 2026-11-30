@@ -21,7 +21,7 @@ The token the STS mints carries `groups` when the broker has any to give
 A group name is unique only inside the issuer that gave it, exactly as a subject id is.
 `platform-admins` at one directory and `platform-admins` at another are two sets of people. A
 resource server that maps `groups` to roles, and many do nothing else, cannot tell them apart:
-ADR-0071 qualified `sub` and left the claim beside it bare. Its own reasoning applies word for
+[the qualified subject](0071-sub-qualified-by-issuer-when-the-broker-trusts-several.md) qualified `sub` and left the claim beside it bare. Its own reasoning applies word for
 word: a verifier reads the claims it knows, `upstream_iss` is not one of them, and an overlap
 between two issuers is created by adding a list item.
 
@@ -43,14 +43,14 @@ issuers are trusted under one `sts`.
 
 ### What the broker itself decides on groups
 
-Every place the broker reads a group was looked at, as ADR-0071 did for the subject:
+Every place the broker reads a group was looked at, as [the qualified subject](0071-sub-qualified-by-issuer-when-the-broker-trusts-several.md) did for the subject:
 
 | Place | What it compares | Bound to the issuer? |
 | --- | --- | --- |
 | The login gate, `required_group` / `required_groups` (`IssuerConfig::gate`, applied in `validate_as`, `crates/mediatore-entra/src/lib.rs`) | The token's groups against the list written on that issuer | Yes: the list is a key of the issuer, and the token was validated as that issuer |
 | The same gate at every refresh (`refresh_session`) | The fresh token's groups against the record's issuer's list | Yes, and the subject id is compared on one issuer's terms |
-| The namespace map, `sandboxes.namespaces.<ns>.groups` (`Namespaces::matched_group`, `crates/mediatore-api/src/lib.rs`), on create, get and delete | The validated token's groups against the namespace's list, by exact name (ADR-0046 decision 2) | Yes, by [ADR-0074](0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md), which lands with this ADR: an entry's groups are read only from tokens of the issuers it lists |
-| Eligibility by group from the bundle (ADR-0066) | Nothing yet: the ADR is Proposed and no code reads a policy's `subjects` | Not applicable today. It runs after the namespace gate and takes ADR-0074's rule (ADR-0074 decision 8) |
+| The namespace map, `sandboxes.namespaces.<ns>.groups` (`Namespaces::matched_group`, `crates/mediatore-api/src/lib.rs`), on create, get and delete | The validated token's groups against the namespace's list, by exact name ([the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) decision 2) | Yes, by [the namespace issuers](0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md), which lands with this ADR: an entry's groups are read only from tokens of the issuers it lists |
+| Eligibility by group from the bundle ([the eligibility by group](0066-eligibility-by-group-from-the-signed-bundle.md)) | Nothing yet: the ADR is Proposed and no code reads a policy's `subjects` | Not applicable today. It runs after the namespace gate and takes [the namespace issuers](0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md)'s rule ([the namespace issuers](0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md) decision 8) |
 | Policy bundles, audiences, egress (`crates/mediatore-claims/src/policy.rs`) | No group is read | Not applicable |
 | The claim's record, the `AgentSandbox`, the logs | No group is stored; the audit line names the listed group that matched, a configuration value | Not applicable |
 
@@ -65,7 +65,7 @@ ADR changes.
    server "`dex:` means this Dex" has said it once. Every element is qualified, in the upstream's
    order, and the name after the prefix is the upstream's string byte for byte: nothing is
    folded, trimmed or split. A group that already holds a `:` (`example-org:admins`) becomes
-   `dex:example-org:admins`; under ADR-0071 decision 1 the prefix of a qualified value is
+   `dex:example-org:admins`; under [the qualified subject](0071-sub-qualified-by-issuer-when-the-broker-trusts-several.md) decision 1 the prefix of a qualified value is
    everything up to and including its first `:`, whatever follows.
 
    Control: `SubjectPrefixes::groups` and `mint_at` (`crates/mediatore-sts/src/lib.rs`).
@@ -75,7 +75,7 @@ ADR changes.
    deployment preparing for a second issuer, and half a qualified token would be the ambiguity
    this ADR removes.
 
-3. **No new check and no new key, because the set is the one ADR-0071 already checked.**
+3. **No new check and no new key, because the set is the one [the qualified subject](0071-sub-qualified-by-issuer-when-the-broker-trusts-several.md) already checked.**
    `SubjectPrefixes` is built only by `SubjectPrefixes::new`: under an `sts`, two or more issuers
    each have a prefix and no prefix is the start of another, or the broker does not start. So
    `prefix_a + group_a` equals `prefix_b + group_b` only when the issuer is the same: two issuers
@@ -87,11 +87,11 @@ ADR changes.
 4. **The broker's own decisions keep the upstream's spelling.** `required_groups` and
    `sandboxes.namespaces.<ns>.groups` are written as the issuer spells a group and compared with
    the groups of the validated token, before and apart from any minting. The prefix is in the
-   token and nowhere else, as ADR-0071 decision 6 has it for the subject: no record, resource,
+   token and nowhere else, as [the qualified subject](0071-sub-qualified-by-issuer-when-the-broker-trusts-several.md) decision 6 has it for the subject: no record, resource,
    log line or configuration list holds a qualified group, and renaming a prefix migrates
    nothing inside the broker.
 
-5. **The start line of ADR-0071 decision 7 says both.** Per issuer under an `sts`: that `sub` and
+5. **The start line of [the qualified subject](0071-sub-qualified-by-issuer-when-the-broker-trusts-several.md) decision 7 says both.** Per issuer under an `sts`: that `sub` and
    each of `groups` are the `subject_prefix` followed by the upstream's value, or that both are
    bare.
 
@@ -110,7 +110,7 @@ broker's trust in its upstream issuers.
 | TB-7 | Two different groups with one name at two trusted issuers are minted as the same `groups` element, and a resource server that authorizes on `groups` gives the members of one what it grants the other | S/E | Each element is the issuer's `subject_prefix` then the upstream's name (`SubjectPrefixes::groups`); the set of prefixes is the one checked at start (`SubjectPrefixes::new`). `the_same_group_at_two_issuers_mints_two_different_groups`, `the_same_group_at_two_issuers_reaches_the_resource_server_as_two` |
 | TB-7 | A token with a qualified `sub` and bare `groups`, or the reverse | S | One lookup yields both; a missing prefix under a non-empty set signs nothing (`a_token_never_carries_a_qualified_sub_beside_bare_groups`) |
 | TB-7 | A group name chosen upstream so that, once qualified, it reads as another issuer's (a name that itself begins with another issuer's prefix) | S | The value starts with the minting issuer's own prefix, and no prefix is the start of another: the first `:` ends the prefix whatever the name holds (`a_group_holding_the_delimiter_is_still_its_own_issuers`) |
-| TB-5 | A second issuer added without prefixes, so the overlap exists by omission | E | Unchanged from ADR-0071 decision 3: the broker does not start |
+| TB-5 | A second issuer added without prefixes, so the overlap exists by omission | E | Unchanged from [the qualified subject](0071-sub-qualified-by-issuer-when-the-broker-trusts-several.md) decision 3: the broker does not start |
 | TB-7 | A resource server's audit trail that cannot say which directory a group came from | R | The prefix is readable and the operator's choice; `upstream_iss` is unchanged |
 | TB-7 | The prefix discloses something | I | It is the value already in `sub`, beside the issuer's URL in `upstream_iss` |
 | TB-7 | A resource server's group mapping stops matching on upgrade | D | Only where a prefix is set (decision 2); said in the release note and by the start line. Tokens live fifteen minutes at most |
@@ -122,7 +122,7 @@ Tampering is not in the table: the claim is inside the signed payload, as before
 - **A deployment with one issuer and no `subject_prefix` sees no change.**
 - **A deployment with a `subject_prefix` on an issuer that mints groups must give its resource
   servers the qualified names** (`dex:platform-admins`) before the release that carries this ADR.
-  ADR-0071 is not yet in a release; shipped together, the two are one change to one mapping, and
+  [the qualified subject](0071-sub-qualified-by-issuer-when-the-broker-trusts-several.md) is not yet in a release; shipped together, the two are one change to one mapping, and
   that is the intent. Apart, this would be a second rename a week after the first.
 - **`groups` and `sub` can no longer be qualified separately.** A resource server that wanted the
   new `sub` and the old group names has no setting for it. That is deliberate: the bare names are
@@ -143,7 +143,7 @@ Tampering is not in the table: the claim is inside the signed payload, as before
 - **A separate claim** (`groups` bare as today, plus `qualified_groups`, or `groups` as objects
   with an issuer beside each name). The bare claim would still be there, and it is the one
   resource servers read: the control would work only for a verifier rewritten to prefer the new
-  claim, which is the objection ADR-0071 made to relying on `upstream_iss`.
+  claim, which is the objection [the qualified subject](0071-sub-qualified-by-issuer-when-the-broker-trusts-several.md) made to relying on `upstream_iss`.
 - **Leaving it to `upstream_iss`.** Present today, and the ambiguity stands for every verifier
   that maps `groups` without reading it. A control only some resource servers implement is not
   one the broker can claim.
@@ -179,7 +179,7 @@ Tests are written before the code they hold.
   fake IdP, one group name at each, two claims, two tokens);
   `crates/mediatore/tests/e2e_session.rs`: the existing fresh-groups assertion unchanged for an
   issuer without a prefix, and `fresh_groups_are_minted_under_the_issuers_prefix` with one.
-- End to end, the broker's own gates unchanged: the existing ADR-0046 tests
+- End to end, the broker's own gates unchanged: the existing [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) tests
   (`a_service_id_with_a_bare_group_passes_when_both_spellings_are_listed` and the namespace-map
   suite) pass without edits under a configuration that has prefixes, which is the proof of
   decision 4.
@@ -197,7 +197,7 @@ Built as written, with the tests named above. Where the build says more than the
   is the order test the text asks for.
 - Three existing assertions on a minted `groups` changed, each for an issuer that already had a
   prefix: the Auth0 login of `e2e_issuers.rs` (`auth0:`) and the two Entra assertions of
-  `e2e_entra.rs` (`entra:`). The gate tests of ADR-0046 pass unedited.
+  `e2e_entra.rs` (`entra:`). The gate tests of [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) pass unedited.
 - Live, `make kind-e2e-dex` checks that the token's groups are non-empty, all begin with `dex:` and
   include `dex:sandbox-users`.
 
@@ -208,4 +208,4 @@ Built as written, with the tests named above. Where the build says more than the
    and `upstream_iss` names the issuer in full.
 2. **A group claim that is not a list of strings** (Entra can emit an overage reference in place
    of `groups`). Not changed here: `string_array` reads strings and nothing else, so such a token
-   mints no groups. Recommendation: leave it; it is ADR-0016's subject.
+   mints no groups. Recommendation: leave it; it is [the Entra path](0016-entra-on-behalf-of.md)'s subject.

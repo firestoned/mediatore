@@ -34,9 +34,9 @@ the claim's SPIFFE ID.
 
 *Amended:* the two backends above are now five, each a variant of `Backend` in
 `crates/mediatore-entra/src/lib.rs`: `entra-obo` and `sts` as decided here; `none`
-(2026-11-08, ADR-0025 decision 8: an audience reached through the proxy with no credential);
-`secret` (2026-11-08, ADR-0032: an operator-held credential placed by the proxy);
-`delegated` (2026-11-10, ADR-0035: the requester's own credential, delegated with the claim
+(2026-11-08, [the egress proxy](0025-phantom-token-egress-proxy.md) decision 8: an audience reached through the proxy with no credential);
+`secret` (2026-11-08, [the operator-held credential](0032-operator-held-credentials-as-an-audience-backend.md): an operator-held credential placed by the proxy);
+`delegated` (2026-11-10, [the delegated session](0035-a-requesters-own-session-delegated-at-claim-time.md): the requester's own credential, delegated with the claim
 and placed by the proxy). The three later ones are never an issuer's backend.
 
 

@@ -54,7 +54,7 @@ only control: a guest-root attacker can remove them.
    VLAN and upstream firewall on vSphere) and at the gateway.
 5. The jailed process gets an empty network namespace and reaches the world
    only through a socket to mediatore-guest. *Amended 2026-10-24 by
-   [ADR-0020](0020-jail-network-nftables-keyed-by-sandbox-uid.md): the jail keeps
+   [the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md): the jail keeps
    the VM's network namespace and the sandbox uid is bounded by the ruleset
    below; the relay socket is the credential-injecting proxy of roadmap 07,
    not this layer.*
@@ -75,19 +75,19 @@ atomically before the agent starts:
 - The ruleset hash is reported to mediatore so a flush or change is
   detected.
 
-As implemented in mediatore (ADR-0020): the jailed uid's chain (the broker,
+As implemented in mediatore ([the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md)): the jailed uid's chain (the broker,
 the audiences' declared endpoints, DNS to the VM's resolvers) is loaded per
 claim by `mediatore guest` before the jail starts. The root rules, the input
 policy, the gateway resolver and the hash report are still to come.
 
-*Landed 2026-11-04 with ADR-0029:* the root rules and the input policy are the
+*Landed 2026-11-04 with [the image pull on a routeless segment](0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md):* the root rules and the input policy are the
 image's `inet mediatore_host` table (`image/host-table`,
 `image/systemd/mediatore-host-nft.service`: input and forward dropped, output
 to the gateways and the registries alone), and the hash report is
 `POST /v1/me/report` over the node SVID (`crates/mediatore-guest/src/report.rs`,
-ADR-0029 decision 5). There is no gateway resolver by design: a sandbox is
-given addresses and names are refused (ADR-0028 decision 6); the gateway
-resolves the CONNECT authority on its own interface (ADR-0028 decision 5).
+[the image pull on a routeless segment](0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md) decision 5). There is no gateway resolver by design: a sandbox is
+given addresses and names are refused ([the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) decision 6); the gateway
+resolves the CONNECT authority on its own interface ([the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md) decision 5).
 
 ## Consequences
 
@@ -105,7 +105,7 @@ Banlieue renders no guest ruleset and relays no task. Its share is to create
 sandbox VMs that open no inbound path on their own: no SSH keys or listener
 configuration injected through guest data, only allowlisted networks, and
 lifecycle and console events a platform can alert on (K8.4). Which of these
-exist today is tracked in the alignment report for this ADR and ADR-0009,
+exist today is tracked in the alignment report for this ADR and [the VM and Kubernetes split](0009-kubernetes-orchestrates-vms-run-agents.md),
 not assumed here.
 
 ## Still to decide
@@ -128,6 +128,6 @@ not assumed here.
 
 ## Related
 
-- [ADR-0009](0009-kubernetes-orchestrates-vms-run-agents.md): Kubernetes
+- [the VM and Kubernetes split](0009-kubernetes-orchestrates-vms-run-agents.md): Kubernetes
   orchestrates, VMs run agents.
 - Platform threat model: T4.5, T4.6, T5.7, K4.5, K8.4.
