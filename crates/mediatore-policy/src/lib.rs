@@ -24,7 +24,7 @@ use serde::Deserialize;
 
 pub use sandboxpolicy_bundle::{
     AUDIENCE_PAYLOAD_TYPE, AudienceBundlePayload, BundleContent, BundlePayload, Envelope,
-    SchemaVersion, TrustedKeys,
+    SchemaVersion, TrustedKeys, ca_sha256_problem,
 };
 /// The parts of a bundle's content (an audience grant, an egress rule, a lease), notaio's.
 pub use sandboxpolicy_types as types;

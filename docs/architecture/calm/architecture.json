@@ -584,6 +584,21 @@
       "protocol": "HTTPS"
     },
     {
+      "unique-id": "rel-mediatore-audience-ca",
+      "description": "A caRef audience's CA bundle (ADR-0084, built; read and logged under shadow, served under bundles): get on the ConfigMap the signed definition names, in the audience's own namespace, polled with the credentials every credential_refresh_secs, under the policy bundles' Role (no new grant). Served on the proxy route only when its exact bytes hash to the caSha256 signed beside the definition (notaio ADR-0027); otherwise the audience has no route. No list, no watch, no write.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "system-mediatore"
+          },
+          "destination": {
+            "node": "service-kubernetes-api"
+          }
+        }
+      },
+      "protocol": "HTTPS"
+    },
+    {
       "unique-id": "rel-notaio-composition",
       "description": "The policy and audience bundles are notaio's state; mediatore holds a verified copy in memory and the floors in its store.",
       "relationship-type": {

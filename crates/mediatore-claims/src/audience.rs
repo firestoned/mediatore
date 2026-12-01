@@ -90,6 +90,10 @@ pub struct Audience {
     pub endpoints: Vec<Endpoint>,
     /// The definition's rules, the widest any grant may be. Empty means every method and path.
     pub rules: Vec<EndpointRule>,
+    /// The SHA-256 of the CA bundle `caRef` names, as signed beside the content (notaio ADR-0027,
+    /// ADR-0084 decision 2). `None` with a `caRef`: the CA is not attested and the audience has
+    /// no route.
+    pub ca_sha256: Option<String>,
 }
 
 /// Why a verified definition was not taken into the catalog (ADR-0055 decision 4). The code is
@@ -133,6 +137,10 @@ pub enum Inadmissible {
     /// Something this broker cannot serve yet; refused rather than served without it.
     #[error("{0} is not served by this broker yet")]
     NotBuilt(&'static str),
+    /// A signed CA digest that is malformed or names no `caRef` (notaio's `L038`, ADR-0084
+    /// decision 2).
+    #[error("the CA digest (caSha256) {0}")]
+    CaDigest(&'static str),
     /// A registry audience (`role: registry`, notaio ADR-0022) that names no endpoint, has no rules
     /// or has a rule other than `GET` or `HEAD` under `/v2/` (notaio's `L037`, mediatore ADR-0063
     /// decision 2): a registry is pulled from, never written to.
@@ -153,6 +161,7 @@ impl Inadmissible {
             Self::NoTtl => "NoTtl",
             Self::NotBuilt(_) => "NotBuilt",
             Self::Registry(_) => "L037",
+            Self::CaDigest(_) => "L038",
         }
     }
 }
@@ -263,8 +272,20 @@ pub fn audience_of(
     if d.max_ttl_seconds == 0 {
         return Err(Inadmissible::NoTtl);
     }
-    if d.ca_ref.is_some() {
-        return Err(Inadmissible::NotBuilt("a CA reference (caRef)"));
+    // ADR-0084 decisions 2 and 5. A `caRef` without a digest is admitted and never routed.
+    match (&d.ca_ref, payload.ca_sha256.as_deref()) {
+        (None, Some(_)) => return Err(Inadmissible::CaDigest("names no CA reference (caRef)")),
+        (Some(_), _) if d.credential.placement == Placement::Gateway => {
+            return Err(Inadmissible::NotBuilt(
+                "a CA reference (caRef) with gateway placement",
+            ));
+        }
+        (_, Some(h)) if mediatore_policy::ca_sha256_problem(h).is_some() => {
+            return Err(Inadmissible::CaDigest(
+                "is not 64 lowercase hexadecimal characters",
+            ));
+        }
+        _ => {}
     }
     if d.credential.backend == Backend::Secret && d.credential.format == CredentialFormat::Basic {
         return Err(Inadmissible::NotBuilt(
@@ -292,6 +313,7 @@ pub fn audience_of(
         definition: d.clone(),
         endpoints,
         rules,
+        ca_sha256: payload.ca_sha256.clone(),
     })
 }
 
@@ -567,7 +589,15 @@ pub struct Shape {
     pub rules: Vec<String>,
     /// The longest token lifetime, in seconds.
     pub max_ttl: i64,
+    /// The CA the proxy pins the endpoints to (ADR-0084 decision 7): `None` for the Mozilla roots,
+    /// otherwise the SHA-256 of the exact CA bytes (the file's `ca_file`, a bundle's signed
+    /// `caSha256`), or [`CA_NOT_ATTESTED`] for a `caRef` signed without a digest.
+    pub ca: Option<String>,
 }
+
+/// The shadow comparison's `ca` for a bundle `caRef` with no signed digest: never equal to a
+/// file's, so the comparison says it differs.
+pub const CA_NOT_ATTESTED: &str = "not attested";
 
 impl Shape {
     /// A shape from its parts, normalized as [`shape_of`] normalizes a definition's.
@@ -615,7 +645,15 @@ impl Shape {
                     .collect(),
             ),
             max_ttl,
+            ca: None,
         }
+    }
+
+    /// The same shape pinned to `ca` (see [`Shape::ca`]).
+    #[must_use]
+    pub fn with_ca(mut self, ca: Option<String>) -> Self {
+        self.ca = ca;
+        self
     }
 }
 
@@ -656,6 +694,17 @@ pub fn shape_of(d: &AudienceDefinition) -> Shape {
     )
 }
 
+/// The shape of an admitted audience: its definition's, with the CA its bundle pins.
+#[must_use]
+pub fn shape_of_audience(a: &Audience) -> Shape {
+    let ca = a.definition.ca_ref.as_ref().map(|_| {
+        a.ca_sha256
+            .clone()
+            .unwrap_or_else(|| CA_NOT_ATTESTED.to_owned())
+    });
+    shape_of(&a.definition).with_ca(ca)
+}
+
 /// The fields in which `file` and `bundle` differ, in a fixed order.
 #[must_use]
 pub fn differences(file: &Shape, bundle: &Shape) -> Vec<&'static str> {
@@ -674,6 +723,7 @@ pub fn differences(file: &Shape, bundle: &Shape) -> Vec<&'static str> {
     check("endpoints", file.endpoints == bundle.endpoints);
     check("rules", file.rules == bundle.rules);
     check("max_ttl", file.max_ttl == bundle.max_ttl);
+    check("ca", file.ca == bundle.ca);
     out
 }
 
@@ -700,7 +750,7 @@ pub fn shadow_report(
     let mut out = BTreeMap::new();
     for (name, shape) in file {
         let verdict = match catalog.live(catalog.platform_namespace(), name, now) {
-            Some(a) => compared(shape, &shape_of(&a.definition)),
+            Some(a) => compared(shape, &shape_of_audience(a)),
             None => "in the file, no platform definition".to_owned(),
         };
         out.insert(name.clone(), verdict);
@@ -720,7 +770,7 @@ pub fn shadow_report(
                     Some(shape) => format!(
                         "a team audience of {}: {}",
                         a.namespace,
-                        compared(shape, &shape_of(&a.definition))
+                        compared(shape, &shape_of_audience(a))
                     ),
                     None => format!("would appear: a team audience of {}", a.namespace),
                 };
@@ -1350,17 +1400,89 @@ mod tests {
 
     #[test]
     fn what_the_broker_cannot_serve_yet_is_refused_rather_than_half_served() {
-        let mut d = definition("a.example.com:443");
-        d.ca_ref = Some(mediatore_policy::types::ConfigMapKeyRef {
-            name: "private-ca".into(),
-            key: "ca.pem".into(),
-        });
-        let r = audience_of(&payload("team-a", "a", d), PLATFORM).unwrap_err();
+        // ADR-0084 decision 5: the gateway originates that TLS with its own trust; a CA on the
+        // route would be read by nobody.
+        let r = audience_of(&ca_payload(Placement::Gateway, Some(DIGEST)), PLATFORM).unwrap_err();
         assert_eq!(r.code(), "NotBuilt", "{r}");
+        assert!(r.to_string().contains("gateway placement"), "{r}");
         let mut d = definition("a.example.com:443");
         d.credential.format = CredentialFormat::Basic;
         let r = audience_of(&payload("team-a", "a", d), PLATFORM).unwrap_err();
         assert_eq!(r.code(), "NotBuilt", "{r}");
+    }
+
+    const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// A team audience with a `caRef`, signed with `digest` beside its content.
+    fn ca_payload(placement: Placement, digest: Option<&str>) -> AudienceBundlePayload {
+        let mut d = definition("a.example.com:443");
+        d.credential.placement = placement;
+        d.ca_ref = Some(mediatore_policy::types::ConfigMapKeyRef {
+            name: "private-ca".into(),
+            key: "ca.pem".into(),
+        });
+        payload("team-a", "a", d).with_ca_sha256(digest.map(str::to_owned))
+    }
+
+    #[test]
+    fn a_ca_reference_through_the_proxy_is_admitted_with_its_signed_digest_or_without_one() {
+        // ADR-0084 decision 2: with the digest it can be served once the bytes match; without
+        // it (a bundle signed before notaio carried one) it is admitted and never routed.
+        let pinned = audience_of(&ca_payload(Placement::Proxy, Some(DIGEST)), PLATFORM).unwrap();
+        assert_eq!(pinned.ca_sha256.as_deref(), Some(DIGEST));
+        let unpinned = audience_of(&ca_payload(Placement::Proxy, None), PLATFORM).unwrap();
+        assert_eq!(unpinned.ca_sha256, None);
+        assert!(unpinned.definition.ca_ref.is_some());
+        let plain = admitted("team-a", "b", "b.example.com:443");
+        assert_eq!(plain.ca_sha256, None);
+    }
+
+    #[test]
+    fn a_ca_digest_that_is_malformed_or_names_no_ca_is_refused() {
+        // The verifier's checks, made again (ADR-0055 decision 4).
+        let upper = DIGEST.to_ascii_uppercase();
+        let not_hex = format!("{}g", &DIGEST[1..]);
+        for bad in ["0123", upper.as_str(), not_hex.as_str()] {
+            let r = audience_of(&ca_payload(Placement::Proxy, Some(bad)), PLATFORM).unwrap_err();
+            assert_eq!(r.code(), "L038", "{bad}: {r}");
+        }
+        let no_ref = payload("team-a", "a", definition("a.example.com:443"))
+            .with_ca_sha256(Some(DIGEST.to_owned()));
+        let r = audience_of(&no_ref, PLATFORM).unwrap_err();
+        assert_eq!(r.code(), "L038", "{r}");
+    }
+
+    #[test]
+    fn the_shadow_compares_the_files_ca_with_the_signed_digest() {
+        // ADR-0084 decision 7: by the digest of the exact bytes, which the bundle carries signed,
+        // so the comparison needs no read of the ConfigMap.
+        let pinned = audience_of(&ca_payload(Placement::Proxy, Some(DIGEST)), PLATFORM).unwrap();
+        let unpinned = audience_of(&ca_payload(Placement::Proxy, None), PLATFORM).unwrap();
+        let file = shape_of(&pinned.definition).with_ca(Some(DIGEST.to_owned()));
+        let public = shape_of(&pinned.definition);
+        assert_eq!(
+            differences(&file, &shape_of_audience(&pinned)),
+            Vec::<&str>::new()
+        );
+        let other = file.clone().with_ca(Some("f".repeat(64)));
+        assert_eq!(differences(&other, &shape_of_audience(&pinned)), vec!["ca"]);
+        assert_eq!(
+            differences(&public, &shape_of_audience(&pinned)),
+            vec!["ca"]
+        );
+        assert_eq!(
+            differences(&file, &shape_of_audience(&unpinned)),
+            vec!["ca"]
+        );
+        assert_eq!(
+            differences(&public, &shape_of_audience(&unpinned)),
+            vec!["ca"]
+        );
+        let plain = admitted("team-a", "b", "b.example.com:443");
+        assert_eq!(
+            differences(&shape_of(&plain.definition), &shape_of_audience(&plain)),
+            Vec::<&str>::new()
+        );
     }
 
     /// A registry definition (notaio ADR-0022, `role: registry`) in the shape the file's registry

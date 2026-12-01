@@ -10,15 +10,20 @@
 //! the last good value for two refresh periods, then the audience has no credential until a read
 //! succeeds; each transition is logged once. No value, and no reference to where it is read from,
 //! is ever logged or printed.
+//!
+//! An audience's CA bundle (`caRef`, ADR-0084) is read in the same loop: the `ConfigMap` key the
+//! signed definition names, in its own namespace, served only when its bytes hash to the digest
+//! signed beside the definition (`caSha256`). A `caRef` without a signed digest is never read.
 
 use std::collections::HashMap;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use jiff::{SignedDuration, Timestamp};
-use k8s_openapi::api::core::v1::Secret as KubeSecret;
+use k8s_openapi::api::core::v1::{ConfigMap, Secret as KubeSecret};
 use kube::{Api, Client};
-use mediatore_policy::types::{CredentialFormat, CredentialSource, SecretRef};
+use mediatore_policy::types::{ConfigMapKeyRef, CredentialFormat, CredentialSource, SecretRef};
 use mediatore_proto::Secret;
+use sha2::{Digest as _, Sha256};
 
 use crate::audience::{AudienceCatalog, AudienceKind, LiveCatalog};
 
@@ -57,6 +62,85 @@ pub enum ReadError {
     /// or may not use (`OpenBao` for a team audience).
     #[error("no reader for this source")]
     NoReader,
+    /// A CA bundle whose bytes do not hash to the digest signed for it (ADR-0084 decision 2).
+    #[error("mismatch")]
+    Mismatch,
+}
+
+/// The largest CA bundle a `caRef` may name (ADR-0084 decision 3).
+pub const MAX_CA_BYTES: usize = 64 * 1024;
+
+/// A CA bundle an audience's `caRef` names, read and matched against its signed digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldCa {
+    /// The PEM exactly as read: what the audience's route carries.
+    pub pem: String,
+    /// The SHA-256 of each certificate's DER, in order: what the log names.
+    pub fingerprints: Vec<String>,
+}
+
+/// The lowercase hex SHA-256 of `bytes`: a `caSha256`, and a file CA as the shadow compares it.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// `raw` as the CA of an audience whose bundle signed `signed` (ADR-0084 decisions 2 and 3): the
+/// digest is compared before anything is parsed.
+///
+/// # Errors
+/// [`ReadError::Mismatch`] for bytes that do not hash to `signed`; [`ReadError::Malformed`] for
+/// more than [`MAX_CA_BYTES`], or anything but PEM certificates a client config accepts as roots.
+pub fn ca_from_bytes(raw: &[u8], signed: &str) -> Result<HeldCa, ReadError> {
+    if raw.len() > MAX_CA_BYTES {
+        return Err(ReadError::Malformed);
+    }
+    if sha256_hex(raw) != signed {
+        return Err(ReadError::Mismatch);
+    }
+    let fingerprints =
+        mediatore_proto::tls::ca_bundle_fingerprints(raw).map_err(|_| ReadError::Malformed)?;
+    let pem = String::from_utf8(raw.to_vec()).map_err(|_| ReadError::Malformed)?;
+    Ok(HeldCa { pem, fingerprints })
+}
+
+/// Reads the bytes a `caRef` names.
+#[async_trait::async_trait]
+pub trait CaReader: Send + Sync {
+    /// The value under `r.key` in the `data` of the `ConfigMap` `r.name` in `namespace` (never
+    /// `binaryData`).
+    async fn read_ca(&self, namespace: &str, r: &ConfigMapKeyRef) -> Result<Vec<u8>, ReadError>;
+}
+
+/// `ConfigMap`s read through the API server with `get` by name, in the audience's own namespace,
+/// under the Role the audience bundles are read with (`deploy/policy-bundles`).
+pub struct KubeConfigMaps {
+    client: Client,
+}
+
+impl KubeConfigMaps {
+    /// A reader over `client`.
+    #[must_use]
+    pub fn new(client: Client) -> Self {
+        Self { client }
+    }
+}
+
+#[async_trait::async_trait]
+impl CaReader for KubeConfigMaps {
+    async fn read_ca(&self, namespace: &str, r: &ConfigMapKeyRef) -> Result<Vec<u8>, ReadError> {
+        let api = Api::<ConfigMap>::namespaced(self.client.clone(), namespace);
+        match api.get(&r.name).await {
+            Ok(cm) => cm
+                .data
+                .and_then(|mut d| d.remove(&r.key))
+                .map(String::into_bytes)
+                .ok_or(ReadError::NotFound),
+            Err(kube::Error::Api(e)) if e.code == 404 => Err(ReadError::NotFound),
+            Err(kube::Error::Api(e)) if e.code == 403 || e.code == 401 => Err(ReadError::Denied),
+            Err(_) => Err(ReadError::Unavailable),
+        }
+    }
 }
 
 /// Reads one credential source in one namespace.
@@ -196,12 +280,25 @@ impl CredentialReader for OpenBaoKv {
     }
 }
 
-/// Every reader the broker has: Secrets always, `OpenBao` when configured.
+/// Every reader the broker has: Secrets always, `OpenBao` when configured, and the `ConfigMap`s
+/// a `caRef` names.
 pub struct Readers {
     /// Secrets through the API server.
     pub kube: Option<Box<dyn CredentialReader>>,
     /// The platform's `OpenBao` KV.
     pub openbao: Option<Box<dyn CredentialReader>>,
+    /// CA bundles through the API server (ADR-0084).
+    pub cas: Option<Box<dyn CaReader>>,
+}
+
+#[async_trait::async_trait]
+impl CaReader for Readers {
+    async fn read_ca(&self, namespace: &str, r: &ConfigMapKeyRef) -> Result<Vec<u8>, ReadError> {
+        match &self.cas {
+            Some(c) => c.read_ca(namespace, r).await,
+            None => Err(ReadError::NoReader),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -241,13 +338,23 @@ struct Entry {
     failing: Option<ReadError>,
 }
 
+#[derive(Clone)]
+struct CaEntry {
+    reference: ConfigMapKeyRef,
+    sha256: String,
+    ca: Option<Arc<HeldCa>>,
+    last_ok: Option<Timestamp>,
+    failing: Option<ReadError>,
+}
+
 /// `(namespace, name)` of an audience.
 type Key = (String, String);
 
-/// The credentials of the catalog's audiences, as last read.
+/// The credentials of the catalog's audiences, and their CA bundles, as last read.
 pub struct CredentialCache {
     refresh: SignedDuration,
     entries: RwLock<HashMap<Key, Entry>>,
+    cas: RwLock<HashMap<Key, CaEntry>>,
 }
 
 impl std::fmt::Debug for CredentialCache {
@@ -266,7 +373,106 @@ impl CredentialCache {
         Self {
             refresh,
             entries: RwLock::new(HashMap::new()),
+            cas: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// The CA bundle of `namespace`/`name` at `now`, if one matching its signed digest was read
+    /// within two refresh periods (ADR-0084 decision 4).
+    ///
+    /// # Errors
+    /// [`Unavailable`]: never read (or no signed digest to read it against), or stale.
+    pub fn ca(
+        &self,
+        namespace: &str,
+        name: &str,
+        now: Timestamp,
+    ) -> Result<Arc<HeldCa>, Unavailable> {
+        let cas = self.cas.read().unwrap_or_else(PoisonError::into_inner);
+        let e = cas
+            .get(&(namespace.to_owned(), name.to_owned()))
+            .ok_or(Unavailable::NotRead)?;
+        let (Some(ca), Some(at)) = (&e.ca, e.last_ok) else {
+            return Err(Unavailable::NotRead);
+        };
+        if now.duration_since(at) > self.refresh * 2 {
+            return Err(Unavailable::Stale);
+        }
+        Ok(ca.clone())
+    }
+
+    /// Read the CA bundle of every live audience of `catalog` that has a `caRef` and a signed
+    /// digest, with `reader`, at `now`; drop the entries of audiences gone from it or whose
+    /// reference or digest changed. Returns how many reads matched.
+    pub async fn refresh_cas(
+        &self,
+        catalog: &AudienceCatalog,
+        reader: &dyn CaReader,
+        now: Timestamp,
+    ) -> usize {
+        let wanted: Vec<_> = catalog
+            .all_live(now)
+            .filter_map(|a| {
+                Some((
+                    (a.namespace.clone(), a.name.clone()),
+                    a.definition.ca_ref.clone()?,
+                    a.ca_sha256.clone()?,
+                ))
+            })
+            .collect();
+        {
+            let mut cas = self.cas.write().unwrap_or_else(PoisonError::into_inner);
+            cas.retain(|k, e| {
+                wanted
+                    .iter()
+                    .any(|(w, r, h)| w == k && *r == e.reference && *h == e.sha256)
+            });
+        }
+        let mut ok = 0;
+        for (key, reference, sha256) in wanted {
+            let outcome = reader
+                .read_ca(&key.0, &reference)
+                .await
+                .and_then(|raw| ca_from_bytes(&raw, &sha256));
+            let mut cas = self.cas.write().unwrap_or_else(PoisonError::into_inner);
+            let e = cas.entry(key.clone()).or_insert_with(|| CaEntry {
+                reference,
+                sha256,
+                ca: None,
+                last_ok: None,
+                failing: None,
+            });
+            match outcome {
+                Ok(ca) => {
+                    ok += 1;
+                    let changed = e.ca.as_deref() != Some(&ca);
+                    if changed || e.failing.is_some() {
+                        tracing::info!(
+                            namespace = %key.0,
+                            audience = %key.1,
+                            fingerprints = ?ca.fingerprints,
+                            "audience CA read and matched its signed digest (ADR-0084)"
+                        );
+                    }
+                    e.ca = Some(Arc::new(ca));
+                    e.last_ok = Some(now);
+                    e.failing = None;
+                }
+                Err(why) => {
+                    if e.failing != Some(why) {
+                        tracing::warn!(
+                            namespace = %key.0,
+                            audience = %key.1,
+                            reason = %why,
+                            serving_last_good = e.ca.is_some(),
+                            "audience CA not read (ADR-0084)"
+                        );
+                    }
+                    e.failing = Some(why);
+                }
+            }
+        }
+        ok
     }
 
     /// How many audiences have an entry.
@@ -386,7 +592,7 @@ impl CredentialCache {
 pub async fn run(
     live: Arc<LiveCatalog>,
     cache: Arc<CredentialCache>,
-    reader: Arc<dyn CredentialReader>,
+    reader: Arc<Readers>,
 ) -> anyhow::Result<()> {
     let period = std::time::Duration::try_from(cache.refresh)
         .map_err(|e| anyhow::anyhow!("credential refresh: {e}"))?;
@@ -405,8 +611,12 @@ pub async fn run(
                 }
             }
         }
+        let snapshot = live.snapshot();
         cache
-            .refresh(&live.snapshot(), reader.as_ref(), Timestamp::now())
+            .refresh(&snapshot, reader.as_ref(), Timestamp::now())
+            .await;
+        cache
+            .refresh_cas(&snapshot, reader.as_ref(), Timestamp::now())
             .await;
     }
 }
@@ -821,5 +1031,165 @@ mod tests {
         cache.refresh(&c, &table, t0()).await;
         assert_eq!(*table.reads.lock().unwrap(), 0);
         assert!(cache.get(TEAM, "registry", t0()).is_err());
+    }
+
+    fn ca_pem() -> String {
+        mediatore_testkit::pem::fixture_ca_pem()
+    }
+
+    #[test]
+    fn a_ca_is_taken_only_when_its_bytes_hash_to_the_signed_digest() {
+        let pem = ca_pem();
+        let held = ca_from_bytes(pem.as_bytes(), &sha256_hex(pem.as_bytes())).unwrap();
+        assert_eq!(held.pem, pem);
+        assert_eq!(held.fingerprints.len(), 1);
+        // One byte more (a trailing newline) is another digest: nothing is normalised.
+        let longer = format!("{pem}\n");
+        assert_eq!(
+            ca_from_bytes(longer.as_bytes(), &sha256_hex(pem.as_bytes())),
+            Err(ReadError::Mismatch)
+        );
+        // The digest is compared first: garbage under the wrong digest is a mismatch, not parsed.
+        assert_eq!(
+            ca_from_bytes(b"garbage", &sha256_hex(pem.as_bytes())),
+            Err(ReadError::Mismatch)
+        );
+        // Signed but not a CA bundle, or too large: malformed.
+        assert_eq!(
+            ca_from_bytes(b"garbage", &sha256_hex(b"garbage")),
+            Err(ReadError::Malformed)
+        );
+        let big = vec![b'a'; MAX_CA_BYTES + 1];
+        assert_eq!(
+            ca_from_bytes(&big, &sha256_hex(&big)),
+            Err(ReadError::Malformed)
+        );
+    }
+
+    /// `(namespace, ConfigMap, key)`.
+    type CaKey = (String, String, String);
+
+    /// A reader of CA bundles from a table the test changes, counting the reads.
+    #[derive(Default)]
+    struct CaTable {
+        answers: Mutex<HashMap<CaKey, Result<String, ReadError>>>,
+        reads: Mutex<usize>,
+    }
+
+    impl CaTable {
+        fn set(&self, ns: &str, name: &str, key: &str, answer: Result<&str, ReadError>) {
+            self.answers.lock().unwrap().insert(
+                (ns.to_owned(), name.to_owned(), key.to_owned()),
+                answer.map(str::to_owned),
+            );
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CaReader for CaTable {
+        async fn read_ca(
+            &self,
+            namespace: &str,
+            r: &mediatore_policy::types::ConfigMapKeyRef,
+        ) -> Result<Vec<u8>, ReadError> {
+            *self.reads.lock().unwrap() += 1;
+            match self.answers.lock().unwrap().get(&(
+                namespace.to_owned(),
+                r.name.clone(),
+                r.key.clone(),
+            )) {
+                Some(Ok(v)) => Ok(v.clone().into_bytes()),
+                Some(Err(e)) => Err(*e),
+                None => Err(ReadError::NotFound),
+            }
+        }
+    }
+
+    /// A team audience through the proxy with a `caRef` to `cm`/`ca.pem`, signed with `digest`.
+    fn ca_catalog(cm: &str, digest: Option<String>) -> AudienceCatalog {
+        let mut d = definition(None, Backend::None);
+        d.credential.placement = Placement::Proxy;
+        d.ca_ref = Some(mediatore_policy::types::ConfigMapKeyRef {
+            name: cm.into(),
+            key: "ca.pem".into(),
+        });
+        let p = signed_audience(t0(), 1, TEAM, "internal", d)
+            .payload
+            .with_ca_sha256(digest);
+        AudienceCatalog::new(PLATFORM).with(audience_of(&p, PLATFORM).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_ca_is_read_from_the_audiences_own_namespace_and_held_when_it_matches() {
+        let pem = ca_pem();
+        let c = ca_catalog("private-ca", Some(sha256_hex(pem.as_bytes())));
+        let table = CaTable::default();
+        table.set(TEAM, "private-ca", "ca.pem", Ok(&pem));
+        table.set(PLATFORM, "private-ca", "ca.pem", Ok("another"));
+        let cache = CredentialCache::new(refresh());
+        assert_eq!(cache.refresh_cas(&c, &table, t0()).await, 1);
+        assert_eq!(cache.ca(TEAM, "internal", t0()).unwrap().pem, pem);
+    }
+
+    #[tokio::test]
+    async fn a_ca_reference_without_a_signed_digest_is_never_read_nor_held() {
+        let c = ca_catalog("private-ca", None);
+        let table = CaTable::default();
+        table.set(TEAM, "private-ca", "ca.pem", Ok(&ca_pem()));
+        let cache = CredentialCache::new(refresh());
+        assert_eq!(cache.refresh_cas(&c, &table, t0()).await, 0);
+        assert_eq!(*table.reads.lock().unwrap(), 0);
+        assert_eq!(
+            cache.ca(TEAM, "internal", t0()).unwrap_err(),
+            Unavailable::NotRead
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replaced_ca_is_not_served_and_a_new_digest_drops_the_old_one_at_once() {
+        let pem = ca_pem();
+        let c = ca_catalog("private-ca", Some(sha256_hex(pem.as_bytes())));
+        let table = CaTable::default();
+        let cache = CredentialCache::new(refresh());
+        // The ConfigMap rewritten by someone who cannot sign: never held.
+        table.set(TEAM, "private-ca", "ca.pem", Ok(&ca_pem()));
+        cache.refresh_cas(&c, &table, t0()).await;
+        assert!(cache.ca(TEAM, "internal", t0()).is_err());
+        // The signed bytes back: held.
+        table.set(TEAM, "private-ca", "ca.pem", Ok(&pem));
+        cache.refresh_cas(&c, &table, t0()).await;
+        assert!(cache.ca(TEAM, "internal", t0()).is_ok());
+        // A newer bundle signs another digest: the old CA goes before any read.
+        let rotated = ca_pem();
+        let c2 = ca_catalog("private-ca", Some(sha256_hex(rotated.as_bytes())));
+        table.set(TEAM, "private-ca", "ca.pem", Err(ReadError::Unavailable));
+        cache.refresh_cas(&c2, &table, t0()).await;
+        assert_eq!(
+            cache.ca(TEAM, "internal", t0()).unwrap_err(),
+            Unavailable::NotRead
+        );
+        table.set(TEAM, "private-ca", "ca.pem", Ok(&rotated));
+        cache.refresh_cas(&c2, &table, t0()).await;
+        assert_eq!(cache.ca(TEAM, "internal", t0()).unwrap().pem, rotated);
+    }
+
+    #[tokio::test]
+    async fn a_ca_that_cannot_be_read_is_held_for_two_refresh_periods_then_not() {
+        let pem = ca_pem();
+        let c = ca_catalog("private-ca", Some(sha256_hex(pem.as_bytes())));
+        let table = CaTable::default();
+        let cache = CredentialCache::new(refresh());
+        table.set(TEAM, "private-ca", "ca.pem", Ok(&pem));
+        cache.refresh_cas(&c, &table, t0()).await;
+        table.set(TEAM, "private-ca", "ca.pem", Err(ReadError::Denied));
+        let at = |n: i64| t0() + SignedDuration::from_secs(60 * n);
+        cache.refresh_cas(&c, &table, at(2)).await;
+        assert!(cache.ca(TEAM, "internal", at(2)).is_ok());
+        assert_eq!(
+            cache
+                .ca(TEAM, "internal", at(2) + SignedDuration::from_secs(1))
+                .unwrap_err(),
+            Unavailable::Stale
+        );
     }
 }

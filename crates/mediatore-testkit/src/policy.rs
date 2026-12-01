@@ -219,6 +219,23 @@ pub fn signed_audience(
     name: &str,
     definition: AudienceDefinition,
 ) -> FreshAudience {
+    signed_audience_pinned(now, version, namespace, name, definition, None)
+}
+
+/// As [`signed_audience`], with `ca_sha256` signed beside the content (notaio ADR-0027): the
+/// digest of the CA bundle the definition's `caRef` names.
+///
+/// # Panics
+/// As [`signed_audience`].
+#[must_use]
+pub fn signed_audience_pinned(
+    now: Timestamp,
+    version: u64,
+    namespace: &str,
+    name: &str,
+    definition: AudienceDefinition,
+    ca_sha256: Option<String>,
+) -> FreshAudience {
     let payload = AudienceBundlePayload::new(
         BundleMeta {
             version,
@@ -234,7 +251,8 @@ pub fn signed_audience(
             definition,
         },
     )
-    .expect("the definition is canonical");
+    .expect("the definition is canonical")
+    .with_ca_sha256(ca_sha256);
     let signer = Ed25519Signer::from_seed(KEY_ID, [0x42; 32]);
     let mut keys = TrustedKeys::new();
     keys.insert(KEY_ID, signer.verifying_key_bytes())

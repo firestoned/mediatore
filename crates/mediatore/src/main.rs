@@ -352,7 +352,7 @@ fn bundle_reflector(
 struct AudienceDefinitions {
     reflector: Arc<AudienceReflector>,
     credentials: Arc<CredentialCache>,
-    reader: Arc<dyn CredentialReader>,
+    reader: Arc<Readers>,
 }
 
 /// The audience reflector and the credential reads (ADR-0055 decisions 1 and 5). Under `shadow`
@@ -391,7 +391,7 @@ async fn audience_definitions(
         namespaces,
     );
     let reflector = if mode == config::AudienceMode::Shadow {
-        reflector.with_shadow(cfg.audience_shapes())
+        reflector.with_shadow(file_shapes(cfg)?)
     } else {
         reflector
     };
@@ -413,6 +413,9 @@ async fn audience_definitions(
                 client.clone(),
             ))),
             openbao,
+            cas: Some(Box::new(mediatore_claims::credential::KubeConfigMaps::new(
+                client.clone(),
+            ))),
         }),
     }))
 }
@@ -745,6 +748,25 @@ fn no_credential_audiences(cfg: &Config) -> std::collections::BTreeSet<String> {
         .filter(|a| a.via == Backend::None)
         .map(|a| a.name.clone())
         .collect()
+}
+
+/// The file's audiences as the shadow comparison reads them (ADR-0055 decision 8), each pinned
+/// to the SHA-256 of its `ca_file`'s exact bytes, compared with a bundle's signed `caSha256`
+/// (ADR-0084 decision 7).
+fn file_shapes(
+    cfg: &Config,
+) -> anyhow::Result<std::collections::BTreeMap<String, mediatore_claims::audience::Shape>> {
+    let cas = audience_cas(cfg)?;
+    Ok(cfg
+        .audience_shapes()
+        .into_iter()
+        .map(|(name, shape)| {
+            let ca = cas
+                .get(&name)
+                .map(|pem| mediatore_claims::credential::sha256_hex(pem.as_bytes()));
+            (name, shape.with_ca(ca))
+        })
+        .collect())
 }
 
 /// The CA bundles the egress proxy trusts per audience (`audiences[].ca_file`, ADR-0025
@@ -1741,6 +1763,26 @@ mod tests {
                 .unwrap_err()
                 .to_string();
         assert!(err.contains("absent.pem"), "{err}");
+    }
+
+    #[test]
+    fn the_shadow_compares_a_file_ca_by_the_digest_of_its_exact_bytes() {
+        // ADR-0084 decision 7: the same digest a bundle signs as `caSha256`.
+        let dir = mediatore_testkit::tempdir();
+        let pem = mediatore_testkit::fixture_ca_pem();
+        let path = dir.join("home.pem");
+        std::fs::write(&path, &pem).unwrap();
+        let cfg = Config::parse(&format!(
+            "trust_domain: sandbox.test\nissuers: []\nlisten: {{ user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }}\ndev_mode: true\nsts: {{ issuer: https://mediatore.test, kid: k, signing_key_file: /k }}\naudiences:\n  - {{ name: internal-git, via: sts, egress: [\"git.home.example:443\"], ca_file: {} }}\n  - {{ name: public, via: sts, egress: [\"api.example.com:443\"] }}\n",
+            path.display()
+        ))
+        .unwrap();
+        let shapes = file_shapes(&cfg).unwrap();
+        assert_eq!(
+            shapes["internal-git"].ca.as_deref(),
+            Some(mediatore_claims::credential::sha256_hex(pem.as_bytes()).as_str())
+        );
+        assert_eq!(shapes["public"].ca, None, "the Mozilla roots");
     }
 
     #[test]
