@@ -3143,6 +3143,7 @@ dependencies = [
 [[package]]
 name = "sandboxpolicy-bundle"
 version = "0.10.0"
+source = "git+https://github.com/firestoned/notaio?tag=v0.10.0#1c5e3c9616508c453d77bf66efe8e678475be521"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
@@ -3157,6 +3158,7 @@ dependencies = [
 [[package]]
 name = "sandboxpolicy-types"
 version = "0.10.0"
+source = "git+https://github.com/firestoned/notaio?tag=v0.10.0#1c5e3c9616508c453d77bf66efe8e678475be521"
 dependencies = [
  "serde",
  "serde_json",

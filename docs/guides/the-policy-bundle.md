@@ -403,7 +403,7 @@ policy:
   not readable answers `503 credential_unavailable`. Not served yet, and refused when admitted
   (`NotBuilt`): a `caRef` with `placement: gateway`, and an operator-held credential in `basic`
   format.
-- **An upstream on your own PKI** (`caRef`, notaio v0.11.0, more details [here](../adr/0084-a-bundle-audiences-ca-reference-is-read-live-and-pinned-on-its-route.md)):
+- **An upstream on your own PKI** (`caRef`, notaio v0.10.0, more details [here](../adr/0084-a-bundle-audiences-ca-reference-is-read-live-and-pinned-on-its-route.md)):
   put the CA bundle in a ConfigMap in the audience's namespace, and set `spec.caSha256` on the
   `SandboxAudience` to the SHA-256 of its exact bytes
   (`kubectl get configmap <name> -o jsonpath='{.data.<key>}' | sha256sum`). The broker reads the

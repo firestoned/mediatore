@@ -3,7 +3,7 @@
 
 # ADR-0084: A bundle audience's CA reference is read live and pinned on its route
 
-**Status:** Accepted, implemented 2026-12-01, served once the broker pins notaio v0.11.0 (the signed `caSha256`, decision 2) · **Date:** 2026-12-01
+**Status:** Accepted, implemented 2026-12-01, served once the broker pins notaio v0.10.0 (the signed `caSha256`, decision 2) · **Date:** 2026-12-01
 
 ## Context
 
@@ -46,7 +46,7 @@ write the audience's Secret, in every namespace that holds an audience. It is cl
    sets the lowercase hex SHA-256 of the exact bytes of the ConfigMap value on the
    `SandboxAudience` (`spec.caSha256`); notaio signs it into the audience bundle **beside the
    content, not in it**: `caSha256`, an optional field of the payload, covered by the signature and
-   outside `contentDigest` (notaio's ADR-0027, planned for notaio v0.11.0). A CA rotation moves the
+   outside `contentDigest` (notaio's ADR-0027, notaio v0.10.0). A CA rotation moves the
    bundle's version and not its `contentDigest`, so the broker keys a change on the version and on
    the digest itself, never on `contentDigest`. The content and
    its schema stay byte for byte as before, so the change is compatible both ways:
@@ -106,10 +106,10 @@ write the audience's Secret, in every namespace that holds an audience. It is cl
 - A CA rotation is two steps: the new PEM in the ConfigMap, then the `SandboxAudience` with its
   digest. Between them the audience has no route; an operator who wants none puts the new PEM
   under a second key, signs the definition pointing at it, and removes the old key afterwards.
-- Depends on notaio v0.11.0 (planned): the broker side can be written and tested against a local
-  notaio tree, and merges with the notaio pin that carries the digest. Any mix of notaio and
-  broker versions keeps serving every audience it served before; an audience with a `caRef` gets
-  a route only once both sides carry the digest and the author has set it.
+- Depends on notaio v0.10.0, the release that carries the digest; the broker merges with that
+  pin. Any mix of notaio and broker versions keeps serving every audience it served before; an
+  audience with a `caRef` gets a route only once both sides carry the digest and the author has
+  set it.
 - An existing `SandboxAudience` with a `caRef` and no digest keeps being signed, with a warning,
   and has no route at this broker until its author adds the digest.
 - `ca_file` in the file is unchanged; it goes with `audiences[]` (ADR-0055 decision 9).

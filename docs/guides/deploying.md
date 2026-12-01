@@ -1211,7 +1211,7 @@ audience" in [the policy bundle guide](the-policy-bundle.md). Before that pin th
 way to read the marker from a bundle, so with gateways every image was refused there. Run
 `shadow` first: the comparison counts `role`, so a file registry whose `SandboxAudience` lacks
 the marker is reported as a difference. A registry on your own PKI (`ca_file`) moves to a `caRef`
-with its signed `caSha256` (notaio v0.11.0); the comparison counts `ca`, by the digest of the
+with its signed `caSha256` (notaio v0.10.0); the comparison counts `ca`, by the digest of the
 file's exact bytes, so the ConfigMap must hold the same bytes as the file.
 
 With `/etc/mediatore/gateways` present the image loads a second table at boot,
