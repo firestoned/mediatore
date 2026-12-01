@@ -1558,14 +1558,16 @@ mod tests {
         assert_eq!(e.ttl_cap, None);
     }
 
-    /// notaio v0.9.0 reads schema v3 and v4 and nothing else (its ADR-0026 decision 4): a
-    /// bundle of a schema notaio does not write, signed under a trusted key, is refused by the
-    /// reflector with nothing cached and no floor moved, whichever payload type it travels
-    /// under. The same bytes saying `v4` are admitted, so each refusal is the schema's alone.
+    /// notaio v0.10.0 reads schema v4 and nothing else (its roadmap 05 phase 7): a bundle of
+    /// another schema, signed under a trusted key, is refused by the reflector with nothing
+    /// cached and no floor moved, whichever payload type it travels under; a v3 envelope, which
+    /// v0.9.x still admitted, is refused on its payload type before its signature is read. The
+    /// same bytes saying `v4` are admitted, so each refusal is the schema's alone.
     #[tokio::test]
     async fn a_bundle_of_a_schema_notaio_does_not_write_is_refused_and_moves_nothing() {
         use mediatore_testkit::policy::{bundle_configmap, signed_bundle_v4, signed_raw};
-        use sandboxpolicy_bundle::{PAYLOAD_TYPE_V3, PAYLOAD_TYPE_V4, SCHEMA_V4};
+        use sandboxpolicy_bundle::{PAYLOAD_TYPE_V4, SCHEMA_V4};
+        const PAYLOAD_TYPE_V3: &str = "application/vnd.firestoned.sandboxpolicy.bundle.v3+json";
 
         let now = Timestamp::now();
         let v4 = signed_bundle_v4(
@@ -1586,7 +1588,7 @@ mod tests {
         let v5 = serde_json::to_vec(&payload).unwrap();
         for (payload_type, code) in [
             (PAYLOAD_TYPE_V4, "Schema"),
-            (PAYLOAD_TYPE_V3, "Schema"),
+            (PAYLOAD_TYPE_V3, "PayloadType"),
             (
                 "application/vnd.firestoned.sandboxpolicy.bundle.v5+json",
                 "PayloadType",

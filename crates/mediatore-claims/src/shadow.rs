@@ -75,8 +75,10 @@ pub enum Code {
     /// `policy_not_eligible`). Reported by the eligibility line in shadow, never on a
     /// sandbox's condition.
     P015,
-    /// The policy's verified bundle carries no `subjects`: schema v3 (ADR-0066 decision 8,
-    /// `policy_without_subjects`). Reported by the eligibility line in shadow.
+    /// The policy's verified bundle carries no `subjects` (ADR-0066 decision 8,
+    /// `policy_without_subjects`): a payload that is not schema v4, which notaio's verifier
+    /// refuses since v0.10.0, so it is not seen in practice. Reported by the eligibility line
+    /// in shadow.
     P016,
 }
 
@@ -613,12 +615,14 @@ mod tests {
         assert_eq!(codes(&left), Vec::<Code>::new(), "{left:?}");
     }
 
-    /// notaio v0.9.0 (its ADR-0026): a schema v4 bundle goes through the broker's own admission
-    /// (the reflector, `admit`, the floor) and is read exactly as its v3 twin is: the same
-    /// grants, the same direct egress, the same verdicts. v4 adds `subjects`, which the broker
-    /// carries and does not enforce yet (mediatore ADR-0066).
+    /// A schema v4 bundle goes through the broker's own admission (the reflector, `admit`, the
+    /// floor), and its `subjects` change nothing the comparison reads: two bundles of the same
+    /// content naming different groups give the same grants, the same direct egress, the same
+    /// verdicts. The groups are read by the eligibility check alone (mediatore ADR-0066). Up to
+    /// the notaio v0.9.x pins this compared a v4 bundle with its v3 twin; v3 is refused since
+    /// notaio v0.10.0.
     #[tokio::test]
-    async fn a_v4_bundle_is_admitted_and_read_exactly_like_its_v3_twin() {
+    async fn the_subjects_of_a_v4_bundle_change_nothing_the_comparison_reads() {
         use std::sync::Arc;
 
         use mediatore_store::MemoryStore;
@@ -641,17 +645,11 @@ mod tests {
             .into(),
         ];
         let twins = [
-            (
-                SchemaVersion::V3,
-                mediatore_testkit::policy::signed_bundle(now, 2, content.clone()),
-            ),
-            (
-                SchemaVersion::V4,
-                mediatore_testkit::policy::signed_bundle_v4(now, 2, content, &["team-a"]),
-            ),
+            mediatore_testkit::policy::signed_bundle_v4(now, 2, content.clone(), &["team-a"]),
+            mediatore_testkit::policy::signed_bundle_v4(now, 2, content, &["team-b", "team-c"]),
         ];
         let mut read = Vec::new();
-        for (schema, signed) in twins {
+        for signed in twins {
             let policy = signed.payload.content.policy.clone();
             let reflector = BundleReflector::new(
                 Arc::new(MemoryStore::default()),
@@ -669,38 +667,37 @@ mod tests {
                     policy: format!("{}/{}", policy.namespace, policy.name),
                     version: 2,
                 },
-                "{schema:?}"
+                "a v4 bundle is admitted"
             );
             let cached = reflector
                 .cache()
                 .get(&policy.namespace, &policy.name, now)
                 .expect("the admitted bundle is cached");
-            assert_eq!(cached.schema_version(), Some(schema));
+            assert_eq!(cached.schema_version(), Some(SchemaVersion::V4));
             read.push(cached);
         }
-        let (v3, v4) = (&read[0], &read[1]);
+        let (one, other) = (&read[0], &read[1]);
 
-        // The content is the same but for the subjects v4 states.
-        assert_eq!(v3.content.subjects, None);
+        // The content is the same but for the subjects each states.
         assert_eq!(
-            v4.content.subjects,
-            Some(Subjects {
+            one.content.subjects,
+            Subjects {
                 groups: vec!["team-a".into()]
-            })
+            }
         );
-        let mut read_as_v3 = v4.content.clone();
-        read_as_v3.subjects = None;
-        assert_eq!(read_as_v3, v3.content);
-        assert_eq!(v4.meta, v3.meta);
+        let mut read_as_other = other.content.clone();
+        read_as_other.subjects = one.content.subjects.clone();
+        assert_eq!(read_as_other, one.content);
+        assert_eq!(other.meta, one.meta);
 
         // The same grants and the same direct egress, read the way the broker reads them.
-        assert_eq!(direct_egress(v4), direct_egress(v3));
+        assert_eq!(direct_egress(other), direct_egress(one));
         let egress: [Endpoint; 1] = ["git.foo.io:443".parse().unwrap()];
         let ceiling = [rule("GET", "/**")];
-        for (a3, a4) in v3.content.audiences.iter().zip(&v4.content.audiences) {
+        for (a1, a2) in one.content.audiences.iter().zip(&other.content.audiences) {
             assert_eq!(
-                effective_grant(&ceiling, None, &egress, a4),
-                effective_grant(&ceiling, None, &egress, a3)
+                effective_grant(&ceiling, None, &egress, a2),
+                effective_grant(&ceiling, None, &egress, a1)
             );
         }
 
@@ -713,12 +710,15 @@ mod tests {
             (&fits, EgressMode::Enforce),
             (&long, EgressMode::Shadow),
         ] {
-            let (on3, on4) = (
-                compare_with(sb, &[conformant()], Some(v3), mode),
-                compare_with(sb, &[conformant()], Some(v4), mode),
+            let (on_one, on_other) = (
+                compare_with(sb, &[conformant()], Some(one), mode),
+                compare_with(sb, &[conformant()], Some(other), mode),
             );
-            assert!(!on3.is_empty(), "{mode:?}: a verdict with something in it");
-            assert_eq!(on4, on3, "{mode:?}");
+            assert!(
+                !on_one.is_empty(),
+                "{mode:?}: a verdict with something in it"
+            );
+            assert_eq!(on_other, on_one, "{mode:?}");
         }
     }
 }

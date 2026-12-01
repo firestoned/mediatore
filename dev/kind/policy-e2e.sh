@@ -29,15 +29,10 @@
 # ADR-0066 throughout, in shadow: every broker configuration here sets policy.eligibility:
 # shadow, and each sandbox (all created through the Kubernetes API, so the declarative path)
 # writes one eligibility line before its claim, `not_judged`; no claim is refused for it.
-# Every bundle the tier reads is checked for its payload type, so a run cannot pass on the
-# other schema by mistake.
-#
-# MEDIATORE_NOTAIO_BUNDLE_SCHEMA=v4 (`make kind-e2e-policy-v4`) runs the same tier with notaio
-# signing schema v4 (its NOTAIO_BUNDLE_SCHEMA, notaio ADR-0026 decision 5): every assertion
-# above holds unchanged, each bundle carries the policy's subjects.groups, and the eligibility
-# lines say `no_groups` where v3 says `v3_bundle`. Since notaio v0.9.2 signs v4 by default, each
-# run sets the schema it asserts explicitly (v3 included), and puts notaio back on its default on
-# exit.
+# Every bundle the tier reads is checked for the v4 payload type and the policy's
+# subjects.groups, and the eligibility lines say `no_groups`. notaio v0.10.0 signs v4 only and
+# refuses to start with NOTAIO_BUNDLE_SCHEMA set to anything else, so the tier sets nothing:
+# up to the notaio v0.9.x pins it ran once per schema (`make kind-e2e-policy-v4` was the v4 run).
 #
 #   policy-e2e.sh <admin kubeconfig> <broker SA kubeconfig> <state dir>
 set -euo pipefail
@@ -63,17 +58,12 @@ VERSION_ANN='sandbox\.firestoned\.io/bundle-version'
 DIR=$STATE/notaio
 # Where notaio-install.sh installs the controller.
 NOTAIO_NS=notaio-system
-SCHEMA=${MEDIATORE_NOTAIO_BUNDLE_SCHEMA:-v3}
-case "$SCHEMA" in
-  v3|v4) ;;
-  *) echo "MEDIATORE_NOTAIO_BUNDLE_SCHEMA must be v3 or v4, not $SCHEMA" >&2; exit 1 ;;
-esac
-PAYLOAD_TYPE=application/vnd.firestoned.sandboxpolicy.bundle.$SCHEMA+json
+PAYLOAD_TYPE=application/vnd.firestoned.sandboxpolicy.bundle.v4+json
 # The policy's groups, which a v4 bundle carries as subjects.groups (notaio ADR-0024).
 GROUPS_JSON='["00000000-0000-0000-0000-000000000000"]'
-# What the eligibility line says for a sandbox naming a policy that resolves (ADR-0066):
-# a v3 bundle has no list to read, and on the declarative path the broker holds no groups.
-if [ "$SCHEMA" = v4 ]; then RESOLVED_REASON=no_groups; else RESOLVED_REASON=v3_bundle; fi
+# What the eligibility line says for a sandbox naming a policy that resolves (ADR-0066): on the
+# declarative path the broker holds no groups.
+RESOLVED_REASON=no_groups
 ELIGIBILITY_LINE='policy eligibility decision (ADR-0066, shadow)'
 
 say()  { printf '\n\033[1m== %s\033[0m\n' "$*"; }
@@ -103,20 +93,7 @@ dump() {
   done
 }
 
-# notaio signing <schema>: its NOTAIO_BUNDLE_SCHEMA set to v3 or v4, or `default` for none (v4
-# since notaio v0.9.2).
-notaio_schema() {
-  if [ "$1" = default ]; then
-    "${K[@]}" -n "$NOTAIO_NS" set env deploy/notaio NOTAIO_BUNDLE_SCHEMA- >/dev/null
-  else
-    "${K[@]}" -n "$NOTAIO_NS" set env deploy/notaio NOTAIO_BUNDLE_SCHEMA="$1" >/dev/null
-  fi
-  "${K[@]}" -n "$NOTAIO_NS" rollout status deploy/notaio --timeout=300s >/dev/null
-}
-
 cleanup() {
-  # notaio back on its default for the tiers after this one.
-  notaio_schema default >/dev/null 2>&1 || true
   "${K[@]}" -n "$NS" delete configmap "$REPLAY_CM" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   "${K[@]}" delete namespace "$NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   "${K[@]}" delete namespace "$NSP" --ignore-not-found --wait=false >/dev/null 2>&1 || true
@@ -162,26 +139,21 @@ restart_broker() {
   wait_for "$TIMEOUT" "'claim watcher running' in the broker log" log_has "claim watcher running"
 }
 
-say "notaio: signing schema $SCHEMA (NOTAIO_BUNDLE_SCHEMA=$SCHEMA on deploy/notaio in $NOTAIO_NS)"
-notaio_schema "$SCHEMA"
+say "notaio: as released, signing schema v4 (no NOTAIO_BUNDLE_SCHEMA on deploy/notaio in $NOTAIO_NS)"
 "${K[@]}" -n "$NOTAIO_NS" get deploy/notaio -o json \
-  | jq -e --arg s "$SCHEMA" '[.spec.template.spec.containers[].env[]? | select(.name == "NOTAIO_BUNDLE_SCHEMA" and .value == $s)] | length == 1' >/dev/null \
-  || fail "deploy/notaio does not carry NOTAIO_BUNDLE_SCHEMA=$SCHEMA"
-echo "notaio rolled out with NOTAIO_BUNDLE_SCHEMA=$SCHEMA"
+  | jq -e '[.spec.template.spec.containers[].env[]? | select(.name == "NOTAIO_BUNDLE_SCHEMA")] | length == 0' >/dev/null \
+  || fail "deploy/notaio carries NOTAIO_BUNDLE_SCHEMA, which notaio v0.10.0 no longer reads"
+"${K[@]}" -n "$NOTAIO_NS" rollout status deploy/notaio --timeout=300s >/dev/null
 
-# The envelope of the bundle in <namespace>/<configmap> carries the payload type of $SCHEMA, and
-# a v4 bundle the policy's groups as subjects.groups. Prints the payloadType line it read.
+# The envelope of the bundle in <namespace>/<configmap> carries the v4 payload type and the
+# policy's groups as subjects.groups. Prints the payloadType line it read.
 assert_schema() {
   local env pt groups
   env=$("${K[@]}" -n "$1" get configmap "$2" -o jsonpath='{.data.bundle\.dsse\.json}')
   pt=$(echo "$env" | jq -r .payloadType)
   [ "$pt" = "$PAYLOAD_TYPE" ] || fail "$1/$2 carries payloadType $pt, expected $PAYLOAD_TYPE"
   groups=$(echo "$env" | jq -r .payload | base64 -d | jq -c '.content.subjects.groups // null')
-  if [ "$SCHEMA" = v4 ]; then
-    [ "$groups" = "$GROUPS_JSON" ] || fail "$1/$2: subjects.groups is $groups, expected $GROUPS_JSON"
-  else
-    [ "$groups" = null ] || fail "$1/$2 is v3 and carries subjects: $groups"
-  fi
+  [ "$groups" = "$GROUPS_JSON" ] || fail "$1/$2: subjects.groups is $groups, expected $GROUPS_JSON"
   echo "$1/$2: payloadType $pt, subjects.groups $groups"
 }
 
@@ -471,4 +443,4 @@ expect sb-mapped "True Conformant" "v"
 wait_for "$TIMEOUT" "'record created' for sb-mapped with a bundle version" log_has "record created" "bundle_version=Some("
 echo "mapped: admitted under $NSP/$OTHER"
 
-say "PASS ($SCHEMA, $PAYLOAD_TYPE): ADR-0066 in shadow (one not_judged line per sandbox, nothing refused), ADR-0026 holds against a real cluster (notaio from its release signing with OpenBao, the bundle admitted and recorded, the comparison's verdicts and codes, a newer version followed, a replay refused by the floor across a restart, nothing refused on the bundle's account), ADR-0053 phase 2 (under policy.audiences: enforce the bundle decides what a sandbox may have) and ADR-0054 (another namespace's policy P011 in shadow, refused under enforce with the reason of a policy nowhere, admitted once policy.sources maps it)"
+say "PASS ($PAYLOAD_TYPE): ADR-0066 in shadow (one not_judged line per sandbox, nothing refused), ADR-0026 holds against a real cluster (notaio from its release signing with OpenBao, the bundle admitted and recorded, the comparison's verdicts and codes, a newer version followed, a replay refused by the floor across a restart, nothing refused on the bundle's account), ADR-0053 phase 2 (under policy.audiences: enforce the bundle decides what a sandbox may have) and ADR-0054 (another namespace's policy P011 in shadow, refused under enforce with the reason of a policy nowhere, admitted once policy.sources maps it)"

@@ -5,7 +5,7 @@
 
 **Status:** Accepted 2026-11-28, built in shadow only: decision 1's `off` and `shadow` (`enforce` does
 not start), and decisions 2 to 4, 6 to 8 as findings that refuse nothing; decision 5's refusal is not
-built. See the amendments of 2026-11-28 · **Date:** 2026-11-25
+built. See the amendments of 2026-11-28 and 2026-11-30 · **Date:** 2026-11-25
 
 Completes [ADR-0054](0054-which-policies-a-namespace-may-name.md) decision 7, which left eligibility
 by subject "to an ADR of its own", and the group-spelling question of
@@ -156,7 +156,8 @@ from the text above, these amendments say how, and they win.
    `policy eligibility decision (ADR-0066, shadow): recorded, nothing refused`, carrying
    `eligibility` (`eligible`, `not_eligible`, `not_judged`), `code` (`P015` for not eligible,
    `P016` for a bundle without subjects, else `none`), `reason` for a request not judged
-   (`no_policy_ref`, `policy_not_resolved`, `v3_bundle`, `no_subjects`, `no_groups`), `path`
+   (`no_policy_ref`, `policy_not_resolved`, `no_subjects`, `no_groups`; `v3_bundle` up to the
+   notaio v0.9.x pins, amendment of 2026-11-30), `path`
    (`front_door` or `declarative`), the sandbox namespace, the sandbox's name on the declarative
    path (`None` at the front door, which names it after the check), the policy's name, namespace and bundle
    version, the requester's `issuer` and `subject`, `matched_group`, and `policy_groups` (how many
@@ -175,7 +176,7 @@ from the text above, these amendments say how, and they win.
 
 6. **Decision 7, the declarative path, recorded as not judged.** A sandbox created through the
    Kubernetes API (no front-door mark, [the declarative issuers](0072-a-hand-created-sandbox-names-only-an-issuer-its-creator-can-come-from.md) decision 3) is recorded by the reconciler before its
-   claim exists, with `path=declarative` and `reason=no_groups` (or `v3_bundle`): the broker holds
+   claim exists, with `path=declarative` and `reason=no_groups`: the broker holds
    no creator groups there. A sandbox the front door created is judged at the front door only and
    never again by the reconciler.
 
@@ -190,6 +191,16 @@ from the text above, these amendments say how, and they win.
    the list the namespace gate already walks, and stops at the first match. Nothing grows with a
    value the requester chooses beyond those two lists, and the bundle is the one the cache already
    holds: no read leaves the process.
+
+## Amendment of 2026-11-30: schema v4 only
+
+With the pin at notaio v0.10.0 ([the policy bundles](0026-notaio-bundles-verified-in-shadow.md)
+decision 1 as amended that day) every bundle the broker admits is schema v4 and states
+`subjects`, so the `v3_bundle` reason is gone: a v3 bundle is refused at admission and a claim
+naming its policy is `not_judged` with `policy_not_resolved`. `no_subjects` (`P016`) stays for a
+payload whose schema is not v4, which the verifier refuses and so is not seen in practice: the
+check still reads such a payload as no statement, never as open (`judge`,
+`a_payload_that_is_not_schema_v4_is_not_judged_p016_never_open`). Nothing else changes.
 
 ## Security analysis
 

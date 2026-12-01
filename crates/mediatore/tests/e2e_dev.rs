@@ -2348,15 +2348,26 @@ async fn bundle_policy(
     audiences: mediatore_claims::policy::EgressMode,
     synced: bool,
 ) -> (mediatore_api::PolicyEgress, String) {
-    bundle_policy_of(audiences, synced, None).await
+    bundle_policy_of(audiences, synced, Signing::Conformance).await
 }
 
-/// [`bundle_policy`] signed as schema v4 with `subjects.groups` when `subjects` is given
-/// (notaio ADR-0026), as v3 otherwise.
+/// How [`bundle_policy_of`] signs its bundle.
+#[derive(Clone, Copy)]
+enum Signing<'a> {
+    /// Schema v4 with the conformance content's own `subjects`.
+    Conformance,
+    /// Schema v4 stating these `subjects.groups` (notaio ADR-0024).
+    Groups(&'a [&'a str]),
+    /// Schema v3 under the v3 payload type, as a notaio up to v0.9.x wrote it by default:
+    /// refused at admission since notaio v0.10.0, so the policy does not resolve.
+    LegacyV3,
+}
+
+/// [`bundle_policy`] signed as `signing` says.
 async fn bundle_policy_of(
     audiences: mediatore_claims::policy::EgressMode,
     synced: bool,
-    subjects: Option<&[&str]>,
+    signing: Signing<'_>,
 ) -> (mediatore_api::PolicyEgress, String) {
     let now = jiff::Timestamp::now();
     let mut content = mediatore_testkit::policy::fresh_bundle(now, 1)
@@ -2371,10 +2382,18 @@ async fn bundle_policy_of(
     }];
     grant.ttl_seconds = None;
     content.audiences = vec![grant];
-    let signed = match subjects {
-        Some(groups) => mediatore_testkit::policy::signed_bundle_v4(now, 2, content, groups),
-        None => mediatore_testkit::policy::signed_bundle(now, 2, content),
+    let legacy = mediatore_testkit::policy::signed_legacy_v3(now, 2, content.clone());
+    let mut signed = match signing {
+        Signing::Groups(groups) => {
+            mediatore_testkit::policy::signed_bundle_v4(now, 2, content, groups)
+        }
+        Signing::Conformance | Signing::LegacyV3 => {
+            mediatore_testkit::policy::signed_bundle(now, 2, content)
+        }
     };
+    if matches!(signing, Signing::LegacyV3) {
+        signed.envelope = legacy;
+    }
     let policy = signed.payload.content.policy.clone();
     let reflector = mediatore_claims::policy::BundleReflector::new(
         MemoryStore::shared(),
@@ -2508,11 +2527,11 @@ async fn under_enforce_a_claim_needs_a_known_policy_that_grants_what_it_asks_for
 /// The broker over real listeners with the policy of [`bundle_policy_of`] (`policy.audiences`
 /// in shadow) and `policy.eligibility` at `eligibility`.
 async fn eligibility_harness(
-    subjects: Option<&[&str]>,
+    signing: Signing<'_>,
     eligibility: mediatore_claims::eligibility::EligibilityMode,
 ) -> (Harness, String) {
     let (mut pe, policy) =
-        bundle_policy_of(mediatore_claims::policy::EgressMode::Shadow, true, subjects).await;
+        bundle_policy_of(mediatore_claims::policy::EgressMode::Shadow, true, signing).await;
     pe.eligibility = eligibility;
     let h = Harness::start_full(
         Namespaces::Single("sandboxes".into()),
@@ -2536,7 +2555,7 @@ fn eligibility_lines() -> Vec<String> {
 async fn eligibility_in_shadow_is_recorded_for_each_claim_and_refuses_none() {
     use mediatore_claims::eligibility::EligibilityMode::Shadow;
     logs::capture();
-    let (h, policy) = eligibility_harness(Some(&["team-a", "team-b"]), Shadow).await;
+    let (h, policy) = eligibility_harness(Signing::Groups(&["team-a", "team-b"]), Shadow).await;
     let eligible = h.login_in("alice", &["team-b"]);
     let outside = h.login_in("mallory", &["team-c"]);
     for token in [&eligible, &outside] {
@@ -2574,10 +2593,12 @@ async fn eligibility_in_shadow_is_recorded_for_each_claim_and_refuses_none() {
 }
 
 #[tokio::test]
-async fn eligibility_in_shadow_does_not_judge_a_v3_bundle_and_off_writes_nothing() {
+async fn a_v3_bundle_is_refused_so_its_policy_is_not_judged_and_off_writes_nothing() {
     use mediatore_claims::eligibility::EligibilityMode::{Off, Shadow};
     logs::capture();
-    let (h, policy) = eligibility_harness(None, Shadow).await;
+    // What a notaio up to v0.9.x wrote: refused at admission since the v0.10.0 pin, so the
+    // policy does not resolve; shadow records that and refuses nothing.
+    let (h, policy) = eligibility_harness(Signing::LegacyV3, Shadow).await;
     let token = h.login_in("alice", &["team-a"]);
     let resp = h
         .create_body(&token, claim_body(AUDIENCE, Some(&policy), 3600))
@@ -2587,13 +2608,13 @@ async fn eligibility_in_shadow_does_not_judge_a_v3_bundle_and_off_writes_nothing
     assert!(
         lines.len() == 1
             && lines[0].contains("eligibility=\"not_judged\"")
-            && lines[0].contains("reason=\"v3_bundle\"")
-            && lines[0].contains("code=P016"),
+            && lines[0].contains("reason=\"policy_not_resolved\"")
+            && lines[0].contains("bundle_version=None"),
         "{lines:#?}"
     );
 
     logs::capture();
-    let (h, policy) = eligibility_harness(Some(&["team-a"]), Off).await;
+    let (h, policy) = eligibility_harness(Signing::Groups(&["team-a"]), Off).await;
     let token = h.login_in("mallory", &["team-c"]);
     let resp = h
         .create_body(&token, claim_body(AUDIENCE, Some(&policy), 3600))

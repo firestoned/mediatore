@@ -62,7 +62,8 @@ pub fn fresh_bundle(now: Timestamp, version: u64) -> FreshBundle {
 /// `content` at `version`, issued an hour before `now` and valid an hour after it, signed
 /// under [`KEY_ID`]: a bundle that differs from the conformance one where a test needs it
 /// to (a shorter lease, another audience). The same key as [`fresh_bundle`], so one
-/// reflector admits both.
+/// reflector admits both. Schema v4, the only one notaio writes since v0.10.0, with the
+/// `subjects` `content` carries.
 ///
 /// # Panics
 /// If `content` has no canonical form (a float in it), which the conformance content and
@@ -74,13 +75,11 @@ pub fn signed_bundle(now: Timestamp, version: u64, content: BundleContent) -> Fr
     signed(payload)
 }
 
-/// `content` as a schema v4 bundle (notaio ADR-0026) at `version`, stating `groups` as its
-/// subjects, in the same window and under the same key as [`signed_bundle`]: the v4 twin of
-/// the v3 bundle that function signs for the same content.
+/// `content` at `version` stating `groups` as its subjects (notaio ADR-0024), in the same
+/// window and under the same key as [`signed_bundle`].
 ///
 /// # Panics
-/// As [`signed_bundle`], and if `content` already carries v4 members that make it
-/// non-canonical, which the conformance content never does.
+/// As [`signed_bundle`].
 #[must_use]
 pub fn signed_bundle_v4(
     now: Timestamp,
@@ -88,12 +87,34 @@ pub fn signed_bundle_v4(
     mut content: BundleContent,
     groups: &[&str],
 ) -> FreshBundle {
-    content.subjects = Some(Subjects {
+    content.subjects = Subjects {
         groups: groups.iter().map(|g| (*g).to_owned()).collect(),
-    });
+    };
     let payload = BundlePayload::new_v4(window(now, version), content)
         .expect("v4 content with subjects is canonical");
     signed(payload)
+}
+
+/// `content` as a notaio up to v0.9.x signed it by default: schema v3, without `subjects`,
+/// under the v3 payload type, in the window and under the key of [`signed_bundle`]. notaio's
+/// verifier refuses it since v0.10.0 (`PayloadType`, before the signature is read); this is
+/// what a `ConfigMap` an old notaio wrote still holds.
+///
+/// # Panics
+/// If `content` does not serialize, which a [`BundleContent`] always does.
+#[must_use]
+pub fn signed_legacy_v3(now: Timestamp, version: u64, content: BundleContent) -> Envelope {
+    let v4 = signed_bundle(now, version, content).payload;
+    let mut payload = serde_json::to_value(&v4).expect("a payload serializes");
+    payload["schema"] = "sandbox.firestoned.io/bundle/v3".into();
+    payload["content"]
+        .as_object_mut()
+        .expect("content is an object")
+        .remove("subjects");
+    signed_raw(
+        "application/vnd.firestoned.sandboxpolicy.bundle.v3+json",
+        &serde_json::to_vec(&payload).expect("a payload serializes"),
+    )
 }
 
 /// An envelope of `payload_type` carrying `payload` exactly as given, signed under [`KEY_ID`]

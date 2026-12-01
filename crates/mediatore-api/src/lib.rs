@@ -8426,31 +8426,11 @@ mod tests {
             }
         }
 
+        // A v3 bundle never reaches the judgment since the notaio v0.10.0 pin: it is refused at
+        // admission and its policy does not resolve (e2e
+        // `a_v3_bundle_is_refused_so_its_policy_is_not_judged_and_off_writes_nothing`).
         #[tokio::test]
-        async fn a_v3_bundle_is_not_judged_and_off_writes_nothing() {
-            capture_logs();
-            let v3 = with(
-                broker(Namespaces::Single("sandboxes".into()), false).await,
-                policy(None, EligibilityMode::Shadow).await,
-            );
-            let token = v3.token("alice", &["team-a"]);
-            created(
-                &v3.user(
-                    "POST",
-                    "/v1/claims",
-                    &token,
-                    &[],
-                    body(None, Some(POLICY), 600),
-                )
-                .await,
-            );
-            let lines = decision_lines();
-            assert_eq!(lines.len(), 1);
-            assert!(
-                lines[0].contains("reason=\"v3_bundle\"") && lines[0].contains("code=P016"),
-                "{}",
-                lines[0]
-            );
+        async fn off_writes_nothing() {
             capture_logs();
             let off = with(
                 broker(Namespaces::Single("sandboxes".into()), false).await,
