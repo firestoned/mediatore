@@ -189,9 +189,73 @@ pub fn egress_upstream_config(
     )
 }
 
+/// The SHA-256 fingerprints (lowercase hex, over the DER) of the CA certificates in `pem`, in
+/// order: for a CA bundle read from a `ConfigMap` (ADR-0084 decision 3), logged by fingerprint and
+/// never by where it was read. Every PEM block must be a certificate (a private key or anything
+/// else beside them is refused, not skipped), there must be at least one, and together they must
+/// build the client config [`https_client_config_with_ca`] builds.
+///
+/// # Errors
+/// What is wrong with `pem`, as a message.
+pub fn ca_bundle_fingerprints(pem: &[u8]) -> Result<Vec<String>, std::io::Error> {
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject as _;
+    use sha2::{Digest as _, Sha256};
+
+    let text = std::str::from_utf8(pem).map_err(|_| std::io::Error::other("not UTF-8 PEM"))?;
+    let blocks = text
+        .lines()
+        .filter(|l| l.trim_start().starts_with("-----BEGIN "))
+        .count();
+    let mut fingerprints = Vec::new();
+    for cert in CertificateDer::pem_slice_iter(pem) {
+        let cert = cert.map_err(|e| std::io::Error::other(format!("CA bundle: {e}")))?;
+        fingerprints.push(hex::encode(Sha256::digest(cert.as_ref())));
+    }
+    if fingerprints.len() != blocks {
+        return Err(std::io::Error::other(
+            "CA bundle holds a PEM block that is not a certificate",
+        ));
+    }
+    https_client_config_with_ca(pem)?;
+    Ok(fingerprints)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ca_bundle_is_fingerprinted_only_when_every_block_is_a_certificate() {
+        use rustls::pki_types::pem::PemObject as _;
+        use sha2::{Digest as _, Sha256};
+        let one = ca_pem();
+        let two = [ca_pem(), ca_pem()].concat();
+        let fp = ca_bundle_fingerprints(&one).unwrap();
+        assert_eq!(fp.len(), 1);
+        assert_eq!(fp[0].len(), 64);
+        let der = rustls::pki_types::CertificateDer::from_pem_slice(&one).unwrap();
+        assert_eq!(fp[0], hex::encode(Sha256::digest(der.as_ref())));
+        assert_eq!(ca_bundle_fingerprints(&two).unwrap().len(), 2);
+        let with_key = [
+            one.clone(),
+            b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n".to_vec(),
+        ]
+        .concat();
+        assert!(
+            ca_bundle_fingerprints(&with_key).is_err(),
+            "a key beside the CA"
+        );
+        assert!(ca_bundle_fingerprints(b"").is_err(), "nothing");
+        assert!(ca_bundle_fingerprints(b"\xff\xfe").is_err(), "not UTF-8");
+        assert!(
+            ca_bundle_fingerprints(
+                b"-----BEGIN CERTIFICATE-----\nnope\n-----END CERTIFICATE-----\n"
+            )
+            .is_err(),
+            "not a certificate"
+        );
+    }
 
     /// A self-signed CA, PEM-armoured by hand (rcgen is built without `pem`).
     fn ca_pem() -> Vec<u8> {

@@ -178,6 +178,12 @@ This ADR is how the broker reads it.
    that registry's audience is derived from `audiences[]` and is not made under `bundles`; the
    pull fails later instead.
 
+   *Amended 2026-12-01 ([the CA reference read live](0084-a-bundle-audiences-ca-reference-is-read-live-and-pinned-on-its-route.md)): a `caRef` is served with proxy placement. The broker reads the
+   ConfigMap it names in the audience's own namespace and pins the route to it only when its exact
+   bytes hash to the `caSha256` notaio signs beside the definition (notaio ADR-0027); a `caRef`
+   signed without one is admitted and has no route. With gateway placement a `caRef` stays
+   `NotBuilt`: the gateway originates that TLS with its own trust.*
+
 7. **What a running claim sees.** A change reaches a claim at its next use: its next token, its
    next `GET /v1/me`, the gateway's next ask after its fresh window ([the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md)). An audience
    withdrawn, expired or no longer resolvable is gone at that point: no token, no route, the

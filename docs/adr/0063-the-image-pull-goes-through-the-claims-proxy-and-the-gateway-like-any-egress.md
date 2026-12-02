@@ -297,7 +297,8 @@ Not yet, and why:
   (`WatcherConfig::registry_audiences_for`, `placed_registries_for`). The shadow comparison counts `role`. Tests:
   units in `crates/mediatore-claims/src/audience.rs` and `watch.rs`, `the_shadow_comparison_counts_the_registry_role`,
   and over real listeners `a_signed_registry_audience_is_granted_pulled_from_and_kept_from_the_workload`. One thing
-  the file can say and a bundle cannot yet: a registry on the operator's PKI (`ca_file`; a `caRef` is `NotBuilt`).*
+  the file can say and a bundle cannot yet: a registry on the operator's PKI (`ca_file`; a `caRef` is `NotBuilt`). Served
+  since [the CA reference read live](0084-a-bundle-audiences-ca-reference-is-read-live-and-pinned-on-its-route.md), with a signed `caSha256` and proxy placement.*
 - **The puller answers no challenge through the proxy.** It sends no credential and follows no redirect ([the person registry credential](0043-a-persons-registry-credential-is-placed-at-the-gateway-the-vm-never-sees-it.md)
   decision 2), so a registry whose anonymous pull needs a token from a realm is not served by a tunnelled route; a
   pull-through mirror that answers anonymously, or a placed credential, is. The kind tier will show which the

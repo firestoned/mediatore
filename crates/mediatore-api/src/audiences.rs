@@ -44,6 +44,10 @@ pub struct CatalogView {
     team: BTreeMap<String, String>,
     /// Per audience of `role: registry` (notaio ADR-0022), the registries it serves.
     registries: BTreeMap<String, BTreeSet<String>>,
+    /// The CA bundle each `caRef` audience is pinned to, held and matched (ADR-0084).
+    cas: BTreeMap<String, String>,
+    /// The `caRef` audiences with no CA held: no route, no credential (ADR-0084 decision 4).
+    ca_withheld: BTreeSet<String>,
 }
 
 fn header_of(a: &Audience) -> String {
@@ -104,6 +108,17 @@ impl CatalogView {
         }
         if a.is_registry() {
             self.registries.insert(name.clone(), a.registries());
+        }
+        // ADR-0084 decision 4: never a route without its CA, which would be the public roots.
+        if a.definition.ca_ref.is_some() {
+            match (&a.ca_sha256, credentials.ca(&a.namespace, &a.name, now)) {
+                (Some(_), Ok(ca)) => {
+                    self.cas.insert(name.clone(), ca.pem.clone());
+                }
+                _ => {
+                    self.ca_withheld.insert(name.clone());
+                }
+            }
         }
         let header = header_of(a);
         let extra_headers = extra_headers_of(a);
@@ -330,7 +345,18 @@ impl AudienceView<'_> {
     pub fn ca(&self, audience: &str) -> Option<String> {
         match &self.source {
             Source::File(st) => st.cas.get(audience).cloned(),
-            Source::Catalog(_) => None,
+            Source::Catalog(v) => v.cas.get(audience).cloned(),
+        }
+    }
+
+    /// A `caRef` audience whose CA is not held now (never read, not matching its signed digest,
+    /// not signed one, or stale): it has no route and no credential (ADR-0084 decision 4). Never
+    /// for the file, whose `ca_file` is read at start.
+    #[must_use]
+    pub fn ca_withheld(&self, audience: &str) -> bool {
+        match &self.source {
+            Source::File(_) => false,
+            Source::Catalog(v) => v.ca_withheld.contains(audience),
         }
     }
 

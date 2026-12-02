@@ -68,16 +68,16 @@ the bundle of that audience. A valid bundle copied under another name, or into a
 notaio would not have written, is refused with `WrongSubject` and the broker's log names the
 object; nothing is cached and no floor moves. Copy nothing by hand: notaio writes these.
 
-Both bundle schemas notaio writes are accepted (the pin is notaio v0.9.2; v0.9.0 brought v4):
-schema v4, which notaio signs by default since v0.9.2, and schema v3, which it signs while an
-operator sets `NOTAIO_BUNDLE_SCHEMA=v3` (before v0.9.2, v3 was the default and v4 the setting). Each travels under its own payload type, and a v4 bundle is admitted
-and read exactly as its v3 twin: the same grants, the same egress, the same comparison. v4 adds
-the groups that may use the policy (`subjects.groups`); the broker reads them only under
-`policy.eligibility: shadow`, to record who would be eligible, and refuses nothing on their account
-(see "Who may use a policy, in shadow" below,
-[more details here](../adr/0066-eligibility-by-group-from-the-signed-bundle.md)), and v4 is not required. Any other schema or payload type is refused (`Schema` or
-`PayloadType`), with nothing cached and no floor moved. Turn v4 on in notaio only once every
-broker runs this pin: an older broker refuses every v4 bundle.
+The bundle schema is v4, the only one notaio writes (the pin is notaio v0.10.0, which removed
+schema v3). v4 carries the groups that may use the policy (`subjects.groups`); the broker reads
+them only under `policy.eligibility: shadow`, to record who would be eligible, and refuses nothing
+on their account (see "Who may use a policy, in shadow" below,
+[more details here](../adr/0066-eligibility-by-group-from-the-signed-bundle.md)). Any other schema
+or payload type is refused (`Schema` or `PayloadType`), with nothing cached and no floor moved; a
+v3 bundle an older notaio wrote is refused on its payload type before its signature is read, so
+its policy does not resolve until notaio signs it again as v4. Move notaio to v0.9.2 or later
+(v4 by default) and let every policy re-sign before a broker on this pin starts; mediatore v0.5.3
+and earlier still read v3.
 
 ## The keys the broker trusts
 
@@ -401,7 +401,18 @@ policy:
   namespace and a claim's namespace have been listed after a start, the API answers `503
   audiences_not_synced` and the watcher holds the sandbox. A `secret` audience whose credential is
   not readable answers `503 credential_unavailable`. Not served yet, and refused when admitted
-  (`NotBuilt`): a `caRef`, and an operator-held credential in `basic` format.
+  (`NotBuilt`): a `caRef` with `placement: gateway`, and an operator-held credential in `basic`
+  format.
+- **An upstream on your own PKI** (`caRef`, notaio v0.10.0, more details [here](../adr/0084-a-bundle-audiences-ca-reference-is-read-live-and-pinned-on-its-route.md)):
+  put the CA bundle in a ConfigMap in the audience's namespace, and set `spec.caSha256` on the
+  `SandboxAudience` to the SHA-256 of its exact bytes
+  (`kubectl get configmap <name> -o jsonpath='{.data.<key>}' | sha256sum`). The broker reads the
+  ConfigMap with the credentials, and the proxy trusts those certificates and nothing else for the
+  audience's endpoints, only while the bytes match the signed digest. A `caRef` with no digest, a
+  ConfigMap rewritten without signing again, or one that cannot be read for two refresh periods
+  leaves the audience with no route and `503 credential_unavailable`; it is never served against the
+  public roots. To rotate the CA without a gap, put the new bundle under a second key, point the
+  `SandboxAudience` at it with its digest, then remove the old key.
 
 An audience in the platform namespace is a platform audience, usable from every namespace; one in any
 other namespace is a team audience, usable only by claims in that namespace. The kind comes from the
@@ -421,8 +432,8 @@ are the puller's alone (`404 pull_only` to the workload, absent from the jail's 
 gateway-placed one must be named by a claim whose image is on it. It checks notaio's `L037` again:
 at least one endpoint and at least one rule, every rule `GET` or `HEAD` under `/v2/`; anything else
 is not taken (`L037`). That is stricter than the file, which allows a registry audience with no
-rules. A registry on your own PKI still needs the file: a `caRef` is not served from a bundle yet
-(`NotBuilt`).
+rules. A registry on your own PKI is a `caRef` with its signed `caSha256` and `placement: proxy`,
+as above.
 
 ```yaml
 apiVersion: sandbox.firestoned.io/v1alpha2
@@ -529,8 +540,9 @@ INFO policy eligibility decision (ADR-0066, shadow): recorded, nothing refused m
 - `eligibility="not_eligible"`, `code=P015`: the requester holds none of them. `policy_groups`
   says how many the policy lists, so `Some(0)` is the empty list, nobody;
 - `eligibility="not_judged"` with a `reason`: `no_policy_ref`, `policy_not_resolved`,
-  `v3_bundle` (`code=P016`: the bundle carries no list), or `no_groups` with
-  `path="declarative"`, below.
+  `no_subjects` (`code=P016`: a payload that is not schema v4, which the verifier refuses, so not
+  seen in practice; up to mediatore v0.5.3 a v3 bundle was admitted and said `v3_bundle` here), or
+  `no_groups` with `path="declarative"`, below.
 
 `sandbox` is `None` at the front door, which names the sandbox after the check, and the
 sandbox's name on the declarative path.
@@ -547,15 +559,12 @@ issuer the broker trusts, and the line's `issuer` says which one matched.
 
 **The declarative path is not covered.** A sandbox created through the Kubernetes API carries no
 groups the broker could read. Under `shadow` the reconciler writes one line for it, before its claim
-exists, with `path="declarative"` and `reason="no_groups"` (or `v3_bundle`); that path stays governed
+exists, with `path="declarative"` and `reason="no_groups"`; that path stays governed
 by Kubernetes RBAC and the admission policy.
 
-**Rolling it out.** Upgrade every broker to this build first (it reads v3 and v4), set
-`policy.eligibility: shadow`, then move notaio to v0.9.2 or later, which signs v4 by default (on
-v0.9.0 and v0.9.1, set `NOTAIO_BUNDLE_SCHEMA=v4`). Read the lines: every
-`not_eligible` is a claim `enforce` would refuse once it is built, and every `v3_bundle` a policy
-still signed as v3. There is no metric: the broker has no metrics facility yet (roadmap 15), so the
-log line is the signal.
+**Rolling it out.** With every policy signed as v4 (above), set `policy.eligibility: shadow`.
+Read the lines: every `not_eligible` is a claim `enforce` would refuse once it is built. There is no
+metric: the broker has no metrics facility yet (roadmap 15), so the log line is the signal.
 
 ## What comes next
 

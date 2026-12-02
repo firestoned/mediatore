@@ -71,6 +71,18 @@ where they disagree is from refused sandboxes. This ADR reads the bundle first a
    [the image pull through the proxy](0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md)
    as amended that day.*
 
+   *Amended 2026-11-30: the pin is notaio v0.9.2, which signs schema v4 by default and still
+   reads v3 (release N+1 of notaio's rollout); no API change.*
+
+   *Amended 2026-11-30, later the same day: the pin is notaio v0.10.0 (release N+2), which removed schema v3: its
+   types, payload type and conformance vectors are gone, `subjects` is required on every bundle,
+   and `verify_bundle` refuses a v3 envelope on its payload type before the signature is read
+   (`PayloadType`). The broker therefore admits schema v4 alone; a v3 bundle an older notaio left
+   in a ConfigMap is refused with nothing cached and no floor moved, so its policy does not
+   resolve until notaio signs it again. The conformance tests run notaio's 23 vectors, all v4
+   but `v3-refused`, through one admission (`crates/mediatore-policy/src/lib.rs`), and the kind
+   policy tier runs once, against notaio as released.*
+
 2. **The trusted keys are configuration, never cluster state.** A new `policy` section:
 
    ```yaml

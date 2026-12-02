@@ -2832,7 +2832,9 @@ fn handed(st: &AppState, rec: &ClaimRecord) -> (Vec<Endpoint>, Vec<Route>) {
     let view = st.view(&rec.namespace);
     let mut routes: Vec<Route> = claim_audiences(st, rec)
         // `effective` reads the catalog again: a definition withdrawn in between is skipped,
-        // never assumed present (ADR-0055 decision 2).
+        // never assumed present (ADR-0055 decision 2). An audience whose CA is not held has no
+        // route rather than one pinned to the public roots (ADR-0084 decision 4).
+        .filter(|a| !view.ca_withheld(a))
         .filter_map(|a| effective(st, rec, a).map(|eff| (a, eff)))
         .flat_map(|(a, eff)| {
             let rules = eff.rules;
@@ -3567,11 +3569,20 @@ fn still_configured<'a>(
 
 /// ADR-0055 decision 5: a `secret` audience whose credential has not been read, or not within two
 /// refresh periods, has nothing to hand out until a read succeeds: `503 credential_unavailable`.
+/// The same for a `caRef` audience whose CA is not held (ADR-0084 decision 4).
 fn credential_available(
     view: &AudienceView<'_>,
     audience: &str,
     claim_uid: Uuid,
 ) -> Result<(), ApiError> {
+    if view.ca_withheld(audience) {
+        tracing::warn!(%claim_uid, %audience, "token refused: the audience's CA is not held (ADR-0084)");
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "credential_unavailable",
+            Some("the audience's CA cannot be read now".to_owned()),
+        ));
+    }
     if !view.credential_unavailable(audience) {
         return Ok(());
     }
@@ -8426,31 +8437,11 @@ mod tests {
             }
         }
 
+        // A v3 bundle never reaches the judgment since the notaio v0.10.0 pin: it is refused at
+        // admission and its policy does not resolve (e2e
+        // `a_v3_bundle_is_refused_so_its_policy_is_not_judged_and_off_writes_nothing`).
         #[tokio::test]
-        async fn a_v3_bundle_is_not_judged_and_off_writes_nothing() {
-            capture_logs();
-            let v3 = with(
-                broker(Namespaces::Single("sandboxes".into()), false).await,
-                policy(None, EligibilityMode::Shadow).await,
-            );
-            let token = v3.token("alice", &["team-a"]);
-            created(
-                &v3.user(
-                    "POST",
-                    "/v1/claims",
-                    &token,
-                    &[],
-                    body(None, Some(POLICY), 600),
-                )
-                .await,
-            );
-            let lines = decision_lines();
-            assert_eq!(lines.len(), 1);
-            assert!(
-                lines[0].contains("reason=\"v3_bundle\"") && lines[0].contains("code=P016"),
-                "{}",
-                lines[0]
-            );
+        async fn off_writes_nothing() {
             capture_logs();
             let off = with(
                 broker(Namespaces::Single("sandboxes".into()), false).await,
@@ -9134,17 +9125,36 @@ mod tests {
 
         use mediatore_claims::audience::AudienceReflector;
         use mediatore_claims::credential::{
-            CredentialCache, CredentialReader, Material, ReadError,
+            CaReader, CredentialCache, CredentialReader, Material, ReadError,
         };
         use mediatore_policy::types::{
             AudienceCredential, AudienceDefinition, Backend as B, CredentialFormat,
             CredentialSource, Placement as P, SecretRef,
         };
-        use mediatore_testkit::policy::{audience_configmap, signed_audience};
+        use mediatore_testkit::policy::{
+            audience_configmap, signed_audience, signed_audience_pinned,
+        };
 
         use super::*;
 
         const PLATFORM: &str = "sandbox-platform";
+
+        /// Answers each CA bundle by `(namespace, ConfigMap)` from the same table (ADR-0084).
+        #[async_trait::async_trait]
+        impl CaReader for Table {
+            async fn read_ca(
+                &self,
+                namespace: &str,
+                r: &mediatore_policy::types::ConfigMapKeyRef,
+            ) -> Result<Vec<u8>, ReadError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .get(&(namespace.to_owned(), r.name.clone()))
+                    .map(|v| v.clone().into_bytes())
+                    .ok_or(ReadError::NotFound)
+            }
+        }
 
         /// Answers each Secret by `(namespace, name)` from a table the test changes.
         #[derive(Default)]
@@ -9267,7 +9277,17 @@ mod tests {
             }
 
             async fn define(&self, ns: &str, name: &str, d: AudienceDefinition) {
-                let a = signed_audience(Timestamp::now(), 1, ns, name, d);
+                self.define_pinned(ns, name, d, None).await;
+            }
+
+            async fn define_pinned(
+                &self,
+                ns: &str,
+                name: &str,
+                d: AudienceDefinition,
+                ca_sha256: Option<String>,
+            ) {
+                let a = signed_audience_pinned(Timestamp::now(), 1, ns, name, d, ca_sha256);
                 let out = self
                     .reflector
                     .applied(&audience_configmap(ns, name, &a.envelope))
@@ -9282,14 +9302,123 @@ mod tests {
             }
 
             async fn refresh(&self) {
+                let snapshot = self.reflector.live().snapshot();
                 self.cache
-                    .refresh(
-                        &self.reflector.live().snapshot(),
-                        &self.table,
-                        Timestamp::now(),
-                    )
+                    .refresh(&snapshot, &self.table, Timestamp::now())
+                    .await;
+                self.cache
+                    .refresh_cas(&snapshot, &self.table, Timestamp::now())
                     .await;
             }
+
+            /// The routes `GET /v1/me` hands the pool VM `ek` for its claim.
+            async fn routes(&self, ek: &str) -> Vec<Route> {
+                let (status, body, _) = call(
+                    &self.st,
+                    "GET",
+                    "/v1/me",
+                    Some(&self.st.naming.node_id(ek)),
+                    serde_json::Value::Null,
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                serde_json::from_value::<Me>(body).unwrap().routes
+            }
+        }
+
+        fn ca_pem() -> String {
+            mediatore_testkit::pem::fixture_ca_pem()
+        }
+
+        fn with_ca(mut d: AudienceDefinition, configmap: &str) -> AudienceDefinition {
+            d.ca_ref = Some(mediatore_policy::types::ConfigMapKeyRef {
+                name: configmap.into(),
+                key: "ca.pem".into(),
+            });
+            d
+        }
+
+        #[tokio::test]
+        async fn a_ca_audience_is_routed_with_its_ca_only_while_the_signed_ca_is_held() {
+            // ADR-0084 decisions 2 and 4.
+            let rig = Rig::new();
+            let pem = ca_pem();
+            let digest = mediatore_claims::credential::sha256_hex(pem.as_bytes());
+            rig.define_pinned(
+                "team-a",
+                "internal",
+                with_ca(
+                    def(B::Secret, P::Proxy, "git.internal.example:443"),
+                    "private-ca",
+                ),
+                Some(digest),
+            )
+            .await;
+            rig.st
+                .store
+                .put_node(NodeRecord {
+                    ek_hash: "ek1".into(),
+                    node_id: rig.st.naming.agent_id("ek1"),
+                    dmi_uuid: Uuid::new_v4(),
+                    hostname: "pool-1".into(),
+                    provider: None,
+                    banned: false,
+                    registered_at: Timestamp::now(),
+                })
+                .await
+                .unwrap();
+            let rec = stored(
+                &rig.st,
+                claim_in("team-a", &["internal"], Some(rig.st.naming.agent_id("ek1"))),
+            )
+            .await;
+            rig.table.set("team-a", "cred", "internal-token");
+            // The ConfigMap rewritten by someone who cannot sign: no route, no credential.
+            rig.table.set("team-a", "private-ca", &ca_pem());
+            rig.refresh().await;
+            assert!(
+                rig.routes("ek1")
+                    .await
+                    .iter()
+                    .all(|r| r.audience.as_deref() != Some("internal")),
+                "never a route pinned to the public roots"
+            );
+            let (status, body, text) = token_for(&rig.st, &rec, "internal").await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(code(&body), "credential_unavailable");
+            assert!(!text.contains("internal-token"));
+            // The signed bytes: the route carries them, and the credential is served.
+            rig.table.set("team-a", "private-ca", &pem);
+            rig.refresh().await;
+            let routes = rig.routes("ek1").await;
+            let route = routes
+                .iter()
+                .find(|r| r.audience.as_deref() == Some("internal"))
+                .expect("the internal route");
+            assert_eq!(route.ca_pem.as_deref(), Some(pem.as_str()));
+            let again = stored(&rig.st, claim_in("team-a", &["internal"], None)).await;
+            let (status, body, _) = token_for(&rig.st, &again, "internal").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+
+        #[tokio::test]
+        async fn a_ca_audience_signed_without_a_digest_is_never_routed() {
+            let rig = Rig::new();
+            rig.define_pinned(
+                "team-a",
+                "loose",
+                with_ca(
+                    def(B::None, P::Proxy, "loose.internal.example:443"),
+                    "private-ca",
+                ),
+                None,
+            )
+            .await;
+            rig.table.set("team-a", "private-ca", &ca_pem());
+            rig.refresh().await;
+            let view = rig.st.view("team-a");
+            assert!(view.ca_withheld("loose"));
+            assert_eq!(view.ca("loose"), None);
         }
 
         #[tokio::test]

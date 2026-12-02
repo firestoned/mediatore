@@ -115,6 +115,7 @@ flowchart LR
     service-mediatore-watcher -->|HTTPS| service-kubernetes-api
     service-mediatore-watcher -->|HTTPS| service-kubernetes-api
     system-mediatore -->|HTTPS| service-kubernetes-api
+    system-mediatore -->|HTTPS| service-kubernetes-api
     subgraph sg_system-notaio [System Notaio]
         data-asset-policy-bundles
         data-asset-audience-bundles

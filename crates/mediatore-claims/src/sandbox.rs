@@ -6227,12 +6227,12 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
             eligibility_mode: EligibilityMode::Shadow,
             ..cfg_with_git()
         };
-        // Under a v3 bundle: no statement to read.
+        // ADR-0066 decision 7: the broker holds no creator groups, whatever the bundle lists.
         let r = rig_with(shadow.clone(), Some(a.cache()));
-        let v3 = a.sb.clone();
-        r.claims.put_sandbox(v3.clone());
-        r.watcher.reconcile_sandbox(&v3).await.unwrap();
-        // The same policy at v4 (ADR-0066 decision 7): the broker holds no creator groups.
+        let first = a.sb.clone();
+        r.claims.put_sandbox(first.clone());
+        r.watcher.reconcile_sandbox(&first).await.unwrap();
+        // The same policy at a newer version listing other groups: the same.
         let content = a.payload.content.clone();
         let fresh =
             mediatore_testkit::policy::signed_bundle_v4(Timestamp::now(), 6, content, &["team-a"]);
@@ -6262,7 +6262,7 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
         r.watcher.reconcile_sandbox(&api).await.unwrap();
         let lines = test_logs::decisions();
         assert_eq!(lines.len(), 2, "{lines:#?}");
-        for (line, reason) in lines.iter().zip(["v3_bundle", "no_groups"]) {
+        for (line, reason) in lines.iter().zip(["no_groups", "no_groups"]) {
             for needle in [
                 "path=\"declarative\"",
                 "eligibility=\"not_judged\"",
@@ -6274,7 +6274,7 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
                 assert!(line.contains(needle), "{needle} in {line}");
             }
         }
-        assert!(lines[0].contains("code=P016"), "{}", lines[0]);
+        assert!(lines[0].contains("code=none"), "{}", lines[0]);
         assert!(lines[1].contains("bundle_version=Some(6)"), "{}", lines[1]);
         // Nothing refused: each gets its claim.
         for name in ["sb-1", "sb-2", "sb-3"] {

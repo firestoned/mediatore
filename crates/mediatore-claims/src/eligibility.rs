@@ -84,10 +84,10 @@ pub enum NotJudged {
     /// The policy named does not resolve to a verified, unexpired bundle in the namespace's
     /// sources (ADR-0054), or those sources are not read yet.
     PolicyNotResolved,
-    /// The bundle is schema v3: it carries no `subjects` (`P016`).
-    V3Bundle,
-    /// A v4 payload without `subjects`, which notaio's verifier refuses (`Malformed`) and so
-    /// never reaches the cache; read as not judged (`P016`), never as open.
+    /// A payload that is not schema v4, the one schema that carries `subjects`. notaio's
+    /// verifier refuses every other (a v3 envelope is `PayloadType` since notaio v0.10.0), so
+    /// none reaches the cache; read as not judged (`P016`), never as open. Up to the notaio
+    /// v0.9.x pins a v3 bundle was admitted and reported here as `v3_bundle`.
     NoSubjects,
     /// The broker holds no groups for the requester: a sandbox created through the
     /// Kubernetes API (ADR-0066 decision 7).
@@ -101,7 +101,6 @@ impl NotJudged {
         match self {
             Self::NoPolicyRef => "no_policy_ref",
             Self::PolicyNotResolved => "policy_not_resolved",
-            Self::V3Bundle => "v3_bundle",
             Self::NoSubjects => "no_subjects",
             Self::NoGroups => "no_groups",
         }
@@ -138,7 +137,7 @@ impl Verdict<'_> {
     pub const fn code(&self) -> Option<Code> {
         match self {
             Self::NotEligible => Some(Code::P015),
-            Self::NotJudged(NotJudged::V3Bundle | NotJudged::NoSubjects) => Some(Code::P016),
+            Self::NotJudged(NotJudged::NoSubjects) => Some(Code::P016),
             Self::Eligible { .. } | Self::NotJudged(_) => None,
         }
     }
@@ -192,12 +191,11 @@ pub struct Requester<'a> {
 /// stops at the first match; nothing else is read.
 #[must_use]
 pub fn judge<'b>(bundle: &'b BundlePayload, groups: Option<&[String]>) -> Verdict<'b> {
-    let subjects = match (bundle.schema_version(), bundle.content.subjects.as_ref()) {
-        (Some(SchemaVersion::V4), Some(subjects)) => subjects,
-        (Some(SchemaVersion::V4), None) => return Verdict::NotJudged(NotJudged::NoSubjects),
-        // v3, or a schema the verifier would not have admitted: no statement to read.
-        _ => return Verdict::NotJudged(NotJudged::V3Bundle),
-    };
+    // A schema the verifier would not have admitted: no statement to read, never open.
+    if bundle.schema_version() != Some(SchemaVersion::V4) {
+        return Verdict::NotJudged(NotJudged::NoSubjects);
+    }
+    let subjects = &bundle.content.subjects;
     let Some(groups) = groups else {
         return Verdict::NotJudged(NotJudged::NoGroups);
     };
@@ -246,9 +244,7 @@ pub fn record<'b>(
         .map_or_else(|| "none".to_owned(), |c| c.to_string());
     let policy_namespace = bundle.map_or("none", |b| b.content.policy.namespace.as_str());
     let bundle_version = bundle.map(|b| b.meta.version);
-    let policy_groups = bundle
-        .and_then(|b| b.content.subjects.as_ref())
-        .map(|s| s.groups.len());
+    let policy_groups = bundle.map(|b| b.content.subjects.groups.len());
     tracing::info!(
         mode = %mode,
         eligibility = verdict.as_str(),
@@ -328,8 +324,12 @@ mod tests {
         mediatore_testkit::policy::signed_bundle_v4(Timestamp::now(), 2, content, groups).payload
     }
 
-    fn v3() -> BundlePayload {
-        mediatore_testkit::policy::fresh_bundle(Timestamp::now(), 1).payload
+    /// A payload naming a schema that is not v4 (`bundle/v3`): what notaio's verifier refuses
+    /// since v0.10.0, built here to show the check reads it as no statement, never as open.
+    fn not_v4() -> BundlePayload {
+        let mut b = v4(&["team-a"]);
+        b.schema = "sandbox.firestoned.io/bundle/v3".into();
+        b
     }
 
     fn groups(g: &[&str]) -> Vec<String> {
@@ -361,19 +361,11 @@ mod tests {
     }
 
     #[test]
-    fn a_v3_bundle_is_not_judged_p016() {
-        let old = v3();
-        let v = judge(&old, Some(&groups(&["team-a"])));
-        assert_eq!(v, Verdict::NotJudged(NotJudged::V3Bundle));
-        assert_eq!(v.code(), Some(Code::P016));
-    }
-
-    #[test]
-    fn a_v4_payload_without_subjects_is_not_judged_p016_never_open() {
-        // notaio's verifier refuses it (`Malformed`), so it never reaches the cache; the
-        // check still reads it as no statement, not as anyone.
-        let mut b = v4(&["team-a"]);
-        b.content.subjects = None;
+    fn a_payload_that_is_not_schema_v4_is_not_judged_p016_never_open() {
+        // notaio's verifier refuses it (a v3 envelope is `PayloadType`, a v3 schema under the
+        // v4 type `Schema`), so it never reaches the cache; the check still reads it as no
+        // statement, not as anyone, though its groups would match.
+        let b = not_v4();
         let v = judge(&b, Some(&groups(&["team-a"])));
         assert_eq!(v, Verdict::NotJudged(NotJudged::NoSubjects));
         assert_eq!(v.code(), Some(Code::P016));
@@ -481,7 +473,7 @@ mod tests {
         test_logs::capture();
         let b = v4(&["team-a", "team-z"]);
         let held = groups(&["TOKEN-GROUP-CANARY", "team-a"]);
-        let old = v3();
+        let old = not_v4();
         let cases: [(Lookup<'_>, Option<&str>, &str); 4] = [
             (Lookup::Found(&b), Some("agent"), "eligibility=\"eligible\""),
             (Lookup::NoPolicy, None, "reason=\"no_policy_ref\""),
@@ -490,7 +482,7 @@ mod tests {
                 Some("agent"),
                 "reason=\"policy_not_resolved\"",
             ),
-            (Lookup::Found(&old), Some("agent"), "reason=\"v3_bundle\""),
+            (Lookup::Found(&old), Some("agent"), "reason=\"no_subjects\""),
         ];
         for (lookup, policy, _) in cases {
             record(
