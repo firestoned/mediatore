@@ -201,6 +201,10 @@ This ADR is how the broker reads it.
    `bundles` with the file's `audiences[]` removed. The mode switch is a configuration change and
    is the last rollout an audience needs; after it, no audience change restarts anything.
 
+   *Amended 2026-12-03 ([the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md), decisions 5 and 6 as amended that day): the comparison also
+   covers the tripwire mark, the file's `traps_body` against the bundle's signed `traps.body`
+   (notaio ADR-0029, v0.12.0), as the field `traps_body`. Under `bundles` the mark is the bundle's.*
+
 9. **Deprecated, then removed.** `audiences[]` in `mediatore.yaml`, with ADR-0053 phase 1's
    `namespaces` map and `secret_file`, is deprecated by this ADR: kept under `config` and `shadow`,
    refused under `bundles`, removed in a later release once `bundles` is the default. Registries

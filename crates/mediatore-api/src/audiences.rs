@@ -14,6 +14,7 @@ use jiff::{SignedDuration, Timestamp};
 use mediatore_claims::audience::{Audience, AudienceCatalog, LiveCatalog};
 use mediatore_claims::credential::CredentialCache;
 use mediatore_policy::types::{Backend, CredentialFormat, Placement};
+use mediatore_proto::trip::TrapsBody;
 use mediatore_proto::{Endpoint, EndpointRule, HeaderPair, InjectRoute};
 
 use crate::{AppState, AudienceSecret, DelegatedAudience};
@@ -48,6 +49,8 @@ pub struct CatalogView {
     cas: BTreeMap<String, String>,
     /// The `caRef` audiences with no CA held: no route, no credential (ADR-0084 decision 4).
     ca_withheld: BTreeSet<String>,
+    /// The audiences signed `traps: {body: skip}` (notaio ADR-0029, ADR-0069 decision 6).
+    body_skip: BTreeSet<String>,
 }
 
 fn header_of(a: &Audience) -> String {
@@ -108,6 +111,9 @@ impl CatalogView {
         }
         if a.is_registry() {
             self.registries.insert(name.clone(), a.registries());
+        }
+        if a.skips_body {
+            self.body_skip.insert(name.clone());
         }
         // ADR-0084 decision 4: never a route without its CA, which would be the public roots.
         if a.definition.ca_ref.is_some() {
@@ -357,6 +363,18 @@ impl AudienceView<'_> {
         match &self.source {
             Source::File(_) => false,
             Source::Catalog(v) => v.ca_withheld.contains(audience),
+        }
+    }
+
+    /// Whether the proxy matches tripwire bait in the request bodies of its routes (ADR-0069
+    /// decision 6): the file's `traps_body`, or the bundle's signed `traps.body` (notaio
+    /// ADR-0029). `match` unless marked.
+    #[must_use]
+    pub fn traps_body(&self, audience: &str) -> TrapsBody {
+        match &self.source {
+            Source::File(st) => st.tripwires.traps_body(audience),
+            Source::Catalog(v) if v.body_skip.contains(audience) => TrapsBody::Skip,
+            Source::Catalog(_) => TrapsBody::Match,
         }
     }
 

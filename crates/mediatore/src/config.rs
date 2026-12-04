@@ -211,6 +211,7 @@ impl AudienceConfig {
                 .map(|r| (r.method.clone(), r.path.clone())),
             self.max_ttl,
         )
+        .with_traps_body_skip(self.traps_body == TrapsBody::Skip)
     }
 
     /// The public headers placed beside the credential (`secret_extra_headers`, `extra_headers`).
@@ -789,9 +790,9 @@ pub struct PolicySection {
     /// Tripwires on the VM (ADR-0069 decision 5): `off` (the default), `shadow` or `enforce`,
     /// for the whole broker. Under `off` the guests are handed no traps and
     /// `POST /v1/me/trip` answers `501`; under `shadow` a trip is recorded and ends nothing;
-    /// under `enforce` it ends the claim. Any other value does not start. `enforce` does not
-    /// start under `audience_definitions.mode: bundles`, where no audience can be marked
-    /// `traps_body: skip`.
+    /// under `enforce` it ends the claim. Any other value does not start. Under
+    /// `audience_definitions.mode: bundles` an audience's `traps_body` is its bundle's signed
+    /// `traps.body` (notaio ADR-0029).
     #[serde(default)]
     pub traps: TrapsMode,
     /// What each `denied` class does under `enforce` (ADR-0069 decision 10): `report` (the
@@ -1858,12 +1859,6 @@ impl Config {
         self.machine_cache()?;
         self.check_trap_catalogue()?;
         self.tripwires.quarantine.check(self.traps_mode())?;
-        if self.traps_mode() == TrapsMode::Enforce && self.audience_mode() == AudienceMode::Bundles
-        {
-            anyhow::bail!(
-                "policy.traps is enforce but policy.audience_definitions.mode is bundles: a bundle-defined audience cannot be marked traps_body: skip yet, so an agent that quoted a bait value to its model API would end its own run; run shadow, or define the audiences in this file (ADR-0069 decision 5)"
-            );
-        }
         Ok(())
     }
 
@@ -5767,18 +5762,11 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
     }
 
     #[test]
-    fn enforce_under_bundle_defined_audiences_refuses_the_start() {
+    fn every_traps_mode_starts_under_every_audience_definitions_mode() {
+        // ADR-0069 decision 5 as amended: a bundle carries its own signed tripwire mark (notaio
+        // ADR-0029), so `enforce` no longer needs the audiences in this file.
         let bundles = "  audience_definitions: { mode: bundles, platform_namespace: p }\n";
-        let err = refused(&policy_reading(
-            "sandboxes",
-            &format!("  traps: enforce\n{bundles}"),
-        ));
-        assert!(
-            err.contains("policy.traps") && err.contains("bundles") && err.contains("ADR-0069"),
-            "{err}"
-        );
-        // Shadow and off start there, and enforce starts where the file defines the audiences.
-        for mode in ["shadow", "off"] {
+        for mode in ["enforce", "shadow", "off"] {
             assert!(with_traps(&format!("  traps: {mode}\n{bundles}")).is_ok());
         }
         for mode in ["config", "shadow"] {

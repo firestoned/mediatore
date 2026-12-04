@@ -17,7 +17,8 @@ the planted environment and home (`jail.rs`, `sandboxfs.rs`), the wire types
 CLI's view (`crates/mediatore-client/src/cli.rs`). **Not built:** the OpenTelemetry of decision
 11 (no exporter exists, roadmap 15) and, on notaio's schemas, the bundle's `traps` section,
 `traps.body` in a `SandboxAudience` bundle and the admission code `P017` (decision 4; the
-section and `P017` dropped 2026-11-28, decision 4 superseded by ADR-0080). A fix
+section and `P017` dropped 2026-11-28, decision 4 superseded by ADR-0080; `traps.body` built
+2026-12-03 on notaio v0.12.0, decisions 5 and 6 amended). A fix
 round of the same day is in (decisions 2, 6, 7 and 9 amended again): nothing listens on a decoy
 port, the claim's table redirects them to one trap listener; bait matched as the method and as
 header names; the first trip always cut and reported, the wait for its acknowledgement bounded;
@@ -265,6 +266,12 @@ What already exists and shapes the answer:
      honest runs. `shadow` is allowed there and shows `would_trip` on such a route. Revisit when
      a `SandboxAudience` bundle carries the mark.*
 
+   *Amended 2026-12-03: the refusal is lifted. notaio v0.12.0 signs the mark into the audience
+   bundle (decision 6, amended the same day), so `policy.traps: enforce` starts under every
+   `policy.audience_definitions.mode` (`every_traps_mode_starts_under_every_audience_definitions_mode`,
+   `crates/mediatore/src/config.rs`). Before moving a deployment to `bundles`, its shadow
+   comparison must say `matches the file` for every marked audience: it compares the mark.*
+
    *Amended 2026-11-27, at implementation, three more facts.*
    - *`policy.traps` is a key of the `policy` section, which requires `trusted_keys` (notaio's
      signing keys), so a deployment with no signed policy cannot turn this ADR on at all.
@@ -304,6 +311,25 @@ What already exists and shapes the answer:
      audiences defined there (mode `config`) only, and it reaches the proxy as `traps_body` on
      each route of `GET /v1/me`. `traps.body` in a `SandboxAudience` bundle is not built: that
      schema is notaio's too (decision 4).*
+
+   *Amended 2026-12-03: the bundle carries the mark (notaio ADR-0029, release v0.12.0).
+   `SandboxAudience` `spec.traps.body: match | skip` is signed as the audience bundle payload's
+   top-level `traps`, inside the DSSE signature and outside the content digest; a bundle without
+   it reads as `match`. notaio publishes a policy granting a marked audience only when its
+   Security ceiling approves the mark for that audience (notaio `L014`), and refuses it on a
+   registry (`L039`).*
+   - *The broker reads it on admission into the audience (`Audience::skips_body`,
+     `crates/mediatore-claims/src/audience.rs`) and refuses it again on a `role: registry`
+     audience (`L039`, ADR-0055 decision 4). Under `bundles` a route's `traps_body` is the
+     bundle's mark, under `config` and `shadow` the file's (`AudienceView::traps_body`,
+     `crates/mediatore-api/src/audiences.rs`); the two never combine.*
+   - *The shadow comparison (ADR-0055 decision 8) compares the mark as `traps_body`, so a file
+     audience marked `skip` whose bundle is not says `differs from the file in: traps_body`
+     before any move to `bundles`.*
+   - *No ceiling is checked again here: the broker serves only audiences notaio signed, and
+     notaio signs a policy granting a marked audience only under an approving ceiling. A
+     compromised signer could mark any audience; it could equally widen its rules, which is
+     the signing key's risk already (threat model, A-19).*
    - *The query leaves the proxy's log lines. `handle` in `crates/mediatore-guest/src/egress.rs`
      logged the path with its query on the `request refused` and `forwarded` lines, which
      decision 12 forbids once a query can carry bait. Both log the path alone, and a request a
