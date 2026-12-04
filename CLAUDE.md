@@ -11,6 +11,8 @@
 - Fail closed: an unimplemented path returns an error (`501 not_implemented`), never a permissive default.
 - `dev_mode` exists for local runs only; anything that reads the peer identity from a header must be gated on it.
 - Licenses: permissive or foundation-governed only; `cargo deny` enforces the allowlist.
+- Post-quantum: every TLS config offers X25519MLKEM768 (the only group where both ends are ours), symmetric is
+  256-bit, no algorithm is fixed in code; a classical-only path is a row in roadmap 19's register, never silent.
 
 Full rules, adapted from banlieue, live in `.claude/rules/`:
 
@@ -19,6 +21,8 @@ Full rules, adapted from banlieue, live in `.claude/rules/`:
 - `rules/threat-modeling.md` — full pass over `docs/security/threat-model.md` after every implemented ADR; the header stamp is the deliverable.
 - `rules/github-workflows.md` — Makefile-driven workflows, firestoned/github-actions composites, SHA pinning, `workflow_call`.
 - `rules/no-real-infrastructure.md` — public repo; placeholders only, sweep the diff before finishing.
+- `rules/post-quantum-cryptography.md`: what post-quantum requires of new work (key exchange, symmetric,
+  signatures, one provider, a test), and how an exception is recorded in roadmap 19.
 - Roadmaps: status board in `ROADMAPS.md`, detail docs in `.github/community/NN-name.md`
   (lowercase-hyphen, contiguous from 00; renumbering fixes every `roadmap NN` reference in
   the same commit). Update the board row in the same commit that changes an item's state.
