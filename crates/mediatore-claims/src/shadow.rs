@@ -653,7 +653,7 @@ mod tests {
             let policy = signed.payload.content.policy.clone();
             let reflector = BundleReflector::new(
                 Arc::new(MemoryStore::default()),
-                signed.keys,
+                signed.keys.into(),
                 vec![policy.namespace.clone()],
             );
             let cm = mediatore_testkit::policy::bundle_configmap(

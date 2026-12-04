@@ -25,7 +25,7 @@ use kube::{Api, Client, ResourceExt};
 use mediatore_policy::types::{
     AudienceDefinition, AudienceRole, Backend, CredentialFormat, CredentialSource, Placement,
 };
-use mediatore_policy::{AudienceBundlePayload, Envelope, Refusal, TrustedKeys, admit_audience};
+use mediatore_policy::{AudienceBundlePayload, Envelope, Refusal, Trust, admit_audience};
 use mediatore_proto::{Endpoint, EndpointRule};
 use mediatore_store::ClaimStore;
 
@@ -930,7 +930,7 @@ pub enum AudienceOutcome {
 /// the namespaces read and the live catalog it fills. Every replica runs it, outside the Lease.
 pub struct AudienceReflector {
     store: Arc<dyn ClaimStore>,
-    keys: TrustedKeys,
+    trust: Trust,
     live: Arc<LiveCatalog>,
     /// `(namespace, configmap)` to the audience it carries, for a delete or a relist.
     configmaps: Mutex<HashMap<(String, String), String>>,
@@ -940,17 +940,19 @@ pub struct AudienceReflector {
 }
 
 impl AudienceReflector {
-    /// A reflector over `namespaces` (the platform namespace and every sandbox namespace).
+    /// A reflector over `namespaces` (the platform namespace and every sandbox namespace),
+    /// trusting `trust`'s keys under its signature requirement (ADR-0085). Keys alone are
+    /// trusted under `any`, and only where the caller writes `.into()`.
     #[must_use]
     pub fn new(
         store: Arc<dyn ClaimStore>,
-        keys: TrustedKeys,
+        trust: Trust,
         platform_namespace: String,
         namespaces: Vec<String>,
     ) -> Self {
         Self {
             store,
-            keys,
+            trust,
             live: Arc::new(LiveCatalog::new(platform_namespace, namespaces)),
             configmaps: Mutex::new(HashMap::new()),
             shadow: None,
@@ -1001,7 +1003,7 @@ impl AudienceReflector {
             &envelope,
             &namespace,
             &configmap,
-            &self.keys,
+            &self.trust,
             now,
         )
         .await
@@ -1900,7 +1902,7 @@ mod tests {
             .keys;
             let r = AudienceReflector::new(
                 store.clone(),
-                keys,
+                keys.into(),
                 PLATFORM.into(),
                 vec![PLATFORM.into(), TEAM.into()],
             );
@@ -2004,7 +2006,7 @@ mod tests {
             let store = Arc::new(MemoryStore::default());
             let r = AudienceReflector::new(
                 store.clone(),
-                mediatore_policy::TrustedKeys::new(),
+                mediatore_policy::TrustedKeys::new().into(),
                 PLATFORM.into(),
                 vec![TEAM.into()],
             );

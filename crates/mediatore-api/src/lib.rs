@@ -5332,7 +5332,7 @@ mod tests {
         let namespace = signed.payload.content.policy.namespace.clone();
         let reflector = mediatore_claims::policy::BundleReflector::new(
             mediatore_store::MemoryStore::shared(),
-            signed.keys,
+            signed.keys.into(),
             vec![namespace.clone()],
         );
         let cm = mediatore_testkit::policy::bundle_configmap(
@@ -5766,7 +5766,7 @@ mod tests {
             let namespace = signed.payload.content.policy.namespace.clone();
             let reflector = mediatore_claims::policy::BundleReflector::new(
                 mediatore_store::MemoryStore::shared(),
-                signed.keys,
+                signed.keys.into(),
                 vec![namespace.clone()],
             );
             reflector.resynced(&namespace, &std::collections::HashSet::new());
@@ -8249,7 +8249,7 @@ mod tests {
             let namespace = signed.payload.content.policy.namespace.clone();
             let reflector = mediatore_claims::policy::BundleReflector::new(
                 mediatore_store::MemoryStore::shared(),
-                signed.keys,
+                signed.keys.into(),
                 vec![namespace.clone()],
             );
             let cm = mediatore_testkit::policy::bundle_configmap(
@@ -9254,7 +9254,7 @@ mod tests {
                 .keys;
                 let reflector = AudienceReflector::new(
                     mediatore_store::MemoryStore::shared(),
-                    keys,
+                    keys.into(),
                     PLATFORM.into(),
                     vec![
                         PLATFORM.into(),
@@ -9747,7 +9747,7 @@ mod tests {
                 let p = Self {
                     reflector: BundleReflector::new(
                         mediatore_store::MemoryStore::shared(),
-                        signed.keys,
+                        signed.keys.into(),
                         vec![namespace.clone()],
                     ),
                     uid: content.policy.uid.clone(),

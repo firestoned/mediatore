@@ -751,6 +751,12 @@ pub struct PolicySection {
     /// cluster. List two versions of the key while notaio re-signs during a rotation.
     #[serde(default)]
     pub trusted_keys: Vec<mediatore_policy::TrustedKey>,
+    /// Which signatures a bundle must carry (ADR-0085 decision 2): `any` (the default), one
+    /// valid signature from a trusted key, or `hybrid`, a valid Ed25519 **and** a valid
+    /// ML-DSA-65 signature, each from a trusted key. `hybrid` needs a trusted key of each
+    /// algorithm, or the start is refused. Policy and audience bundles alike.
+    #[serde(default)]
+    pub signatures: mediatore_policy::SignatureRequirement,
     /// Namespaces whose bundle `ConfigMap`s are read (decision 3). Empty means
     /// `[sandboxes.namespace]`, filled in at load.
     #[serde(default)]
@@ -2304,8 +2310,9 @@ impl Config {
         )
     }
 
-    /// ADR-0026 decisions 2 and 3: at least one key, every key a well-formed Ed25519 key with
-    /// an id of its own, and namespaces that are Kubernetes names, listed once. Fills in the
+    /// ADR-0026 decisions 2 and 3: at least one key, every key a well-formed key of its
+    /// algorithm with an id of its own (ADR-0085 decision 1), under `signatures: hybrid` a key of
+    /// each algorithm (decision 2), and namespaces that are Kubernetes names, listed once. Fills in the
     /// default namespace. A `policy` section without keys is refused rather than read as "off":
     /// leaving the section out is how the broker is told to read no bundle.
     fn check_policy(&mut self) -> anyhow::Result<()> {
@@ -2319,8 +2326,8 @@ impl Config {
                 "policy.trusted_keys must list notaio's signing key; leave the `policy` section out to read no bundle (ADR-0026)"
             );
         }
-        mediatore_policy::trusted_keys(&policy.trusted_keys)
-            .map_err(|e| anyhow::anyhow!("policy.trusted_keys: {e} (ADR-0026)"))?;
+        mediatore_policy::trust(&policy.trusted_keys, policy.signatures)
+            .map_err(|e| anyhow::anyhow!("policy.trusted_keys: {e} (ADR-0026, ADR-0085)"))?;
         if policy.namespaces.is_empty() {
             // With `sandboxes.namespaces` set there is no default namespace to fall back to
             // (ADR-0046 decision 3), and the map does not widen the policy namespaces
@@ -3667,7 +3674,7 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
             ),
             (
                 "policy: { trusted_keys: [{ id: \"notaio:v1\", public_key: AAAA }] }\n".to_string(),
-                "not 32",
+                "is 32 bytes, not 3",
             ),
             (
                 format!("policy: {{ trusted_keys: [{key}, {key}] }}\n"),
@@ -3684,6 +3691,102 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
         ] {
             let err = with_policy(&policy).unwrap_err().to_string();
             assert!(err.contains(why), "expected {why:?} in: {err}");
+        }
+    }
+
+    /// notaio's published hybrid conformance keys, Ed25519 then ML-DSA-65: for tests only.
+    fn hybrid_conformance_keys() -> (String, String) {
+        let suite = sandboxpolicy_bundle::conformance::hybrid_suite().unwrap();
+        let of = |a| {
+            suite
+                .keys
+                .iter()
+                .find(|k| k.algorithm == a)
+                .unwrap()
+                .public_key
+                .clone()
+        };
+        (
+            of(mediatore_policy::SignatureAlgorithm::Ed25519),
+            of(mediatore_policy::SignatureAlgorithm::MlDsa65),
+        )
+    }
+
+    /// ADR-0085: an algorithm per key (Ed25519 when left out) and `signatures`, `any` by default.
+    #[test]
+    fn the_policy_section_reads_an_algorithm_per_key_and_a_signature_requirement() {
+        use mediatore_policy::{SignatureAlgorithm, SignatureRequirement};
+        let (ed, ml) = hybrid_conformance_keys();
+        let ed_key = format!("{{ id: \"notaio:v1\", public_key: \"{ed}\" }}");
+        let ml_key =
+            format!("{{ id: \"notaio-mldsa:v1\", algorithm: ml-dsa-65, public_key: \"{ml}\" }}");
+
+        let cfg = with_policy(&format!("policy: {{ trusted_keys: [{ed_key}] }}\n")).unwrap();
+        let p = cfg.policy.unwrap();
+        assert_eq!(p.signatures, SignatureRequirement::Any);
+        assert_eq!(p.trusted_keys[0].algorithm, SignatureAlgorithm::Ed25519);
+
+        // Step 1 of the rollout (decision 4): the ML-DSA-65 key trusted, one signature enough.
+        let cfg = with_policy(&format!(
+            "policy: {{ trusted_keys: [{ed_key}, {ml_key}] }}\n"
+        ))
+        .unwrap();
+        let p = cfg.policy.unwrap();
+        assert_eq!(p.signatures, SignatureRequirement::Any);
+        assert_eq!(p.trusted_keys[1].algorithm, SignatureAlgorithm::MlDsa65);
+
+        // Step 2: both halves required.
+        let cfg = with_policy(&format!(
+            "policy: {{ trusted_keys: [{ed_key}, {ml_key}], signatures: hybrid }}\n"
+        ))
+        .unwrap();
+        assert_eq!(cfg.policy.unwrap().signatures, SignatureRequirement::Hybrid);
+    }
+
+    #[test]
+    fn a_hybrid_requirement_the_keys_cannot_meet_refuses_the_start() {
+        let (ed, ml) = hybrid_conformance_keys();
+        let ed_key = format!("{{ id: \"notaio:v1\", public_key: \"{ed}\" }}");
+        let ml_key =
+            format!("{{ id: \"notaio-mldsa:v1\", algorithm: ml-dsa-65, public_key: \"{ml}\" }}");
+        for (policy, why) in [
+            (
+                format!("policy: {{ trusted_keys: [{ed_key}], signatures: hybrid }}\n"),
+                "none is ml-dsa-65",
+            ),
+            (
+                format!("policy: {{ trusted_keys: [{ml_key}], signatures: hybrid }}\n"),
+                "none is ed25519",
+            ),
+            // The algorithm is the configuration's: an ML-DSA-65 key left as Ed25519, and an
+            // Ed25519 key called ML-DSA-65, are each refused by length.
+            (
+                format!(
+                    "policy: {{ trusted_keys: [{{ id: \"notaio-mldsa:v1\", public_key: \"{ml}\" }}] }}\n"
+                ),
+                "is 32 bytes, not 1952",
+            ),
+            (
+                format!(
+                    "policy: {{ trusted_keys: [{{ id: \"notaio:v1\", algorithm: ml-dsa-65, public_key: \"{ed}\" }}] }}\n"
+                ),
+                "is 1952 bytes, not 32",
+            ),
+        ] {
+            let err = format!("{:#}", with_policy(&policy).unwrap_err());
+            assert!(
+                err.contains(why) && err.contains("ADR-0085"),
+                "expected {why:?} in: {err}"
+            );
+        }
+        for bad in [
+            format!("policy: {{ trusted_keys: [{ed_key}], signatures: both }}\n"),
+            format!("policy: {{ trusted_keys: [{ed_key}], signatures: Hybrid }}\n"),
+            format!(
+                "policy: {{ trusted_keys: [{{ id: \"notaio:v1\", algorithm: ml-dsa-44, public_key: \"{ed}\" }}] }}\n"
+            ),
+        ] {
+            assert!(with_policy(&bad).is_err(), "{bad}");
         }
     }
 

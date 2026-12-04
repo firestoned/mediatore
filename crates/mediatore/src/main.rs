@@ -339,10 +339,19 @@ fn bundle_reflector(
     let Some(policy) = cfg.policy.as_ref().filter(|_| has_cluster) else {
         return Ok(None);
     };
-    let keys = mediatore_policy::trusted_keys(&policy.trusted_keys)?;
+    let trust = mediatore_policy::trust(&policy.trusted_keys, policy.signatures)?;
+    tracing::info!(
+        keys = ?policy
+            .trusted_keys
+            .iter()
+            .map(|k| format!("{} ({})", k.id, k.algorithm.as_str()))
+            .collect::<Vec<_>>(),
+        signatures = ?trust.signatures,
+        "policy.trusted_keys (ADR-0026, ADR-0085)"
+    );
     Ok(Some(Arc::new(BundleReflector::new(
         store.clone(),
-        keys,
+        trust,
         policy.namespaces.clone(),
     ))))
 }
@@ -383,10 +392,10 @@ async fn audience_definitions(
     if mode == config::AudienceMode::Config {
         return Ok(None);
     }
-    let keys = mediatore_policy::trusted_keys(&policy.trusted_keys)?;
+    let trust = mediatore_policy::trust(&policy.trusted_keys, policy.signatures)?;
     let reflector = AudienceReflector::new(
         store.clone(),
-        keys,
+        trust,
         defs.platform_namespace.clone(),
         namespaces,
     );

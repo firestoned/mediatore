@@ -3650,7 +3650,7 @@ mod tests {
             .keys;
             let r = AudienceReflector::new(
                 mediatore_store::MemoryStore::shared(),
-                keys,
+                keys.into(),
                 PLATFORM.into(),
                 vec![
                     PLATFORM.into(),

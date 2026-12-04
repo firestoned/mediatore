@@ -970,7 +970,7 @@ async fn cache_with_direct_egress_in(
     let namespace = signed.payload.content.policy.namespace.clone();
     let reflector = mediatore_claims::policy::BundleReflector::new(
         MemoryStore::shared(),
-        signed.keys,
+        signed.keys.into(),
         vec![namespace.clone()],
     );
     let cm =

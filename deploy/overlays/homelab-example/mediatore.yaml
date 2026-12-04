@@ -77,6 +77,10 @@ sandboxes:
 # policy:
 #   trusted_keys:
 #     - { id: "notaio:v1", public_key: "<base64 Ed25519 public key>" }
+#     # ADR-0085: notaio's ML-DSA-65 key once it signs hybrid; algorithm is ed25519 when left out.
+#     - { id: "notaio-mldsa:v1", algorithm: ml-dsa-65, public_key: "<base64 ML-DSA-65 public key>" }
+#   # any (the default): one valid signature is enough. hybrid: both, once every bundle has both.
+#   signatures: any
 #   namespaces: [sandboxes]   # default: sandboxes.namespace
 #   # Tripwires on the VM (ADR-0069): off (the default), shadow or enforce, for the whole
 #   # broker. Off: guests are handed no traps and POST /v1/me/trip answers 501. Shadow: a

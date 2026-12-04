@@ -107,7 +107,7 @@
       "unique-id": "data-asset-policy-trusted-keys",
       "node-type": "data-asset",
       "name": "Policy trust anchor (configured keys)",
-      "description": "policy.trusted_keys in the broker's configuration: the Ed25519 public keys, by notaio's key id, that a bundle must be signed with. Configuration, never cluster state, so whoever can write objects in the cluster cannot choose the policy; two versions listed cover a rotation. A key that does not decode to 32 bytes or a duplicate id refuses the start; a missing policy section turns the whole of ADR-0026 off (built: crates/mediatore/src/config.rs)."
+      "description": "policy.trusted_keys in the broker's configuration: the public keys, by notaio's key id and each with its configured algorithm (Ed25519, or ML-DSA-65 since ADR-0085), that a bundle must be signed with, and policy.signatures, which may require both of notaio's hybrid signatures. Configuration, never cluster state, so whoever can write objects in the cluster cannot choose the policy; two versions listed cover a rotation. A key that does not decode to 32 bytes or a duplicate id refuses the start; a missing policy section turns the whole of ADR-0026 off (built: crates/mediatore/src/config.rs)."
     },
     {
       "unique-id": "service-spire-server",

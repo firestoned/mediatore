@@ -96,6 +96,9 @@ bao read -format=json transit/keys/notaio \
 policy:
   trusted_keys:
     - { id: "notaio:v1", public_key: "<base64 Ed25519 public key>" }
+    # notaio signing hybrid (its ADR-0030): its ML-DSA-65 key too, named as such
+    - { id: "notaio-mldsa:v1", algorithm: ml-dsa-65, public_key: "<base64 ML-DSA-65 public key>" }
+  signatures: any                # any (the default) | hybrid: both signatures required (ADR-0085)
   namespaces: [sandboxes]        # default: sandboxes.namespace (no default once sandboxes.namespaces is set)
   egress: shadow                 # a bundle's direct egress at the gateway: shadow | enforce
   audiences: shadow              # the bundle as the source of a claim's audiences: shadow | enforce
@@ -103,8 +106,24 @@ policy:
 ```
 
 During a key rotation list the old and the new version side by side until every bundle
-has been re-signed, then drop the old one. A key that is not a 32-byte Ed25519 key, or
-an id listed twice, stops the start. Leaving the `policy` section out is how the broker
+has been re-signed, then drop the old one. A key that is not a key of its `algorithm`
+(32 bytes for `ed25519`, the default; 1952 bytes for `ml-dsa-65`), an algorithm notaio
+does not name, or an id listed twice, stops the start.
+
+**Hybrid signatures** ([ADR-0085](../adr/0085-notaios-hybrid-bundle-signatures-an-algorithm-per-key-and-a-signature-requirement.md)).
+Once notaio signs each bundle with Ed25519 and ML-DSA-65 (its ADR-0030), turn it on here in
+two restarts, in this order:
+
+1. Add notaio's ML-DSA-65 key with `algorithm: ml-dsa-65` and leave `signatures: any`.
+   Nothing that was admitted is refused; the start logs both keys with their algorithms.
+2. When every bundle in the watched namespaces carries both signatures, set
+   `signatures: hybrid`. A bundle with either half missing, forged or under an untrusted
+   key is then refused as `HybridIncomplete`, so a forger needs both an Ed25519 and an
+   ML-DSA-65 forgery. `hybrid` without a trusted key of each algorithm stops the start.
+
+While any broker runs `hybrid`, do not take notaio back to Ed25519 alone: every bundle it
+signs would be refused, and policies stop resolving as their bundles expire. Return the
+brokers to `any` first. Leaving the `policy` section out is how the broker
 reads no bundle; a section without keys is refused, not read as "off".
 
 With the section present the broker logs `policy bundle reflector running` at start, then

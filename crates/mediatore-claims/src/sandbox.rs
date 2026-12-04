@@ -6147,7 +6147,7 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
         watched.extend(beside.iter().map(|n| (*n).to_owned()));
         let reflector = BundleReflector::new(
             Arc::new(mediatore_store::MemoryStore::default()),
-            keys,
+            keys.into(),
             watched,
         );
         let cm = mediatore_testkit::policy::bundle_configmap(
@@ -6531,7 +6531,9 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
         // namespaces, read, holding nothing.
         let empty = BundleReflector::new(
             Arc::new(mediatore_store::MemoryStore::default()),
-            mediatore_testkit::policy::fresh_bundle(Timestamp::now(), 1).keys,
+            mediatore_testkit::policy::fresh_bundle(Timestamp::now(), 1)
+                .keys
+                .into(),
             vec!["conformance".into(), "team-a".into()],
         );
         for namespace in ["conformance", "team-a"] {
