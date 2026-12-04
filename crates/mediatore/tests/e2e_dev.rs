@@ -2397,7 +2397,7 @@ async fn bundle_policy_of(
     let policy = signed.payload.content.policy.clone();
     let reflector = mediatore_claims::policy::BundleReflector::new(
         MemoryStore::shared(),
-        signed.keys,
+        signed.keys.into(),
         vec![policy.namespace.clone()],
     );
     if synced {
@@ -2722,7 +2722,7 @@ async fn two_namespace_catalog() -> mediatore_api::AudienceCatalogSource {
     .keys;
     let reflector = mediatore_claims::audience::AudienceReflector::new(
         MemoryStore::shared(),
-        keys,
+        keys.into(),
         PLATFORM.into(),
         vec![PLATFORM.into(), "infra".into(), "team-a".into()],
     );
@@ -2812,7 +2812,7 @@ async fn a_signed_registry_audience_is_granted_pulled_from_and_kept_from_the_wor
     .keys;
     let reflector = mediatore_claims::audience::AudienceReflector::new(
         MemoryStore::shared(),
-        keys,
+        keys.into(),
         PLATFORM.into(),
         vec![PLATFORM.into(), "infra".into(), "team-a".into()],
     );

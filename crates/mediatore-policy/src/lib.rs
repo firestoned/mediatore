@@ -9,7 +9,8 @@
 //! the store, moved by a compare and set so replicas cannot race it down (decisions 4 and 5).
 //! [`admit`] is the one way in: verify, decide the floor, persist it, and only then hand back
 //! the payload. [`admit_audience`] is the same for an audience bundle (ADR-0055), under the same
-//! keys and in the same store.
+//! keys and in the same store. Each key carries its algorithm, and [`Trust`] says whether one
+//! signature is enough or both halves of notaio's hybrid must verify (ADR-0085).
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -24,7 +25,7 @@ use serde::Deserialize;
 
 pub use sandboxpolicy_bundle::{
     AUDIENCE_PAYLOAD_TYPE, AudienceBundlePayload, BundleContent, BundlePayload, Envelope,
-    SchemaVersion, TrustedKeys, ca_sha256_problem,
+    SchemaVersion, SignatureAlgorithm, SignatureRequirement, TrustedKeys, ca_sha256_problem,
 };
 /// The parts of a bundle's content (an audience grant, an egress rule, a lease), notaio's.
 pub use sandboxpolicy_types as types;
@@ -37,7 +38,13 @@ const ATTEMPTS: usize = 3;
 pub struct TrustedKey {
     /// notaio's key id, `<transit key>:v<version>`, as the envelope's signature names it.
     pub id: String,
-    /// The Ed25519 public key, standard base64 of its 32 bytes.
+    /// The key's algorithm (ADR-0085 decision 1): `ed25519`, the default, so a configuration
+    /// written before notaio signed hybrid reads as it did, or `ml-dsa-65`. Configured with the
+    /// key, never inferred from its length or from a signature.
+    #[serde(default)]
+    pub algorithm: SignatureAlgorithm,
+    /// The public key, standard base64: 32 bytes for Ed25519, the 1952-byte FIPS 204 encoding
+    /// for ML-DSA-65.
     pub public_key: String,
 }
 
@@ -50,7 +57,8 @@ pub enum KeyError {
     /// The same id twice: one of them would silently win.
     #[error("trusted key {0} is listed twice")]
     Duplicate(String),
-    /// Not 32 bytes of standard base64, or not a valid Ed25519 point.
+    /// Not standard base64, or not a key of its configured algorithm (a length that is not the
+    /// algorithm's, an Ed25519 key that is not a valid point).
     #[error("trusted key {id}: {reason}")]
     Invalid {
         /// The key's id.
@@ -58,12 +66,18 @@ pub enum KeyError {
         /// Why it was refused.
         reason: String,
     },
+    /// `signatures: hybrid` with no trusted key of one algorithm: every bundle would be refused,
+    /// so the start is (ADR-0085 decision 2).
+    #[error("signatures: hybrid needs a trusted key of each algorithm, and none is {0}")]
+    HybridWithout(String),
 }
 
-/// The configured keys, ready for verification. Every key is checked; any bad one refuses.
+/// The configured keys, ready for verification. Every key is checked against its configured
+/// algorithm; any bad one refuses.
 ///
 /// # Errors
-/// A [`KeyError`] naming the first key that is empty, listed twice, or not an Ed25519 key.
+/// A [`KeyError`] naming the first key that is empty, listed twice, or not a key of its
+/// algorithm.
 pub fn trusted_keys(configured: &[TrustedKey]) -> Result<TrustedKeys, KeyError> {
     let mut keys = TrustedKeys::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -81,13 +95,60 @@ pub fn trusted_keys(configured: &[TrustedKey]) -> Result<TrustedKeys, KeyError> 
         let raw = STANDARD
             .decode(k.public_key.trim())
             .map_err(|e| invalid(format!("not standard base64: {e}")))?;
-        let public: [u8; 32] = raw
-            .try_into()
-            .map_err(|raw: Vec<u8>| invalid(format!("{} bytes, not 32", raw.len())))?;
-        keys.insert(&k.id, public)
+        keys.insert_key(&k.id, k.algorithm, &raw)
             .map_err(|e| invalid(e.to_string()))?;
     }
     Ok(keys)
+}
+
+/// What a bundle must carry to be admitted: the trusted keys, and which signatures must verify
+/// (ADR-0085). The same for policy and audience bundles.
+#[derive(Debug)]
+pub struct Trust {
+    /// The configured keys, each with its algorithm.
+    pub keys: TrustedKeys,
+    /// `Any`: one valid signature from a trusted key. `Hybrid`: a valid Ed25519 and a valid
+    /// ML-DSA-65 signature, each from a trusted key, so stripping or forging either half
+    /// refuses the bundle.
+    pub signatures: SignatureRequirement,
+}
+
+/// Keys alone are trusted under `Any`, what the broker did before ADR-0085 and still the
+/// default of `policy.signatures`.
+impl From<TrustedKeys> for Trust {
+    fn from(keys: TrustedKeys) -> Self {
+        Self {
+            keys,
+            signatures: SignatureRequirement::Any,
+        }
+    }
+}
+
+/// [`trusted_keys`] under `signatures` (ADR-0085 decision 2).
+///
+/// # Errors
+/// As [`trusted_keys`], and [`KeyError::HybridWithout`] for `Hybrid` with no trusted key of one
+/// of the two algorithms.
+pub fn trust(
+    configured: &[TrustedKey],
+    signatures: SignatureRequirement,
+) -> Result<Trust, KeyError> {
+    let keys = trusted_keys(configured)?;
+    if signatures == SignatureRequirement::Hybrid {
+        for algorithm in SignatureAlgorithm::HYBRID {
+            if !configured.iter().any(|k| k.algorithm == algorithm) {
+                return Err(KeyError::HybridWithout(algorithm.as_str().to_string()));
+            }
+        }
+    }
+    Ok(Trust { keys, signatures })
+}
+
+/// The verifier's options at `now` under `trust`'s requirement.
+fn options(trust: &Trust, now: Timestamp) -> VerifyOptions {
+    let mut opts = VerifyOptions::at(now);
+    opts.signatures = trust.signatures;
+    opts
 }
 
 /// Why a bundle was not admitted. Nothing about it was used, and the floor did not move.
@@ -162,19 +223,20 @@ fn subject_of<'a>(namespace: &str, configmap: &'a str, suffix: &str) -> Result<&
 ///
 /// # Errors
 /// A [`Refusal`]: forged, expired, signed to live longer than a day, a downgrade or a stale incarnation
-/// (`Bundle`); a copy in the wrong namespace (`Misplaced`); a bundle of another policy than the one its object is
-/// named for (`Bundle(WrongSubject)`, notaio's subject check, v0.8.0-rc.1); a store failure (`Store`); a floor that
-/// kept moving under other replicas (`Contended`).
+/// (`Bundle`); without a signature `trust` requires, a stripped or forged half of a hybrid included
+/// (`Bundle(HybridIncomplete)`, ADR-0085); a copy in the wrong namespace (`Misplaced`); a bundle of another policy
+/// than the one its object is named for (`Bundle(WrongSubject)`, notaio's subject check, v0.8.0-rc.1); a store
+/// failure (`Store`); a floor that kept moving under other replicas (`Contended`).
 pub async fn admit(
     store: &dyn ClaimStore,
     envelope: &Envelope,
     namespace: &str,
     configmap: &str,
-    keys: &TrustedKeys,
+    trust: &Trust,
     now: Timestamp,
 ) -> Result<BundlePayload, Refusal> {
     let payload =
-        verify_bundle(envelope, keys, &VerifyOptions::at(now)).map_err(Refusal::Bundle)?;
+        verify_bundle(envelope, &trust.keys, &options(trust, now)).map_err(Refusal::Bundle)?;
     let policy = &payload.content.policy;
     placed(&policy.namespace, &policy.name, namespace)?;
     check_policy(
@@ -201,11 +263,11 @@ pub async fn admit_audience(
     envelope: &Envelope,
     namespace: &str,
     configmap: &str,
-    keys: &TrustedKeys,
+    trust: &Trust,
     now: Timestamp,
 ) -> Result<AudienceBundlePayload, Refusal> {
-    let payload =
-        verify_audience_bundle(envelope, keys, &VerifyOptions::at(now)).map_err(Refusal::Bundle)?;
+    let payload = verify_audience_bundle(envelope, &trust.keys, &options(trust, now))
+        .map_err(Refusal::Bundle)?;
     let audience = &payload.content.audience;
     placed(&audience.namespace, &audience.name, namespace)?;
     check_audience(
@@ -283,6 +345,7 @@ mod tests {
             .iter()
             .map(|k| TrustedKey {
                 id: k.key_id.clone(),
+                algorithm: SignatureAlgorithm::Ed25519,
                 public_key: k.public_key.clone(),
             })
             .collect()
@@ -300,7 +363,7 @@ mod tests {
 
     /// One vector through exactly the calls the broker makes: the configured keys, a store
     /// seeded with the vector's floor, [`admit`].
-    async fn check(suite: &Suite, keys: &TrustedKeys, v: &Vector) -> Result<(), String> {
+    async fn check(suite: &Suite, keys: &Trust, v: &Vector) -> Result<(), String> {
         let store = MemoryStore::default();
         let held = v.floor.as_ref().map(|e| floor_of(suite, e));
         if let Some(h) = &held {
@@ -356,7 +419,7 @@ mod tests {
     }
 
     /// Every vector through [`check`]: the names of those whose verdict the broker did not reach.
-    async fn failures(suite: &Suite, keys: &TrustedKeys) -> Vec<String> {
+    async fn failures(suite: &Suite, keys: &Trust) -> Vec<String> {
         let mut failed = Vec::new();
         for v in &suite.vectors {
             if let Err(why) = check(suite, keys, v).await {
@@ -371,7 +434,9 @@ mod tests {
     #[tokio::test]
     async fn the_broker_reaches_notaios_verdict_on_every_conformance_vector() {
         let suite = suite();
-        let keys = trusted_keys(&configured(&suite)).expect("the suite's keys");
+        let keys: Trust = trusted_keys(&configured(&suite))
+            .expect("the suite's keys")
+            .into();
         let names: Vec<&str> = suite.vectors.iter().map(|v| v.name.as_str()).collect();
         // v0.10.0 ships 23; a tag bump that ships fewer is worth a look before it passes.
         assert!(names.len() >= 23, "{names:?}");
@@ -442,7 +507,7 @@ mod tests {
     #[tokio::test]
     async fn a_bundle_read_from_another_namespace_is_refused_and_moves_nothing() {
         let suite = suite();
-        let keys = trusted_keys(&configured(&suite)).unwrap();
+        let keys: Trust = trusted_keys(&configured(&suite)).unwrap().into();
         let v = suite
             .vectors
             .iter()
@@ -467,7 +532,7 @@ mod tests {
     #[tokio::test]
     async fn the_same_bundle_twice_is_admitted_twice_and_leaves_one_floor() {
         let suite = suite();
-        let keys = trusted_keys(&configured(&suite)).unwrap();
+        let keys: Trust = trusted_keys(&configured(&suite)).unwrap().into();
         let v = suite
             .vectors
             .iter()
@@ -490,16 +555,19 @@ mod tests {
         conformance::audience_suite().expect("notaio's audience vectors parse")
     }
 
-    fn audience_keys(suite: &AudienceSuite) -> TrustedKeys {
+    fn audience_keys(suite: &AudienceSuite) -> Trust {
         let configured: Vec<TrustedKey> = suite
             .trusted_keys
             .iter()
             .map(|k| TrustedKey {
                 id: k.key_id.clone(),
+                algorithm: SignatureAlgorithm::Ed25519,
                 public_key: k.public_key.clone(),
             })
             .collect();
-        trusted_keys(&configured).expect("the audience suite's keys")
+        trusted_keys(&configured)
+            .expect("the audience suite's keys")
+            .into()
     }
 
     fn audience_floor_of(suite: &AudienceSuite, e: &FloorEntry) -> PolicyFloor {
@@ -515,13 +583,9 @@ mod tests {
     /// One audience vector through [`admit_audience`], as [`check`] does for a policy vector.
     /// `minVersion` is the verifier's option the broker never sets, so a vector that needs it
     /// is run by notaio's own runner instead (its result still has to match).
-    async fn check_audience(
-        suite: &AudienceSuite,
-        keys: &TrustedKeys,
-        v: &Vector,
-    ) -> Result<(), String> {
+    async fn check_audience(suite: &AudienceSuite, keys: &Trust, v: &Vector) -> Result<(), String> {
         if v.min_version.is_some() {
-            return conformance::run_audience(suite, v, keys);
+            return conformance::run_audience(suite, v, &keys.keys);
         }
         let store = MemoryStore::default();
         let held = v.floor.as_ref().map(|e| audience_floor_of(suite, e));
@@ -630,7 +694,7 @@ mod tests {
     #[tokio::test]
     async fn a_policy_bundle_is_never_an_audience_bundle_nor_the_reverse() {
         let (policies, audiences) = (suite(), audience_suite());
-        let keys = trusted_keys(&configured(&policies)).unwrap();
+        let keys: Trust = trusted_keys(&configured(&policies)).unwrap().into();
         let store = MemoryStore::default();
 
         let p = first_sight(&policies.vectors);
@@ -720,6 +784,7 @@ mod tests {
     fn key(id: &str, public_key: &str) -> TrustedKey {
         TrustedKey {
             id: id.into(),
+            algorithm: SignatureAlgorithm::Ed25519,
             public_key: public_key.into(),
         }
     }
@@ -749,6 +814,224 @@ mod tests {
                 ),
                 "{bad:?} was accepted"
             );
+        }
+    }
+
+    // ADR-0085: an algorithm per key, and a signature requirement, through notaio's hybrid
+    // vectors (ADR-0030 there).
+
+    fn hybrid_suite() -> conformance::HybridSuite {
+        conformance::hybrid_suite().expect("notaio's hybrid vectors parse")
+    }
+
+    /// The suite's keys with `ids`, as an operator would configure them: id, algorithm, key.
+    fn hybrid_configured(suite: &conformance::HybridSuite, ids: &[String]) -> Vec<TrustedKey> {
+        ids.iter()
+            .map(|id| {
+                let k = suite
+                    .keys
+                    .iter()
+                    .find(|k| &k.key_id == id)
+                    .unwrap_or_else(|| panic!("no key {id}"));
+                TrustedKey {
+                    id: k.key_id.clone(),
+                    algorithm: k.algorithm,
+                    public_key: k.public_key.clone(),
+                }
+            })
+            .collect()
+    }
+
+    /// The namespace and name the vector's payload is for, read without verifying it: the
+    /// `ConfigMap` it would sit in, so the subject and placement checks pass and the signature
+    /// is what decides.
+    fn subject_of_vector(v: &conformance::HybridVector) -> (String, String) {
+        let raw = STANDARD.decode(&v.envelope.payload).unwrap();
+        let p: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let o = &p["content"][match v.kind {
+            conformance::BundleKind::Policy => "policy",
+            conformance::BundleKind::Audience => "audience",
+        }];
+        (
+            o["namespace"].as_str().unwrap().to_string(),
+            o["name"].as_str().unwrap().to_string(),
+        )
+    }
+
+    /// One hybrid vector through the broker: the configured keys under the vector's
+    /// requirement ([`trust`]), then [`admit`] or [`admit_audience`]. A configuration [`trust`]
+    /// refuses never starts, which is stricter than refusing the bundle, so it counts as the
+    /// vector's refusal only when the vector is one.
+    async fn check_hybrid(
+        suite: &conformance::HybridSuite,
+        v: &conformance::HybridVector,
+    ) -> Result<(), String> {
+        let trust = match trust(&hybrid_configured(suite, &v.trusted), v.signatures) {
+            Ok(t) => t,
+            Err(KeyError::HybridWithout(_))
+                if matches!(v.expect, conformance::Verdict::Refused { .. }) =>
+            {
+                return Ok(());
+            }
+            Err(e) => return Err(format!("the configuration is refused: {e}")),
+        };
+        let store = MemoryStore::default();
+        let (ns, name) = subject_of_vector(v);
+        let outcome = match v.kind {
+            conformance::BundleKind::Policy => admit(
+                &store,
+                &v.envelope,
+                &ns,
+                &format!("{name}-bundle"),
+                &trust,
+                v.now,
+            )
+            .await
+            .map(|p| p.meta.version),
+            conformance::BundleKind::Audience => admit_audience(
+                &store,
+                &v.envelope,
+                &ns,
+                &format!("{name}-audience"),
+                &trust,
+                v.now,
+            )
+            .await
+            .map(|p| p.meta.version),
+        };
+        match (&v.expect, outcome) {
+            (conformance::Verdict::Accepted { version }, Ok(got)) if *version == got => Ok(()),
+            (conformance::Verdict::Refused { error }, Err(r)) if r.code() == error => Ok(()),
+            (want, got) => Err(format!(
+                "expected {want:?}, got {:?}",
+                got.map_err(|r| r.code())
+            )),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_broker_reaches_notaios_verdict_on_every_hybrid_vector() {
+        let suite = hybrid_suite();
+        let names: Vec<&str> = suite.vectors.iter().map(|v| v.name.as_str()).collect();
+        // notaio v0.12.0 ships 12; a tag bump that ships fewer is worth a look before it passes.
+        assert!(names.len() >= 12, "{names:?}");
+        for name in [
+            "accepted-hybrid-required",
+            "refused-ed25519-alone-hybrid",
+            "refused-ml-dsa-stripped-hybrid",
+            "refused-ml-dsa-forged-hybrid",
+            "refused-ed25519-forged-hybrid",
+            "refused-ml-dsa-under-ed25519-key-id",
+            "accepted-audience-hybrid-required",
+            "refused-audience-ed25519-alone-hybrid",
+        ] {
+            assert!(names.contains(&name), "no vector {name}");
+        }
+        let mut failed = Vec::new();
+        for v in &suite.vectors {
+            if let Err(why) = check_hybrid(&suite, v).await {
+                failed.push(format!("{}: {why}", v.name));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// The downgrade the requirement exists for: a bundle with its ML-DSA-65 half stripped is
+    /// admitted under `any` and refused under `hybrid`, by the same keys, and moves no floor.
+    #[tokio::test]
+    async fn a_stripped_ml_dsa_half_is_refused_under_hybrid_and_admitted_under_any() {
+        let suite = hybrid_suite();
+        let v = suite
+            .vectors
+            .iter()
+            .find(|v| v.name == "refused-ml-dsa-stripped-hybrid")
+            .unwrap();
+        let configured = hybrid_configured(&suite, &v.trusted);
+        let (ns, name) = subject_of_vector(v);
+        let cm = format!("{name}-bundle");
+
+        let store = MemoryStore::default();
+        let hybrid = trust(&configured, SignatureRequirement::Hybrid).unwrap();
+        let r = admit(&store, &v.envelope, &ns, &cm, &hybrid, v.now)
+            .await
+            .unwrap_err();
+        assert_eq!(r.code(), "HybridIncomplete", "{r}");
+        assert_eq!(store.get_policy_floor(&ns, &name).await.unwrap(), None);
+
+        let any = trust(&configured, SignatureRequirement::Any).unwrap();
+        admit(&store, &v.envelope, &ns, &cm, &any, v.now)
+            .await
+            .expect("one valid Ed25519 signature is enough under any");
+    }
+
+    #[test]
+    fn keys_alone_are_trusted_under_any() {
+        let t: Trust = TrustedKeys::new().into();
+        assert_eq!(t.signatures, SignatureRequirement::Any);
+    }
+
+    #[test]
+    fn each_key_is_read_as_its_configured_algorithm() {
+        let suite = hybrid_suite();
+        let ids: Vec<String> = suite.keys.iter().map(|k| k.key_id.clone()).collect();
+        let both = hybrid_configured(&suite, &ids);
+        let (ed, ml) = (&both[0], &both[1]);
+        assert_eq!(ed.algorithm, SignatureAlgorithm::Ed25519);
+        assert_eq!(ml.algorithm, SignatureAlgorithm::MlDsa65);
+        let keys = trusted_keys(&both).unwrap();
+        assert_eq!(keys.algorithm(&ed.id), Some(SignatureAlgorithm::Ed25519));
+        assert_eq!(keys.algorithm(&ml.id), Some(SignatureAlgorithm::MlDsa65));
+
+        // The algorithm is the configuration's, never the length's: each key under the
+        // other's algorithm refuses the start.
+        for (k, wrong) in [
+            (ed, SignatureAlgorithm::MlDsa65),
+            (ml, SignatureAlgorithm::Ed25519),
+        ] {
+            let mut mislabelled = k.clone();
+            mislabelled.algorithm = wrong;
+            assert!(
+                matches!(trusted_keys(&[mislabelled]), Err(KeyError::Invalid { .. })),
+                "{} read as {wrong:?}",
+                k.id
+            );
+        }
+    }
+
+    #[test]
+    fn hybrid_without_a_key_of_each_algorithm_refuses_the_start() {
+        let suite = hybrid_suite();
+        let ids: Vec<String> = suite.keys.iter().map(|k| k.key_id.clone()).collect();
+        let both = hybrid_configured(&suite, &ids);
+        assert!(trust(&both, SignatureRequirement::Hybrid).is_ok());
+        assert_eq!(
+            trust(&both[..1], SignatureRequirement::Hybrid).err(),
+            Some(KeyError::HybridWithout("ml-dsa-65".into()))
+        );
+        assert_eq!(
+            trust(&both[1..], SignatureRequirement::Hybrid).err(),
+            Some(KeyError::HybridWithout("ed25519".into()))
+        );
+        // Under any, one algorithm is enough, as before ADR-0085.
+        assert!(trust(&both[..1], SignatureRequirement::Any).is_ok());
+        assert!(trust(&both[1..], SignatureRequirement::Any).is_ok());
+    }
+
+    #[test]
+    fn a_key_without_an_algorithm_is_ed25519_and_an_unknown_one_is_refused() {
+        let k: TrustedKey =
+            serde_json::from_str(r#"{"id":"notaio:v1","public_key":"AAAA"}"#).unwrap();
+        assert_eq!(k.algorithm, SignatureAlgorithm::Ed25519);
+        let k: TrustedKey = serde_json::from_str(
+            r#"{"id":"notaio-mldsa:v1","algorithm":"ml-dsa-65","public_key":"AAAA"}"#,
+        )
+        .unwrap();
+        assert_eq!(k.algorithm, SignatureAlgorithm::MlDsa65);
+        for bad in ["ML-DSA-65", "mldsa65", "ml-dsa-44", "ecdsa-p256", ""] {
+            let r: Result<TrustedKey, _> = serde_json::from_str(&format!(
+                r#"{{"id":"x","algorithm":"{bad}","public_key":"AAAA"}}"#
+            ));
+            assert!(r.is_err(), "{bad:?} was read as an algorithm");
         }
     }
 }

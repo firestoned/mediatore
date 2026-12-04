@@ -20,7 +20,7 @@ use kube::runtime::watcher::{self, Event};
 use kube::{Api, Client, ResourceExt};
 /// A verified bundle's payload, as the cache hands it out.
 pub use mediatore_policy::BundlePayload;
-use mediatore_policy::{Envelope, Refusal, TrustedKeys, admit};
+use mediatore_policy::{Envelope, Refusal, Trust, admit};
 use mediatore_proto::Endpoint;
 use mediatore_store::ClaimStore;
 use tokio::sync::broadcast;
@@ -545,18 +545,20 @@ impl BundleCache {
 /// the cache it fills.
 pub struct BundleReflector {
     store: Arc<dyn ClaimStore>,
-    keys: TrustedKeys,
+    trust: Trust,
     namespaces: Vec<String>,
     cache: Arc<BundleCache>,
 }
 
 impl BundleReflector {
-    /// A reflector over `namespaces` (ADR-0026 decision 3) trusting `keys` (decision 2).
+    /// A reflector over `namespaces` (ADR-0026 decision 3) trusting `trust`'s keys (decision 2)
+    /// under its signature requirement (ADR-0085). A `Trust`, never bare keys, so a downgrade
+    /// to `any` is written where the reflector is built (`TrustedKeys::into`).
     #[must_use]
-    pub fn new(store: Arc<dyn ClaimStore>, keys: TrustedKeys, namespaces: Vec<String>) -> Self {
+    pub fn new(store: Arc<dyn ClaimStore>, trust: Trust, namespaces: Vec<String>) -> Self {
         Self {
             store,
-            keys,
+            trust,
             cache: Arc::new(BundleCache::watching(namespaces.clone())),
             namespaces,
         }
@@ -609,7 +611,7 @@ impl BundleReflector {
             &envelope,
             &namespace,
             &name,
-            &self.keys,
+            &self.trust,
             now,
         )
         .await
@@ -779,12 +781,13 @@ mod tests {
             .unwrap_or_else(|| panic!("vector {name}"))
     }
 
-    fn keys(suite: &Suite) -> TrustedKeys {
+    fn keys(suite: &Suite) -> mediatore_policy::TrustedKeys {
         let configured: Vec<TrustedKey> = suite
             .trusted_keys
             .iter()
             .map(|k| TrustedKey {
                 id: k.key_id.clone(),
+                algorithm: mediatore_policy::SignatureAlgorithm::Ed25519,
                 public_key: k.public_key.clone(),
             })
             .collect();
@@ -826,7 +829,7 @@ mod tests {
         let store = Arc::new(MemoryStore::default());
         let reflector = BundleReflector::new(
             store.clone(),
-            keys(&suite),
+            keys(&suite).into(),
             vec![suite.policy.namespace.clone()],
         );
         Rig {
@@ -867,7 +870,7 @@ mod tests {
         let policy = fresh.payload.content.policy.name.clone();
         let reflector = BundleReflector::new(
             Arc::new(MemoryStore::default()),
-            fresh.keys,
+            fresh.keys.into(),
             watched.iter().map(|n| (*n).to_owned()).collect(),
         );
         for namespace in holding {
@@ -1580,8 +1583,11 @@ mod tests {
         );
         let policy = v4.payload.content.policy.clone();
         let store = Arc::new(MemoryStore::default());
-        let reflector =
-            BundleReflector::new(store.clone(), v4.keys, vec![policy.namespace.clone()]);
+        let reflector = BundleReflector::new(
+            store.clone(),
+            v4.keys.into(),
+            vec![policy.namespace.clone()],
+        );
         let object = format!("{}-bundle", policy.name);
         let mut payload = serde_json::to_value(&v4.payload).unwrap();
         payload["schema"] = "sandbox.firestoned.io/bundle/v5".into();

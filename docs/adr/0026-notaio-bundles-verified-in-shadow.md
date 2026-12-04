@@ -10,7 +10,10 @@
 in the sources of the sandbox's namespace; the resolution across the watched namespaces is
 withdrawn) · 2026-11-28 (decision 1: the pin is notaio v0.9.0, bundle schema v3 and v4 both
 admitted, v4 not required; the same day v0.9.1, which adds the registry audience of notaio
-ADR-0022)
+ADR-0022) · 2026-12-04 by
+[ADR-0085](0085-notaios-hybrid-bundle-signatures-an-algorithm-per-key-and-a-signature-requirement.md)
+(decision 2: each trusted key names its algorithm, `ed25519` or `ml-dsa-65`, and
+`policy.signatures: hybrid` requires both of notaio's signatures)
 
 Roadmap 09, the first step of notaio's roadmap 00 (M3, "integrate the consumers"), phase 1.
 Decides notaio's question D3 (where a sandbox names its policy) for this phase. Amends
@@ -96,7 +99,9 @@ where they disagree is from refused sandboxes. This ADR reads the bundle first a
    A key read from the cluster could be replaced by whoever can write the object it lives in,
    and would then choose the policy. Listing two versions of the key covers a rotation: the
    operator adds the new version, notaio re-signs every bundle with it, the old version is
-   removed. A key that does not decode to 32 bytes, or a duplicate `id`, refuses the start. An
+   removed. A key that does not decode to 32 bytes, or a duplicate `id`, refuses the start
+   (*amended 2026-12-04 by ADR-0085: a key is checked against its configured `algorithm`, and
+   an ML-DSA-65 key is 1952 bytes*). An
    empty or missing `policy` section turns the whole of this ADR off: no watch, no comparison, no
    condition, exactly today's broker.
 

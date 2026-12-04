@@ -263,6 +263,7 @@ nav:
       - "ADR-0082: A registry audience with no credential answers a bearer challenge anonymously at the proxy": adr/0082-a-registry-audience-with-no-credential-answers-a-bearer-challenge-anonymously-at-the-proxy.md
       - "ADR-0083: The user API is described by an OpenAPI document generated from the code": adr/0083-the-user-api-described-by-an-openapi-document-generated-from-the-code.md
       - "ADR-0084: A bundle audience's CA reference is read live and pinned on its route": adr/0084-a-bundle-audiences-ca-reference-is-read-live-and-pinned-on-its-route.md
+      - "ADR-0085: notaio's hybrid bundle signatures: an algorithm per trusted key, and a signature requirement": adr/0085-notaios-hybrid-bundle-signatures-an-algorithm-per-key-and-a-signature-requirement.md
   - Security:
       - Threat model: security/threat-model.md
       - NIST AI 800-1 crosswalk: security/nist-ai-800-1.md
