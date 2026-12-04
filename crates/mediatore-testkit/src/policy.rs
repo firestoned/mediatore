@@ -20,7 +20,7 @@ use sandboxpolicy_bundle::{
     BundlePayload, Ed25519Signer, Envelope, Signature, Signer as _, Subjects, TrustedKeys,
     VerifyOptions, sign_audience_bundle, sign_bundle, verify_bundle,
 };
-use sandboxpolicy_types::AudienceDefinition;
+use sandboxpolicy_types::{AudienceDefinition, AudienceTraps};
 
 /// The key id the fresh bundle is signed under.
 pub const KEY_ID: &str = "testkit:v1";
@@ -236,6 +236,32 @@ pub fn signed_audience_pinned(
     definition: AudienceDefinition,
     ca_sha256: Option<String>,
 ) -> FreshAudience {
+    signed_audience_marked(
+        now,
+        version,
+        namespace,
+        name,
+        definition,
+        ca_sha256,
+        AudienceTraps::default(),
+    )
+}
+
+/// As [`signed_audience_pinned`], with `traps` signed beside the content too (notaio ADR-0029):
+/// the tripwire mark.
+///
+/// # Panics
+/// As [`signed_audience`].
+#[must_use]
+pub fn signed_audience_marked(
+    now: Timestamp,
+    version: u64,
+    namespace: &str,
+    name: &str,
+    definition: AudienceDefinition,
+    ca_sha256: Option<String>,
+    traps: AudienceTraps,
+) -> FreshAudience {
     let payload = AudienceBundlePayload::new(
         BundleMeta {
             version,
@@ -252,7 +278,8 @@ pub fn signed_audience_pinned(
         },
     )
     .expect("the definition is canonical")
-    .with_ca_sha256(ca_sha256);
+    .with_ca_sha256(ca_sha256)
+    .with_traps(traps);
     let signer = Ed25519Signer::from_seed(KEY_ID, [0x42; 32]);
     let mut keys = TrustedKeys::new();
     keys.insert(KEY_ID, signer.verifying_key_bytes())

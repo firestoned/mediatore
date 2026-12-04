@@ -69,10 +69,11 @@ Never switch the broker to `off` with claims running: their reports are then `50
 whose guest has cut and killed ends only at its deadline. A report made under one mode and
 received under the other ends its claim if either side says `enforce`.
 
-`enforce` refuses the start under `policy.audience_definitions.mode: bundles`: an audience defined
-in a `SandboxAudience` bundle cannot be marked `traps_body: skip` yet, so an agent that quoted a
-bait value to its model API would end its own run. `shadow` is allowed there, and shows
-`would_trip` on such a route.
+Under `policy.audience_definitions.mode: bundles` the mark comes from the audience's signed bundle
+(`traps.body`, notaio v0.12.0 and later), never from this file. Before you move to `bundles`, mark
+the model API's `SandboxAudience` and check that the shadow comparison says `matches the file` for
+it: a file audience marked `skip` whose bundle is not reads `differs from the file in: traps_body`,
+and under `enforce` that audience would end an agent that quoted bait to its model.
 
 ### The `denied` switches
 
@@ -140,7 +141,8 @@ Under `shadow` and `enforce`, and never under `off`:
   (and 80 with the metadata decoy). The jail's `confinement applied; exec` line, which reaches the
   owner with the workload's output, then reads `connect_ports=<n> ports`: the number of admitted
   ports, decoys and chaff together, not which.
-- **Bodies** on a route whose audience is not marked `traps_body: skip` pass through the
+- **Bodies** on a route whose audience is not marked `skip` (`traps_body` in the file, `traps.body`
+  in a `SandboxAudience` bundle) pass through the
   proxy's matcher, which holds back a few bytes of each body until it is sure they are not part
   of a bait value. A body in an encoding the matcher cannot read is `415 unsupported_encoding`
   under `enforce` and forwarded unscanned under `shadow`.
@@ -618,9 +620,9 @@ stays unseen. A jailed workload reads only the entries drawn for it, as decoys i
 
 | Key | Values | Default | Refused at start |
 | --- | --- | --- | --- |
-| `policy.traps` | `off`, `shadow`, `enforce` | `off` (and `off` with no `policy` section) | any other value (the YAML parser's `unknown variant`); `enforce` with `policy.audience_definitions.mode: bundles` |
+| `policy.traps` | `off`, `shadow`, `enforce` | `off` (and `off` with no `policy` section) | any other value (the YAML parser's `unknown variant`) |
 | `policy.traps_denied` | a map of `loopback_port`, `private_range`, `unknown_host` to `report` or `trip` | `report` for each | an unknown class or value (`unknown field`, `unknown variant`) |
-| `audiences[].traps_body` | `match`, `skip` | `match` | an unknown value; only for audiences defined in the broker's file |
+| `audiences[].traps_body` | `match`, `skip` | `match` | an unknown value; for audiences defined in the broker's file (under `bundles`, `traps.body` in the `SandboxAudience`) |
 | `tripwires` | a map of the twelve classes above to `report` or `trip` | `report` for each | an unknown class or value; `trip` on a class that may not trip |
 | `tripwires.segment_hosts` | a map of a name (`[a-z0-9.-]`, 1 to 63 bytes) to the addresses it holds on the sandbox segment (more details [here](../adr/0078-a-probes-source-address-named-from-a-machine-cache-a-hint-never-a-verdict.md)) | empty | an address that does not parse; a name outside the grammar or with no address; an address under two names; more than 64 names or 16 addresses under one |
 | `tripwires.quarantine.hold_secs` | seconds a VM that contained its trip is held for its operator (more details [here](../adr/0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md)) | `0`: off | above 14400 (four hours); anything but `0` under `policy.traps: off` |
@@ -633,7 +635,6 @@ stays unseen. A jailed workload reads only the entries drawn for it, as decoys i
 The refusals, verbatim:
 
 ```text
-policy.traps is enforce but policy.audience_definitions.mode is bundles: a bundle-defined audience cannot be marked traps_body: skip yet, so an agent that quoted a bait value to its model API would end its own run; run shadow, or define the audiences in this file (ADR-0069 decision 5)
 tripwires.<class>: trip is refused, this class records only: a segment class proves nothing about its sender, a class of the authorizer's or on its word (a reported deny names a claim any holder of the shared authorizer identity could name) must not end one, and a class with no scope has no claim to end (ADR-0070 decisions 5 and 6); set it to report or leave it out
 tripwires.segment_hosts: <why> (ADR-0078 decision 5)
 tripwires.catalogue.source: bundle is not built yet: it needs a SandboxTrapCatalogue kind signed by notaio, which notaio does not carry; use source: file with the catalogue mounted from a Secret of the broker's namespace (ADR-0080 decision 2)
@@ -662,6 +663,20 @@ tripwires:
   unknown_route: report
   audience_outside_rendered: report
   deny_outside_rendered: report   # report only
+```
+
+Under `policy.audience_definitions.mode: bundles` the same mark is the `SandboxAudience`'s, signed
+by notaio (v0.12.0 and later), and the Security ceiling of every policy granting the audience must
+approve it, or notaio stops publishing those policies (`L014`). A registry audience cannot carry it
+(`L039`, refused again by the broker):
+
+```yaml
+apiVersion: sandbox.firestoned.io/v1alpha2
+kind: SandboxAudience
+metadata: { name: anthropic, namespace: sandbox-platform }
+spec:
+  traps: { body: skip }
+  # ...
 ```
 
 `no_record` needs an ended claim's record to outlive its SVID: at a `store.retention_secs` not
@@ -773,7 +788,6 @@ Built and `off` or `report` by default: everything above but the items below.
 - **The deployment's catalogue signed by notaio** (`tripwires.catalogue.source: bundle`, with its floor and its Role): notaio does not carry the kind. `source: file` is
   built. The bundle's `traps` section and `P017` are no longer planned (the VM traps design is
   superseded); see [the policy bundle](the-policy-bundle.md#traps-not-in-the-bundle).
-- **`traps.body` in a `SandboxAudience` bundle**: the bundle schemas are notaio's.
 
 **Proven, and how:**
 

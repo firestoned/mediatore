@@ -2842,8 +2842,9 @@ fn handed(st: &AppState, rec: &ClaimRecord) -> (Vec<Endpoint>, Vec<Route>) {
         })
         .map(|(a, e, rules)| Route {
             // ADR-0069 decision 6: an audience that carries the agent's own conversation is
-            // marked, and the proxy then matches bait in its headers, path and query only.
-            traps_body: st.tripwires.traps_body(a),
+            // marked, and the proxy then matches bait in its headers, path and query only. The
+            // mark is the file's, or under `bundles` the one signed in the audience bundle.
+            traps_body: view.traps_body(a),
             audience: Some(a.clone()),
             endpoint: e,
             rules,
@@ -9301,6 +9302,29 @@ mod tests {
                 );
             }
 
+            async fn define_marked(&self, ns: &str, name: &str, d: AudienceDefinition) {
+                let a = mediatore_testkit::policy::signed_audience_marked(
+                    Timestamp::now(),
+                    1,
+                    ns,
+                    name,
+                    d,
+                    None,
+                    mediatore_policy::types::AudienceTraps::SKIP_BODY,
+                );
+                let out = self
+                    .reflector
+                    .applied(&audience_configmap(ns, name, &a.envelope))
+                    .await;
+                assert!(
+                    matches!(
+                        out,
+                        mediatore_claims::audience::AudienceOutcome::Admitted { .. }
+                    ),
+                    "{out:?}"
+                );
+            }
+
             async fn refresh(&self) {
                 let snapshot = self.reflector.live().snapshot();
                 self.cache
@@ -9419,6 +9443,40 @@ mod tests {
             let view = rig.st.view("team-a");
             assert!(view.ca_withheld("loose"));
             assert_eq!(view.ca("loose"), None);
+        }
+
+        #[tokio::test]
+        async fn a_signed_tripwire_mark_reaches_the_route_and_an_unmarked_audience_is_matched() {
+            // ADR-0069 decision 6 as amended: under `bundles` the mark is the bundle's (notaio
+            // ADR-0029), never the file's, which lists no audience.
+            let rig = Rig::new();
+            rig.define_marked(
+                "team-a",
+                "model",
+                def(B::None, P::Proxy, "model.example:443"),
+            )
+            .await;
+            rig.define(
+                "team-a",
+                "plain",
+                def(B::None, P::Proxy, "plain.example:443"),
+            )
+            .await;
+            rig.refresh().await;
+            let view = rig.st.view("team-a");
+            assert_eq!(
+                view.traps_body("model"),
+                mediatore_proto::trip::TrapsBody::Skip
+            );
+            assert_eq!(
+                view.traps_body("plain"),
+                mediatore_proto::trip::TrapsBody::Match
+            );
+            // From another namespace the team audience does not resolve: never marked there.
+            assert_eq!(
+                rig.st.view("team-b").traps_body("model"),
+                mediatore_proto::trip::TrapsBody::Match
+            );
         }
 
         #[tokio::test]

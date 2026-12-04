@@ -508,11 +508,11 @@ decided and waits on notaio.
 
 What else holds:
 
-- `audiences[].traps_body: skip` is set in the broker's own file, for audiences defined there
-  (`audience_definitions.mode: config`); the mark `traps.body: skip` in a `SandboxAudience` bundle
-  is not built (the bundle's schema is notaio's).
-- `policy.traps: enforce` is refused at start under `audience_definitions.mode: bundles`, because no
-  bundle-defined audience can be marked `skip`; `shadow` is allowed there.
+- The body mark is `audiences[].traps_body: skip` in the broker's own file under
+  `audience_definitions.mode: config` and `shadow`, and under `bundles` the `SandboxAudience`'s own
+  `traps.body: skip`, which notaio (v0.12.0 and later) signs beside the definition and publishes
+  for a policy only when that policy's Security ceiling approves it. Every `policy.traps` mode
+  starts under every `audience_definitions` mode.
 - `policy.traps` itself lives in this file's `policy` section, so it needs `trusted_keys` even
   though no bundle carries a trap.
 

@@ -94,6 +94,11 @@ pub struct Audience {
     /// ADR-0084 decision 2). `None` with a `caRef`: the CA is not attested and the audience has
     /// no route.
     pub ca_sha256: Option<String>,
+    /// The signed tripwire mark (notaio ADR-0029, mediatore ADR-0069 decision 6 as amended):
+    /// `true` for `traps: {body: skip}`, and the proxy then matches bait in the headers, path
+    /// and query of this audience's requests, never the body. `false` when the bundle carries
+    /// no mark.
+    pub skips_body: bool,
 }
 
 /// Why a verified definition was not taken into the catalog (ADR-0055 decision 4). The code is
@@ -146,6 +151,10 @@ pub enum Inadmissible {
     /// decision 2): a registry is pulled from, never written to.
     #[error("a registry audience {0}")]
     Registry(String),
+    /// A registry audience marked `traps: {body: skip}` (notaio's `L039`): a registry carries no
+    /// conversation, so nothing excuses its bodies from the tripwire matcher.
+    #[error("a registry audience is marked traps.body: skip")]
+    TrapsOnRegistry,
 }
 
 impl Inadmissible {
@@ -162,6 +171,7 @@ impl Inadmissible {
             Self::NotBuilt(_) => "NotBuilt",
             Self::Registry(_) => "L037",
             Self::CaDigest(_) => "L038",
+            Self::TrapsOnRegistry => "L039",
         }
     }
 }
@@ -302,6 +312,9 @@ pub fn audience_of(
     let rules = d.rules.iter().map(rule).collect::<Result<Vec<_>, _>>()?;
     if d.role == AudienceRole::Registry {
         registry_reads_only(&endpoints, &rules)?;
+        if payload.traps.skips_body() {
+            return Err(Inadmissible::TrapsOnRegistry);
+        }
     }
     Ok(Audience {
         namespace: content.audience.namespace.clone(),
@@ -314,6 +327,7 @@ pub fn audience_of(
         endpoints,
         rules,
         ca_sha256: payload.ca_sha256.clone(),
+        skips_body: payload.traps.skips_body(),
     })
 }
 
@@ -593,6 +607,9 @@ pub struct Shape {
     /// otherwise the SHA-256 of the exact CA bytes (the file's `ca_file`, a bundle's signed
     /// `caSha256`), or [`CA_NOT_ATTESTED`] for a `caRef` signed without a digest.
     pub ca: Option<String>,
+    /// `skip` when the proxy does not match tripwire bait in the request bodies (ADR-0069
+    /// decision 6: the file's `traps_body`, a bundle's signed `traps.body`), otherwise `match`.
+    pub traps_body: &'static str,
 }
 
 /// The shadow comparison's `ca` for a bundle `caRef` with no signed digest: never equal to a
@@ -646,7 +663,16 @@ impl Shape {
             ),
             max_ttl,
             ca: None,
+            traps_body: "match",
         }
+    }
+
+    /// The same shape with request bodies left out of the tripwire matcher when `skip` (see
+    /// [`Shape::traps_body`]).
+    #[must_use]
+    pub fn with_traps_body_skip(mut self, skip: bool) -> Self {
+        self.traps_body = if skip { "skip" } else { "match" };
+        self
     }
 
     /// The same shape pinned to `ca` (see [`Shape::ca`]).
@@ -702,7 +728,9 @@ pub fn shape_of_audience(a: &Audience) -> Shape {
             .clone()
             .unwrap_or_else(|| CA_NOT_ATTESTED.to_owned())
     });
-    shape_of(&a.definition).with_ca(ca)
+    shape_of(&a.definition)
+        .with_ca(ca)
+        .with_traps_body_skip(a.skips_body)
 }
 
 /// The fields in which `file` and `bundle` differ, in a fixed order.
@@ -724,6 +752,7 @@ pub fn differences(file: &Shape, bundle: &Shape) -> Vec<&'static str> {
     check("rules", file.rules == bundle.rules);
     check("max_ttl", file.max_ttl == bundle.max_ttl);
     check("ca", file.ca == bundle.ca);
+    check("traps_body", file.traps_body == bundle.traps_body);
     out
 }
 
@@ -1450,6 +1479,71 @@ mod tests {
             .with_ca_sha256(Some(DIGEST.to_owned()));
         let r = audience_of(&no_ref, PLATFORM).unwrap_err();
         assert_eq!(r.code(), "L038", "{r}");
+    }
+
+    #[test]
+    fn the_signed_tripwire_mark_is_read_and_absent_means_match() {
+        // ADR-0069 decision 6 as amended, notaio ADR-0029: the mark is signed beside the content.
+        let plain = admitted(PLATFORM, "model", "api.example.com:443");
+        assert!(!plain.skips_body);
+        let marked = audience_of(
+            &payload(PLATFORM, "model", definition("api.example.com:443"))
+                .with_traps(mediatore_policy::types::AudienceTraps::SKIP_BODY),
+            PLATFORM,
+        )
+        .unwrap();
+        assert!(marked.skips_body);
+    }
+
+    #[test]
+    fn a_registry_marked_to_skip_bodies_is_refused() {
+        // notaio's L039, checked again on read (ADR-0055 decision 4).
+        let mut d = definition("registry.example.com:443");
+        d.role = AudienceRole::Registry;
+        d.credential.backend = Backend::None;
+        d.credential.placement = Placement::Proxy;
+        d.credential.source = None;
+        d.rules = vec![mediatore_policy::types::EndpointRule {
+            method: "GET".into(),
+            path: "/v2/**".into(),
+        }];
+        let p = payload(PLATFORM, "mirror", d);
+        assert!(audience_of(&p, PLATFORM).is_ok());
+        let r = audience_of(
+            &p.with_traps(mediatore_policy::types::AudienceTraps::SKIP_BODY),
+            PLATFORM,
+        )
+        .unwrap_err();
+        assert_eq!(r.code(), "L039", "{r}");
+    }
+
+    #[test]
+    fn the_shadow_compares_the_files_tripwire_mark_with_the_signed_one() {
+        let plain = admitted(PLATFORM, "model", "api.example.com:443");
+        let marked = audience_of(
+            &payload(PLATFORM, "model", definition("api.example.com:443"))
+                .with_traps(mediatore_policy::types::AudienceTraps::SKIP_BODY),
+            PLATFORM,
+        )
+        .unwrap();
+        let file_match = shape_of(&plain.definition);
+        let file_skip = shape_of(&plain.definition).with_traps_body_skip(true);
+        assert_eq!(
+            differences(&file_match, &shape_of_audience(&plain)),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            differences(&file_skip, &shape_of_audience(&marked)),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            differences(&file_skip, &shape_of_audience(&plain)),
+            vec!["traps_body"]
+        );
+        assert_eq!(
+            differences(&file_match, &shape_of_audience(&marked)),
+            vec!["traps_body"]
+        );
     }
 
     #[test]

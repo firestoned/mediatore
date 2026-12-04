@@ -174,9 +174,8 @@ These rules live in `Config::parse` and the section types, so a bad file never r
 - a key the file spells wrongly at any level of `Config` and its sections, the top level included
   (`deny_unknown_fields`): a misspelt `sandboxes` is not silently the default;
 - an audience field the file spells wrongly (`deny_unknown_fields`): a misspelt `inject` must not fall back to the default;
-- a value of `policy.traps` other than `off`, `shadow` and `enforce`, an unknown class or value in `policy.traps_denied` or
-  `tripwires`, and `policy.traps: enforce` under `policy.audience_definitions.mode: bundles`, where no audience can be
-  marked `traps_body: skip` (more details [here](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md));
+- a value of `policy.traps` other than `off`, `shadow` and `enforce`, and an unknown class or value in
+  `policy.traps_denied` or `tripwires` (more details [here](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md));
 - `policy.eligibility: enforce`, refused as `policy.eligibility: enforce is not built: ADR-0066 is built in shadow only;
   set off or shadow`, and any value other than `off` and `shadow`;
 - `trip` on a class of `tripwires` that records only: the four `segment` classes, the authorizer's two
