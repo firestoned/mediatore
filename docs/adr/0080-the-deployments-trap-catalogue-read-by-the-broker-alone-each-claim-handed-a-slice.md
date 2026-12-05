@@ -137,6 +137,16 @@ the policy and the catalogue in one object.
    `AgentSandbox` status and every tenant-facing route carry no part of it. `status.tripwires`
    carries a trap's name only once that trap was used ([the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 9), as today.
 
+   *Amended 2026-12-04: a catalogue port that is also a built-in seed's port is that seed in
+   the draw, by name as by banner (`port_candidate`, `crates/mediatore-guest/src/draw.rs`). It
+   answered with the seed's banner and was reported with the trap `service`, which told whoever
+   reads the trip that the port was the deployment's. Now port 25 from the catalogue reads
+   `smtp`, as the seed does. For the same reason a catalogue port no seed has is named and
+   answers as a generated port does (`dev-server`, the HTTP development server's banner), no
+   longer `service`: a trip report cannot tell a catalogue port from a seed or a generated one,
+   only the operator, who knows the catalogue, can (test
+   `a_catalogue_port_reads_as_a_seed_or_a_generated_port_never_as_the_catalogues`).*
+
 ## Security analysis
 
 | Boundary | Threat | STRIDE | Control |
