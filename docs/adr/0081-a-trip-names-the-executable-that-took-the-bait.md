@@ -12,7 +12,9 @@ new), its place beside the cut and the report (`trip.rs`), the decoy listener's 
 broker's `GET /v1/me` (`crates/mediatore-api/src/tripwires.rs`), `status.tripwires[].process`
 (`crates/mediatore-claims/src/sandbox.rs`, CRDs regenerated) and `sandbox get`
 (`crates/mediatore-client/src/cli.rs`). Proven hermetically and live on the build host (*As
-built*); not on a booted VM. · **Date:** 2026-11-28
+built*); not on a booted VM. Amended 2026-12-04 (decision 1: the kill waits for the holders'
+lookup, at most 100 ms from the verdict; decision 3: `jail` and the reasons after a kill),
+after the pool's VMs named almost no chaff trip under `enforce`. · **Date:** 2026-11-28
 
 Answers [ADR-0069](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)'s
 open question 4 ("Whether roadmap 16's attribution should add the tripping binary to the event,
@@ -84,6 +86,24 @@ taken by "eligibility by group from the signed bundle").
    the attribution, then leaves with what is ready. Under `shadow` nothing is killed and the
    same bound applies to the report.
 
+   *Amended 2026-12-04:* **the cut never waits; the kill waits for the race-critical step, at
+   most `KILL_WAITS_WITHIN` (100 ms from the verdict).** On the pool's VMs the cut took 18 to
+   65 ms and the lookup about as long, so the race was lost whenever the cut was fast: a chaff
+   port taken by a `python3` that held its `SYN_SENT` socket until the kill read `late` at a
+   28 ms cut (as did `busybox` at 18 and 32 ms) and was named at 65 ms, and a decoy port taken
+   at a 20 ms cut named `busybox` with `jail: false`, the walk up its ancestry having met an
+   `nsjail` the kill had already taken. On the build host one `INET_DIAG` dump of a namespace
+   with one socket takes 12 to 13 ms (it walks the kernel's whole table of connections) and the
+   whole lookup of a chaff port 48 ms, a debug build. So after the cut, which has already
+   dropped everything of the uid, the decider waits until the holders were looked up (found
+   and their executables opened, or the lookup ended empty), at most until 100 ms after the
+   verdict, then signals the supervision. The hash never holds the kill. Nothing reaches the
+   network meanwhile: the table is the cut's and the proxy was told to forward nothing at the
+   verdict. What the workload can still do for those milliseconds it could do during the cut,
+   on its own files. This is not the freezing rejected below: nothing is stopped, the wait is
+   bounded and short, and it follows the cut. The two families of a chaff port's lookup are
+   dumped side by side. Under `shadow` nothing is killed and nothing changes.
+
 2. **One module, `attrib`, the guest's** (`crates/mediatore-guest/src/attrib.rs`, new): from a
    TCP 4-tuple (or, for `denied`, a destination) to the socket's inode by `INET_DIAG`, filtered
    to the sandbox uid; to its holders by a scan of `/proc/<pid>/fd` over the sandbox uid's
@@ -126,6 +146,23 @@ taken by "eligibility by group from the signed bundle").
      (holders of more than one SHA-256, as roadmap 16 treats them), `unreadable` (the scan's
      bounds, or a `/proc` read that failed).
 
+   *Amended 2026-12-04:* what each reason says, now that the kill waits for the lookup
+   (decision 1 as amended). `gone`: the lookup ended before any kill and found no socket of the
+   uid for the use, or no process holding it; a client that read the proxy's `403` or `404`
+   and closed (busybox `wget`) is `gone`, since the proxy answers at once and only the decoy
+   listener holds its connection. `late`: the kill was signalled before the lookup ended,
+   which now happens only past the 100 ms bound. `unreadable`: the scan's bounds, a read of
+   `/proc` or of the diag that failed, an attribution not done when the report left, or (for a
+   use that does not end the run) more than four under way. When the first pass finds no
+   holder, the socket is looked up again before root's processes are read: a client gone by
+   then is `gone`, where reading every root process of a busy VM for it had passed the scan's
+   bound and said `unreadable` (a route trip from busybox `wget` on the pool). The hash stops
+   50 ms before the report's deadline, so a holder that was found is named, without `sha256`,
+   rather than `unreadable`. And `jail`: a walk read after the kill was signalled that does not
+   reach `nsjail` is no answer (the kill takes `nsjail` first and the jail's init is reparented
+   to the VM's), so that holder is not named and the event says `late`; `false` is only ever
+   read before any kill.
+
    Several holders with one SHA-256 (a socket inherited across `fork`) are one identity. The
    holder is the process that holds the socket, never its ancestors (roadmap 16 question 4).
 
@@ -156,7 +193,7 @@ taken by "eligibility by group from the signed bundle").
 | TB-12 | The workload names its binary `git` or sets `argv[0]` to look innocent | S/R | Decision 3: the basename is reported as the kernel has it, beside `origin` and `sha256`; argv is never read. A copy of a binary under `/work` says `writable`; once roadmap 16 phase 1 stores the image's digests, the hash can be matched (open question 2) |
 | TB-12 | The workload replaces or deletes the binary after `exec` | T | The descriptor of `/proc/<pid>/exe` is the executed inode: `deleted` and the hash of what ran |
 | TB-12 | The workload makes attribution fail (connect and close; many processes; `PR_SET_DUMPABLE`) | R/D | Decision 3's `unattributed` reasons, never a guess; the scan is bounded (decision 2); the guest is root, so the dumpable flag does not hide anything; the trip itself is unaffected |
-| TB-12 | Attribution slows containment | D | Decision 1: neither the cut nor the kill waits; the report waits at most 500 ms |
+| TB-12 | Attribution slows containment | D | Decision 1 as amended 2026-12-04: the cut never waits; the kill, after the cut, waits for the holders' lookup at most 100 ms from the verdict, never for the hash; the report waits at most 500 ms |
 | TB-6 / TB-2 | The owner's process names reach the broker's audit, the record and the status | I | A basename of a fixed grammar, the origin, a hash, a bool: no path, argv, environment or pid. The audit is the operator's; the status is readable by whoever may `get` the sandbox, who already reads its targets. Bait-scrubbed |
 | TB-6 | A workload grows the status or the report with attributions | D | Decision 4: the fold key is unchanged, one process per entry; at most ~150 bytes per event |
 | TB-7 | The guest, as root, reads a workload-made file to hash it | E/D | Read through the descriptor of an executed file, which is a regular file or a `memfd`; bounded to 512 MiB and the deadline; nothing is parsed |
@@ -191,7 +228,12 @@ taken by "eligibility by group from the signed bundle").
 - **The full path**: under `/work` it is the owner's directory names, workload-chosen and
   unbounded; the basename and `origin` say what a responder needs.
 - **Freezing the uid (`SIGSTOP`, the cgroup freezer) until attribution is done**: delays the
-  kill, and [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 7 rejected freezing.
+  kill, and [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) decision 7 rejected freezing. (The amendment of 2026-12-04 to decision 1 stops
+  nothing: the kill waits, after the cut, for the lookup alone and at most 100 ms.)
+- **Taking the socket's owner from the event that decides** (amendment of 2026-12-04): the
+  chain's counter of a chaff port and the `denied` sets carry no socket and no uid beyond the
+  one already known; an nft `log` line carries no pid (above). A pidfd of the holder needs the
+  holder first, which is the lookup.
 - **The proxy attributing its own clients**: it runs as the sandbox uid, which a non-dumpable
   workload hides from; and it must stay the least privileged component on the VM.
 
@@ -309,3 +351,21 @@ after the verdict either way; every one of the suite's 14 tests PASS together, t
 `python3` outside the jail carried no `sha256`: the debug build's SHA-256 of its 7 MB did not
 finish within the 500 ms (`bash`, 1.4 MB, did). Not proven: anything on a booted VM, a `denied` or chaff use attributed
 live (the throwaway namespace has no route out to drop), `anonymous` live, the homelab soak.
+
+*2026-12-04, the amendment.* `KILL_WAITS_WITHIN` (100 ms) and `HASH_SLACK` (50 ms) in
+`crates/mediatore-guest/src/attrib.rs`; the decider waits on `Attribution::looked_up` between
+the cut and the signal (`decide`, `trip.rs`). The second pass of the scan runs only while the
+subject's socket is still held (`Attributor::holders`); a chaff port's two dumps run side by
+side; `in_jail` gives no answer for a walk that misses `nsjail` after the kill was signalled.
+Proven hermetically: `the_kill_waits_for_the_holders_lookup_at_most_its_bound` (a 60 ms lookup
+whose holder dies at the kill: named with the wait, `late` without it),
+`containment_does_not_wait_for_attribution` (the cut under 100 ms, the signal within the
+kill's bound beside a 900 ms attribution),
+`a_holder_found_whose_hash_runs_out_of_time_is_named_without_its_hash` (`trip.rs`);
+`a_client_that_closed_before_the_second_pass_is_gone_and_roots_are_not_read`,
+`an_ancestry_the_kill_broke_is_never_read_as_outside_the_jail`,
+`a_chaff_use_dumps_both_families_at_once` (`attrib.rs`). Each of the first five failed before
+the change. Live on the build host, in a throwaway user and network namespace: a non-blocking
+connect to a port an output rule drops stays in `SYN_SENT` and is found by the chaff lookup
+(`Subject::Destination` with no address), one dump 12 to 13 ms, the lookup 48 ms, a debug
+build. Not proven: a chaff trip under `enforce` on a pool VM named, which is the next live run.

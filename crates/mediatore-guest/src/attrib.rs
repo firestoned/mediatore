@@ -55,6 +55,14 @@ use crate::trapmatch::Matcher;
 /// decision 1 and open question 3): the report may leave later than without it, the
 /// containment never does.
 pub const ATTRIBUTE_WITHIN: Duration = Duration::from_millis(500);
+/// How long after the verdict the kill of the run's end waits for the race-critical step: the
+/// socket's holders found and their executables opened (ADR-0081 decision 1, amended
+/// 2026-12-04). The cut never waits, and the hash never holds the kill. Past it the kill goes
+/// ahead and a holder it takes is `late`.
+pub const KILL_WAITS_WITHIN: Duration = Duration::from_millis(100);
+/// How long before the report's deadline the hash gives up, so that an identity whose holder
+/// was found is ready when the report leaves (named without `sha256`, never `unreadable`).
+pub const HASH_SLACK: Duration = Duration::from_millis(50);
 /// The most processes of the sandbox uid one scan looks at.
 pub const MAX_SCANNED: usize = 4096;
 /// How long one scan of `/proc` may take.
@@ -235,6 +243,7 @@ pub struct Attributor {
     diag: Arc<dyn Diag>,
     procfs: Arc<dyn Proc>,
     within: Duration,
+    kill_within: Duration,
     scan_within: Duration,
     max_scanned: usize,
 }
@@ -286,6 +295,7 @@ impl Attributor {
             diag,
             procfs,
             within: ATTRIBUTE_WITHIN,
+            kill_within: KILL_WAITS_WITHIN,
             scan_within: SCAN_WITHIN,
             max_scanned: MAX_SCANNED,
         }
@@ -295,6 +305,13 @@ impl Attributor {
     #[must_use]
     pub fn within(mut self, within: Duration) -> Self {
         self.within = within;
+        self
+    }
+
+    /// The same, with another bound on how long the kill waits for the holders' lookup.
+    #[must_use]
+    pub fn kill_waits(mut self, within: Duration) -> Self {
+        self.kill_within = within;
         self
     }
 
@@ -312,9 +329,17 @@ impl Attributor {
         self.within
     }
 
+    /// How long after the verdict the kill of the run's end waits for the holders' lookup.
+    #[must_use]
+    pub fn kill_wait(&self) -> Duration {
+        self.kill_within
+    }
+
     /// The race-critical step (blocking): the subject's socket, its holders, and each
     /// holder's executable opened. `killed` says whether the supervision was told to kill the
-    /// sandbox uid: a holder missing after that is `late`, before it `gone`.
+    /// sandbox uid: a holder missing after that is `late`, before it `gone`. The kill of the
+    /// run's end waits for this step ([`KILL_WAITS_WITHIN`]), so `late` is a lookup that
+    /// outlasted that bound, and `gone` one that finished before any kill and found nothing.
     ///
     /// # Errors
     /// Why no process can be named.
@@ -327,7 +352,7 @@ impl Attributor {
                 Unattributed::Gone
             });
         }
-        self.holders(&inodes, killed)
+        self.holders(subject, &inodes, killed)
     }
 
     /// The inodes of the subject's sockets of the sandbox uid.
@@ -355,26 +380,30 @@ impl Attributor {
                     .collect()
             }
             Subject::Destination { address, port } => {
-                let families: &[bool] = match address {
-                    Some(IpAddr::V4(_)) => &[false],
-                    Some(IpAddr::V6(_)) => &[true],
-                    None => &[false, true],
+                let sockets = if let Some(a) = address {
+                    dump(a.is_ipv6(), 1 << TCP_SYN_SENT)?
+                } else {
+                    // Any address, so both families. Each dump walks the kernel's whole table
+                    // of connections, so the two run side by side: the kill waits for this.
+                    let (v4, v6) = std::thread::scope(|scope| {
+                        let v6 = scope.spawn(|| dump(true, 1 << TCP_SYN_SENT));
+                        let v4 = dump(false, 1 << TCP_SYN_SENT);
+                        (v4, v6.join())
+                    });
+                    let mut both = v4?;
+                    both.extend(v6.map_err(|_| Unattributed::Unreadable)??);
+                    both
                 };
-                let mut found = Vec::new();
-                for v6 in families {
-                    found.extend(
-                        dump(*v6, 1 << TCP_SYN_SENT)?
-                            .into_iter()
-                            .filter(|s| {
-                                s.uid == uid
-                                    && s.state == TCP_SYN_SENT
-                                    && s.remote.port() == port
-                                    && address.is_none_or(|a| same_ip(s.remote.ip(), a))
-                            })
-                            .map(|s| s.inode),
-                    );
-                }
-                found
+                sockets
+                    .into_iter()
+                    .filter(|s| {
+                        s.uid == uid
+                            && s.state == TCP_SYN_SENT
+                            && s.remote.port() == port
+                            && address.is_none_or(|a| same_ip(s.remote.ip(), a))
+                    })
+                    .map(|s| s.inode)
+                    .collect()
             }
         };
         inodes.retain(|i| *i != 0);
@@ -385,11 +414,18 @@ impl Attributor {
 
     /// The scan, newest process first, in two passes. The first looks only at processes whose
     /// `/proc/<pid>` the sandbox uid owns (a `stat` each, so the VM's other processes cost
-    /// nearly nothing); the second, only when the first found no holder, at those root owns,
+    /// nearly nothing); the second, only when the first found no holder and the subject's
+    /// socket is still held (looked up again: a client that read its answer and closed is
+    /// gone, and reading every root process for it would pass the bound), at those root owns,
     /// which is how a non-dumpable process of the uid shows, telling them by `Uid:`. Each
     /// holder's executable is opened the moment it is found, then its namespaces and its
     /// ancestry read.
-    fn holders(&self, inodes: &[u64], killed: &dyn Fn() -> bool) -> Result<Found, Unattributed> {
+    fn holders(
+        &self,
+        subject: Subject,
+        inodes: &[u64],
+        killed: &dyn Fn() -> bool,
+    ) -> Result<Found, Unattributed> {
         let until = Instant::now() + self.scan_within;
         let procfs = self.procfs.as_ref();
         let own_mnt_ns = procfs
@@ -403,6 +439,15 @@ impl Attributor {
         let mut scanned = 0_usize;
         let mut holders = Vec::new();
         for hidden in [false, true] {
+            if hidden {
+                let still = self.sockets_of(subject)?;
+                if !still
+                    .iter()
+                    .any(|inode| inodes.binary_search(inode).is_ok())
+                {
+                    break;
+                }
+            }
             for &pid in &pids {
                 if Instant::now() > until {
                     return Err(Unattributed::Unreadable);
@@ -444,7 +489,7 @@ impl Attributor {
                     Ok(Holder {
                         exe,
                         mnt_ns: procfs.ns(Some(pid), "mnt")?,
-                        jail: self.in_jail(pid, pid_ns, own_pid_ns)?,
+                        jail: self.in_jail(pid, pid_ns, own_pid_ns, killed)?,
                     })
                 });
                 if let Ok(holder) = opened {
@@ -474,9 +519,32 @@ impl Attributor {
     /// namespace that is not the VM's and is `pid_ns`. A process reparented away from the jail,
     /// or one in a PID namespace of its own making, is not.
     ///
+    /// The kill takes `nsjail` first, and the jail's init is reparented to the VM's init
+    /// while its children still run: after the supervision was told to kill (`killed`), a
+    /// walk that does not reach `nsjail` is the kill's doing as much as an escape, so it is no
+    /// answer, never `false`.
+    ///
     /// # Errors
-    /// A process of the ancestry exited during the walk.
-    fn in_jail(&self, pid: u32, pid_ns: u64, own_pid_ns: u64) -> std::io::Result<bool> {
+    /// A process of the ancestry exited during the walk, or the kill may have broken it.
+    fn in_jail(
+        &self,
+        pid: u32,
+        pid_ns: u64,
+        own_pid_ns: u64,
+        killed: &dyn Fn() -> bool,
+    ) -> std::io::Result<bool> {
+        let jail = self.walk_to_jail(pid, pid_ns, own_pid_ns)?;
+        if !jail && killed() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "the ancestry was read while the jail was being killed",
+            ));
+        }
+        Ok(jail)
+    }
+
+    /// The walk of [`Self::in_jail`].
+    fn walk_to_jail(&self, pid: u32, pid_ns: u64, own_pid_ns: u64) -> std::io::Result<bool> {
         let procfs = self.procfs.as_ref();
         let mut child = pid;
         for _ in 0..MAX_ANCESTRY {
@@ -944,6 +1012,10 @@ mod tests {
         exits_after_read: Vec<u32>,
         /// Reads of a process of another uid's descriptors: never.
         foreign_reads: Mutex<u32>,
+        /// How long a read of a root process's `status` takes: a busy VM.
+        root_status: Duration,
+        /// Reads of a root process's `status`.
+        root_status_reads: Mutex<u32>,
     }
 
     impl FakeProc {
@@ -1004,6 +1076,10 @@ mod tests {
         fn status(&self, pid: u32) -> std::io::Result<ProcStatus> {
             let all = self.processes.lock().unwrap();
             let p = all.get(&pid).ok_or_else(Self::gone)?;
+            if p.uids == [0, 0] {
+                *self.root_status_reads.lock().unwrap() += 1;
+                std::thread::sleep(self.root_status);
+            }
             Ok(ProcStatus {
                 name: p.name.to_owned(),
                 ppid: p.ppid,
@@ -1396,6 +1472,193 @@ mod tests {
         assert_eq!(
             o("/usr/bin/python3", true),
             (ProcessOrigin::Outside, "python3")
+        );
+    }
+
+    /// A diag whose answers change: each dump takes `delay`, then answers the next of
+    /// `answers` (the last one from then on), as the kernel does while a client closes.
+    struct ChangingDiag {
+        answers: Mutex<std::collections::VecDeque<Vec<DiagSocket>>>,
+        delay: Duration,
+    }
+
+    impl ChangingDiag {
+        fn new(answers: Vec<Vec<DiagSocket>>, delay: Duration) -> Self {
+            Self {
+                answers: Mutex::new(answers.into()),
+                delay,
+            }
+        }
+    }
+
+    impl Diag for ChangingDiag {
+        fn tcp(&self, v6: bool, states: u32) -> std::io::Result<Vec<DiagSocket>> {
+            std::thread::sleep(self.delay);
+            let mut answers = self.answers.lock().unwrap();
+            let answer = if answers.len() > 1 {
+                answers.pop_front().unwrap_or_default()
+            } else {
+                answers.front().cloned().unwrap_or_default()
+            };
+            Ok(answer
+                .into_iter()
+                .filter(|s| s.remote.is_ipv6() == v6 && states & (1 << s.state) != 0)
+                .collect())
+        }
+    }
+
+    #[test]
+    fn a_client_that_closed_before_the_second_pass_is_gone_and_roots_are_not_read() {
+        // The proxy's client (busybox wget) reads its 403 and closes between the dump and the
+        // scan: the first pass finds no holder, and the socket is no longer anyone's. Reading
+        // every root process of a busy VM after that passed the scan's bound and said
+        // `unreadable`; the socket is looked at again first.
+        let client = DiagSocket {
+            local: addr("127.0.0.1:51000"),
+            remote: addr("127.0.0.1:3128"),
+            state: 1,
+            uid: UID,
+            inode: 778,
+        };
+        let mut all: Vec<(u32, FakeProcess)> = (300..400)
+            .map(|pid| {
+                (
+                    pid,
+                    FakeProcess {
+                        uids: [0, 0],
+                        name: "kworker",
+                        ppid: 2,
+                        ..FakeProcess::sandbox("/usr/sbin/x", (8, 8), b"", &[])
+                    },
+                )
+            })
+            .collect();
+        all.push((
+            4242,
+            FakeProcess::sandbox("/usr/bin/sleep", (5, 200), b"sleep", &[]),
+        ));
+        let procfs = Arc::new(FakeProc {
+            root_status: Duration::from_millis(2),
+            ..FakeProc::with(&all)
+        });
+        let a = Attributor::with(
+            UID,
+            3128,
+            Layout::under(Path::new("/mnt/sandbox")),
+            None,
+            Arc::new(ChangingDiag::new(
+                vec![vec![client], vec![]],
+                Duration::ZERO,
+            )),
+            procfs.clone(),
+        );
+        let subject = Subject::ProxyClient { peer_port: 51_000 };
+        assert_eq!(
+            attribute(&a, subject, false),
+            TripProcess::unattributed(Unattributed::Gone)
+        );
+        assert_eq!(
+            *procfs.root_status_reads.lock().unwrap(),
+            0,
+            "no root process is read for a socket nobody holds"
+        );
+        // Still held (a non-dumpable client): the second pass runs and finds it.
+        let hidden = FakeProcess {
+            dumpable: false,
+            ..FakeProcess::sandbox("/usr/bin/wget", (5, 300), b"wget", &[778])
+        };
+        let a = Attributor::with(
+            UID,
+            3128,
+            Layout::under(Path::new("/mnt/sandbox")),
+            None,
+            Arc::new(ChangingDiag::new(vec![vec![client]], Duration::ZERO)),
+            Arc::new(FakeProc::with(&[(4243, hidden)])),
+        );
+        assert_eq!(
+            attribute(&a, subject, false),
+            named("wget", ProcessOrigin::Image, b"wget", true)
+        );
+    }
+
+    #[test]
+    fn an_ancestry_the_kill_broke_is_never_read_as_outside_the_jail() {
+        // The kill took nsjail first: the jail's init (11) is reparented to the VM's init while
+        // its children still run. After the kill that is no evidence of an escape.
+        let reparented = || {
+            let procfs = FakeProc::with(&[(
+                4242,
+                FakeProcess::sandbox("/bin/busybox", (5, 100), b"bb", &[777]),
+            )]);
+            procfs.processes.lock().unwrap().get_mut(&11).unwrap().ppid = 1;
+            procfs.processes.lock().unwrap().remove(&10);
+            procfs
+        };
+        let a = attributor(reparented(), vec![decoy_socket(UID)]);
+        assert_eq!(
+            attribute(&a, decoy(), true),
+            TripProcess::unattributed(Unattributed::Late),
+            "after the kill a broken ancestry is the kill's doing, never `jail: false`"
+        );
+        // Before any kill the same ancestry is a process reparented away from the jail.
+        let a = attributor(reparented(), vec![decoy_socket(UID)]);
+        assert_eq!(
+            attribute(&a, decoy(), false),
+            named("busybox", ProcessOrigin::Image, b"bb", false)
+        );
+        // An ancestry that reaches nsjail is the jail's, whenever it is read.
+        let a = attributor(
+            FakeProc::with(&[(
+                4242,
+                FakeProcess::sandbox("/bin/busybox", (5, 100), b"bb", &[777]),
+            )]),
+            vec![decoy_socket(UID)],
+        );
+        assert_eq!(
+            attribute(&a, decoy(), true),
+            named("busybox", ProcessOrigin::Image, b"bb", true)
+        );
+    }
+
+    #[test]
+    fn a_chaff_use_dumps_both_families_at_once() {
+        // A chaff port names no address, so both families are dumped: side by side, so the
+        // lookup costs one dump's time, not two (each walks the whole established hash).
+        let syn = DiagSocket {
+            local: addr("127.0.0.1:52000"),
+            remote: addr("127.0.0.1:63019"),
+            state: TCP_SYN_SENT,
+            uid: UID,
+            inode: 779,
+        };
+        let a = Attributor::with(
+            UID,
+            3128,
+            Layout::under(Path::new("/mnt/sandbox")),
+            None,
+            Arc::new(ChangingDiag::new(
+                vec![vec![syn]],
+                Duration::from_millis(150),
+            )),
+            Arc::new(FakeProc::with(&[(
+                4242,
+                FakeProcess::sandbox("/usr/bin/python3", (5, 100), b"py", &[779]),
+            )])),
+        );
+        let started = Instant::now();
+        let process = attribute(
+            &a,
+            Subject::Destination {
+                address: None,
+                port: 63_019,
+            },
+            false,
+        );
+        let took = started.elapsed();
+        assert_eq!(process, named("python3", ProcessOrigin::Image, b"py", true));
+        assert!(
+            took < Duration::from_millis(280),
+            "the two dumps ran one after the other: {took:?}"
         );
     }
 

@@ -181,7 +181,10 @@ On the VM, in this order, under `enforce`:
    flowing until the cut lands, about 50 ms);
 2. the guest replaces the sandbox uid's table with a drop of everything, in one `nft`
    transaction (the jail and the proxy are cut; the guest's own path to the broker is root's);
-3. it kills every process of the sandbox uid;
+3. it kills every process of the sandbox uid; with attribution on (below, `process=`), the kill
+   first waits until the guest has looked up which process holds the trap's socket, at most
+   100 ms after the verdict, so that process is named before it is killed. The cut has landed
+   by then: nothing of the uid reaches the network while it waits;
 4. it flushes the workload's output with the final line, within two seconds;
 5. it reports `POST /v1/me/trip`, retrying with backoff, and waits at most 120 s for the
    broker's acknowledgement; then it tears down all the same, keeping the cut and the user, and
@@ -350,19 +353,31 @@ tripwire counts are a lower bound of what was reported, not a ledger
     removed after it was started), `anonymous` (run from memory, no file at all), `outside` (not
     from the sandbox at all: the VM's own binaries).
   - `jail=false` is a process of the sandbox user outside the jail: the escape the classes beyond the sandbox look for,
-    seen. Treat it as the most serious trip there is.
+    seen. Treat it as the most serious trip there is. It is only ever read before the kill: a
+    holder whose ancestry the kill had already broken is not named (`late`).
   - The name is the file's, which the workload chooses: a copy of `curl` named `git` reads
     `git`, with `origin=writable` and a hash that is not the image's `git`. Compare the hash
     with the image's own file before trusting the name. `invalid` is a name outside the
     grammar, or one with a bait value in it.
   - An interpreter is the identity of everything it runs: a trip from a script says `python3`
     or `node`, never the script.
-  - `unattributed(...)` says why no process is named, never a guess: `gone` (the client closed
-    before the guest looked, as a connect-and-close does, or the socket was not found), `late`
-    (the kill came first), `ambiguous` (holders of more than one executable), `unreadable` (the
-    guest's scan of `/proc` passed its bounds, or a read failed). A `denied` use is attributed
-    only when its connection is still waiting (a blocking connect the chain dropped), so
-    `gone` is common there.
+  - `unattributed(...)` says why no process is named, never a guess:
+    - `gone`: the guest looked before any kill and found no socket for the use, or nobody
+      holding it. A connect-and-close is `gone`, and so is a client of the proxy that reads its
+      `403` and closes at once (busybox `wget`): the proxy answers without waiting for the
+      lookup. A client that keeps its connection (keep-alive, `python3`) is named.
+    - `late`: the kill came first. Under `enforce` the kill waits, after the cut, until the
+      guest has looked the holders up, at most 100 ms after the verdict; `late` means the
+      lookup took longer than that.
+    - `ambiguous`: holders of more than one executable (a shell whose children inherit the
+      socket).
+    - `unreadable`: the guest's scan of `/proc` passed its bounds (4096 processes, 50 ms), a
+      read failed, nothing was ready when the report left (500 ms after the verdict), or, for a
+      use that ends nothing, four attributions were already under way.
+
+    A `denied` or chaff use is attributed only while its connection still waits (a connect the
+    chain dropped stays in `SYN_SENT`), so `gone` is common for a non-blocking connect the
+    workload gave up on.
   - Never shown or recorded: the command line, the path, the pid, the environment.
 
 With `kubectl`, as anyone who may `get` the sandbox:

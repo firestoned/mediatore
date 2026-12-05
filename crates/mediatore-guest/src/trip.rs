@@ -27,9 +27,12 @@
 //! With `traps.attribution` from the broker (ADR-0081) a use also names the executable that
 //! took the bait: a decider that knows the use's socket hands its [`Subject`] with the note,
 //! the attribution starts at once on a blocking thread of its own ([`crate::attrib`]), in
-//! parallel with the cut, and neither the cut nor the kill waits for it. The report of an event
-//! waits for its attribution at most [`crate::attrib::ATTRIBUTE_WITHIN`] from the verdict and
-//! then leaves with what is ready.
+//! parallel with the cut, which never waits for it. The kill of the run's end, which follows
+//! the cut, waits for the attribution's race-critical step (the holders found, their
+//! executables opened) at most [`crate::attrib::KILL_WAITS_WITHIN`] from the verdict, so a
+//! holder alive at the verdict is named before it is killed (ADR-0081 decision 1, amended
+//! 2026-12-04). The report of an event waits for its attribution at most
+//! [`crate::attrib::ATTRIBUTE_WITHIN`] from the verdict and then leaves with what is ready.
 //!
 //! Nothing here logs or reports a bait value, a path, a query, a header or a body: an event
 //! carries a kind, a trap's or a class's name and a target in the grammar of
@@ -239,6 +242,8 @@ enum Stage {
 pub struct Attribution {
     stage: tokio::sync::watch::Receiver<Stage>,
     deadline: Instant,
+    /// How long the kill of the run's end waits for the holders' lookup.
+    kill_until: Instant,
 }
 
 impl Attribution {
@@ -247,7 +252,21 @@ impl Attribution {
         Self {
             stage: tokio::sync::watch::channel(Stage::Done(process)).1,
             deadline,
+            kill_until: deadline,
         }
+    }
+
+    /// What the kill of the run's end waits for (ADR-0081 decision 1, amended 2026-12-04):
+    /// the holders looked up (or the attribution ended), at most until
+    /// [`crate::attrib::KILL_WAITS_WITHIN`] after the verdict. Never the hash. The cut has
+    /// already landed: nothing of the uid reaches the network while this waits.
+    pub async fn looked_up(&self) {
+        let mut stage = self.stage.clone();
+        let _ = tokio::time::timeout_at(
+            self.kill_until.min(self.deadline),
+            stage.wait_for(|s| !matches!(s, Stage::Looking)),
+        )
+        .await;
     }
 
     /// Wait until the holders of the socket were looked up (or the attribution ended), at most
@@ -696,7 +715,9 @@ impl Trips {
             return None;
         }
         let runtime = tokio::runtime::Handle::try_current().ok()?;
-        let deadline = Instant::now() + attributor.deadline();
+        let noted = Instant::now();
+        let deadline = noted + attributor.deadline();
+        let kill_until = noted + attributor.kill_wait();
         if !ending && self.shared.fold().attributed(&cause.key()) {
             return None;
         }
@@ -712,7 +733,11 @@ impl Trips {
         };
         let (tx, stage) = tokio::sync::watch::channel(Stage::Looking);
         let shared = self.shared.clone();
-        let until = deadline.into_std();
+        // The hash stops early enough that the identity is ready when the report leaves.
+        let until = deadline
+            .into_std()
+            .checked_sub(crate::attrib::HASH_SLACK)
+            .unwrap_or_else(|| deadline.into_std());
         runtime.spawn_blocking(move || {
             let _place = place;
             // "The kill came first": the supervision was signalled, which it kills on.
@@ -726,7 +751,11 @@ impl Trips {
             };
             tx.send_replace(Stage::Done(process));
         });
-        Some(Attribution { stage, deadline })
+        Some(Attribution {
+            stage,
+            deadline,
+            kill_until,
+        })
     }
 
     /// The mode this tripwire runs under.
@@ -956,6 +985,12 @@ async fn decide(
         let effect = shared.effect_of(&cause);
         let containment_ms = if ends {
             let ms = cut(nft.as_ref(), &script, &cause, timing.cut).await;
+            // Cut, so nothing of the uid leaves the VM: the kill waits for the attribution's
+            // race-critical step, bounded, so the holder is named before it is killed
+            // (ADR-0081 decision 1, amended 2026-12-04). Without attribution, nothing waits.
+            if let Some(attribution) = &attribution {
+                attribution.looked_up().await;
+            }
             shared.signal(&cause);
             tracing::error!(
                 kind = cause.kind.as_str(),
@@ -3081,8 +3116,8 @@ table inet mediatore_sandbox {\n  chain output {\n    type filter hook output pr
         tripped(&mut wire).await;
         let signalled = started.elapsed();
         assert!(
-            signalled < Duration::from_millis(150),
-            "the cut and the signal waited for the attribution: {signalled:?}"
+            signalled < crate::attrib::KILL_WAITS_WITHIN + Duration::from_millis(100),
+            "the kill waited for the attribution past its bound: {signalled:?}"
         );
         let posts = sink.after(1).await;
         let sent = sink.at.lock().unwrap()[0].duration_since(started);
@@ -3091,7 +3126,11 @@ table inet mediatore_sandbox {\n  chain output {\n    type filter hook output pr
             "the report waits for the attribution, at most its bound: {sent:?}"
         );
         let event = &posts[0].events[0];
-        assert!(event.containment_ms.is_some(), "contained and measured");
+        let cut = event.containment_ms.expect("contained and measured");
+        assert!(
+            u128::from(cut) < crate::attrib::KILL_WAITS_WITHIN.as_millis(),
+            "the cut never waits for the attribution: {cut} ms"
+        );
         assert_eq!(
             event.process,
             Some(TripProcess::unattributed(Unattributed::Unreadable)),
@@ -3205,5 +3244,200 @@ table inet mediatore_sandbox {\n  chain output {\n    type filter hook output pr
         assert_eq!(port.len(), 1, "{events:?}");
         assert_eq!(port[0].count, 2);
         assert!(matches!(port[0].process, Some(TripProcess::Attributed(_))));
+    }
+
+    /// The decoy's client and its holder, both gone the moment the kill lands (`killed`): what
+    /// the kernel does to a process the supervision kills, and to the socket it held.
+    struct Killable {
+        killed: Arc<std::sync::atomic::AtomicBool>,
+        delay: Duration,
+    }
+
+    impl Killable {
+        fn gone(&self) -> bool {
+            self.killed.load(Ordering::SeqCst)
+        }
+    }
+
+    impl crate::attrib::Diag for Killable {
+        fn tcp(&self, v6: bool, states: u32) -> std::io::Result<Vec<crate::attrib::DiagSocket>> {
+            std::thread::sleep(self.delay);
+            if self.gone() {
+                return Ok(vec![]);
+            }
+            DecoyDiag(Duration::ZERO).tcp(v6, states)
+        }
+    }
+
+    impl crate::attrib::Proc for Killable {
+        fn pids(&self) -> std::io::Result<Vec<u32>> {
+            OneProcess.pids()
+        }
+        fn owner(&self, pid: u32) -> std::io::Result<u32> {
+            if self.gone() {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            OneProcess.owner(pid)
+        }
+        fn status(&self, pid: u32) -> std::io::Result<crate::attrib::ProcStatus> {
+            OneProcess.status(pid)
+        }
+        fn sockets(&self, pid: u32, until: std::time::Instant) -> std::io::Result<Vec<u64>> {
+            OneProcess.sockets(pid, until)
+        }
+        fn exe(&self, pid: u32) -> std::io::Result<crate::attrib::OpenedExe> {
+            OneProcess.exe(pid)
+        }
+        fn ns(&self, pid: Option<u32>, kind: &str) -> std::io::Result<u64> {
+            OneProcess.ns(pid, kind)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_kill_waits_for_the_holders_lookup_at_most_its_bound() {
+        // A lookup slower than the cut (on the pool's VMs the cut is 18 to 65 ms and the
+        // lookup about as long): the kill used to land first and the trip said `late` with
+        // the holder alive until then. The kill now waits for the lookup, never for the hash.
+        for (lookup, kill_waits, named) in [
+            (
+                Duration::from_millis(60),
+                crate::attrib::KILL_WAITS_WITHIN,
+                true,
+            ),
+            (Duration::from_millis(60), Duration::ZERO, false),
+        ] {
+            let sink = Recorder::answering([]);
+            let wire = armed(
+                TripMode::Enforce,
+                DeniedSwitches::default(),
+                sink.clone(),
+                Arc::new(FakeNft::default()),
+            );
+            let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let kernel = Arc::new(Killable {
+                killed: killed.clone(),
+                delay: lookup,
+            });
+            wire.trips.attribute_with(
+                Attributor::with(
+                    1234,
+                    3128,
+                    crate::attrib::Layout::under(Path::new("/mnt/sandbox")),
+                    None,
+                    kernel.clone(),
+                    kernel,
+                )
+                .kill_waits(kill_waits),
+            );
+            // The supervision: kills on the signal.
+            let mut signal = wire.tripped.clone();
+            let kill = tokio::spawn(async move {
+                let _ = signal.wait_for(Option::is_some).await;
+                killed.store(true, Ordering::SeqCst);
+            });
+            let started = Instant::now();
+            assert!(
+                wire.trips
+                    .note_from(cause(), Some(decoy_subject()))
+                    .is_some()
+            );
+            kill.await.unwrap();
+            let signalled = started.elapsed();
+            let posts = sink.after(1).await;
+            let event = &posts[0].events[0];
+            if named {
+                assert!(
+                    signalled >= lookup && signalled < kill_waits + Duration::from_millis(100),
+                    "the kill waited for the lookup and no longer: {signalled:?}"
+                );
+                assert!(
+                    matches!(&event.process, Some(TripProcess::Attributed(p)) if p.exe == "nc"),
+                    "{:?}",
+                    event.process
+                );
+            } else {
+                assert_eq!(
+                    event.process,
+                    Some(TripProcess::unattributed(Unattributed::Late)),
+                    "with no wait the kill comes first"
+                );
+            }
+        }
+    }
+
+    /// An executable that takes `0` to read each byte: a large file on a slow disk.
+    struct SlowFile(Duration);
+
+    impl std::io::Read for SlowFile {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::thread::sleep(self.0);
+            buf[0] = 0;
+            Ok(1)
+        }
+    }
+
+    struct SlowExe;
+
+    impl crate::attrib::Proc for SlowExe {
+        fn pids(&self) -> std::io::Result<Vec<u32>> {
+            OneProcess.pids()
+        }
+        fn owner(&self, pid: u32) -> std::io::Result<u32> {
+            OneProcess.owner(pid)
+        }
+        fn status(&self, pid: u32) -> std::io::Result<crate::attrib::ProcStatus> {
+            OneProcess.status(pid)
+        }
+        fn sockets(&self, pid: u32, until: std::time::Instant) -> std::io::Result<Vec<u64>> {
+            OneProcess.sockets(pid, until)
+        }
+        fn exe(&self, pid: u32) -> std::io::Result<crate::attrib::OpenedExe> {
+            Ok(crate::attrib::OpenedExe {
+                reader: Box::new(SlowFile(Duration::from_millis(20))),
+                ..OneProcess.exe(pid)?
+            })
+        }
+        fn ns(&self, pid: Option<u32>, kind: &str) -> std::io::Result<u64> {
+            OneProcess.ns(pid, kind)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_holder_found_whose_hash_runs_out_of_time_is_named_without_its_hash() {
+        // The holder was found and its executable opened; only the hash outlasts the report's
+        // bound. The report names it without `sha256`, never `unreadable`.
+        let sink = Recorder::answering([]);
+        let mut wire = armed(
+            TripMode::Enforce,
+            DeniedSwitches::default(),
+            sink.clone(),
+            Arc::new(FakeNft::default()),
+        );
+        wire.trips.attribute_with(
+            Attributor::with(
+                1234,
+                3128,
+                crate::attrib::Layout::under(Path::new("/mnt/sandbox")),
+                None,
+                Arc::new(DecoyDiag(Duration::ZERO)),
+                Arc::new(SlowExe),
+            )
+            .within(Duration::from_millis(200)),
+        );
+        assert!(
+            wire.trips
+                .note_from(cause(), Some(decoy_subject()))
+                .is_some()
+        );
+        tripped(&mut wire).await;
+        let posts = sink.after(1).await;
+        assert!(
+            matches!(
+                &posts[0].events[0].process,
+                Some(TripProcess::Attributed(p)) if p.exe == "nc" && p.sha256.is_none()
+            ),
+            "{:?}",
+            posts[0].events[0].process
+        );
     }
 }
