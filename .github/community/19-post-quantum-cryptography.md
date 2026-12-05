@@ -3,7 +3,7 @@
 
 # 19: Post-quantum cryptography everywhere
 
-**Status: in progress** (S-7, notaio's bundles, built 2026-12-04: [ADR-0085](../../docs/adr/0085-notaios-hybrid-bundle-signatures-an-algorithm-per-key-and-a-signature-requirement.md); opened 2026-12-03 with an audit of the tree at `c341693`). The rule is that every piece of
+**Status: in progress** (S-7, notaio's bundles, built 2026-12-04, `hybrid` the default since 2026-12-05: [ADR-0085](../../docs/adr/0085-notaios-hybrid-bundle-signatures-an-algorithm-per-key-and-a-signature-requirement.md); opened 2026-12-03 with an audit of the tree at `c341693`). The rule is that every piece of
 work in this repo is post-quantum or a recorded exception with a way out (`.claude/rules/post-quantum-cryptography.md`).
 The audit's answer: **key exchange and symmetric cryptography meet the rule today; signatures do not.** This roadmap
 is the path from there to no exception left, and its register is where every remaining classical path is written down.
@@ -47,7 +47,7 @@ can be forged only once a quantum computer exists, so no exposure for traffic re
 | S-4 | SVIDs and the CA chain above them: ECDSA or RSA from SPIRE (kind runs `ca_key_type: rsa-2048`; the upstream root in kind is EC P-384 with a ten-year life) | `dev/kind/spire/spire.yaml`, `dev/kind/spire/server-conf-patch.yaml`, `dev/kind/openbao-setup.sh`; the trust anchor of ADR-0031 | SPIRE 1.15.3 offers no post-quantum key type | SPIRE issues ML-DSA SVIDs; the long-lived root is the first key to move |
 | S-5 | The `x509pop` node certificate and the host intermediates: EC P-256, and the code refuses any other key type | `crates/mediatore-guest/src/nodecert.rs`, `crates/mediatore-spire/src/x509pop.rs`; ADR-0049 decision 3, ADR-0050 ("post-quantum is not decided here") | P-256 is the one type tested against the stock agent's `x509pop` plugin | Phase 2 makes the key type a parameter; the switch waits on the agent's plugin accepting ML-DSA |
 | S-6 | TPM attestation: an RSA endorsement key, endorsement certificates signed by a classical CA | `crates/mediatore-guest/src/identity.rs` (`tpm2_createek -G rsa`), `crates/mediatore-proto/src/ek.rs` (fails closed without an RSA EK), `deploy/spire-tpm/` | The vTPMs (swtpm, Cloud Hypervisor's) and the SPIRE tpm plugin implement classical TPM 2.0 key types | A TPM library revision with post-quantum keys is implemented by swtpm and by the plugin (to be confirmed at phase 3) |
-| S-7 | notaio's policy and audience bundles: under `policy.signatures: any`, the default, one valid signature is enough, so an Ed25519 signature alone is still admitted; and the kind tier signs Ed25519 alone | `crates/mediatore-policy/src/lib.rs` (`trust`, `SignatureRequirement::Any` by default); `policy.signatures` in the broker's config; the transit key in `dev/kind/notaio-install.sh` | Since 2026-12-04 ([ADR-0085](../../docs/adr/0085-notaios-hybrid-bundle-signatures-an-algorithm-per-key-and-a-signature-requirement.md)) a deployment can require the hybrid; the default stays `any` so a broker upgraded before notaio signs hybrid keeps reading its bundles | notaio makes `Hybrid` its own default (its release N+1): the broker's default moves to `hybrid` with it; `dev/kind/notaio-install.sh` gains the ML-DSA-65 transit key and the policy tier runs once under `hybrid` |
+| S-7 | notaio's policy and audience bundles under `policy.signatures: any`, a written opt-in since 2026-12-05 (the default is `hybrid`): one valid signature is enough, so an Ed25519 signature alone is still admitted | `crates/mediatore-policy/src/lib.rs` (`trust`; `From<TrustedKeys> for Trust` is `any`, for tests); `policy.signatures` in the broker's config (`hybrid_signatures` in `crates/mediatore/src/config.rs`) | Since 2026-12-04 ([ADR-0085](../../docs/adr/0085-notaios-hybrid-bundle-signatures-an-algorithm-per-key-and-a-signature-requirement.md)) a deployment can require the hybrid, and since 2026-12-05 (notaio v0.13.0) it is the default; `any` stays for a deployment between rollout steps 2 and 3, before every bundle carries both signatures | Every deployment reads hybrid bundles only: `any` is removed, and with it this row |
 | S-8 | Release artefacts: images signed keyless with Cosign, build provenance attestations | `.github/workflows/build.yaml`; the `cosign verify` in `docs/guides/deploying.md` | Sigstore's certificates and log are classical | Sigstore's public instance issues a post-quantum signature |
 | S-9 | The certificates of every TLS server that is not ours (the web PKI, a private PKI named by `ca_file`) | the roots in `crates/mediatore-proto/src/tls.rs` | The authorities issue classical certificates | The authorities issue post-quantum ones; nothing to build here, rustls already verifies ML-DSA |
 
@@ -128,9 +128,9 @@ every bump of the component's pin.
       ([ADR-0085](../../docs/adr/0085-notaios-hybrid-bundle-signatures-an-algorithm-per-key-and-a-signature-requirement.md),
       2026-12-04); checked against a live deployment's twelve hybrid bundles at all three rollout steps, with each
       half stripped and forged
-- [ ] **S-7, the default.** `signatures: hybrid` the default when notaio makes `Hybrid` its own (its release
-      N+1), with an upgrade note; the kind policy tier under `hybrid` (`dev/kind/notaio-install.sh` gains the
-      ML-DSA-65 transit key)
+- [x] **S-7, the default.** `signatures: hybrid` the default since 2026-12-05, with the pin to notaio v0.13.0
+      (its `Hybrid` default), the upgrade note in the deploying and policy bundle guides; the kind tiers trust both
+      of notaio's keys under the default (`dev/kind/notaio-install.sh` creates the ML-DSA-65 transit key)
 - [ ] **S-6.** The TPM: a post-quantum endorsement key once swtpm and the SPIRE tpm plugin implement one; until
       then, state plainly that attestation is classical. `make kind-e2e-tpm` on the build host for every step
 - [ ] **S-1, S-2, S-3.** The identity providers: Dex and Entra publishing post-quantum keys; our tokens signed with

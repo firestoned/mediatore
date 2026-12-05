@@ -751,11 +751,12 @@ pub struct PolicySection {
     /// cluster. List two versions of the key while notaio re-signs during a rotation.
     #[serde(default)]
     pub trusted_keys: Vec<mediatore_policy::TrustedKey>,
-    /// Which signatures a bundle must carry (ADR-0085 decision 2): `any` (the default), one
-    /// valid signature from a trusted key, or `hybrid`, a valid Ed25519 **and** a valid
-    /// ML-DSA-65 signature, each from a trusted key. `hybrid` needs a trusted key of each
-    /// algorithm, or the start is refused. Policy and audience bundles alike.
-    #[serde(default)]
+    /// Which signatures a bundle must carry (ADR-0085 decision 2): `hybrid` (the default since
+    /// notaio v0.13.0), a valid Ed25519 **and** a valid ML-DSA-65 signature, each from a
+    /// trusted key, or `any`, one valid signature from a trusted key. `hybrid` needs a trusted
+    /// key of each algorithm, or the start is refused. Policy and audience bundles alike. The
+    /// default is written here, not inherited from notaio's, so a notaio release never moves it.
+    #[serde(default = "hybrid_signatures")]
     pub signatures: mediatore_policy::SignatureRequirement,
     /// Namespaces whose bundle `ConfigMap`s are read (decision 3). Empty means
     /// `[sandboxes.namespace]`, filled in at load.
@@ -806,6 +807,11 @@ pub struct PolicySection {
     /// the guest with the mode. An unknown class or value does not start.
     #[serde(default)]
     pub traps_denied: DeniedSwitches,
+}
+
+/// `policy.signatures` when left out (ADR-0085): both halves of notaio's hybrid signature.
+fn hybrid_signatures() -> mediatore_policy::SignatureRequirement {
+    mediatore_policy::SignatureRequirement::Hybrid
 }
 
 /// The `tripwires` section (ADR-0070 decision 7): what each class decided past the jail does,
@@ -954,7 +960,9 @@ pub enum TrapCatalogueSource {
     /// An operator's JSON `TrapCatalogue`, unsigned, mounted from a Secret of the broker's
     /// namespace.
     File,
-    /// A `SandboxTrapCatalogue` signed by notaio. Decided and not built: refused at start.
+    /// A `SandboxTrapCatalogue` signed by notaio (notaio ADR-0033), read from the Secret
+    /// `<name>-traps` in notaio's namespace, verified under `policy.trusted_keys` and held to
+    /// the floor `traps/<name>`.
     Bundle,
 }
 
@@ -962,11 +970,17 @@ pub enum TrapCatalogueSource {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrapCatalogueSection {
-    /// `file` (built) or `bundle` (not built yet, refused).
+    /// `file` or `bundle`.
     pub source: TrapCatalogueSource,
     /// Under `source: file`, the JSON catalogue's path.
     #[serde(default)]
     pub file: Option<PathBuf>,
+    /// Under `source: bundle`, notaio's namespace, where the catalogue's Secret is.
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Under `source: bundle`, the `SandboxTrapCatalogue`'s name; the Secret is `<name>-traps`.
+    #[serde(default)]
+    pub name: Option<String>,
     /// The slice key (decision 4): 32 raw bytes or 64 hex characters, from the Secret
     /// `mediatore-traps-slice`. Required with any source.
     #[serde(default)]
@@ -1994,24 +2008,64 @@ impl Config {
         Ok(wired)
     }
 
-    /// ADR-0080 decision 2: `tripwires.catalogue` names a source that is built, with what that
-    /// source needs, and a slice key.
+    /// ADR-0080 decision 2: `tripwires.catalogue` names a source with what that source needs,
+    /// and nothing the other source takes, and a slice key.
     ///
     /// # Errors
-    /// `source: bundle` (decided, not built: it needs a notaio kind); `source: file` with no
-    /// `file`; no `slice_key_file`. Each names the key.
+    /// `source: file` with no `file`, or with `namespace` or `name`; `source: bundle` with
+    /// `file`, without a `namespace` or `name` of the right shape, or without
+    /// `policy.trusted_keys`; no `slice_key_file`. Each names the key.
     pub fn check_trap_catalogue(&self) -> anyhow::Result<()> {
+        /// `<name>-traps` must itself be a label.
+        const MAX_CATALOGUE_NAME: usize = 63 - mediatore_policy::TRAP_CATALOGUE_OBJECT_SUFFIX.len();
         let Some(c) = &self.tripwires.catalogue else {
             return Ok(());
         };
         match c.source {
-            TrapCatalogueSource::Bundle => anyhow::bail!(
-                "tripwires.catalogue.source: bundle is not built yet: it needs a SandboxTrapCatalogue kind signed by notaio, which notaio does not carry; use source: file with the catalogue mounted from a Secret of the broker's namespace (ADR-0080 decision 2)"
-            ),
-            TrapCatalogueSource::File if c.file.is_none() => anyhow::bail!(
-                "tripwires.catalogue.file: source: file needs the path of the JSON catalogue (ADR-0080 decision 2)"
-            ),
-            TrapCatalogueSource::File => {}
+            TrapCatalogueSource::File => {
+                if c.file.is_none() {
+                    anyhow::bail!(
+                        "tripwires.catalogue.file: source: file needs the path of the JSON catalogue (ADR-0080 decision 2)"
+                    );
+                }
+                if c.namespace.is_some() || c.name.is_some() {
+                    anyhow::bail!(
+                        "tripwires.catalogue.namespace and .name belong to source: bundle; source: file reads only tripwires.catalogue.file (ADR-0080 decision 2)"
+                    );
+                }
+            }
+            TrapCatalogueSource::Bundle => {
+                if c.file.is_some() {
+                    anyhow::bail!(
+                        "tripwires.catalogue.file belongs to source: file; source: bundle reads notaio's Secret named by tripwires.catalogue.namespace and .name (ADR-0080 decision 2)"
+                    );
+                }
+                if !c
+                    .namespace
+                    .as_deref()
+                    .is_some_and(mediatore_proto::is_dns_label)
+                {
+                    anyhow::bail!(
+                        "tripwires.catalogue.namespace: source: bundle needs notaio's namespace, a namespace name (ADR-0080 decision 2)"
+                    );
+                }
+                if !c.name.as_deref().is_some_and(|n| {
+                    n.len() <= MAX_CATALOGUE_NAME && mediatore_proto::is_dns_label(n)
+                }) {
+                    anyhow::bail!(
+                        "tripwires.catalogue.name: source: bundle needs the SandboxTrapCatalogue's name, a label of at most {MAX_CATALOGUE_NAME} characters (the Secret is <name>-traps; ADR-0080 decision 2)"
+                    );
+                }
+                if self
+                    .policy
+                    .as_ref()
+                    .is_none_or(|p| p.trusted_keys.is_empty())
+                {
+                    anyhow::bail!(
+                        "tripwires.catalogue.source: bundle verifies under policy.trusted_keys, which lists no key: add the policy section with notaio's key (ADR-0080 decision 2)"
+                    );
+                }
+            }
         }
         if c.slice_key_file.is_none() {
             anyhow::bail!(
@@ -2019,6 +2073,45 @@ impl Config {
             );
         }
         Ok(())
+    }
+
+    /// Under `source: bundle`: notaio's namespace, the catalogue's name, the slice key and the
+    /// trusted keys, for the broker to read the bundle once it has a store and a cluster client
+    /// (`main.rs`). `None` without a catalogue or under `source: file`.
+    ///
+    /// # Errors
+    /// [`Self::check_trap_catalogue`]'s refusals; the slice key or the trusted keys cannot be
+    /// read.
+    pub fn trap_catalogue_bundle(
+        &self,
+    ) -> anyhow::Result<
+        Option<(
+            String,
+            String,
+            mediatore_api::trapslice::SliceKey,
+            mediatore_policy::Trust,
+        )>,
+    > {
+        self.check_trap_catalogue()?;
+        let Some(c) = self
+            .tripwires
+            .catalogue
+            .as_ref()
+            .filter(|c| c.source == TrapCatalogueSource::Bundle)
+        else {
+            return Ok(None);
+        };
+        let (Some(ns), Some(name), Some(key_file), Some(policy)) =
+            (&c.namespace, &c.name, &c.slice_key_file, &self.policy)
+        else {
+            anyhow::bail!("tripwires.catalogue: checked above");
+        };
+        let key = mediatore_api::trapslice::SliceKey::from_file(key_file).map_err(|why| {
+            anyhow::anyhow!("tripwires.catalogue.slice_key_file: {why} (ADR-0080 decision 4)")
+        })?;
+        let trust = mediatore_policy::trust(&policy.trusted_keys, policy.signatures)
+            .map_err(|e| anyhow::anyhow!("policy.trusted_keys: {e} (ADR-0080 decision 2)"))?;
+        Ok(Some((ns.clone(), name.clone(), key, trust)))
     }
 
     /// The deployment's catalogue and its slice key, read and validated (ADR-0080 decision
@@ -2033,7 +2126,13 @@ impl Config {
     ) -> anyhow::Result<Option<mediatore_api::trapslice::DeploymentCatalogue>> {
         use mediatore_api::trapslice::{DeploymentCatalogue, SliceKey};
         self.check_trap_catalogue()?;
-        let Some(c) = &self.tripwires.catalogue else {
+        // The bundle source is read by `main.rs` once the store and the cluster client exist.
+        let Some(c) = self
+            .tripwires
+            .catalogue
+            .as_ref()
+            .filter(|c| c.source == TrapCatalogueSource::File)
+        else {
             return Ok(None);
         };
         let (Some(file), Some(key_file)) = (&c.file, &c.slice_key_file) else {
@@ -3700,6 +3799,15 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
             .clone()
     }
 
+    /// notaio's two keys as a `trusted_keys` flow list, Ed25519 then ML-DSA-65: what a
+    /// `policy` section needs under the default `signatures: hybrid` (ADR-0085).
+    fn trusted_keys() -> String {
+        let (ed, ml) = hybrid_conformance_keys();
+        format!(
+            "[{{ id: \"notaio:v1\", public_key: \"{ed}\" }}, {{ id: \"notaio-mldsa:v1\", algorithm: ml-dsa-65, public_key: \"{ml}\" }}]"
+        )
+    }
+
     fn with_policy(policy: &str) -> anyhow::Result<Config> {
         Config::parse(&format!("{BASE}dev_mode: true\n{policy}"))
     }
@@ -3711,17 +3819,22 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
 
     #[test]
     fn the_policy_section_takes_keys_and_defaults_to_the_sandbox_namespace() {
-        let k = conformance_key();
+        let (k, ml) = hybrid_conformance_keys();
         let cfg = with_policy(&format!(
-            "sandboxes: {{ namespace: team-a }}\npolicy:\n  trusted_keys:\n    - {{ id: \"notaio:v1\", public_key: \"{k}\" }}\n    - {{ id: \"notaio:v2\", public_key: \"{k}\" }}\n"
+            "sandboxes: {{ namespace: team-a }}\npolicy:\n  trusted_keys:\n    - {{ id: \"notaio:v1\", public_key: \"{k}\" }}\n    - {{ id: \"notaio:v2\", public_key: \"{k}\" }}\n    - {{ id: \"notaio-mldsa:v1\", algorithm: ml-dsa-65, public_key: \"{ml}\" }}\n"
         ))
         .unwrap();
         let p = cfg.policy.unwrap();
-        assert_eq!(p.trusted_keys.len(), 2, "two versions during a rotation");
+        assert_eq!(
+            p.trusted_keys.len(),
+            3,
+            "two Ed25519 versions during a rotation"
+        );
         assert_eq!(p.namespaces, ["team-a"]);
 
         let cfg = with_policy(&format!(
-            "policy:\n  trusted_keys: [{{ id: \"notaio:v1\", public_key: \"{k}\" }}]\n  namespaces: [sandboxes, team-b]\n"
+            "policy:\n  trusted_keys: {}\n  namespaces: [sandboxes, team-b]\n",
+            trusted_keys()
         ))
         .unwrap();
         assert_eq!(cfg.policy.unwrap().namespaces, ["sandboxes", "team-b"]);
@@ -3730,8 +3843,8 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
     #[test]
     fn the_policy_egress_switch_defaults_to_shadow_and_refuses_a_misspelling() {
         use mediatore_claims::policy::EgressMode;
-        let k = conformance_key();
-        let keys = format!("  trusted_keys: [{{ id: \"notaio:v1\", public_key: \"{k}\" }}]\n");
+        let k = trusted_keys();
+        let keys = format!("  trusted_keys: {k}\n");
         let default = with_policy(&format!("policy:\n{keys}")).unwrap();
         assert_eq!(default.policy.unwrap().egress, EgressMode::Shadow);
         let on = with_policy(&format!("policy:\n{keys}  egress: enforce\n")).unwrap();
@@ -3743,8 +3856,8 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
     #[test]
     fn the_policy_audiences_switch_defaults_to_shadow_and_is_independent_of_the_egress_switch() {
         use mediatore_claims::policy::EgressMode;
-        let k = conformance_key();
-        let keys = format!("  trusted_keys: [{{ id: \"notaio:v1\", public_key: \"{k}\" }}]\n");
+        let k = trusted_keys();
+        let keys = format!("  trusted_keys: {k}\n");
         let default = with_policy(&format!("policy:\n{keys}"))
             .unwrap()
             .policy
@@ -3765,8 +3878,8 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
     #[test]
     fn the_policy_follow_switch_defaults_to_shadow_and_refuses_an_unknown_value() {
         use mediatore_claims::policy::EgressMode;
-        let k = conformance_key();
-        let keys = format!("  trusted_keys: [{{ id: \"notaio:v1\", public_key: \"{k}\" }}]\n");
+        let k = trusted_keys();
+        let keys = format!("  trusted_keys: {k}\n");
         let default = with_policy(&format!("policy:\n{keys}"))
             .unwrap()
             .policy
@@ -3786,8 +3899,8 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
     #[test]
     fn the_policy_eligibility_switch_defaults_to_off_and_enforce_does_not_start() {
         use mediatore_claims::eligibility::EligibilityMode;
-        let k = conformance_key();
-        let keys = format!("  trusted_keys: [{{ id: \"notaio:v1\", public_key: \"{k}\" }}]\n");
+        let k = trusted_keys();
+        let keys = format!("  trusted_keys: {k}\n");
         let default = with_policy(&format!("policy:\n{keys}"))
             .unwrap()
             .policy
@@ -3820,8 +3933,10 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
 
     #[test]
     fn a_bad_policy_section_refuses_the_start() {
-        let k = conformance_key();
+        let (k, m) = hybrid_conformance_keys();
         let key = format!("{{ id: \"notaio:v1\", public_key: \"{k}\" }}");
+        let ml =
+            format!("{{ id: \"notaio-mldsa:v1\", algorithm: ml-dsa-65, public_key: \"{m}\" }}");
         for (policy, why) in [
             ("policy: { trusted_keys: [] }\n".to_string(), "must list"),
             (
@@ -3833,15 +3948,15 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
                 "is 32 bytes, not 3",
             ),
             (
-                format!("policy: {{ trusted_keys: [{key}, {key}] }}\n"),
+                format!("policy: {{ trusted_keys: [{key}, {key}, {ml}] }}\n"),
                 "twice",
             ),
             (
-                format!("policy: {{ trusted_keys: [{key}], namespaces: [Team_A] }}\n"),
+                format!("policy: {{ trusted_keys: [{key}, {ml}], namespaces: [Team_A] }}\n"),
                 "namespace name",
             ),
             (
-                format!("policy: {{ trusted_keys: [{key}], namespaces: [a, a] }}\n"),
+                format!("policy: {{ trusted_keys: [{key}, {ml}], namespaces: [a, a] }}\n"),
                 "listed twice",
             ),
         ] {
@@ -3868,7 +3983,8 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
         )
     }
 
-    /// ADR-0085: an algorithm per key (Ed25519 when left out) and `signatures`, `any` by default.
+    /// ADR-0085: an algorithm per key (Ed25519 when left out) and `signatures`, `hybrid` by
+    /// default since notaio v0.13.0 made `Hybrid` its own default.
     #[test]
     fn the_policy_section_reads_an_algorithm_per_key_and_a_signature_requirement() {
         use mediatore_policy::{SignatureAlgorithm, SignatureRequirement};
@@ -3877,26 +3993,44 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
         let ml_key =
             format!("{{ id: \"notaio-mldsa:v1\", algorithm: ml-dsa-65, public_key: \"{ml}\" }}");
 
-        let cfg = with_policy(&format!("policy: {{ trusted_keys: [{ed_key}] }}\n")).unwrap();
-        let p = cfg.policy.unwrap();
-        assert_eq!(p.signatures, SignatureRequirement::Any);
-        assert_eq!(p.trusted_keys[0].algorithm, SignatureAlgorithm::Ed25519);
-
-        // Step 1 of the rollout (decision 4): the ML-DSA-65 key trusted, one signature enough.
+        // The default: both halves required, so both keys are trusted.
         let cfg = with_policy(&format!(
             "policy: {{ trusted_keys: [{ed_key}, {ml_key}] }}\n"
         ))
         .unwrap();
         let p = cfg.policy.unwrap();
-        assert_eq!(p.signatures, SignatureRequirement::Any);
+        assert_eq!(p.signatures, SignatureRequirement::Hybrid);
+        assert_eq!(p.trusted_keys[0].algorithm, SignatureAlgorithm::Ed25519);
         assert_eq!(p.trusted_keys[1].algorithm, SignatureAlgorithm::MlDsa65);
 
-        // Step 2: both halves required.
+        // `any`, said out loud: one valid signature from a trusted key is enough.
         let cfg = with_policy(&format!(
-            "policy: {{ trusted_keys: [{ed_key}, {ml_key}], signatures: hybrid }}\n"
+            "policy: {{ trusted_keys: [{ed_key}, {ml_key}], signatures: any }}\n"
         ))
         .unwrap();
-        assert_eq!(cfg.policy.unwrap().signatures, SignatureRequirement::Hybrid);
+        assert_eq!(cfg.policy.unwrap().signatures, SignatureRequirement::Any);
+    }
+
+    /// ADR-0085, the default moved with notaio v0.13.0: notaio's Ed25519 key alone, with no
+    /// `signatures`, refuses the start; the same key under `signatures: any` still starts.
+    #[test]
+    fn an_ed25519_key_alone_refuses_the_start_unless_signatures_is_any() {
+        use mediatore_policy::SignatureRequirement;
+        let (ed, _) = hybrid_conformance_keys();
+        let ed_key = format!("{{ id: \"notaio:v1\", public_key: \"{ed}\" }}");
+        let err = format!(
+            "{:#}",
+            with_policy(&format!("policy: {{ trusted_keys: [{ed_key}] }}\n")).unwrap_err()
+        );
+        assert!(
+            err.contains("none is ml-dsa-65") && err.contains("ADR-0085"),
+            "{err}"
+        );
+        let cfg = with_policy(&format!(
+            "policy: {{ trusted_keys: [{ed_key}], signatures: any }}\n"
+        ))
+        .unwrap();
+        assert_eq!(cfg.policy.unwrap().signatures, SignatureRequirement::Any);
     }
 
     #[test]
@@ -4402,12 +4536,12 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
 
     #[test]
     fn the_policy_namespaces_have_no_default_once_the_map_is_set() {
-        let k = conformance_key();
+        let k = trusted_keys();
         let err = refused(&format!(
-            "sandboxes:\n  namespaces:\n    team-a: {{ groups: [G] }}\npolicy:\n  trusted_keys: [{{ id: \"notaio:v1\", public_key: \"{k}\" }}]\n"
+            "sandboxes:\n  namespaces:\n    team-a: {{ groups: [G] }}\npolicy:\n  trusted_keys: {k}\n"
         ));
         assert!(err.contains("policy.namespaces must list"), "{err}");
-        let cfg = with(&format!("sandboxes:\n  namespaces:\n    team-a: {{ groups: [G] }}\npolicy:\n  trusted_keys: [{{ id: \"notaio:v1\", public_key: \"{k}\" }}]\n  namespaces: [team-a]\n")).unwrap();
+        let cfg = with(&format!("sandboxes:\n  namespaces:\n    team-a: {{ groups: [G] }}\npolicy:\n  trusted_keys: {k}\n  namespaces: [team-a]\n")).unwrap();
         assert_eq!(cfg.policy.unwrap().namespaces, ["team-a"]);
     }
 
@@ -4641,8 +4775,8 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
     /// A `policy` section reading `watched`, with `rest` appended under it (two-space indent).
     fn policy_reading(watched: &str, rest: &str) -> String {
         format!(
-            "policy:\n  trusted_keys: [{{ id: \"notaio:v1\", public_key: \"{}\" }}]\n  namespaces: [{watched}]\n{rest}",
-            conformance_key()
+            "policy:\n  trusted_keys: {}\n  namespaces: [{watched}]\n{rest}",
+            trusted_keys()
         )
     }
 
@@ -4699,8 +4833,8 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
         );
         // The default watched namespace (filled in at load) counts as watched.
         let cfg = with(&format!(
-            "policy:\n  trusted_keys: [{{ id: \"notaio:v1\", public_key: \"{}\" }}]\n  sources:\n    pool-ns: {{ namespaces: [sandboxes] }}\n",
-            conformance_key()
+            "policy:\n  trusted_keys: {}\n  sources:\n    pool-ns: {{ namespaces: [sandboxes] }}\n",
+            trusted_keys()
         ))
         .unwrap();
         assert_eq!(cfg.policy_sources().sources_of("pool-ns"), ["sandboxes"]);
@@ -5624,11 +5758,31 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
     }
 
     #[test]
-    fn a_catalogue_source_that_is_not_built_or_lacks_a_key_refuses_the_start() {
+    fn a_catalogue_source_that_lacks_what_it_needs_refuses_the_start() {
         for (section, why) in [
             (
                 "tripwires:\n  catalogue: { source: bundle, slice_key_file: /k }\n",
-                "tripwires.catalogue.source: bundle is not built yet",
+                "tripwires.catalogue.namespace: source: bundle needs",
+            ),
+            (
+                "tripwires:\n  catalogue: { source: bundle, namespace: notaio-system, slice_key_file: /k }\n",
+                "tripwires.catalogue.name: source: bundle needs",
+            ),
+            (
+                "tripwires:\n  catalogue: { source: bundle, namespace: notaio-system, name: Deployment, slice_key_file: /k }\n",
+                "tripwires.catalogue.name: source: bundle needs",
+            ),
+            (
+                "tripwires:\n  catalogue: { source: bundle, namespace: notaio-system, name: deployment, slice_key_file: /k }\n",
+                "tripwires.catalogue.source: bundle verifies under policy.trusted_keys",
+            ),
+            (
+                "tripwires:\n  catalogue: { source: bundle, namespace: notaio-system, name: deployment, file: /c, slice_key_file: /k }\n",
+                "tripwires.catalogue.file belongs to source: file",
+            ),
+            (
+                "tripwires:\n  catalogue: { source: file, file: /c, namespace: notaio-system, slice_key_file: /k }\n",
+                "belong to source: bundle",
             ),
             (
                 "tripwires:\n  catalogue: { source: file, slice_key_file: /k }\n",
@@ -5643,13 +5797,51 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
                 "unknown variant",
             ),
             (
-                "tripwires:\n  catalogue: { source: file, file: /c, slice_key_file: /k, name: x }\n",
+                "tripwires:\n  catalogue: { source: file, file: /c, slice_key_file: /k, path: x }\n",
                 "unknown field",
             ),
         ] {
             let refused = refused(section);
             assert!(refused.contains(why), "{section}: {refused}");
         }
+    }
+
+    #[test]
+    fn a_bundle_catalogue_is_configured_by_namespace_and_name_and_read_by_main_not_here() {
+        let (bdir, _) = catalogue_files(4);
+        let k = trusted_keys();
+        let cfg = with(&format!(
+            "policy:\n  trusted_keys: {k}\ntripwires:\n  catalogue:\n    source: bundle\n    namespace: notaio-system\n    name: deployment\n    slice_key_file: {}\n",
+            bdir.join("key").display()
+        ))
+        .unwrap();
+        // The file source's state is empty: the bundle is read once the store and the cluster
+        // client exist (main.rs).
+        assert!(cfg.tripwires().unwrap().catalogue.is_none());
+        let (ns, name, _key, trust) = cfg.trap_catalogue_bundle().unwrap().expect("bundle");
+        assert_eq!(
+            (ns.as_str(), name.as_str()),
+            ("notaio-system", "deployment")
+        );
+        assert_eq!(
+            trust.keys.ids().collect::<Vec<_>>(),
+            ["notaio-mldsa:v1", "notaio:v1"]
+        );
+        assert_eq!(
+            trust.signatures,
+            mediatore_policy::SignatureRequirement::Hybrid
+        );
+        // A file source has no bundle to read.
+        let (dir, section) = catalogue_files(4);
+        assert!(
+            with(&section)
+                .unwrap()
+                .trap_catalogue_bundle()
+                .unwrap()
+                .is_none()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&bdir).unwrap();
     }
 
     #[test]

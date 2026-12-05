@@ -15,19 +15,25 @@
 //! the key reach a log line. What is logged of a catalogue is its source, a short digest and
 //! the per-list counts.
 //!
-//! Built here: the `file` source (decision 2), an operator's JSON catalogue mounted from a
-//! Secret of the broker's namespace, re-read while the broker runs. The `bundle` source, signed
-//! by notaio, is decided and not built: it needs a notaio kind that does not exist yet.
+//! Two sources (decision 2), each read again every minute while the broker runs, a failure
+//! keeping the last good version: `file`, an operator's JSON catalogue mounted from a Secret of
+//! the broker's namespace, unsigned; and `bundle`, notaio's `SandboxTrapCatalogue` (notaio
+//! ADR-0033) read from the Secret `<name>-traps` in notaio's namespace, verified under the
+//! broker's trusted keys and held to the floor `traps/<name>` (decision 3) before it is served.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use aws_lc_rs::{digest, hmac};
+use futures::future::BoxFuture;
+use jiff::Timestamp;
+use mediatore_policy::{Envelope, TRAP_CATALOGUE_OBJECT_SUFFIX, Trust, admit_trap_catalogue};
 use mediatore_proto::Route;
 use mediatore_proto::trip::{
     CREDENTIAL_COUNT, PORT_COUNT, ROUTE_COUNT, TrapCatalogue, TrapGenerator, TrapsBody,
 };
+use mediatore_store::ClaimStore;
 use uuid::Uuid;
 
 /// The bytes of the slice key.
@@ -94,6 +100,8 @@ impl SliceKey {
 struct Held {
     catalogue: TrapCatalogue,
     digest: [u8; 32],
+    /// Under `bundle`: notaio's version and content digest of the bundle it came from.
+    signed: Option<(u64, String)>,
 }
 
 impl Held {
@@ -104,7 +112,11 @@ impl Held {
         let canonical = serde_json::to_vec(&catalogue).map_err(|e| e.to_string())?;
         let mut digest = [0u8; 32];
         digest.copy_from_slice(digest::digest(&digest::SHA256, &canonical).as_ref());
-        Ok(Self { catalogue, digest })
+        Ok(Self {
+            catalogue,
+            digest,
+            signed: None,
+        })
     }
 
     fn parse(raw: &[u8]) -> Result<Self, String> {
@@ -123,6 +135,7 @@ impl Held {
                     let _ = write!(out, "{b:02x}");
                     out
                 }),
+            version: self.signed.as_ref().map(|(v, _)| *v),
             ports: self.catalogue.ports.len(),
             host_stems: self.catalogue.host_stems.len(),
             host_suffixes: self.catalogue.host_suffixes.len(),
@@ -137,6 +150,8 @@ impl Held {
 pub struct Summary {
     /// The first 12 hex characters of the content digest: the version, for a `file` source.
     pub digest: String,
+    /// notaio's bundle version, for a `bundle` source.
+    pub version: Option<u64>,
     /// How many ports.
     pub ports: usize,
     /// How many host stems.
@@ -154,16 +169,104 @@ pub enum Reloaded {
     Unchanged,
     /// A new version, now served.
     New(Summary),
-    /// The file could not be read or is not a valid catalogue: the last good one is kept.
+    /// The source could not be read, or is not a valid catalogue, or (`bundle`) was refused:
+    /// the last good one is kept.
     Kept(String),
+}
+
+/// Reads the bytes of `traps.dsse.json` in the catalogue's Secret: `Ok(None)` when the Secret
+/// or the key is absent. The broker's is a Kubernetes `get` of the one Secret (`main.rs`).
+pub type FetchEnvelope =
+    Arc<dyn Fn() -> BoxFuture<'static, Result<Option<Vec<u8>>, String>> + Send + Sync>;
+
+/// The `bundle` source (decisions 2 and 3): notaio's signed `SandboxTrapCatalogue`, read from
+/// the Secret `<name>-traps` in `namespace`, verified under `trust`, its floor in `store`.
+pub struct BundleSource {
+    /// notaio's namespace, where the catalogue and its Secret live.
+    pub namespace: String,
+    /// The `SandboxTrapCatalogue`'s name.
+    pub name: String,
+    /// `policy.trusted_keys` under `policy.signatures` (ADR-0085).
+    pub trust: Trust,
+    /// Where the floor `traps/<name>` is kept.
+    pub store: Arc<dyn ClaimStore>,
+    /// How the envelope is read.
+    pub fetch: FetchEnvelope,
+}
+
+impl std::fmt::Debug for BundleSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BundleSource")
+            .field("namespace", &self.namespace)
+            .field("name", &self.name)
+            .field("trust", &self.trust)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BundleSource {
+    /// The Secret the catalogue is published to.
+    #[must_use]
+    pub fn secret(&self) -> String {
+        format!("{}{TRAP_CATALOGUE_OBJECT_SUFFIX}", self.name)
+    }
+
+    /// Read, verify, check the subject, move the floor, and only then hand back the catalogue
+    /// (decision 3's order). The message names the Secret and the reason, never an entry.
+    async fn read(&self, now: Timestamp) -> Result<Held, String> {
+        let secret = self.secret();
+        let named = |why: String| format!("Secret {}/{secret}: {why}", self.namespace);
+        let raw = (self.fetch)().await.map_err(named)?.ok_or_else(|| {
+            named(format!(
+                "absent, or without {}",
+                mediatore_policy::TRAP_CATALOGUE_KEY
+            ))
+        })?;
+        if raw.len() as u64 > MAX_CATALOGUE_FILE_BYTES {
+            return Err(named(format!(
+                "larger than {MAX_CATALOGUE_FILE_BYTES} bytes"
+            )));
+        }
+        let envelope: Envelope =
+            serde_json::from_slice(&raw).map_err(|e| named(format!("not a DSSE envelope: {e}")))?;
+        let payload = admit_trap_catalogue(
+            self.store.as_ref(),
+            &envelope,
+            &self.namespace,
+            &secret,
+            &self.trust,
+            now,
+        )
+        .await
+        .map_err(|r| named(format!("refused ({}): {r}", r.code())))?;
+        // notaio's type and mediatore's are one wire form (notaio ADR-0033 decision 1): read
+        // through JSON, mediatore's unknown fields refused, then validated again.
+        let wire =
+            serde_json::to_value(&payload.content.traps).map_err(|e| named(e.to_string()))?;
+        let catalogue: TrapCatalogue = serde_json::from_value(wire)
+            .map_err(|e| named(format!("not a trap catalogue this broker reads: {e}")))?;
+        let mut held = Held::new(catalogue).map_err(named)?;
+        held.signed = Some((payload.meta.version, payload.content_digest));
+        Ok(held)
+    }
+}
+
+/// Where a [`DeploymentCatalogue`] comes from.
+#[derive(Debug)]
+enum Source {
+    /// Handed in whole, never read again (tests).
+    Given,
+    /// `file`.
+    File(PathBuf),
+    /// `bundle`.
+    Bundle(BundleSource),
 }
 
 /// The deployment's catalogue (ADR-0080 decision 1), one per broker, and the key its slices
 /// are chosen under. Only the broker's memory holds it; handlers read slices of it. Its
 /// `Debug` shows the path and the [`Summary`], never an entry or the key.
 pub struct DeploymentCatalogue {
-    /// Where the `file` source reads from; `None` for a catalogue handed in whole (tests).
-    path: Option<PathBuf>,
+    source: Source,
     key: SliceKey,
     held: RwLock<Arc<Held>>,
 }
@@ -171,7 +274,7 @@ pub struct DeploymentCatalogue {
 impl std::fmt::Debug for DeploymentCatalogue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DeploymentCatalogue")
-            .field("path", &self.path)
+            .field("source", &self.source)
             .field("summary", &self.summary())
             .finish_non_exhaustive()
     }
@@ -187,7 +290,7 @@ impl DeploymentCatalogue {
     pub fn from_file(path: &Path, key: SliceKey) -> Result<Self, String> {
         let held = read(path)?;
         Ok(Self {
-            path: Some(path.to_owned()),
+            source: Source::File(path.to_owned()),
             key,
             held: RwLock::new(Arc::new(held)),
         })
@@ -199,10 +302,84 @@ impl DeploymentCatalogue {
     /// It fails `TrapCatalogue::validate`.
     pub fn from_catalogue(catalogue: TrapCatalogue, key: SliceKey) -> Result<Self, String> {
         Ok(Self {
-            path: None,
+            source: Source::Given,
             key,
             held: RwLock::new(Arc::new(Held::new(catalogue)?)),
         })
+    }
+
+    /// The `bundle` source (decisions 2 and 3): read, verified and held to its floor now.
+    ///
+    /// # Errors
+    /// The Secret is absent or unreadable, the bundle is refused (an untrusted key, another
+    /// payload type, another catalogue, expired, below the floor), or the catalogue is not one
+    /// this broker reads. The broker refuses to start on any of them.
+    pub async fn from_bundle(
+        source: BundleSource,
+        key: SliceKey,
+        now: Timestamp,
+    ) -> Result<Self, String> {
+        let held = source.read(now).await?;
+        Ok(Self {
+            source: Source::Bundle(source),
+            key,
+            held: RwLock::new(Arc::new(held)),
+        })
+    }
+
+    /// `file` or `bundle`, for log lines; `given` for a catalogue handed in whole.
+    #[must_use]
+    pub fn source_name(&self) -> &'static str {
+        match self.source {
+            Source::Given => "given",
+            Source::File(_) => "file",
+            Source::Bundle(_) => "bundle",
+        }
+    }
+
+    /// Read the `bundle` source again at `now` (decisions 2 and 3): a verified new content is
+    /// served; the same content re-signed changes nothing; anything refused, and the same
+    /// version with another content, keeps the version served.
+    pub async fn reload_bundle(&self, now: Timestamp) -> Reloaded {
+        let Source::Bundle(b) = &self.source else {
+            return Reloaded::Unchanged;
+        };
+        let fresh = match b.read(now).await {
+            Ok(h) => h,
+            Err(why) => return Reloaded::Kept(why),
+        };
+        let mut held = self.held.write().unwrap_or_else(PoisonError::into_inner);
+        let replayed = match (&held.signed, &fresh.signed) {
+            (Some((v, d)), Some((fv, fd))) => (v == fv && d != fd).then_some(*v),
+            _ => None,
+        };
+        if let Some(v) = replayed {
+            return Reloaded::Kept(format!(
+                "Secret {}/{}: version {v} again with another content: refused (ADR-0080 decision 3)",
+                b.namespace,
+                b.secret()
+            ));
+        }
+        if held.digest == fresh.digest {
+            // A refresh of the same content (notaio re-signs before expiry): keep the version
+            // current, the slices do not move.
+            *held = Arc::new(fresh);
+            return Reloaded::Unchanged;
+        }
+        let summary = fresh.summary();
+        *held = Arc::new(fresh);
+        Reloaded::New(summary)
+    }
+
+    /// Read the source again, whichever it is.
+    async fn refresh(self: Arc<Self>) -> Reloaded {
+        if matches!(self.source, Source::Bundle(_)) {
+            return self.reload_bundle(Timestamp::now()).await;
+        }
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.reload())
+            .await
+            .unwrap_or_else(|e| Reloaded::Kept(e.to_string()))
     }
 
     fn current(&self) -> Arc<Held> {
@@ -221,13 +398,16 @@ impl DeploymentCatalogue {
     /// The file the catalogue is read from, if any.
     #[must_use]
     pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
+        match &self.source {
+            Source::File(p) => Some(p),
+            Source::Given | Source::Bundle(_) => None,
+        }
     }
 
     /// Read the `file` source again (decision 2): a valid new version replaces the one
     /// served, anything else keeps it.
     pub fn reload(&self) -> Reloaded {
-        let Some(path) = &self.path else {
+        let Source::File(path) = &self.source else {
             return Reloaded::Unchanged;
         };
         match read(path) {
@@ -245,23 +425,22 @@ impl DeploymentCatalogue {
         }
     }
 
-    /// Read the file every [`RELOAD_EVERY`], logging a new version and a refused one. Runs
+    /// Read the source every [`RELOAD_EVERY`], logging a new version and a refused one. Runs
     /// until the broker stops.
     pub async fn watch(self: Arc<Self>) {
         let mut tick = tokio::time::interval(RELOAD_EVERY);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         tick.tick().await;
+        let source = self.source_name();
+        let signed = matches!(self.source, Source::Bundle(_));
         loop {
             tick.tick().await;
-            let this = self.clone();
-            let found = tokio::task::spawn_blocking(move || this.reload())
-                .await
-                .unwrap_or_else(|e| Reloaded::Kept(e.to_string()));
-            match found {
+            match self.clone().refresh().await {
                 Reloaded::Unchanged => {}
                 Reloaded::New(s) => tracing::info!(
-                    source = "file",
-                    signed = false,
+                    source,
+                    signed,
+                    version = ?s.version,
                     digest = %s.digest,
                     ports = s.ports,
                     host_stems = s.host_stems,
@@ -270,7 +449,7 @@ impl DeploymentCatalogue {
                     "a new version of the deployment's trap catalogue is served: each claim is handed a slice of it (tripwires.catalogue, ADR-0080)"
                 ),
                 Reloaded::Kept(why) => tracing::warn!(
-                    source = "file",
+                    source,
                     error = %why,
                     "the deployment's trap catalogue could not be read again: the last good version is kept (tripwires.catalogue, ADR-0080 decision 2)"
                 ),
@@ -715,5 +894,219 @@ mod tests {
         assert!(
             !shown.contains("stem0") && !shown.contains("TRAP_VAR_0") && !shown.contains("20000")
         );
+    }
+
+    // ----- The bundle source (decisions 2 and 3) -----
+
+    mod bundle {
+        use super::*;
+        use mediatore_policy::{TrustedKey, trusted_keys};
+        use mediatore_store::MemoryStore;
+        use sandboxpolicy_bundle::{
+            BundleMeta, Ed25519Signer, TrapCatalogueBundlePayload, TrapCatalogueContent,
+            TrapCatalogueRef, sign_trap_catalogue_bundle,
+        };
+        use std::sync::Mutex;
+
+        type Notaio = mediatore_policy::types::TrapCatalogue;
+
+        fn now() -> Timestamp {
+            "2026-12-04T12:00:00Z".parse().unwrap()
+        }
+
+        fn notaio(ports: &[u16]) -> Notaio {
+            serde_json::from_value(serde_json::json!({
+                "ports": ports,
+                "host_stems": ["acme-artifacts"],
+                "host_suffixes": [".acme-corp.internal"],
+                "variables": [{"name": "ACME_DEPLOY_TOKEN", "generator": "jwt_secret_hex"}],
+            }))
+            .unwrap()
+        }
+
+        fn envelope(version: u64, issued_at: Timestamp, ports: &[u16], seed: u8) -> Vec<u8> {
+            let p = TrapCatalogueBundlePayload::new(
+                BundleMeta {
+                    version,
+                    issued_at,
+                    not_after: issued_at + jiff::SignedDuration::from_mins(15),
+                },
+                TrapCatalogueContent {
+                    catalogue: TrapCatalogueRef {
+                        namespace: "notaio-system".into(),
+                        name: "deployment".into(),
+                        uid: "uid-t1".into(),
+                    },
+                    traps: notaio(ports),
+                },
+            )
+            .unwrap();
+            let env =
+                sign_trap_catalogue_bundle(&p, &Ed25519Signer::from_seed("notaio:v1", [seed; 32]))
+                    .unwrap();
+            serde_json::to_vec(&env).unwrap()
+        }
+
+        /// A bundle source whose Secret holds what `slot` holds, over `store`.
+        fn source(slot: &Arc<Mutex<Option<Vec<u8>>>>, store: &Arc<MemoryStore>) -> BundleSource {
+            use base64::Engine as _;
+            let public = Ed25519Signer::from_seed("notaio:v1", [7; 32]).verifying_key_bytes();
+            let trust = trusted_keys(&[TrustedKey {
+                id: "notaio:v1".into(),
+                algorithm: mediatore_policy::SignatureAlgorithm::Ed25519,
+                public_key: base64::engine::general_purpose::STANDARD.encode(public),
+            }])
+            .unwrap()
+            .into();
+            let slot = slot.clone();
+            BundleSource {
+                namespace: "notaio-system".into(),
+                name: "deployment".into(),
+                trust,
+                store: store.clone(),
+                fetch: Arc::new(move || {
+                    let got = slot.lock().unwrap().clone();
+                    Box::pin(async move { Ok(got) })
+                }),
+            }
+        }
+
+        #[test]
+        fn notaios_wire_form_reads_as_mediatores_catalogue_for_every_generator() {
+            // notaio ADR-0033 decision 1: one wire form. Every generator of mediatore's set, a
+            // full counts block, both directions, byte for byte.
+            let names = [
+                "aws_access_key_id",
+                "aws_secret_access_key",
+                "github_pat",
+                "github_fine_grained_pat",
+                "gitlab_pat",
+                "npm_token",
+                "pypi_token",
+                "docker_auth",
+                "kube_bearer",
+                "hf_token",
+                "openai_key",
+                "stripe_secret_key",
+                "slack_bot_token",
+                "google_api_key",
+                "azure_storage_connection",
+                "postgres_url",
+                "jwt_secret_hex",
+                "netrc_password",
+            ];
+            let variables: Vec<serde_json::Value> = names
+                .iter()
+                .enumerate()
+                .map(|(i, g)| serde_json::json!({"name": format!("V{i}"), "generator": g}))
+                .collect();
+            let wire = serde_json::json!({
+                "ports": [1, 65535],
+                "host_stems": ["a"],
+                "host_suffixes": [".b.c"],
+                "variables": variables,
+                "counts": {"ports": {"min": 2, "max": 5}, "routes": {"min": 1, "max": 3},
+                           "credentials": {"min": 3, "max": 6}},
+            });
+            let theirs: Notaio = serde_json::from_value(wire.clone()).unwrap();
+            let ours: TrapCatalogue = serde_json::from_value(wire).unwrap();
+            assert_eq!(
+                serde_json::to_string(&theirs).unwrap(),
+                serde_json::to_string(&ours).unwrap()
+            );
+            let empty: Notaio = serde_json::from_str("{}").unwrap();
+            let ours_empty: TrapCatalogue = serde_json::from_str("{}").unwrap();
+            assert_eq!(
+                serde_json::to_string(&empty).unwrap(),
+                serde_json::to_string(&ours_empty).unwrap()
+            );
+            assert!(theirs.validate().is_ok() && ours.validate().is_ok());
+        }
+
+        #[tokio::test]
+        async fn the_bundle_source_refuses_the_start_on_a_missing_forged_or_older_bundle() {
+            let store = Arc::new(MemoryStore::default());
+            let slot = Arc::new(Mutex::new(None));
+            let err = DeploymentCatalogue::from_bundle(source(&slot, &store), key(1), now())
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("notaio-system/deployment-traps") && err.contains("absent"),
+                "{err}"
+            );
+
+            *slot.lock().unwrap() = Some(envelope(1, now(), &[47311], 9));
+            let err = DeploymentCatalogue::from_bundle(source(&slot, &store), key(1), now())
+                .await
+                .unwrap_err();
+            assert!(err.contains("NoValidSignature"), "{err}");
+            assert!(!err.contains("47311") && !err.contains("ACME"), "{err}");
+
+            *slot.lock().unwrap() = Some(b"{not json".to_vec());
+            assert!(
+                DeploymentCatalogue::from_bundle(source(&slot, &store), key(1), now())
+                    .await
+                    .is_err()
+            );
+
+            // v2 accepted, then a broker restarted with v1 in the Secret refuses to start.
+            *slot.lock().unwrap() = Some(envelope(2, now(), &[47311], 7));
+            let cat = DeploymentCatalogue::from_bundle(source(&slot, &store), key(1), now())
+                .await
+                .unwrap();
+            assert_eq!(cat.source_name(), "bundle");
+            assert_eq!(cat.summary().version, Some(2));
+            assert_eq!(cat.slice(Uuid::from_u128(1), &[]).ports, vec![47311]);
+            *slot.lock().unwrap() = Some(envelope(1, now(), &[47311, 47312], 7));
+            let err = DeploymentCatalogue::from_bundle(source(&slot, &store), key(1), now())
+                .await
+                .unwrap_err();
+            assert!(err.contains("Downgrade"), "{err}");
+            let shown = format!("{cat:?}");
+            assert!(
+                shown.contains("deployment") && !shown.contains("acme"),
+                "{shown}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_bundle_reload_keeps_the_last_good_catalogue_and_serves_a_new_one() {
+            let store = Arc::new(MemoryStore::default());
+            let slot = Arc::new(Mutex::new(Some(envelope(2, now(), &[47311], 7))));
+            let cat = DeploymentCatalogue::from_bundle(source(&slot, &store), key(1), now())
+                .await
+                .unwrap();
+            let first = cat.summary();
+            let later = now() + jiff::SignedDuration::from_mins(5);
+
+            // notaio's refresh: the same content re-signed.
+            *slot.lock().unwrap() = Some(envelope(2, later, &[47311], 7));
+            assert_eq!(cat.reload_bundle(later).await, Reloaded::Unchanged);
+            // Forged, older, gone, expired, or the same version with another content: kept.
+            for (bytes, at, reason) in [
+                (Some(envelope(3, later, &[1], 9)), later, "NoValidSignature"),
+                (Some(envelope(1, later, &[1], 7)), later, "Downgrade"),
+                (None, later, "absent"),
+                (
+                    Some(envelope(3, now(), &[1], 7)),
+                    now() + jiff::SignedDuration::from_hours(1),
+                    "Expired",
+                ),
+                (Some(envelope(2, later, &[2], 7)), later, "version 2 again"),
+            ] {
+                *slot.lock().unwrap() = bytes;
+                match cat.reload_bundle(at).await {
+                    Reloaded::Kept(why) => assert!(why.contains(reason), "{reason}: {why}"),
+                    other => panic!("{reason}: kept, not {other:?}"),
+                }
+                assert_eq!(cat.summary(), first);
+            }
+            // A new version is served, and logged by its version.
+            *slot.lock().unwrap() = Some(envelope(3, later, &[47311, 47312], 7));
+            match cat.reload_bundle(later).await {
+                Reloaded::New(s) => assert_eq!((s.version, s.ports), (Some(3), 2)),
+                other => panic!("new, not {other:?}"),
+            }
+        }
     }
 }

@@ -1,0 +1,36 @@
+# Copyright (c) 2026 Erick Bourgeois, mediatore
+# SPDX-License-Identifier: Apache-2.0
+#
+# The broker's read of the deployment's trap catalogue under
+# `tripwires.catalogue.source: bundle` (ADR-0080 decisions 2 and 3; notaio ADR-0033): in
+# notaio's namespace, a Role granting `get` on the one Secret `<name>-traps` and nothing else,
+# bound to the broker's ServiceAccount. The broker cannot list, watch or write any Secret there,
+# nor read any other; what it reads it verifies under `policy.trusted_keys` and the catalogue's
+# own payload type, and holds to the floor `traps/<name>` in its store.
+#
+# The catalogue is `deployment` and notaio's namespace `notaio-system` here: change the
+# resourceNames entry to `<your catalogue's name>-traps` and the namespace in kustomization.yaml
+# to match `tripwires.catalogue.name` and `.namespace`. notaio gains no write in mediatore-system:
+# it publishes in its own namespace (notaio `deploy/trap-catalogue/notaio-traps.yaml`).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: mediatore-trap-catalogue
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["deployment-traps"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mediatore-trap-catalogue
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: mediatore-trap-catalogue
+subjects:
+  - kind: ServiceAccount
+    name: mediatore
+    namespace: mediatore-system

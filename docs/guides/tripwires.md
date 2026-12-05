@@ -654,9 +654,38 @@ that no longer reads or validates is logged at `warn` and the last good version 
 key is read at start only; rotating it (a restart) changes every claim's slice. Under
 `policy.traps: off` the catalogue is read and nothing is handed out.
 
-**`source: bundle`**, a catalogue signed by notaio as a kind of its own (`SandboxTrapCatalogue`,
-published as a Secret in notaio's namespace, kept to a version floor), is decided by the catalogue design and
-**not built**: notaio does not carry the kind. The broker refuses to start with it.
+**Providing it signed** (`source: bundle`): a `SandboxTrapCatalogue` in notaio's own namespace,
+which notaio lints against the same bounds, signs under a payload type of its own and publishes
+as the Secret `<name>-traps` (key `traps.dsse.json`) beside it (notaio's "Publish the trap
+catalogue" guide). The fields are the same JSON as above; the object adds review, a signature and
+a replay floor that a file cannot give. Then:
+
+```yaml
+policy:
+  trusted_keys:
+    - { id: "notaio:v1", public_key: "<base64 of notaio's Ed25519 public key>" }
+  traps: shadow
+tripwires:
+  catalogue:
+    source: bundle
+    namespace: notaio-system     # notaio's namespace
+    name: deployment             # the SandboxTrapCatalogue: the Secret is deployment-traps
+    slice_key_file: /etc/mediatore-traps-slice/key
+```
+
+and the broker's Role there, `get` on that one Secret and nothing else
+(`kubectl apply -k deploy/trap-catalogue`, its `resourceNames` entry and namespace matched to
+yours). At start the broker reads the Secret, verifies the envelope under `policy.trusted_keys`
+and the catalogue's payload type (a policy or audience bundle never verifies as a catalogue),
+checks it names that catalogue, moves the floor `traps/<name>` in its store and only then serves
+it; any refusal stops the start, the reason naming the Secret and never an entry. Every minute it
+reads the Secret again: a new version is served and logged with notaio's version; the same
+content re-signed changes nothing; anything refused (a forged or expired bundle, a version below
+the floor, the same version with another content) is logged at `warn` and the last good
+catalogue kept. The floor lives in the store, so an older catalogue is refused after a restart
+too. Within one broker's lifetime the same version with another content is refused as well;
+across a restart it is not, because the floor keeps a version, not a digest (notaio never signs
+two contents under one version).
 
 **Who reads it:** the broker's process; whoever may read Secrets in `mediatore-system` (its
 administrators, who already hold the broker's STS and sealing keys); readers of the repository
@@ -675,8 +704,9 @@ stays unseen. A jailed workload reads only the entries drawn for it, as decoys i
 | `tripwires.segment_hosts` | a map of a name (`[a-z0-9.-]`, 1 to 63 bytes) to the addresses it holds on the sandbox segment (more details [here](../adr/0078-a-probes-source-address-named-from-a-machine-cache-a-hint-never-a-verdict.md)) | empty | an address that does not parse; a name outside the grammar or with no address; an address under two names; more than 64 names or 16 addresses under one |
 | `tripwires.quarantine.hold_secs` | seconds a VM that contained its trip is held for its operator (more details [here](../adr/0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md)) | `0`: off | above 14400 (four hours); anything but `0` under `policy.traps: off` |
 | `tripwires.quarantine.max_held` | how many VMs this broker holds at once | `2` | outside 1 to 16 |
-| `tripwires.catalogue.source` | `file` (`bundle` is decided, not built) | absent: no catalogue | `bundle`; any other value (`unknown variant`); an unknown key under `tripwires.catalogue` |
-| `tripwires.catalogue.file` | the path of a JSON `TrapCatalogue` | none | absent under `source: file`; unreadable, over 256 KiB, not a catalogue, or past its bounds |
+| `tripwires.catalogue.source` | `file` or `bundle` | absent: no catalogue | any other value (`unknown variant`); an unknown key under `tripwires.catalogue` |
+| `tripwires.catalogue.namespace`, `.name` | under `source: bundle`, notaio's namespace and the `SandboxTrapCatalogue`'s name (a label of at most 57 characters) | none | absent or malformed under `bundle`; set under `file`; `bundle` without `policy.trusted_keys` or without a cluster client; the Secret absent, unreadable or refused at start |
+| `tripwires.catalogue.file` | the path of a JSON `TrapCatalogue` | none | absent under `source: file`; set under `source: bundle`; unreadable, over 256 KiB, not a catalogue, or past its bounds |
 | `tripwires.catalogue.slice_key_file` | the path of 32 random bytes, raw or as 64 hex characters | none | absent; unreadable; any other length or encoding |
 | `store.retention_secs` | seconds | 3600 | nothing: at 900 or less `no_record` is not judged, and the start says so |
 
@@ -685,7 +715,12 @@ The refusals, verbatim:
 ```text
 tripwires.<class>: trip is refused, this class records only: a segment class proves nothing about its sender, a class of the authorizer's or on its word (a reported deny names a claim any holder of the shared authorizer identity could name) must not end one, and a class with no scope has no claim to end (ADR-0070 decisions 5 and 6); set it to report or leave it out
 tripwires.segment_hosts: <why> (ADR-0078 decision 5)
-tripwires.catalogue.source: bundle is not built yet: it needs a SandboxTrapCatalogue kind signed by notaio, which notaio does not carry; use source: file with the catalogue mounted from a Secret of the broker's namespace (ADR-0080 decision 2)
+tripwires.catalogue.namespace: source: bundle needs notaio's namespace, a namespace name (ADR-0080 decision 2)
+tripwires.catalogue.name: source: bundle needs the SandboxTrapCatalogue's name, a label of at most 57 characters (the Secret is <name>-traps; ADR-0080 decision 2)
+tripwires.catalogue.source: bundle verifies under policy.trusted_keys, which lists no key: add the policy section with notaio's key (ADR-0080 decision 2)
+tripwires.catalogue.file belongs to source: file; source: bundle reads notaio's Secret named by tripwires.catalogue.namespace and .name (ADR-0080 decision 2)
+tripwires.catalogue.namespace and .name belong to source: bundle; source: file reads only tripwires.catalogue.file (ADR-0080 decision 2)
+tripwires.catalogue: Secret <namespace>/<name>-traps: <why> (ADR-0080 decisions 2 and 3)
 tripwires.catalogue.file: source: file needs the path of the JSON catalogue (ADR-0080 decision 2)
 tripwires.catalogue.slice_key_file: a catalogue needs the slice key (32 random bytes, the Secret mediatore-traps-slice): without it every claim would be handed the same entries (ADR-0080 decision 4)
 tripwires.catalogue.file: <path>: <why> (ADR-0080 decision 2)
@@ -838,9 +873,13 @@ Built and `off` or `report` by default: everything above but the items below.
   its events and the five instruments of [the VM tripwires](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)
   decision 11 (see [Observability](observability.md)). The audit lines and the status are the
   record either way.
-- **The deployment's catalogue signed by notaio** (`tripwires.catalogue.source: bundle`, with its floor and its Role): notaio does not carry the kind. `source: file` is
-  built. The bundle's `traps` section and `P017` are no longer planned (the VM traps design is
-  superseded); see [the policy bundle](the-policy-bundle.md#traps-not-in-the-bundle).
+- **The signed catalogue on a cluster**: `source: bundle` is built and proven hermetically, but
+  needs a notaio release that carries the `SandboxTrapCatalogue` kind (notaio ADR-0033). The kind
+  tier `make kind-e2e-trap-catalogue` proves the Role's read and a tenant's refusal against a
+  Secret signed by a test key; a running broker reading what notaio published, and a live run,
+  wait on that release. The bundle's `traps` section
+  and `P017` are no longer planned (the VM traps design is superseded); see
+  [the policy bundle](the-policy-bundle.md#traps-not-in-the-bundle).
 
 **Proven, and how:**
 

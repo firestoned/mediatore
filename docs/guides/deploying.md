@@ -287,6 +287,33 @@ and the previous version is kept. A missing or invalid file or key at start refu
 Rotating the slice key is an edit of its Secret and a restart. Every replica must mount the same
 two Secrets, or one claim gets a different slice per replica.
 
+**Signed by notaio instead** (`source: bundle`): keep only the slice key's Secret and mount, drop
+the catalogue's, and let notaio publish the catalogue as the Secret `<name>-traps` in its own
+namespace (notaio's `SandboxTrapCatalogue`, `NOTAIO_TRAP_CATALOGUE=<name>`). Give the broker its
+one read there, with the `resourceNames` entry and namespace matched to yours:
+
+```sh
+kubectl apply -k deploy/trap-catalogue     # Role mediatore-trap-catalogue in notaio-system: get on deployment-traps
+```
+
+and point the broker's file at it, with notaio's key under `policy.trusted_keys`:
+
+```yaml
+tripwires:
+  catalogue:
+    source: bundle
+    namespace: notaio-system
+    name: deployment
+    slice_key_file: /etc/mediatore-traps-slice/key
+```
+
+The start log then says `source="bundle" signed=true` with notaio's `version`. Apply the Role and
+let notaio publish before the broker restarts with this: a missing Secret, a refused bundle or a
+denied `get` refuses the start, and with `Recreate` and one replica that is an outage. Later
+failures keep the last good catalogue and log at `warn`. The floor `traps/<name>` is kept in the
+store with the policy floors, so a catalogue older than one already served is refused after a
+restart too.
+
 ## 3. Apply, and read the start-up log
 
 ```sh
@@ -324,6 +351,12 @@ the record gains two fields the API server would otherwise prune, then replace t
 one step, old replicas at zero before the new ones start. A broker from before the change
 cannot open an envelope the new one sealed, and if it rewrites the Secret it leaves it
 unopenable, so the two never run side by side.
+
+An upgrade to the release that pins notaio v0.13.0 moves `policy.signatures` to `hybrid` by
+default (ADR-0085): a `policy` section that trusts notaio's Ed25519 key alone and leaves
+`signatures` out stops the start. Before upgrading, trust notaio's ML-DSA-65 key beside it
+(`algorithm: ml-dsa-65`), or write `signatures: any`; the order is in
+[the policy bundle guide](the-policy-bundle.md).
 
 The start also says what the tripwires are (more details [here](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) and [here](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)): `tripwires on the VM are off`
 by default, one line per class set to `trip`, and, at a `store.retention_secs` of 900 or less, that `no_record` is not

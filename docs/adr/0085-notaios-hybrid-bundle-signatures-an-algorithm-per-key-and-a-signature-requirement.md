@@ -3,7 +3,7 @@
 
 # ADR-0085: notaio's hybrid bundle signatures: an algorithm per trusted key, and a signature requirement
 
-**Status:** Accepted, implemented 2026-12-04 (roadmap 19, S-7) · **Date:** 2026-12-04 · **Amends:** [ADR-0026](0026-notaio-bundles-verified-in-shadow.md) decision 2
+**Status:** Accepted, implemented 2026-12-04 (roadmap 19, S-7); `hybrid` the default since 2026-12-05, with notaio v0.13.0 · **Date:** 2026-12-04 · **Amends:** [ADR-0026](0026-notaio-bundles-verified-in-shadow.md) decision 2
 
 ## Context
 
@@ -37,8 +37,9 @@ half still verifies: the ML-DSA-65 half protects nothing until a consumer requir
    for ML-DSA-65); a key of the wrong length for its algorithm, or an algorithm notaio does not
    name, refuses the start. The broker never infers an algorithm from a length.
 
-2. **`policy.signatures` says which signatures a bundle must carry:** `any` (the default, the
-   broker's behaviour before this ADR) or `hybrid`. It is passed to notaio's verifier as
+2. **`policy.signatures` says which signatures a bundle must carry:** `any` (the broker's
+   behaviour before this ADR, and the default until 2026-12-05) or `hybrid` (the default since
+   then, see the post-quantum posture). It is passed to notaio's verifier as
    `VerifyOptions.signatures` on every admission, policy and audience bundles alike, through
    `mediatore_policy::Trust` (the keys and the requirement, built once at start by
    `mediatore_policy::trust`). `hybrid` with no trusted key of one of the two algorithms
@@ -72,10 +73,17 @@ half still verifies: the ML-DSA-65 half protects nothing until a consumer requir
 ## Post-quantum posture
 
 This closes the broker's half of roadmap 19 row S-7 once a deployment sets `signatures:
-hybrid`: a forged bundle then needs both an Ed25519 and an ML-DSA-65 forgery. Under `any` (the
-default, and step 2 above) a quantum forger of Ed25519 alone is still admitted; the default
-moves to `hybrid` when notaio makes `Hybrid` its own default (its release N+1), with a note in
-the upgrade guide.
+hybrid`: a forged bundle then needs both an Ed25519 and an ML-DSA-65 forgery. Under `any` (step 2
+above) a quantum forger of Ed25519 alone is still admitted.
+
+*Amended 2026-12-05:* the default moved to `hybrid` with the pin to notaio v0.13.0, the release
+that made `Hybrid` the default of its own verifier and requires its controller to sign hybrid.
+The default is written in the broker (`hybrid_signatures` in `crates/mediatore/src/config.rs`),
+not inherited from notaio's `SignatureRequirement::default`, so a notaio release never moves it.
+A `policy` section with notaio's Ed25519 key alone and no `signatures` now refuses the start
+(`an_ed25519_key_alone_refuses_the_start_unless_signatures_is_any`); `signatures: any` is the
+written downgrade, for a deployment still at step 2. The upgrade note is in the deploying and
+policy bundle guides. The kind tiers trust both of notaio's keys and run under the default.
 
 The ML-DSA-65 verifier is notaio's, linked through `sandboxpolicy-bundle`: RustCrypto's
 `ml-dsa` 0.1.2, pure Rust, which entered `Cargo.lock` with the v0.12.0 pin. That is a second

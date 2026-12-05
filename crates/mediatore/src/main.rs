@@ -217,7 +217,7 @@ async fn serve(path: &std::path::Path, slot: &LayerSlot) -> anyhow::Result<()> {
 
     let state = Arc::new(AppState {
         // Tripwires (ADR-0069, ADR-0070): `policy.traps`, the denied switches and the `tripwires` section.
-        tripwires: cfg.tripwires()?,
+        tripwires: tripwires(&cfg, &store, client.as_ref()).await?,
         // Telemetry export (ADR-0086): off without a `telemetry` section.
         telemetry: telemetry.clone(),
         // Gateway-placed audiences (ADR-0040): the exact routes the broker hands the gateway's authorizer, and the port of the
@@ -443,6 +443,78 @@ async fn audience_definitions(
             ))),
         }),
     }))
+}
+
+/// What the API holds for tripwires: the configuration's, with the deployment's trap catalogue from
+/// notaio's bundle once the store exists (ADR-0080).
+async fn tripwires(
+    cfg: &Config,
+    store: &Arc<dyn ClaimStore>,
+    client: Option<&kube::Client>,
+) -> anyhow::Result<mediatore_api::tripwires::Tripwires> {
+    let mut wired = cfg.tripwires()?;
+    if let Some(catalogue) = trap_catalogue_bundle(cfg, store, client).await? {
+        wired.catalogue = Some(catalogue);
+    }
+    Ok(wired)
+}
+
+/// ADR-0080 decisions 2 and 3: under `tripwires.catalogue.source: bundle`, notaio's signed
+/// `SandboxTrapCatalogue` read from the Secret `<name>-traps` in notaio's namespace, verified
+/// under `policy.trusted_keys`, its floor `traps/<name>` moved in the store, and only then served.
+/// Any refusal stops the start; the reason names the Secret, never an entry. `None` without the
+/// bundle source.
+async fn trap_catalogue_bundle(
+    cfg: &Config,
+    store: &Arc<dyn ClaimStore>,
+    client: Option<&kube::Client>,
+) -> anyhow::Result<Option<Arc<mediatore_api::trapslice::DeploymentCatalogue>>> {
+    use mediatore_api::trapslice::{BundleSource, DeploymentCatalogue};
+    let Some((namespace, name, key, trust)) = cfg.trap_catalogue_bundle()? else {
+        return Ok(None);
+    };
+    let Some(client) = client else {
+        anyhow::bail!(
+            "tripwires.catalogue.source: bundle reads notaio's Secret through the Kubernetes API, and this broker has no cluster client (dev_mode): use source: file (ADR-0080 decision 2)"
+        );
+    };
+    let secret = format!("{name}{}", mediatore_policy::TRAP_CATALOGUE_OBJECT_SUFFIX);
+    let fetch = mediatore_claims::credential::secret_key_reader(
+        client.clone(),
+        &namespace,
+        &secret,
+        mediatore_policy::TRAP_CATALOGUE_KEY,
+    );
+    let source = BundleSource {
+        namespace,
+        name,
+        trust,
+        store: store.clone(),
+        fetch,
+    };
+    let catalogue = DeploymentCatalogue::from_bundle(source, key, jiff::Timestamp::now())
+        .await
+        .map_err(|why| {
+            anyhow::anyhow!("tripwires.catalogue: {why} (ADR-0080 decisions 2 and 3)")
+        })?;
+    let s = catalogue.summary();
+    tracing::info!(
+        source = "bundle",
+        signed = true,
+        version = ?s.version,
+        digest = %s.digest,
+        ports = s.ports,
+        host_stems = s.host_stems,
+        host_suffixes = s.host_suffixes,
+        variables = s.variables,
+        "the deployment's trap catalogue is read by the broker alone: each claim is handed a slice of it in GET /v1/me, never the whole (tripwires.catalogue, ADR-0080)"
+    );
+    if cfg.traps_mode() == mediatore_proto::trip::TrapsMode::Off {
+        tracing::warn!(
+            "tripwires.catalogue is set but policy.traps is off: no guest is handed a slice until traps are armed (ADR-0080)"
+        );
+    }
+    Ok(Some(Arc::new(catalogue)))
 }
 
 /// ADR-0055 decision 8: under `bundles` the catalog and its credentials serve, in the API and the

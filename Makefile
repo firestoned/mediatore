@@ -356,10 +356,11 @@ manifests: ## Render deploy/base, the example overlay, the per-namespace bundle 
 	kubectl kustomize deploy/base > /dev/null
 	kubectl kustomize deploy/overlays/homelab-example > /dev/null
 	kubectl kustomize deploy/policy-bundles > /dev/null
+	kubectl kustomize deploy/trap-catalogue > /dev/null
 	kubectl kustomize deploy/gateway > /dev/null
 	kubectl kustomize dev/kind/broker > /dev/null
 	kubectl kustomize dev/kind/migration > /dev/null
-	@echo "✓ deploy/base, deploy/overlays/homelab-example, deploy/policy-bundles and deploy/gateway render"
+	@echo "✓ deploy/base, deploy/overlays/homelab-example, deploy/policy-bundles, deploy/trap-catalogue and deploy/gateway render"
 
 # ----- Release assets: what the release page carries beside the two images --------------
 #
@@ -668,7 +669,20 @@ kind-rehearse-migration: kind-banlieue-crds kind-broker ## ADR-0056 decision 7 r
 kind-e2e-x509pop: kind-banlieue-crds kind-broker ## ADR-0049 live: an agent attesting with x509pop on the image's agent-x509pop.conf under a host CA made for the run, refused without it in the bundle and under its name on another key, the node entry from the Provider's host CA and the machine's subject for a listed pool, the guest registering with --node-attestation x509pop, re-attestation, an unlisted pool still tpm
 	UPSTREAM_ROOT=$(KIND_DIR)/openbao/upstream-root.pem ./dev/kind/x509pop-e2e.sh $(KIND_KUBECONFIG) $(SPIRE_TRUST_DOMAIN) $(KIND_DIR)/x509pop $(KIND_DIR)/ek.pem $(KIND_DIR)/ek.hash
 
-kind-e2e: kind-e2e-entries kind-e2e-mtls kind-e2e-watcher kind-e2e-sandbox kind-e2e-dex kind-e2e-policy kind-e2e-x509pop kind-e2e-gateway kind-e2e-gateway-audience ## Every live suite against kind that needs nothing of the host (grows with the roadmap); kind-e2e-tpm needs a vTPM
+kind-e2e-trap-catalogue: kind-create ## ADR-0080 live: the broker's token reads the one Secret <name>-traps in notaio's namespace through deploy/trap-catalogue and admits it with its own reader, verifier and floor; another Secret, a list, a write and a policy bundle in its place refused; a tenant's ServiceAccount refused
+	$(KIND_KUBECTL) apply -f deploy/base/namespace.yaml
+	$(KIND_KUBECTL) apply -n mediatore-system -f deploy/base/serviceaccount.yaml -f deploy/base/rbac.yaml
+	@for ns in notaio-system sandboxes; do $(KIND_KUBECTL) create namespace $$ns --dry-run=client -o yaml | $(KIND_KUBECTL) apply -f -; done
+	$(KIND_KUBECTL) apply -k deploy/trap-catalogue
+	@./dev/kind/sa-kubeconfig.sh $(KIND_KUBECONFIG) $(KIND_SA_KUBECONFIG)
+	@# The Role reaches one name; a tenant reaches nothing there (the API server's own answer).
+	@[ "$$($(KIND_KUBECTL) auth can-i get secret/deployment-traps -n notaio-system --as=system:serviceaccount:mediatore-system:mediatore)" = yes ]
+	@[ "$$($(KIND_KUBECTL) auth can-i get secret/deployment-traps -n notaio-system --as=system:serviceaccount:sandboxes:default)" = no ]
+	@[ "$$($(KIND_KUBECTL) auth can-i list secrets -n notaio-system --as=system:serviceaccount:mediatore-system:mediatore)" = no ]
+	MEDIATORE_LIVE_KUBECONFIG=$(CURDIR)/$(KIND_SA_KUBECONFIG) MEDIATORE_LIVE_ADMIN_KUBECONFIG=$(CURDIR)/$(KIND_KUBECONFIG) \
+	  cargo test -p mediatore --test live_trap_catalogue -- --ignored --test-threads=1
+
+kind-e2e: kind-e2e-entries kind-e2e-mtls kind-e2e-watcher kind-e2e-sandbox kind-e2e-dex kind-e2e-policy kind-e2e-trap-catalogue kind-e2e-x509pop kind-e2e-gateway kind-e2e-gateway-audience ## Every live suite against kind that needs nothing of the host (grows with the roadmap); kind-e2e-tpm needs a vTPM
 
 kind-e2e-ci: ## CI shape: $(KIND_E2E_SUITES), cluster state on failure, cluster deleted after
 	@$(MAKE) $(KIND_E2E_SUITES) || { $(MAKE) kind-e2e-logs; $(MAKE) kind-delete; exit 1; }
