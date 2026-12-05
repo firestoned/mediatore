@@ -83,6 +83,11 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-poetry-
 
+      # One file per ADR number (two pairs grandfathered by name): a duplicate is caught
+      # here, where every change to docs/ runs, rather than after it merged.
+      - name: Check ADR numbers
+        run: make adr-numbers adr-numbers-test
+
       - name: Build documentation
         run: make docs
 

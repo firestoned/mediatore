@@ -208,6 +208,7 @@ impl Harness {
             catalog,
             mediatore_api::Tripwires::default(),
             false,
+            mediatore_api::Telemetry::disabled(),
         )
         .await
     }
@@ -228,6 +229,7 @@ impl Harness {
             Some(catalog),
             mediatore_api::Tripwires::default(),
             true,
+            mediatore_api::Telemetry::disabled(),
         )
         .await
     }
@@ -251,11 +253,28 @@ impl Harness {
             None,
             tripwires,
             false,
+            mediatore_api::Telemetry::disabled(),
+        )
+        .await
+    }
+
+    /// The dev loop with telemetry exported to `telemetry` (ADR-0086).
+    async fn start_telemetry(telemetry: mediatore_api::Telemetry) -> Self {
+        Self::start_tripwires(
+            Namespaces::Single("sandboxes".into()),
+            None,
+            std::collections::BTreeMap::new(),
+            None,
+            None,
+            mediatore_api::Tripwires::default(),
+            false,
+            telemetry,
         )
         .await
     }
 
     #[allow(clippy::too_many_lines)] // every AppState field, listed in full
+    #[allow(clippy::too_many_arguments)] // the knobs the callers above each set
     async fn start_tripwires(
         namespaces: Namespaces,
         logs: Option<LogLimits>,
@@ -267,6 +286,7 @@ impl Harness {
         catalog: Option<mediatore_api::AudienceCatalogSource>,
         tripwires: mediatore_api::Tripwires,
         registries_by_audience: bool,
+        telemetry: mediatore_api::Telemetry,
     ) -> Self {
         let file = catalog.is_none();
         let idp = FakeIdp::start().await;
@@ -283,6 +303,7 @@ impl Harness {
         ));
         let state = Arc::new(AppState {
             tripwires,
+            telemetry,
             inject: std::collections::BTreeMap::new(),
             inject_port: None,
             audience_catalog: catalog,
@@ -3106,6 +3127,7 @@ async fn a_segment_events_source_is_named_on_its_line_and_the_named_claim_is_unt
         None,
         tripwires,
         false,
+        mediatore_api::Telemetry::disabled(),
     )
     .await;
     h.register_node().await;
@@ -3283,6 +3305,7 @@ async fn a_tripped_claims_last_output_reaches_its_owner_after_the_report() {
         None,
         tripwires,
         false,
+        mediatore_api::Telemetry::disabled(),
     )
     .await;
     h.register_node().await;
@@ -3617,6 +3640,7 @@ impl Harness {
             None,
             tripwires,
             false,
+            mediatore_api::Telemetry::disabled(),
         )
         .await
     }
@@ -4256,6 +4280,7 @@ async fn no_catalogue_entry_reaches_a_log_line_the_record_or_the_status() {
         None,
         tripwires,
         false,
+        mediatore_api::Telemetry::disabled(),
     )
     .await;
     h.register_node().await;
@@ -4787,4 +4812,63 @@ async fn a_trip_names_the_executable_and_the_owner_sees_it() {
     assert_eq!(resp.status(), 400);
     let after = h.claim_named(&user, &claim.name).await;
     assert_eq!(after.tripwires.expect("the summary").entries[0].count, 2);
+}
+
+/// Roadmap 15 phase 2, ADR-0086: the dev loop with telemetry on. Every request is a root span
+/// with a fresh trace ID whatever `traceparent` and `baggage` it carried; and nothing exported
+/// carries a canary planted in a header, a query, a body or an audience, the person's login
+/// token, or the token the broker issued.
+#[tokio::test]
+async fn the_dev_loop_with_telemetry_on_exports_roots_and_no_secret() {
+    use mediatore_testkit::telemetry::{CANARIES, Capture};
+    let cap = Capture::new();
+    let h = Harness::start_telemetry(cap.telemetry.clone()).await;
+    h.register_node().await;
+    let user_token = h.login("octocat");
+    let incoming = "0af7651916cd43dd8448eb211c80319c";
+    // A refused create with a canary bearer, a canary query and trace headers.
+    let refused = h
+        .http
+        .post(format!("{}/v1/claims?refresh={}", h.user_url, CANARIES[1]))
+        .bearer_auth(CANARIES[0])
+        .header("traceparent", format!("00-{incoming}-b7ad6b7169203331-01"))
+        .header("baggage", format!("user={}", CANARIES[8]))
+        .header("cookie", CANARIES[9])
+        .body(CANARIES[6])
+        .send()
+        .await
+        .expect("a refused create");
+    assert!(refused.status().is_client_error());
+    let (status, claim) = h.create_claim(&user_token).await;
+    assert_eq!(status, 201);
+    let uid = claim.uid.expect("uid");
+    let issued = h.token_for(&claim_svid(&uid), AUDIENCE).await;
+    assert_eq!(issued.status(), 200);
+    let issued: TokenResponse = issued.json().await.expect("a token");
+    // An audience that is a bait value, refused.
+    let bait = h.token_for(&claim_svid(&uid), CANARIES[3]).await;
+    assert!(bait.status().is_client_error());
+
+    let spans = cap.spans();
+    let requests: Vec<_> = spans.iter().filter(|s| s.name == "request").collect();
+    assert!(requests.len() >= 5, "{}", requests.len());
+    for s in &requests {
+        assert!(s.is_root(), "every request span is a root (I-6)");
+        assert_ne!(s.trace_id, incoming, "the caller's trace is never joined");
+        assert_eq!(s.links, 0);
+        assert!(
+            s.attr("http.route")
+                .is_some_and(|r| r.starts_with('/') || r == "(unknown)")
+        );
+    }
+    assert!(
+        requests
+            .iter()
+            .any(|s| s.attr("http.route") == Some("/v1/token")
+                && s.attr("mediatore.api") == Some("sandbox"))
+    );
+    let mut secrets: Vec<&str> = CANARIES.to_vec();
+    secrets.push(&user_token);
+    secrets.push(issued.access_token.as_str());
+    cap.scan(&secrets);
 }

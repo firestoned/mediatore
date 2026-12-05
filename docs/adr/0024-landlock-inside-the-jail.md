@@ -104,6 +104,10 @@ of this workspace ([the broker identity and mutual TLS](0007-broker-identity-and
    is `=0.81.0` and moves only by hand: this is the primitive that decides what the
    workload may touch.
 
+   *Note 2026-12-04: the pin has moved by hand since this was written; it is `=0.82.0` now
+   (`nono` in the workspace `Cargo.toml`, the one place it is stated). The rule stands: it
+   moves only by hand.*
+
 4. **Fail closed, with a distinct exit.** `jail-exec` refuses to run the workload when
    the kernel has no Landlock, when it cannot enforce the network rules (ABI below 4),
    when a granted path does not exist, or when the claim names no port at all (the

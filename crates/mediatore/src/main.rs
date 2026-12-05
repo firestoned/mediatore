@@ -26,8 +26,11 @@ use mediatore_spire::{EntryManager, KubeEntryManager, MemoryEntries, Naming};
 use mediatore_store::seal::{LocalKeySealer, Sealer, TransitSealer};
 use mediatore_store::{ClaimStore, MemoryStore};
 use mediatore_sts::Sts;
+use mediatore_telemetry::LayerSlot;
 use mediatore_tls::MaterialSource;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
 
 use crate::config::Config;
 
@@ -127,19 +130,25 @@ fn check_x509pop_bundle(files: &[PathBuf]) -> anyhow::Result<Vec<String>> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     mediatore_proto::tls::ensure_provider();
-    tracing_subscriber::fmt()
-        // Logs on stderr for every role, so stdout is the role's result alone (`token`
-        // prints a token, `sandbox create --json` a document). Colour only on a terminal:
-        // pod logs are read by programs.
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+    // The allowlist layer of ADR-0086 decision 8 sits beside the `fmt` layer and does nothing
+    // until `serve` installs a tracer in its slot, which only a `telemetry` section does. No
+    // other role ever installs one: the CLI, the guest and the gateway export nothing.
+    let (allowlist, slot) = mediatore_telemetry::AllowlistLayer::new();
+    tracing_subscriber::registry()
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with(
+            tracing_subscriber::fmt::layer()
+                // Logs on stderr for every role, so stdout is the role's result alone (`token`
+                // prints a token, `sandbox create --json` a document). Colour only on a
+                // terminal: pod logs are read by programs.
+                .with_writer(std::io::stderr)
+                .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr())),
         )
+        .with(allowlist)
         .init();
 
     match Cli::parse().cmd {
-        Cmd::Serve { config } => serve(&config).await,
+        Cmd::Serve { config } => Box::pin(serve(&config, &slot)).await,
         Cmd::Guest(args) => mediatore_guest::guest::run(args).await,
         Cmd::NodeCert(args) => Ok(mediatore_guest::nodecert::run(args).await?),
         Cmd::X509popBundle {
@@ -184,8 +193,11 @@ fn sandbox_front(
     Ok(front)
 }
 
-async fn serve(path: &std::path::Path) -> anyhow::Result<()> {
+#[allow(clippy::too_many_lines)] // the broker's start, every step in the order it runs
+async fn serve(path: &std::path::Path, slot: &LayerSlot) -> anyhow::Result<()> {
     let cfg = Config::load(path)?;
+    // ADR-0086: the SVID fetched early only with a `telemetry` section; else as before.
+    let (telemetry, early_identity) = telemetry(&cfg, slot).await?;
     let naming = Naming {
         trust_domain: cfg.trust_domain.clone(),
     };
@@ -206,6 +218,8 @@ async fn serve(path: &std::path::Path) -> anyhow::Result<()> {
     let state = Arc::new(AppState {
         // Tripwires (ADR-0069, ADR-0070): `policy.traps`, the denied switches and the `tripwires` section.
         tripwires: cfg.tripwires()?,
+        // Telemetry export (ADR-0086): off without a `telemetry` section.
+        telemetry: telemetry.clone(),
         // Gateway-placed audiences (ADR-0040): the exact routes the broker hands the gateway's authorizer, and the port of the
         // gateway's inject listener the guests dial. Empty and `None` unless an audience says `inject: gateway`.
         inject: cfg
@@ -257,13 +271,13 @@ async fn serve(path: &std::path::Path) -> anyhow::Result<()> {
     tracing::info!(user = %cfg.listen.user, sandbox = %cfg.listen.sandbox, "listening");
 
     let u = axum::serve(user, mediatore_api::user_router(state.clone()))
-        .with_graceful_shutdown(shutdown());
+        .with_graceful_shutdown(close_follows_at_shutdown(state.clone()));
     let sandbox_router = mediatore_api::sandbox_router(state.clone());
     if let (Some(spire), Some(client)) = (
         (!cfg.dev_mode).then_some(cfg.spire.as_ref()).flatten(),
         client,
     ) {
-        let configs = broker_identity(&spire.workload_api_socket, &state).await?;
+        let configs = broker_identity(&spire.workload_api_socket, &state, early_identity).await?;
         let s = mediatore_tls::serve(sandbox, configs, sandbox_router, shutdown());
         // One cache: the reflector fills it on this replica, the watcher reads it when it
         // creates a record (ADR-0026 decision 6). Empty, and never filled, without a
@@ -288,7 +302,9 @@ async fn serve(path: &std::path::Path) -> anyhow::Result<()> {
                 .map_err(std::io::Error::other)
         };
         let cache = machine_cache(machines_client, state.tripwires.machines.clone());
-        tokio::try_join!(u, s, w, p, aud, cache)?;
+        until_drained(async { tokio::try_join!(u, s, w, p, aud, cache) }).await?;
+        // The last batches, sent before the process ends (ADR-0086); a no-op when disabled.
+        tokio::task::spawn_blocking(move || telemetry.shutdown()).await?;
     } else {
         // No cluster to watch (ADR-0078 decision 1): the cache lists nothing at once, so only the
         // declared segment hosts are named.
@@ -298,7 +314,7 @@ async fn serve(path: &std::path::Path) -> anyhow::Result<()> {
             tracing::warn!("policy configured but no cluster client (dev_mode): no bundle is read");
         }
         let s = axum::serve(sandbox, sandbox_router).with_graceful_shutdown(shutdown());
-        tokio::try_join!(u, s)?;
+        until_drained(async { tokio::try_join!(u, s) }).await?;
     }
     Ok(())
 }
@@ -599,8 +615,29 @@ const BROKER_WORKLOAD_API_WAIT: std::time::Duration = std::time::Duration::from_
 async fn broker_identity(
     workload_api_socket: &str,
     state: &AppState,
+    early: Option<Arc<dyn MaterialSource>>,
 ) -> anyhow::Result<Arc<mediatore_tls::TlsConfigs>> {
     let naming = &state.naming;
+    let source = match early {
+        Some(source) => source,
+        None => broker_source(workload_api_socket, &state.naming).await?,
+    };
+    let configs = mediatore_tls::TlsConfigs::spawn(
+        source,
+        mediatore_api::sandbox_authorizer_classified(
+            naming.clone(),
+            state.accept_plain_gateway_identity,
+            state.tripwires.fold.clone(),
+        ),
+    )?;
+    Ok(configs)
+}
+
+/// The broker's SVID from the Workload API, refused unless it is `spiffe://<td>/mediatore`.
+async fn broker_source(
+    workload_api_socket: &str,
+    naming: &Naming,
+) -> anyhow::Result<Arc<dyn MaterialSource>> {
     let source =
         mediatore_tls::WorkloadApiSource::connect(workload_api_socket, BROKER_WORKLOAD_API_WAIT)
             .await?;
@@ -612,15 +649,38 @@ async fn broker_identity(
         naming.broker_id()
     );
     tracing::info!(spiffe_id = %own.spiffe_id, "broker identity from the Workload API");
-    let configs = mediatore_tls::TlsConfigs::spawn(
-        Arc::new(source),
-        mediatore_api::sandbox_authorizer_classified(
-            naming.clone(),
-            state.accept_plain_gateway_identity,
-            state.tripwires.fold.clone(),
-        ),
-    )?;
-    Ok(configs)
+    Ok(Arc::new(source))
+}
+
+/// Telemetry export (ADR-0086): disabled without a `telemetry` section, and then nothing is
+/// fetched or started. With one (never under `dev_mode`, which `Config::parse` refuses), the
+/// broker's SVID is fetched, the exporter started on it, and the allowlist layer's tracer
+/// installed; the SVID source is handed back for the sandbox listener, so the broker holds one.
+async fn telemetry(
+    cfg: &Config,
+    slot: &mediatore_telemetry::LayerSlot,
+) -> anyhow::Result<(mediatore_api::Telemetry, Option<Arc<dyn MaterialSource>>)> {
+    let Some(settings) = cfg.telemetry_settings()? else {
+        return Ok((mediatore_api::Telemetry::disabled(), None));
+    };
+    let spire = cfg
+        .spire
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("telemetry needs the broker's SVID (`spire`)"))?;
+    let naming = Naming {
+        trust_domain: cfg.trust_domain.clone(),
+    };
+    let source = broker_source(&spire.workload_api_socket, &naming).await?;
+    let telemetry = mediatore_telemetry::Telemetry::start(&settings, &source)?;
+    slot.install(&telemetry);
+    tracing::info!(
+        endpoint = %settings.endpoint,
+        collector = %settings.collector,
+        sampling_ratio = settings.sampling_ratio,
+        include_subject = settings.include_subject,
+        "telemetry: exporting traces and metrics over OTLP/HTTP on the broker's SVID (ADR-0086)"
+    );
+    Ok((telemetry, Some(source)))
 }
 
 /// The claim store: the Kubernetes API with a cluster client (ADR-0034: the `AgentSandbox`
@@ -1037,6 +1097,51 @@ async fn prove_entries_admission(spire: &dyn EntryManager) -> anyhow::Result<()>
     })
 }
 
+/// How long the broker gives its listeners and tasks to finish once the signal came. The follow
+/// streams end at once ([`mediatore_api::LogWakes::close`]) and every other answer is short, so
+/// this is only reached by a connection that does not go: the broker then exits anyway, well
+/// inside a pod's grace period, instead of being killed at its end
+/// (`deploy/base/deployment.yaml`, `terminationGracePeriodSeconds`).
+const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The user listener's shutdown: at the signal the follow streams are told to end (ADR-0045
+/// decision 9, amended 2026-12-04), so the graceful shutdown is not held by readers that never
+/// leave.
+async fn close_follows_at_shutdown(state: Arc<AppState>) {
+    shutdown().await;
+    state.log_wakes.close();
+}
+
+/// The broker's listeners and tasks, to their end or to [`DRAIN_TIMEOUT`] after the signal.
+async fn until_drained<T, E>(work: impl Future<Output = Result<T, E>>) -> Result<(), E> {
+    match Box::pin(drained(work, shutdown(), DRAIN_TIMEOUT)).await {
+        Some(r) => r.map(|_| ()),
+        None => Ok(()),
+    }
+}
+
+/// Run `work` to its end; once `signal` fires, give it `grace` more and no longer. `None` when
+/// the grace ran out first (said at `warn`): the caller exits with what is left unfinished.
+async fn drained<T>(
+    work: impl Future<Output = T>,
+    signal: impl Future<Output = ()>,
+    grace: std::time::Duration,
+) -> Option<T> {
+    tokio::pin!(work);
+    tokio::select! {
+        r = &mut work => return Some(r),
+        () = signal => {}
+    }
+    let r = tokio::time::timeout(grace, work).await.ok();
+    if r.is_none() {
+        tracing::warn!(
+            grace_secs = grace.as_secs(),
+            "connections still open after the drain bound: exiting without them"
+        );
+    }
+    r
+}
+
 /// SIGINT or SIGTERM: the latter is what a rollout sends, and without it every restart
 /// waited for the kill.
 async fn shutdown() {
@@ -1100,6 +1205,35 @@ fn registries(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn the_drain_ends_with_the_work_or_at_its_bound_after_the_signal() {
+        let quick = std::time::Duration::from_millis(100);
+        // Work that ends on its own: its result, signal or not.
+        let done = super::drained(async { 7 }, std::future::pending(), quick).await;
+        assert_eq!(done, Some(7));
+        // Work that never ends: the signal, then the bound, then out.
+        let started = std::time::Instant::now();
+        let stuck = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::drained(std::future::pending::<()>(), async {}, quick),
+        )
+        .await
+        .expect("the drain is bounded");
+        assert_eq!(stuck, None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        // Work that ends inside the bound after the signal: its result.
+        let late = super::drained(
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                3
+            },
+            async {},
+            quick,
+        )
+        .await;
+        assert_eq!(late, Some(3));
+    }
+
     use clap::CommandFactory;
 
     use super::*;

@@ -12,8 +12,14 @@
 //! keeps one loopback port. So there is no `forward` subcommand; this module is what the
 //! proxy's upstream dial becomes when `GET /v1/me` lists gateways.
 //!
-//! The list is taken in the broker's order. Each connection starts at a random position and
-//! tries the next gateway on a connect, handshake or transport failure (decision 7). A
+//! The list is taken in the broker's order. Each connection starts with the gateway that last
+//! carried a tunnel for this proxy, or at a random position when none has yet, and tries the
+//! next gateway on a connect, handshake or transport failure (decision 7, amended
+//! 2026-12-04). A gateway that could not be reached (no TCP connect within
+//! [`CONNECT_TIMEOUT`], no handshake, no answer within [`ATTEMPT_TIMEOUT`]) is tried after the
+//! others for a backoff ([`BACKOFF_MIN`] doubling to [`BACKOFF_MAX`]), never skipped: a pass
+//! still asks every gateway before it is `502`. A proxy handed a gateway it cannot reach (one
+//! on another host's segment) pays for it once, not on every connection. A
 //! gateway that answers the `CONNECT` with a `4xx` has given the environment's verdict
 //! (the authorizer's `403`, its code in the body), and that is not a reason to ask another:
 //! the attempt ends there and the workload gets `502` with the code. A `5xx` is the
@@ -25,6 +31,7 @@
 //! Without a gateway (an old broker, an environment with none yet) the dial is direct, as
 //! before ADR-0028, and the proxy says so once at start.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -36,6 +43,7 @@ use mediatore_tls::{MaterialSource, SpiffeId};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::time::Instant;
 
 /// What a connection must be for the upstream TLS to run on it.
 pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -48,6 +56,18 @@ pub type Conn = Box<dyn Stream>;
 /// One attempt at one gateway (connect, handshake, `CONNECT`, the answer) is bounded by
 /// this; a gateway that is black-holed counts as unreachable and the next is tried.
 pub const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The TCP connect to one gateway is bounded by this, inside [`ATTEMPT_TIMEOUT`]: a connect on
+/// the sandbox segment takes milliseconds, and an address that does not answer (a gateway on
+/// another segment, a host whose ARP never resolves: about 3 s to `EHOSTUNREACH`) is given up
+/// sooner. Two seconds leave room for one lost SYN (its retransmission is at one second).
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long a gateway that could not be reached is tried after the others, the first time.
+pub const BACKOFF_MIN: Duration = Duration::from_secs(30);
+
+/// The longest that backoff grows to, doubled at each failure in a row.
+pub const BACKOFF_MAX: Duration = Duration::from_secs(300);
 
 /// The most a `CONNECT` answer's head and body are allowed: anything longer is not a
 /// gateway answering.
@@ -182,6 +202,10 @@ pub struct Forwarder {
     material: Arc<dyn MaterialSource>,
     gateway_id: SpiffeId,
     attempt_timeout: Duration,
+    connect_timeout: Duration,
+    /// Which gateway carried the last tunnel and which could not be reached: shared by every
+    /// connection of this proxy, and by the forwarders [`Self::one_by_one`] makes.
+    health: Arc<Health>,
 }
 
 impl fmt::Debug for Forwarder {
@@ -214,7 +238,27 @@ impl Forwarder {
             material,
             gateway_id,
             attempt_timeout: ATTEMPT_TIMEOUT,
+            connect_timeout: CONNECT_TIMEOUT,
+            health: Arc::default(),
         })
+    }
+
+    /// The same forwarder with each TCP connect bounded by `timeout` instead of
+    /// [`CONNECT_TIMEOUT`].
+    #[must_use]
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
+    /// The order the next pass walks the list in: the gateway that last carried a tunnel
+    /// first, else from a random start; a gateway in its backoff after the others.
+    fn order(&self) -> Vec<usize> {
+        self.health.order(
+            &self.gateways,
+            random_start(self.gateways.len()),
+            Instant::now(),
+        )
     }
 
     /// The same forwarder with each attempt bounded by `timeout` instead of
@@ -231,16 +275,16 @@ impl Forwarder {
         &self.gateways
     }
 
-    /// One forwarder for each gateway, in the order one pass walks the list from a random start:
+    /// One forwarder for each gateway, in the order one pass walks the list ([`Self::order`]):
     /// for the pull listener, which asks the next gateway when one refuses or cannot carry a
     /// request (ADR-0076 decision 5). Each holds that gateway alone, so its dial fails over to
-    /// no other.
+    /// no other; they share this forwarder's record of which gateway answers.
     #[must_use]
     pub fn one_by_one(&self) -> Vec<Self> {
-        let start = random_start(self.gateways.len());
-        (0..self.gateways.len())
+        self.order()
+            .into_iter()
             .map(|i| Self {
-                gateways: vec![self.gateways[(start + i) % self.gateways.len()].clone()],
+                gateways: vec![self.gateways[i].clone()],
                 ..self.clone()
             })
             .collect()
@@ -252,21 +296,20 @@ impl Forwarder {
         &self.gateway_id
     }
 
-    /// A tunnel to `authority` through the first gateway that carries it, starting at a
-    /// random position in the list (decision 7).
+    /// A tunnel to `authority` through the first gateway that carries it, in [`Self::order`]
+    /// (decision 7, amended 2026-12-04).
     ///
     /// # Errors
     /// [`DialError::Unreachable`] when none did, [`DialError::Refused`] when one answered no.
     pub async fn tunnel(&self, authority: &Endpoint) -> Result<Dialed, DialError> {
-        let start = random_start(self.gateways.len());
-        failover(&self.gateways, start, |gateway| {
+        failover(&self.gateways, &self.order(), &self.health, |gateway| {
             self.attempt(gateway, authority)
         })
         .await
     }
 
-    /// A connection to the inject port of the first gateway that takes it, starting at a
-    /// random position in the list like [`Self::tunnel`]. Failover is at the connection only
+    /// A connection to the inject port of the first gateway that takes it, in the order
+    /// [`Self::tunnel`] walks. Failover is at the connection only
     /// (no connect, no handshake, no answer in time): once a gateway holds the connection the
     /// request goes to it, because the body is streamed and cannot be replayed, and whatever
     /// answers is the answer.
@@ -274,8 +317,7 @@ impl Forwarder {
     /// # Errors
     /// [`DialError::Unreachable`] when none took the connection.
     pub async fn inject(&self, port: u16) -> Result<Dialed, DialError> {
-        let start = random_start(self.gateways.len());
-        let mut dialed = failover(&self.gateways, start, |gateway| {
+        let mut dialed = failover(&self.gateways, &self.order(), &self.health, |gateway| {
             let to = Endpoint {
                 host: gateway.host.clone(),
                 port,
@@ -295,7 +337,7 @@ impl Forwarder {
         match tokio::time::timeout(self.attempt_timeout, self.tls_to(to)).await {
             Ok(Ok(tls)) => Ok(Box::new(tls)),
             Ok(Err(e)) => Err(e),
-            Err(_elapsed) => Err(Attempt::Failed(format!(
+            Err(_elapsed) => Err(Attempt::Unreachable(format!(
                 "no answer within {}s",
                 self.attempt_timeout.as_secs_f32()
             ))),
@@ -306,7 +348,7 @@ impl Forwarder {
     async fn attempt(&self, gateway: &Endpoint, authority: &Endpoint) -> Result<Conn, Attempt> {
         match tokio::time::timeout(self.attempt_timeout, self.connect(gateway, authority)).await {
             Ok(r) => r,
-            Err(_elapsed) => Err(Attempt::Failed(format!(
+            Err(_elapsed) => Err(Attempt::Unreachable(format!(
                 "no answer within {}s",
                 self.attempt_timeout.as_secs_f32()
             ))),
@@ -326,9 +368,18 @@ impl Forwarder {
             .map_err(|e| Attempt::Failed(format!("no claim SVID: {e}")))?;
         let cfg = mediatore_tls::client_config(&material, &self.gateway_id)
             .map_err(|e| Attempt::Failed(format!("client config: {e}")))?;
-        let tcp = TcpStream::connect((to.host.as_str(), to.port))
-            .await
-            .map_err(|e| Attempt::Failed(format!("connect: {e}")))?;
+        let tcp = tokio::time::timeout(
+            self.connect_timeout,
+            TcpStream::connect((to.host.as_str(), to.port)),
+        )
+        .await
+        .map_err(|_| {
+            Attempt::Unreachable(format!(
+                "connect: no answer within {}s",
+                self.connect_timeout.as_secs_f32()
+            ))
+        })?
+        .map_err(|e| Attempt::Unreachable(format!("connect: {e}")))?;
         // A failure only costs latency (Nagle against delayed ACKs on a streamed answer).
         let _ = tcp.set_nodelay(true);
         // SNI carries no trust (ADR-0007 decision 5): the gateway is verified by its
@@ -337,7 +388,7 @@ impl Forwarder {
         tokio_rustls::TlsConnector::from(Arc::new(cfg))
             .connect(name, tcp)
             .await
-            .map_err(|e| Attempt::Failed(format!("handshake: {e}")))
+            .map_err(|e| Attempt::Unreachable(format!("handshake: {e}")))
     }
 
     /// `CONNECT authority` over [`Self::tls_to`] the gateway, the answer read; on `200` the
@@ -372,7 +423,11 @@ fn verdict(status: u16, code: String) -> Attempt {
 /// How one attempt at one gateway ended, short of a tunnel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Attempt {
-    /// No connection, no handshake, no answer: try the next gateway.
+    /// No connection, no handshake, no answer in time: try the next gateway, and try this
+    /// one after the others for a while ([`Health`]).
+    Unreachable(String),
+    /// Reached, but it could not carry this tunnel (a `5xx`, a broken answer): try the next
+    /// gateway; this one stays where it is in the order.
     Failed(String),
     /// The gateway answered no: the verdict, no next.
     Refused {
@@ -383,10 +438,100 @@ enum Attempt {
     },
 }
 
-/// Walk `gateways` from `start`, wrapping around, until one attempt yields a tunnel.
+/// What the forwarder learnt of its gateways (decision 7, amended 2026-12-04): the one that
+/// last carried a tunnel, and the ones that could not be reached, each until when it is tried
+/// after the others. Keyed by the gateway's host, so the data port and the inject port of one
+/// gateway share it. In memory, per proxy: a claim starts knowing nothing.
+#[derive(Debug, Default)]
+struct Health {
+    inner: std::sync::Mutex<HealthInner>,
+}
+
+#[derive(Debug, Default)]
+struct HealthInner {
+    /// The host of the gateway that last carried a tunnel.
+    last_good: Option<String>,
+    /// Hosts that could not be reached: tried after the others until `until`, and the backoff
+    /// the next failure in a row doubles.
+    down: HashMap<String, Down>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Down {
+    until: Instant,
+    backoff: Duration,
+}
+
+impl Health {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HealthInner> {
+        // A panic under this lock leaves a consistent record: each write is one assignment.
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The positions of `gateways` in the order to try them at `now`: the rotation from
+    /// `start`, the last gateway that carried a tunnel moved to the front, and the gateways in
+    /// their backoff moved to the back, the one whose backoff ends soonest first. Every
+    /// position is in it once.
+    fn order(&self, gateways: &[Endpoint], start: usize, now: Instant) -> Vec<usize> {
+        let len = gateways.len();
+        let mut order: Vec<usize> = (0..len).map(|i| (start + i) % len.max(1)).collect();
+        let inner = self.lock();
+        if let Some(good) = inner.last_good.as_deref()
+            && let Some(at) = order.iter().position(|&i| gateways[i].host == good)
+        {
+            let i = order.remove(at);
+            order.insert(0, i);
+        }
+        let until = |i: usize| {
+            inner
+                .down
+                .get(&gateways[i].host)
+                .map(|d| d.until)
+                .filter(|u| *u > now)
+        };
+        // Stable: the gateways not in a backoff keep their order, ahead of those that are.
+        order.sort_by_key(|&i| (until(i).is_some(), until(i)));
+        order
+    }
+
+    /// `gateway` carried a tunnel: it goes first from now on, and its backoff is over.
+    fn reached(&self, gateway: &Endpoint) {
+        let mut inner = self.lock();
+        inner.down.remove(&gateway.host);
+        inner.last_good = Some(gateway.host.clone());
+    }
+
+    /// `gateway` could not be reached at `now`: tried after the others for [`BACKOFF_MIN`],
+    /// doubled at each failure in a row up to [`BACKOFF_MAX`]. The backoff for how long it is
+    /// tried after the others.
+    fn unreachable(&self, gateway: &Endpoint, now: Instant) -> Duration {
+        let mut inner = self.lock();
+        if inner.last_good.as_deref() == Some(gateway.host.as_str()) {
+            inner.last_good = None;
+        }
+        let backoff = inner
+            .down
+            .get(&gateway.host)
+            .map_or(BACKOFF_MIN, |d| (d.backoff * 2).min(BACKOFF_MAX));
+        inner.down.insert(
+            gateway.host.clone(),
+            Down {
+                until: now + backoff,
+                backoff,
+            },
+        );
+        backoff
+    }
+}
+
+/// Walk `gateways` in `order` until one attempt yields a tunnel, telling `health` which
+/// gateway carried it and which could not be reached.
 async fn failover<'a, F, Fut>(
     gateways: &'a [Endpoint],
-    start: usize,
+    order: &[usize],
+    health: &Health,
     mut attempt: F,
 ) -> Result<Dialed, DialError>
 where
@@ -395,15 +540,21 @@ where
 {
     let mut last = String::from("no gateway listed");
     let mut tried = 0;
-    for i in 0..gateways.len() {
-        let gateway = &gateways[(start + i) % gateways.len()];
+    for &i in order {
+        let gateway = &gateways[i];
         tried += 1;
         match attempt(gateway).await {
             Ok(conn) => {
+                health.reached(gateway);
                 return Ok(Dialed {
                     conn,
                     via: Some(gateway.clone()),
                 });
+            }
+            Err(Attempt::Unreachable(why)) => {
+                let backoff = health.unreachable(gateway, Instant::now());
+                tracing::warn!(gateway = %gateway, error = %why, backoff_secs = backoff.as_secs(), "gateway unreachable; trying the next, and this one after the others for the backoff");
+                last = format!("{gateway}: {why}");
             }
             Err(Attempt::Refused { status, code }) => {
                 return Err(DialError::Refused {
@@ -413,7 +564,7 @@ where
                 });
             }
             Err(Attempt::Failed(why)) => {
-                tracing::warn!(gateway = %gateway, error = %why, "gateway unreachable; trying the next");
+                tracing::warn!(gateway = %gateway, error = %why, "gateway could not carry the tunnel; trying the next");
                 last = format!("{gateway}: {why}");
             }
         }
@@ -597,7 +748,8 @@ mod tests {
     ) -> (Result<Dialed, DialError>, Vec<Endpoint>) {
         let gws = gateways();
         let tried = RefCell::new(Vec::new());
-        let result = failover(&gws, start, |gw| {
+        let order = Health::default().order(&gws, start, Instant::now());
+        let result = failover(&gws, &order, &Health::default(), |gw| {
             tried.borrow_mut().push(gw.clone());
             let i = gws.iter().position(|g| g == gw).unwrap();
             let outcome = script[i].clone();
@@ -704,6 +856,141 @@ mod tests {
         );
     }
 
+    /// Runs one pass through `failover` with `health` as the forwarder would, every gateway
+    /// answering as `script` says by its position; the hosts tried, in order.
+    async fn pass(health: &Health, script: &[Result<(), Attempt>], start: usize) -> Vec<String> {
+        let gws = gateways();
+        let tried = RefCell::new(Vec::new());
+        let order = health.order(&gws, start, Instant::now());
+        let _ = failover(&gws, &order, health, |gw| {
+            tried.borrow_mut().push(gw.host.clone());
+            let i = gws.iter().position(|g| g == gw).unwrap();
+            let outcome = script[i].clone();
+            async move { outcome.map(|()| conn()) }
+        })
+        .await;
+        tried.into_inner()
+    }
+
+    fn unreachable() -> Result<(), Attempt> {
+        Err(Attempt::Unreachable(
+            "connect: Host is unreachable (os error 113)".into(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_gateway_is_paid_for_once_and_the_one_that_answered_goes_first() {
+        // The roll-stall finding: a member handed the gateways of every host's segment tried
+        // the two it cannot reach, about 3 s each, before its own, on connection after
+        // connection.
+        let health = Health::default();
+        let script = [unreachable(), unreachable(), Ok(())];
+        let first = pass(&health, &script, 0).await;
+        assert_eq!(first, ["192.0.2.1", "192.0.2.2", "2001:db8::3"]);
+        for start in 0..3 {
+            assert_eq!(
+                pass(&health, &script, start).await,
+                ["2001:db8::3"],
+                "the one that answered is asked first, from any start"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn when_the_last_good_gateway_goes_the_others_are_asked_before_those_in_backoff() {
+        let health = Health::default();
+        // .1 unreachable, .2 carries the tunnel.
+        let tried = pass(&health, &[unreachable(), Ok(()), Ok(())], 0).await;
+        assert_eq!(tried, ["192.0.2.1", "192.0.2.2"]);
+        // .2 goes away: the next pass asks .2 (last good), then .3, and .1 (in backoff) last.
+        let tried = pass(&health, &[unreachable(), unreachable(), Ok(())], 0).await;
+        assert_eq!(tried, ["192.0.2.2", "2001:db8::3"]);
+        // A gateway that answered with its own `5xx` was reached: no backoff for it.
+        let health = Health::default();
+        let five = Err(Attempt::Failed("503 x: the gateway's own condition".into()));
+        let tried = pass(&health, &[five.clone(), Ok(()), Ok(())], 0).await;
+        assert_eq!(tried, ["192.0.2.1", "192.0.2.2"]);
+        assert!(health.lock().down.is_empty(), "a 5xx is no backoff");
+    }
+
+    #[tokio::test]
+    async fn a_gateway_in_backoff_is_still_asked_when_nothing_else_answers() {
+        // Never skipped: a pass asks every gateway before it is `502`, and the one whose
+        // backoff ends soonest is asked first among those in backoff.
+        let health = Health::default();
+        let down = [unreachable(), unreachable(), unreachable()];
+        assert_eq!(pass(&health, &down, 0).await.len(), 3);
+        let gws = gateways();
+        let now = Instant::now();
+        let order = health.order(&gws, 0, now);
+        assert_eq!(order, [0, 1, 2], "every gateway, soonest backoff end first");
+        // .3 answers again: it carries the tunnel and leaves its backoff.
+        let tried = pass(&health, &[unreachable(), unreachable(), Ok(())], 0).await;
+        assert_eq!(tried, ["192.0.2.1", "192.0.2.2", "2001:db8::3"]);
+        assert_eq!(health.order(&gws, 0, Instant::now())[0], 2);
+        assert!(!health.lock().down.contains_key("2001:db8::3"));
+    }
+
+    #[test]
+    fn the_backoff_doubles_to_its_cap_and_ends() {
+        let health = Health::default();
+        let gw = ep("192.0.2.1:8443");
+        let now = Instant::now();
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            seen.push(health.unreachable(&gw, now));
+        }
+        assert_eq!(
+            seen,
+            [30, 60, 120, 240, 300, 300].map(Duration::from_secs),
+            "BACKOFF_MIN doubled to BACKOFF_MAX"
+        );
+        let gws = gateways();
+        assert_eq!(health.order(&gws, 0, now), [1, 2, 0], "in backoff: last");
+        let later = now + BACKOFF_MAX + Duration::from_secs(1);
+        assert_eq!(
+            health.order(&gws, 0, later),
+            [0, 1, 2],
+            "once its backoff ended it takes its place again"
+        );
+        health.reached(&gw);
+        assert_eq!(
+            health.unreachable(&gw, now),
+            BACKOFF_MIN,
+            "a success resets it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_connect_to_an_address_that_never_answers_is_given_up_at_the_connect_bound() {
+        let ca = mediatore_testkit::TestCa::new("sandbox.test");
+        let material = mediatore_testkit::MemoryMaterial::new(
+            ca.svid("spiffe://sandbox.test/banlieue/claim/00000000-0000-4000-8000-000000000001"),
+        );
+        // TEST-NET-1: nothing answers there; the host either says so at once or drops the SYN.
+        let f = Forwarder::new(vec![ep("192.0.2.1:8443")], material)
+            .unwrap()
+            .with_connect_timeout(Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        let r = tokio::time::timeout(Duration::from_secs(5), f.tunnel(&ep("example.com:443")))
+            .await
+            .expect("bounded by the connect timeout, not the attempt's ten seconds");
+        assert!(
+            matches!(&r, Err(DialError::Unreachable { tried: 1, .. })),
+            "{:?}",
+            r.as_ref().err()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            f.health.lock().down.contains_key("192.0.2.1"),
+            "and it is in its backoff"
+        );
+    }
+
     #[test]
     fn the_random_start_is_a_position_in_the_list() {
         for _ in 0..64 {
@@ -801,9 +1088,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_direct_dial_to_nothing_is_a_connect_error_with_the_upstream_code() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        // Bound and never listening: the connect is refused, and no other process can take the
+        // port between choosing it and dialling it.
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = closed.local_addr().unwrap().port();
         let err = Dialer::Direct
             .dial(&ep(&format!("127.0.0.1:{port}")))
             .await

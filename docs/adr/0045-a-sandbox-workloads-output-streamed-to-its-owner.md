@@ -3,7 +3,7 @@
 
 # ADR-0045: A sandbox workload's output, redacted in the VM and streamed to its owner
 
-**Status:** Accepted and implemented 2026-11-17, released in v0.4.0; decision 6's storage is amended by [ADR-0052](0052-a-sandbox-workloads-stored-output-sealed-per-batch-with-the-transit-key.md) (Accepted 2026-11-19: the segments are sealed per batch with the transit key) and so is R-39's reasoning; the rest stands (proposed the same day; amended at implementation: the capture is a per-sandbox opt-in, `workload.logs`, beside the broker's `logs.enabled`, and decisions 2, 9, 11 and 12 say what was built where it differs from the proposal; amended 2026-11-20 at decisions 1, 2, 3, 4, 6, 8 and 9 so that output reaches its owner as it is written: a leading-edge batcher, a record for a line that has not ended, a follower woken by the ingest) · **Date:** 2026-11-17
+**Status:** Accepted and implemented 2026-11-17, released in v0.4.0; decision 6's storage is amended by [ADR-0052](0052-a-sandbox-workloads-stored-output-sealed-per-batch-with-the-transit-key.md) (Accepted 2026-11-19: the segments are sealed per batch with the transit key) and so is R-39's reasoning; the rest stands (proposed the same day; amended at implementation: the capture is a per-sandbox opt-in, `workload.logs`, beside the broker's `logs.enabled`, and decisions 2, 9, 11 and 12 say what was built where it differs from the proposal; amended 2026-11-20 at decisions 1, 2, 3, 4, 6, 8 and 9 so that output reaches its owner as it is written: a leading-edge batcher, a record for a line that has not ended, a follower woken by the ingest; amended 2026-12-04 at decision 9: a broker that shuts down ends every follow stream at once with its end line, `client`) · **Date:** 2026-11-17
 
 Roadmap 06 (the guest) and roadmap 08 (the `AgentSandbox` CRD). Adds routes to both APIs
 beside `POST /v1/me/exit` ([ADR-0033](0033-a-one-shot-workload-the-restart-policy-and-the-claim-released-when-it-is-done.md))
@@ -320,6 +320,18 @@ leaves the VM.
    continuation, so the pieces join into the line the workload wrote; a record of the
    other stream, a gap note or the end of the stream ends an open line first. `--raw` joins
    the same way, and the escaping is unchanged.*
+   *Amended 2026-12-04: "until the broker is drained" below was not built: a follow stream
+   ended only with its claim or its reader, so on SIGTERM the broker's graceful shutdown
+   waited on every open `logs -f` and a restart took the pod's whole grace period (30 s of
+   API gap under `Recreate`, measured on a homelab broker). Now the signal sets a flag on
+   `LogWakes` (`LogWakes::close`), every follower on that replica wakes, sends the end line
+   `{"end": true, "reason": "client"}` and closes its stream, and a follower opened after
+   the signal ends the same way at once. `client` is the reason a reader already takes as
+   "the stream ended and the claim did not": the CLI connects again and resumes after the
+   last record it printed (`since`), at whichever replica answers. No new reason is added,
+   so an older CLI reads the line as it always did. The broker then gives what is still open
+   five seconds and exits (`DRAIN_TIMEOUT`, `crates/mediatore/src/main.rs`); the base
+   Deployment's `terminationGracePeriodSeconds` is 15.*
    - **Node API (node SVID, `crates/mediatore-proto`, `crates/mediatore-api`):**
      `POST /v1/me/logs` with `LogBatch { records: Vec<LogRecord>, dropped_stdout: u64,
      dropped_stderr: u64 }` and `LogRecord { seq: u64, stream: LogStream (stdout|stderr),
@@ -351,6 +363,21 @@ leaves the VM.
      records to stderr, so a shell can split them; a truncation or a gap is one line on stderr,
      and its exit status is `0` when the stream ends cleanly (the workload's exit code stays on
      `sandbox get`). With `-f` Ctrl-C ends the read, not the claim.
+
+     *Amended 2026-12-04:* `-f` outlives a connection. A stream cut before its end line (a
+     broker restarted: `unexpected EOF during chunk size line`, found in the hour-long soak),
+     one that ends `client` (a drain), a broker unreachable, a `5xx` or a `429` is followed by
+     another request after a backoff (500 ms doubling to 30 s), with `since` the `seq` of the
+     last record printed and no `tail`, so nothing is printed twice or skipped; each cut is one
+     line on stderr. It stops at `claim_ended` or `ttl`, on any other refusal (`403`, `404`,
+     `501`), or after ten minutes with no stream (`logs::follow`,
+     `crates/mediatore-client/src/logs.rs`). The route is unchanged: `since` was its cursor
+     already. A gap the broker stored between the last record printed and the next one is not
+     shown after a resume (`since` serves from the first record after it). A `401` (the
+     session's id token expired mid-follow) is not retried and not refreshed: the CLI holds no
+     refresh token to use, since it went to the broker with the claim and was spent there, one
+     per claim. The follower stops and says `run mediatore login, then resume with: mediatore
+     sandbox logs -f --since <last seq> <claim>` (`SessionExpired`, `expired_hint`).
    - The CLI help says redaction is best effort and the output is kept for a bounded time.
 
 10. **Audit: an entry for every read, never the content (`crates/mediatore-api`).** Each

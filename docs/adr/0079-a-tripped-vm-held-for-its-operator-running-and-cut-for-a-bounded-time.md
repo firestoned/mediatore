@@ -11,7 +11,8 @@ the departures in *As built*: `tripwires.quarantine` (`crates/mediatore/src/conf
 `Quarantined` (`crates/mediatore-claims/src/sandbox.rs`), the node entry withheld
 (`crates/mediatore-claims/src/watch.rs`), the sweep held (`kubestore.rs`), and `sandbox get`
 (`crates/mediatore-client/src/cli.rs`). Proven hermetically and on the build host (*As built*);
-not on a booted VM. · **Date:** 2026-11-28
+not on a booted VM. Amended 2026-12-04 (decision 2: the jail's `/tmp` on the claim's tmpfs, so
+the hold keeps it). · **Date:** 2026-11-28
 
 Answers [ADR-0069](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)'s
 open question 3 ("Quarantine, if a responder's need for a live VM proves real") and revisits the
@@ -100,6 +101,28 @@ workload. A quarantine that kept such a VM would keep a live workload.
    line at `warn` naming the claim UID and that the VM is held; it starts nothing. When the VM
    is destroyed the tmpfs goes with it.
 
+   *Amended 2026-12-04: "its tmpfs" now includes the jail's `/tmp`. Until this date `/tmp` was
+   `nsjail`'s own `--tmpfsmount`, a tmpfs of 4 MiB (nsjail's fixed `size=4194304`) mounted in
+   the jail's mount namespace alone: the kill at the trip took that namespace and everything
+   the workload had written to `/tmp` with it, so a held VM kept `/work`, the home and the
+   rootfs but none of `/tmp` (seen live: the files a workload staged in `/tmp` before taking a
+   decoy were gone, the held `rootfs/tmp` empty). The guest now makes `tmp/` on the claim's
+   tmpfs beside `work/` (`sandboxfs::prepare`, `Layout::tmp`: the sandbox user's, mode 0700)
+   and binds it at `/tmp` (`JailSpec::to_args`, `crates/mediatore-guest/src/jail.rs`), in
+   every mode, tripwire or not, so `sandboxfs::freeze` keeps it read-only and `noexec` with
+   the rest and the teardown removes it with the rest (`sandboxfs::WIPED_DIRS`). What changes
+   for the workload: `/tmp` shares the claim's size bound (`--sandbox-size`) with `/work`
+   instead of a fixed 4 MiB, which a `git clone` into `/tmp` overran; it is `nosuid,nodev` as
+   `/work` is (the bind carries the claim tmpfs's flags), executable as `/work` is, and Landlock
+   still grants it as one of the three writable directories; and like `/work` it now lasts
+   across restarts of the workload within the claim, where the old tmpfs was fresh at every
+   start. Nothing the sandbox uid can write on the VM is added: the directory is under the
+   root-owned sandbox root (0711), reachable only through the jail's bind and by the proxy of
+   the same uid. The jail's home was already on the claim's tmpfs under an armed tripwire, the
+   only case a hold follows; since the same day it is there under `off` too
+   ([the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)
+   decision 2, amended 2026-12-04).*
+
 3. **Only a trip the VM contained is held.** The broker sets the hold only when the record's
    `tripped` came from a node's `POST /v1/me/trip`, its first event is of kind `port`, `route`,
    `credential` or `denied`, and that event carried `containment_ms` (the guest's `nft` cut
@@ -133,6 +156,22 @@ workload. A quarantine that kept such a VM would keep a live workload.
    claim UID, the sandbox, `since` and `until` (`quarantine started`, `quarantine ended`).
    A `status.quarantine` this build cannot read is read as absent and the claim is deleted:
    an unreadable hold fails towards destruction.
+
+   *Amended 2026-12-04: the hold is decided and ended from the `AgentSandbox` as the API server
+   holds it (`ClaimsApi::get_sandbox`, the broker's existing `get` verb; `Watcher::as_written`,
+   `crates/mediatore-claims/src/sandbox.rs`), read in `fail_tripped` and in the finalizer when the
+   hold is on or the copy names one, never from the controller's cache alone. The cache can be one
+   write behind the reconciler's own: a pass handed the copy from before the hold was written
+   decided a second one and rewrote `since` (seen on a live run, the two writes 100 to 360 ms apart), and
+   passes handed a copy still saying `Quarantined=True` logged `quarantine ended` two or three
+   times per hold. Now `since` and `until` are written once and never rewritten, `quarantine
+   started` is logged by the pass that wrote the hold, and `quarantine ended` by the pass whose
+   status write turned `Quarantined` from `True` to `False`. A hold ended before its `until`, by
+   the operator deleting the `VirtualMachineClaim` (decision 7), now says `Quarantined=False`
+   (`Released`) at once, where it said `True` until `until`, and it no longer counts against
+   `max_held` (decision 6): the count takes a hold whose `until` is ahead and whose
+   `Quarantined` is not `False`, so a hold ended early, which keeps its `until` as history,
+   frees its slot at once. On v0.5.4 it held the slot until its `until`.*
 
 6. **At most `max_held` at once; past it, destruction.** The count is the reconciler's own
    (it runs on the replica holding the Lease): sandboxes in its reflector with

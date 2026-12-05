@@ -15,6 +15,13 @@ spec:
       labels: { app.kubernetes.io/name: mediatore }
     spec:
       serviceAccountName: mediatore
+      # The broker is out within a few seconds of SIGTERM: the `logs -f` streams get their end
+      # line at once (`client`, which the CLI reads as "connect again"; ADR-0045 decision 9,
+      # amended 2026-12-04) and anything still open five seconds later is dropped. Fifteen
+      # seconds leave room for that and are not waited out. No preStop: with `Recreate` (the
+      # homelab example) nothing else serves meanwhile, so a sleep there would only lengthen
+      # the gap.
+      terminationGracePeriodSeconds: 15
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532

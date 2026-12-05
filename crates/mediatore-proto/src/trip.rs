@@ -467,13 +467,16 @@ impl ProcessOrigin {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Unattributed {
-    /// No holder: the client closed, or the socket was not found.
+    /// No holder: the lookup ended before any kill and found no socket of the uid for the use
+    /// (the client closed), or no process holding it.
     Gone,
-    /// The kill came first.
+    /// The kill came first: it was signalled before the lookup ended, which happens only once
+    /// the lookup outlasts the bound the kill waits for it.
     Late,
     /// Holders of more than one executable.
     Ambiguous,
-    /// The scan's bounds, or a read of `/proc` that failed.
+    /// The scan's bounds, a read of `/proc` or of the sockets that failed, or nothing ready
+    /// when the report left.
     Unreadable,
 }
 

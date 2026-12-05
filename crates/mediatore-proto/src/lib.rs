@@ -1406,6 +1406,13 @@ pub struct ClaimResponse {
     /// (ADR-0079 decisions 5 and 10); absent for a claim that is not held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quarantined_until: Option<Timestamp>,
+    /// Why the sandbox ended or was refused, as its status says it (`status.reason`): a code
+    /// first, then words, e.g. `deadline_reached: ...`, `tripped: <kind>`,
+    /// `delegation_required: ...`, `claim gone`. Absent while nothing ended it, from a broker
+    /// that predates the field, and in `dev_mode`. Free text for people: match on the code
+    /// before the first colon, never on the words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// `GET /v1/me`, answered to the in-guest agent over the node SVID.

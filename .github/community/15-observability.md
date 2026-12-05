@@ -3,7 +3,9 @@
 
 # 15: Observability (OpenTelemetry) that never weakens security or speed
 
-**Status: not started** (opened 2026-11-19). Traces, metrics and exported logs for every component on the path a
+**Status: in progress** (opened 2026-11-19; phases 0 to 2 built in part for the broker 2026-12-04,
+[ADR-0086](../../docs/adr/0086-telemetry-exported-over-otlp-http-on-the-brokers-svid-a-closed-schema-off-by-default.md),
+see each phase's boxes). Traces, metrics and exported logs for every component on the path a
 sandbox takes: the user API, the sandbox API, the reconcilers, the store, the token backends, OpenBao, the gateway
 (Envoy and the authorizer), the guest, the egress proxy and the boot of a pool VM. The order of priorities is fixed and
 is the whole point of this roadmap:
@@ -23,6 +25,13 @@ gateway, no admin interface) and ADR-0045 / ADR-0052 (workload output, which is 
 - Every role logs through `tracing_subscriber::fmt()` to stderr (`crates/mediatore/src/main.rs`), filtered by
   `RUST_LOG`. No spans are exported, no metrics exist, no `#[instrument]` is used, and no trace context
   (`traceparent`) is read or sent anywhere.
+
+  *2026-12-04: the broker exports, with a `telemetry` section (ADR-0086): `crates/mediatore-telemetry` (the
+  closed schema, the allowlist layer beside the unchanged `fmt` layer, OTLP/HTTP on the broker's SVID with the
+  collector pinned, the bounded queue and the dropped counter), the request spans and RED metrics of both APIs
+  (`crates/mediatore-api/src/telemetry.rs`), and the trip signals of ADR-0069 decision 11
+  (`crates/mediatore-api/src/trip.rs`). Every other role still logs only. Still no trace context is read or
+  sent.*
 - The audit lines (one per token issue, per claim create, per log read, per sweep; `crates/mediatore-api/src/lib.rs`)
   are the system of record, and tests capture them to prove a credential is never logged (ADR-0040).
 - Secret types redact their `Debug` (`Secret` in `crates/mediatore-proto/src/lib.rs`, `Phantom`, `TransitSealer`,
@@ -114,47 +123,66 @@ Measured, not asserted. Phase 0 records a baseline on the build host; every late
 
 ### Phase 0: decide (ADR, CALM, spike)
 
-- [ ] Spike: `opentelemetry`, `opentelemetry_sdk`, `opentelemetry-otlp` (`http-proto`, the `reqwest` client) and
+- [x] Spike: `opentelemetry`, `opentelemetry_sdk`, `opentelemetry-otlp` (`http-proto`, the `reqwest` client) and
       `tracing-opentelemetry` on the workspace's `reqwest`; `cargo deny check` green with no `ring`, no `tonic`, no
       `openssl`; licenses on the allowlist; binary size delta recorded
+      *(2026-12-04: 0.33 of the three, `default-features = false`, `http-proto`, `trace`, `metrics`; the exporter's
+      own clients compiled out and one on the workspace's `reqwest` handed in, so no second `reqwest`, no `ring`,
+      no `openssl`, and no path to `tonic` beyond the one `spiffe` already has; `cargo deny check` green.
+      `tracing-opentelemetry` not used: it exports every field, ADR-0086 *Alternatives rejected*. Binary size
+      delta not recorded yet.)*
 - [ ] Spike: what Envoy can push without an admin interface and without gRPC: the OpenTelemetry tracer's HTTP
       service, the stats sinks it offers, and whether the gateway's authorizer or a loopback collector should carry
       Envoy's numbers. Verify against the pinned Envoy's documentation, not memory; the Envoy gRPC exception covers
       ext_authz only, and widening it is a decision for the ADR
 - [ ] Baseline: the latency and allocation figures of the speed budget, on the build host, recorded in this doc
-- [ ] ADR: telemetry export (OTLP/HTTP, SVID mutual TLS, the collector's SPIFFE ID, off by default, invariants I-1 to
+- [x] ADR: telemetry export (OTLP/HTTP, SVID mutual TLS, the collector's SPIFFE ID, off by default, invariants I-1 to
       I-16, correlation by claim UID). New SPIFFE ID for the collector, so ADR-0004's scheme is touched
+      *(ADR-0086, accepted and implemented 2026-12-04; ADR-0004 amended)*
 - [ ] ADR: the guest's telemetry summary on the sandbox API (shape, caps, rate, `501` when off)
-- [ ] CALM: the collector node, the export flows from the broker and the gateway; `make calm-validate`,
-      `make calm-diagrams`
+- [x] CALM: the collector node, the export flows from the broker and the gateway; `make calm-validate`,
+      `make calm-diagrams` *(2026-12-04: `ecosystem-otel-collector` and `rel-mediatore-otel-collector`; the
+      gateway's flow waits for phase 3)*
 
 ### Phase 1: foundations (`mediatore-telemetry`)
 
-- [ ] Test first: the canary harness in `mediatore-testkit` (an in-memory span, metric and log exporter, a set of
+- [x] Test first: the canary harness in `mediatore-testkit` (an in-memory span, metric and log exporter, a set of
       planted secrets, a scanner that fails on any hit in any attribute, event or label)
-- [ ] The closed attribute schema (I-3, I-4, I-13) and its unit tests
-- [ ] The allowlist export layer for `tracing` (I-1, I-5): exports callsite name and schema fields, drops the rest
-- [ ] The exporter: OTLP/HTTP, SVID mutual TLS through `mediatore-tls`, bounded batch queue, drop on full, timeout,
-      capped backoff, dropped-signal counter (I-9, I-10)
-- [ ] The no-op propagator at every external listener and on every outbound client (I-6, I-7)
-- [ ] `telemetry` config section: endpoint, collector SPIFFE ID, sampling ratio, queue sizes, `include_subject`;
+      *(`crates/mediatore-testkit/src/telemetry.rs`: spans and metrics; there is no logs signal to capture. The scan
+      also fails on any key outside the schema)*
+- [x] The closed attribute schema (I-3, I-4, I-13) and its unit tests *(`crates/mediatore-telemetry/src/schema.rs`)*
+- [x] The allowlist export layer for `tracing` (I-1, I-5): exports callsite name and schema fields, drops the rest
+      *(`layer.rs`)*
+- [x] The exporter: OTLP/HTTP, SVID mutual TLS through `mediatore-tls`, bounded batch queue, drop on full, timeout,
+      capped backoff, dropped-signal counter (I-9, I-10) *(`export.rs`, `lib.rs`; proven against a collector
+      served by `mediatore-tls` on the test CA, and refused by one under another SPIFFE ID)*
+- [x] The no-op propagator at every external listener and on every outbound client (I-6, I-7) *(no propagator is
+      installed at all and nothing extracts or injects; tests on the global, on the trip route and in the dev
+      loop's e2e)*
+- [x] `telemetry` config section: endpoint, collector SPIFFE ID, sampling ratio, queue sizes, `include_subject`;
       `deny_unknown_fields`; refusals for plaintext and missing identity, each with a test
-- [ ] Wire into `main.rs` beside the existing `fmt` layer, which stays exactly as it is (I-12)
+- [x] Wire into `main.rs` beside the existing `fmt` layer, which stays exactly as it is (I-12)
 - [ ] Benches for the disabled and enabled paths; the counting-allocator check
 
 ### Phase 2: the broker
 
-- [ ] Request spans and RED metrics on the user API and the sandbox API (e2e: canary scan over `e2e_dev.rs` and
+- [x] Request spans and RED metrics on the user API and the sandbox API (e2e: canary scan over `e2e_dev.rs` and
       `e2e_mtls.rs` with telemetry on; a request with `traceparent` and `baggage` gets a fresh root)
+      *(2026-12-04: `e2e_dev.rs` `the_dev_loop_with_telemetry_on_exports_roots_and_no_secret`; `e2e_mtls.rs` not
+      yet run with telemetry on)*
 - [ ] Token issue, refresh, OBO, STS, OpenBao and Kubernetes client spans
 - [ ] Reconciler, Lease, sweep and store metrics; the envelope deletion lag as a histogram (roadmap 14 uses it)
 - [ ] Bundle reflector metrics
-- [ ] The cardinality ceiling test (I-14)
+- [x] The cardinality ceiling test (I-14) *(`series_count`, held under 2000 in both crates)*
 - [ ] Speed budget re-measured against the baseline
 
 *2026-11-27: the tripwire signals wait here, unbuilt: the `mediatore.trip.report` span, its events and the five
 instruments of ADR-0069 decision 11, and `mediatore.trips` with the `protocol` and `segment` kinds and the `class` label
 of ADR-0070 decision 8 (roadmaps 17 and 18). Their audit lines and `status.tripwires` are the record until then.*
+
+*2026-12-04: ADR-0069 decision 11 built (the span, its children and events, the five instruments; `segment`
+events reported through the trip route are counted with their kind). ADR-0070 decision 8's `class` label and the
+classifier's `protocol` events are still unbuilt.*
 
 ### Phase 3: the gateway
 

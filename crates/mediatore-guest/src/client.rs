@@ -2,6 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The HTTP client both VM-side roles use against the sandbox listener.
+//!
+//! Every call is bounded. A guest reaches the broker through the gateway's control relay
+//! (ADR-0027), an Envoy TCP proxy whose only bound is its own upstream connect: a connection the
+//! relay accepts and the broker never answers (a broker restart leaves one half open) would
+//! otherwise be waited on for ever, and whatever waits behind it with it. Two classes
+//! ([`CallClass`]): a control call (`/v1/nodes`, `/v1/me`, `/v1/token`, the report, the exit, a
+//! trip) has a connect bound and a total bound; the log shipper's posts, sustained for the
+//! claim's life, have the connect bound and an idle bound, so a slow but moving answer is not
+//! cut and a silent one is. A call past its bound is a transport error, which each caller
+//! already treats as the broker unreachable: retried where it was retried, failed closed where
+//! it failed closed.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,10 +34,65 @@ const DEV_PEER_HEADER: &str = "x-mediatore-peer-spiffe-id";
 /// this (`PROXY_READY_SECS`, `guest.rs`), so that error is what the claim ends with.
 pub const WORKLOAD_API_WAIT: Duration = Duration::from_secs(90);
 
+/// How long a call may take to reach the broker's address (the relay on a gateway, ADR-0027):
+/// the TCP connect and the TLS handshake. Well above a connect on the sandbox segment
+/// (milliseconds), and the relay's own upstream connect bound (5 s,
+/// `image/gateway/envoy/relay.yaml.in`) is inside the handshake's wait.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a control call may take from its connect to the end of its answer. A broker answers
+/// in milliseconds; a call that has not ended in this long is not going to.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a log post may go without the answer moving: no answer, or no more of it, for this
+/// long ends the post (reqwest's read timeout). The shipper retries the batch with its backoff.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How a call is bounded ([`Bounds`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallClass {
+    /// One request, one short answer: connect and total bounds.
+    Control,
+    /// The log shipper's posts, sustained for the claim's life: connect and idle bounds, no
+    /// total.
+    Stream,
+}
+
+/// The bounds a [`SandboxClient`] applies, per [`CallClass`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bounds {
+    /// [`CONNECT_TIMEOUT`]: both classes.
+    pub connect: Duration,
+    /// [`CALL_TIMEOUT`]: a control call, whole.
+    pub call: Duration,
+    /// [`IDLE_TIMEOUT`]: a stream call, between two reads.
+    pub idle: Duration,
+}
+
+impl Default for Bounds {
+    fn default() -> Self {
+        Self {
+            connect: CONNECT_TIMEOUT,
+            call: CALL_TIMEOUT,
+            idle: IDLE_TIMEOUT,
+        }
+    }
+}
+
+impl Bounds {
+    /// A client builder bounded for `class`.
+    fn apply(self, class: CallClass, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        let builder = builder.connect_timeout(self.connect);
+        match class {
+            CallClass::Control => builder.timeout(self.call),
+            CallClass::Stream => builder.read_timeout(self.idle),
+        }
+    }
+}
+
 /// HTTP client for the sandbox listener, with this process's identity as the client.
 pub struct SandboxClient {
     base: String,
     transport: Transport,
+    bounds: Bounds,
 }
 
 enum Transport {
@@ -80,6 +146,7 @@ impl SandboxClient {
         Ok(Self {
             base: Self::base_of(mediatore_url),
             transport: Transport::Mtls { source, server },
+            bounds: Bounds::default(),
         })
     }
 
@@ -92,17 +159,49 @@ impl SandboxClient {
         Self {
             base: Self::base_of(mediatore_url),
             transport: Transport::DevHeader(spiffe_id.to_owned()),
+            bounds: Bounds::default(),
         }
+    }
+
+    /// The same client with `bounds` in place of the defaults (tests use short ones).
+    #[must_use]
+    pub fn with_bounds(mut self, bounds: Bounds) -> Self {
+        self.bounds = bounds;
+        self
+    }
+
+    /// The bounds this client applies.
+    #[must_use]
+    pub fn bounds(&self) -> Bounds {
+        self.bounds
     }
 
     fn base_of(mediatore_url: &str) -> String {
         mediatore_url.trim_end_matches('/').to_owned()
     }
 
-    /// Send one request with this process's identity. The mTLS client is built per
-    /// request from the current material, so a rotated SVID is used by the next call.
+    /// Send one control request with this process's identity, bounded by [`CallClass::Control`].
+    /// The mTLS client is built per request from the current material, so a rotated SVID is
+    /// used by the next call.
+    ///
+    /// # Errors
+    /// No material, the broker unreachable, or no answer within the bounds.
     pub async fn send(
         &self,
+        method: Method,
+        path: &str,
+        body: Option<&impl Serialize>,
+    ) -> anyhow::Result<reqwest::Response> {
+        self.send_as(CallClass::Control, method, path, body).await
+    }
+
+    /// [`Self::send`], bounded as `class` says.
+    ///
+    /// # Errors
+    /// No material, the broker unreachable, or no answer within the bounds.
+    pub async fn send_as(
+        &self,
+        class: CallClass,
         method: Method,
         path: &str,
         body: Option<&impl Serialize>,
@@ -111,13 +210,19 @@ impl SandboxClient {
         let req = match &self.transport {
             Transport::Mtls { source, server } => {
                 let cfg = mediatore_tls::client_config(source.current()?.as_ref(), server)?;
-                reqwest::Client::builder()
-                    .tls_backend_preconfigured(cfg)
+                self.bounds
+                    .apply(
+                        class,
+                        reqwest::Client::builder().tls_backend_preconfigured(cfg),
+                    )
                     .build()?
                     .request(method, url)
             }
             #[cfg(feature = "dev")]
-            Transport::DevHeader(id) => reqwest::Client::new()
+            Transport::DevHeader(id) => self
+                .bounds
+                .apply(class, reqwest::Client::builder())
+                .build()?
                 .request(method, url)
                 .header(DEV_PEER_HEADER, id),
         };
@@ -126,5 +231,235 @@ impl SandboxClient {
             None => req,
         };
         Ok(req.send().await?)
+    }
+}
+
+/// A broker that takes the connection and never answers, for the bound tests of every caller.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use mediatore_testkit::{MemoryMaterial, TestCa};
+    use mediatore_tls::{Authorizer, SpiffeId, TlsConfigs};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    use super::{Bounds, SandboxClient};
+
+    /// What the stand-in does with a connection it accepted.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Silence {
+        /// The relay's case: TCP accepted, not a byte back, the TLS handshake never ends.
+        Mute,
+        /// The broker's case: the mutual TLS completes, the request is read, no answer.
+        AfterHandshake,
+        /// A slow but moving answer: `200` with a body of `chunks` bytes, one every `every`.
+        Trickle { chunks: usize, every: Duration },
+    }
+
+    /// The stand-in broker: `spiffe://sandbox.test/mediatore` from the test kit's CA, every
+    /// sandbox.test client accepted. Dropped, it stops accepting; held connections stay
+    /// open until the test ends, as a half-open relay leg would.
+    pub(crate) struct SilentBroker {
+        pub(crate) addr: SocketAddr,
+        pub(crate) ca: TestCa,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for SilentBroker {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl SilentBroker {
+        pub(crate) async fn start(silence: Silence) -> Self {
+            mediatore_proto::tls::ensure_provider();
+            let ca = TestCa::new("sandbox.test");
+            let material = ca.svid("spiffe://sandbox.test/mediatore");
+            let authorizer: Authorizer = Arc::new(|_: &SpiffeId| true);
+            let mut config = TlsConfigs::build(&material, &authorizer).expect("broker config");
+            // The trickle writes HTTP/1.1 by hand.
+            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let task = tokio::spawn(async move {
+                let mut held = Vec::new();
+                loop {
+                    let Ok((tcp, _)) = listener.accept().await else {
+                        return;
+                    };
+                    if silence == Silence::Mute {
+                        held.push(tcp);
+                        continue;
+                    }
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let Ok(mut tls) = acceptor.accept(tcp).await else {
+                            return;
+                        };
+                        // The request's head, then nothing, or the trickle.
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match tls.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        match silence {
+                            Silence::Trickle { chunks, every } => {
+                                let answer = format!(
+                                    "HTTP/1.1 200 OK\r\ncontent-length: {chunks}\r\nconnection: close\r\n\r\n"
+                                );
+                                if tls.write_all(answer.as_bytes()).await.is_err() {
+                                    return;
+                                }
+                                for _ in 0..chunks {
+                                    tokio::time::sleep(every).await;
+                                    if tls.write_all(b"x").await.is_err()
+                                        || tls.flush().await.is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                let _ = tls.shutdown().await;
+                            }
+                            _ => std::future::pending::<()>().await,
+                        }
+                    });
+                }
+            });
+            Self { addr, ca, task }
+        }
+
+        /// A client of this broker as a claim, with `bounds`.
+        pub(crate) fn client(&self, bounds: Bounds) -> SandboxClient {
+            let material =
+                MemoryMaterial::new(self.ca.svid(
+                    "spiffe://sandbox.test/banlieue/claim/00000000-0000-4000-8000-000000000001",
+                ));
+            SandboxClient::with_material(&format!("https://{}", self.addr), material)
+                .expect("client")
+                .with_bounds(bounds)
+        }
+    }
+
+    /// Short bounds, so a test proves the bound and not the default.
+    pub(crate) fn short() -> Bounds {
+        Bounds {
+            connect: Duration::from_millis(300),
+            call: Duration::from_millis(500),
+            idle: Duration::from_millis(400),
+        }
+    }
+
+    /// Well past every bound in [`short`]: a call still waiting then is unbounded.
+    pub(crate) const NEVER: Duration = Duration::from_secs(5);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::testing::{NEVER, Silence, SilentBroker, short};
+    use super::*;
+
+    /// Send `class` to `broker` and time it; a call still waiting at [`NEVER`] panics.
+    async fn timed(
+        client: &SandboxClient,
+        class: CallClass,
+    ) -> (anyhow::Result<reqwest::Response>, Duration) {
+        let started = Instant::now();
+        let r = tokio::time::timeout(
+            NEVER,
+            client.send_as(class, Method::GET, "/v1/me", None::<&()>),
+        )
+        .await
+        .expect("the call ends within its bound, not never");
+        (r, started.elapsed())
+    }
+
+    #[test]
+    fn the_default_bounds_are_the_documented_ones() {
+        assert_eq!(
+            Bounds::default(),
+            Bounds {
+                connect: CONNECT_TIMEOUT,
+                call: CALL_TIMEOUT,
+                idle: IDLE_TIMEOUT,
+            }
+        );
+        assert!(CONNECT_TIMEOUT < CALL_TIMEOUT, "a connect fits in a call");
+    }
+
+    #[tokio::test]
+    async fn a_control_call_to_a_relay_that_takes_the_connection_and_never_answers_ends_in_its_bound()
+     {
+        // The relay's leg: TCP accepted, the handshake never answered.
+        let mute = SilentBroker::start(Silence::Mute).await;
+        let (r, took) = timed(&mute.client(short()), CallClass::Control).await;
+        assert!(r.is_err(), "no answer is an error, never a response");
+        assert!(took < short().call + Duration::from_millis(500), "{took:?}");
+        // The broker's leg: the mutual TLS done, the request read, no answer.
+        let silent = SilentBroker::start(Silence::AfterHandshake).await;
+        let (r, took) = timed(&silent.client(short()), CallClass::Control).await;
+        assert!(r.is_err());
+        assert!(
+            took >= short().call && took < short().call + Duration::from_millis(500),
+            "ended by the call bound: {took:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stream_call_ends_when_the_answer_stops_and_not_while_it_moves() {
+        let b = short();
+        let silent = SilentBroker::start(Silence::AfterHandshake).await;
+        let (r, took) = timed(&silent.client(b), CallClass::Stream).await;
+        assert!(r.is_err(), "nothing moved for the idle bound");
+        assert!(took < b.idle + Duration::from_millis(500), "{took:?}");
+        // A byte every third of the idle bound, for three idle bounds: never idle, longer than
+        // a control call may take.
+        let trickle = Silence::Trickle {
+            chunks: 9,
+            every: b.idle / 3,
+        };
+        let moving = SilentBroker::start(trickle).await;
+        let started = Instant::now();
+        let body = tokio::time::timeout(NEVER, async {
+            moving
+                .client(b)
+                .send_as(CallClass::Stream, Method::GET, "/v1/me", None::<&()>)
+                .await?
+                .bytes()
+                .await
+                .map_err(anyhow::Error::from)
+        })
+        .await
+        .expect("bounded");
+        assert_eq!(
+            body.expect("a moving answer is not cut").len(),
+            9,
+            "the whole body"
+        );
+        assert!(started.elapsed() > b.call, "longer than a control call");
+        // The same answer as a control call is cut at its total.
+        let started = Instant::now();
+        let control = tokio::time::timeout(NEVER, async {
+            moving
+                .client(b)
+                .send(Method::GET, "/v1/me", None::<&()>)
+                .await?
+                .bytes()
+                .await
+                .map_err(anyhow::Error::from)
+        })
+        .await
+        .expect("bounded");
+        assert!(control.is_err(), "a control call has a total bound");
+        assert!(started.elapsed() < b.call + Duration::from_millis(500));
     }
 }

@@ -3,6 +3,8 @@
 
 # ADR-0053: The gateway's authorizer has an identity of its own
 
+*Number shared with [an audience scoped to namespaces](0053-an-audience-scoped-to-namespaces-each-with-its-own-rules.md), merged the same week; ADRs are never renumbered. Cite this one by link, or as `ADR-0053 (authorizer identity)`.*
+
 **Status:** Accepted, implemented 2026-11-19, released in v0.4.0 (amended at implementation, each amendment dated at
 its decision; proven by the quality gate, the kind gateway tiers and the two image checks; on 2026-11-27
 one gateway VM booted from the image carried a claim through a tunnel with the authorizer under its own

@@ -213,6 +213,20 @@ pub async fn what_the_guest_rendered_and_the_follow_verdict_survive_a_write(f: &
         "the rendered routes and egress are kept"
     );
     assert!(read.follow == Some(follow), "the follow verdict is kept");
+    // Decision 5: a claim back inside has its verdict cleared, and a cleared verdict stays
+    // cleared. On the Kubernetes store an absent field in a merge patch keeps the old one.
+    let mut back_inside = read;
+    back_inside.follow = None;
+    s.update_claim(back_inside).await.unwrap();
+    let read = s.get_claim(uid).await.unwrap();
+    assert!(
+        read.follow.is_none(),
+        "a cleared follow verdict stays cleared"
+    );
+    assert!(
+        read.rendered.is_some(),
+        "clearing the verdict keeps what the guest rendered"
+    );
 }
 
 /// Decision 1: every read sets the version, two reads with no write between them agree, and

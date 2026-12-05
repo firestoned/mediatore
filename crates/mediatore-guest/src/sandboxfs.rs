@@ -3,8 +3,9 @@
 
 //! The sandbox filesystem: a fresh tmpfs per claim at the sandbox root, `nosuid,nodev`,
 //! mode 0711 (root's, traversable, listable by nobody else), size-bounded, with the rootfs
-//! root's and `work/` and `egress/` the sandbox user's (ADR-0021 decision 1, ADR-0025).
-//! One `umount` at teardown takes the whole tree with it.
+//! root's and `work/`, `tmp/` and `egress/` the sandbox user's (ADR-0021 decision 1,
+//! ADR-0025, ADR-0079 amended 2026-12-04). One `umount` at teardown takes the whole tree with
+//! it.
 
 use anyhow::Context as _;
 use std::os::unix::fs::PermissionsExt;
@@ -239,7 +240,16 @@ pub struct Layout {
     /// The egress proxy's files (the routes, the phantom; ADR-0025), the sandbox user's,
     /// mode 0700, outside the jail's mounts.
     pub egress: PathBuf,
+    /// Bound at `/tmp`, the sandbox user's, mode 0700: on the claim's tmpfs, so it shares
+    /// the claim's size bound with `/work`, and a held VM freezes it with the rest (ADR-0079
+    /// decision 2, amended 2026-12-04). It was `nsjail`'s own `--tmpfsmount`, 4 MiB and
+    /// private to the jail's mount namespace.
+    pub tmp: PathBuf,
 }
+
+/// Every directory of the claim's under the sandbox root: [`prepare`]'s and the planted
+/// home. The teardown removes each when there was no mount to take them.
+pub const WIPED_DIRS: [&str; 6] = ["work", "layers", "rootfs", "egress", "tmp", HOME_DIR];
 
 /// Create the layout under `root` for the sandbox user `uid`:`gid`.
 pub fn prepare(root: &Path, uid: u32, gid: u32) -> anyhow::Result<Layout> {
@@ -248,25 +258,29 @@ pub fn prepare(root: &Path, uid: u32, gid: u32) -> anyhow::Result<Layout> {
         work: root.join("work"),
         layers: root.join("layers"),
         egress: root.join("egress"),
+        tmp: root.join("tmp"),
     };
     for (dir, mode) in [
         (&layout.rootfs, 0o755),
         (&layout.work, 0o700),
         (&layout.layers, 0o700),
         (&layout.egress, 0o700),
+        (&layout.tmp, 0o700),
     ] {
         std::fs::create_dir_all(dir)?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))?;
     }
-    std::os::unix::fs::chown(&layout.work, Some(uid), Some(gid))?;
-    std::os::unix::fs::chown(&layout.egress, Some(uid), Some(gid))?;
+    for dir in [&layout.work, &layout.egress, &layout.tmp] {
+        std::os::unix::fs::chown(dir, Some(uid), Some(gid))?;
+    }
     Ok(layout)
 }
 
 /// The name of the planted home under the sandbox root, beside `work/` and never inside it.
 pub const HOME_DIR: &str = "home";
 
-/// Prepare the jail's home under `root` for an armed tripwire (ADR-0069 decision 2): a fresh
+/// Prepare the jail's home under `root` (ADR-0069 decision 2, amended 2026-12-04: in every
+/// mode, with no file under `off`): a fresh
 /// directory `home/`, the sandbox user's, mode 0700, with each of `files` (a path relative to
 /// the home, and its content) written mode 0600 under parent directories of mode 0700, all
 /// the sandbox user's. The jail gets it bound at its home in place of a tmpfs. It is on the
@@ -393,13 +407,21 @@ mod tests {
         assert_eq!(l.work, root.join("work"));
         assert_eq!(l.layers, root.join("layers"));
         assert_eq!(l.egress, root.join("egress"));
+        assert_eq!(l.tmp, root.join("tmp"));
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode(&l.rootfs), 0o755);
         assert_eq!(mode(&l.work), 0o700);
         assert_eq!(mode(&l.layers), 0o700);
         assert_eq!(mode(&l.egress), 0o700);
+        assert_eq!(mode(&l.tmp), 0o700);
         let work = std::fs::metadata(&l.work).unwrap();
         assert_eq!((work.uid(), work.gid()), (uid, gid));
+        let tmp = std::fs::metadata(&l.tmp).unwrap();
+        assert_eq!(
+            (tmp.uid(), tmp.gid()),
+            (uid, gid),
+            "the jail's /tmp is the sandbox user's, on the claim's tmpfs (ADR-0079, amended 2026-12-04)"
+        );
         let egress = std::fs::metadata(&l.egress).unwrap();
         assert_eq!(
             (egress.uid(), egress.gid()),
@@ -410,6 +432,54 @@ mod tests {
         std::fs::write(l.work.join("kept"), b"x").unwrap();
         prepare(&root, uid, gid).unwrap();
         assert!(l.work.join("kept").exists());
+    }
+
+    #[test]
+    fn every_directory_the_layout_or_the_planted_home_makes_is_wiped_at_teardown() {
+        // A directory of the claim's left out of the wipe outlives the claim when there was no
+        // mount to take it: the jail's /tmp is one since it moved onto the claim's tmpfs.
+        let root = mediatore_testkit::tempdir();
+        let me = std::fs::metadata(&root).unwrap();
+        let l = prepare(&root, me.uid(), me.gid()).unwrap();
+        for dir in [&l.rootfs, &l.work, &l.layers, &l.egress, &l.tmp] {
+            let name = dir.file_name().unwrap().to_str().unwrap();
+            assert!(WIPED_DIRS.contains(&name), "{name} is not wiped");
+        }
+        assert!(WIPED_DIRS.contains(&HOME_DIR));
+        let made: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(
+            made.len(),
+            WIPED_DIRS.len() - 1,
+            "only the home is not made by prepare: {made:?}"
+        );
+    }
+
+    #[test]
+    fn an_unarmed_home_is_made_as_a_planted_one_is_and_left_empty() {
+        // ADR-0069 decision 2, amended 2026-12-04: under `off` the jail's home is the same
+        // directory on the claim's tmpfs, the sandbox user's, mode 0700, with nothing in it.
+        let root = mediatore_testkit::tempdir();
+        let me = std::fs::metadata(&root).unwrap();
+        let (uid, gid) = (me.uid(), me.gid());
+        prepare(&root, uid, gid).unwrap();
+        let home = plant_home(&root, uid, gid, &[]).unwrap();
+        assert_eq!(home, root.join(HOME_DIR));
+        let stat = std::fs::symlink_metadata(&home).unwrap();
+        assert!(stat.is_dir());
+        assert_eq!(stat.permissions().mode() & 0o7777, 0o700);
+        assert_eq!((stat.uid(), stat.gid()), (uid, gid));
+        assert_eq!(
+            std::fs::read_dir(&home).unwrap().count(),
+            0,
+            "no bait under off"
+        );
+        assert!(
+            plant_home(&root, uid, gid, &[]).is_err(),
+            "never laid over an existing home"
+        );
     }
 
     #[test]

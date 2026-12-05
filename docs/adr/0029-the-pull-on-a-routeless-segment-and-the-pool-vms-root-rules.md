@@ -5,6 +5,8 @@
 
 **Status:** Accepted (implemented) · **Date:** 2026-11-04 (proposed and accepted the same day: the segment
 reach is what the homelab runs; the relay reach is recorded, not built) · **Amended:**
+2026-12-04 by [ADR-0069](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) (decision 3: output admits a
+connection redirected to loopback by the sandbox uid's table, by its destination);
 2026-11-26 by [ADR-0068](0068-the-cloud-platforms-host-addresses-root-alone-on-azure-the-metadata-service-for-nobody.md)
 (decision 3: on Azure, read from the DMI chassis asset tag, the table drops IMDS for every uid and admits
 WireServer to root at TCP 80 and 32526 and to `systemd-networkd`'s DHCP renewal; a link-local or platform
@@ -129,6 +131,12 @@ where root is allowed to go, which is the pull.
    *Amended 2026-11-15 by
    [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)
    (decision 13): the table also admits the gateways' inject port, for every uid.*
+
+   *Amended 2026-12-04 by
+   [the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)
+   (decision 13, amended): output also admits `ip daddr 127.0.0.1 ct status dnat accept`, a
+   connection the sandbox uid's table redirected to its trap listener on loopback. The hook's
+   out device is the route chosen before the redirect, so `oif "lo"` alone dropped it.*
 
 4. **Direct environments load no host table.** Without gateways the exits are the
    broker, the SPIRE server, the registries, the resolvers and whatever the operator's

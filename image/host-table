@@ -33,6 +33,14 @@
 # link-local address or WireServer in the pool's files is refused: the every-uid set never
 # names them. CHASSIS_ASSET_TAG_FILE overrides the sysfs path for tests.
 #
+# Loopback is admitted by the out device and, for a connection the sandbox uid's per-claim table redirected to
+# the trap listener (ADR-0069 decision 13, amended 2026-12-04), by its destination: the output hook's out device
+# is the route the socket chose before the nat output chain ran. A connect to 169.254.169.254:80 is routed out
+# the VM's interface; the redirect rewrites it to 127.0.0.1 and the kernel routes it again, through lo
+# (ip_route_me_harder), but every filter chain on that hook still reads the first device, so `oif "lo"` misses
+# it. Only root (CAP_NET_ADMIN) writes a nat rule on the VM, and a packet to 127.0.0.1 is routed through lo
+# whatever the hook says, so the rule admits nothing that leaves the VM. On Azure it sits after the IMDS drop.
+#
 # What the table drops and no honest machine sends is counted by name (ADR-0070 decision 4), for
 # the guest's segment reader to read and zero ("nft reset") and report to the broker:
 #   pool_inbound  a new IPv4 TCP connection arriving at the VM, its source address and
@@ -171,6 +179,7 @@ table inet mediatore_host {
   chain output {
     type filter hook output priority filter; policy drop;
     oif "lo" accept$az_imds
+    ip daddr 127.0.0.1 ct status dnat accept
     ct state established,related accept
     ip daddr . tcp dport @allow4 accept$az_wireserver
     meta l4proto tcp ct state new counter name "pool_output" update @output_ports { tcp dport } log prefix "mediatore-host drop: " drop

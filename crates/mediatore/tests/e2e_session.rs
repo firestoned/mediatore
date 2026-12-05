@@ -114,6 +114,7 @@ impl Harness {
         let entries = Arc::new(MemoryEntries::default());
         let state = Arc::new(AppState {
             tripwires: mediatore_api::Tripwires::default(),
+            telemetry: mediatore_api::Telemetry::disabled(),
             inject: std::collections::BTreeMap::new(),
             inject_port: None,
             audience_catalog: None,

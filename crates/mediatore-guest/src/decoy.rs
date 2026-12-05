@@ -282,6 +282,28 @@ pub async fn listen_with(
     trips: Trips,
     origin: Origin,
 ) -> anyhow::Result<Listeners> {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, trap_port))
+        .await
+        .map_err(|e| anyhow::anyhow!("the trap listener could not bind on loopback: {e}"))?;
+    serve_on(ports, metadata, listener, trips, origin)
+}
+
+/// [`listen_with`] on a listener already bound: the tests bind port `0` and pass the listener,
+/// so no other process can take the port between choosing it and binding it.
+///
+/// # Errors
+/// The listener's own address cannot be read.
+fn serve_on(
+    ports: &[DecoyPort],
+    metadata: bool,
+    listener: tokio::net::TcpListener,
+    trips: Trips,
+    origin: Origin,
+) -> anyhow::Result<Listeners> {
+    let trap_port = listener
+        .local_addr()
+        .map_err(|e| anyhow::anyhow!("the trap listener has no address: {e}"))?
+        .port();
     let mut by_destination = HashMap::new();
     for p in ports {
         let (answer, reads_first) = answer(p.banner);
@@ -319,9 +341,6 @@ pub async fn listen_with(
             reads_first: false,
         }),
     };
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, trap_port))
-        .await
-        .map_err(|e| anyhow::anyhow!("the trap listener could not bind on loopback: {e}"))?;
     let answering = Arc::new(tokio::sync::Semaphore::new(MAX_ANSWERING));
     Ok(Listeners {
         tasks: vec![tokio::spawn(serve(
@@ -336,10 +355,13 @@ mod tests {
     use mediatore_proto::trip::TripMode;
     use std::sync::Mutex;
 
-    /// A loopback port nothing listens on, as far as this test can tell.
-    fn free_port() -> u16 {
-        let probe = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        probe.local_addr().unwrap().port()
+    /// The trap listener's socket, bound on port `0` and kept: choosing a free port, closing it
+    /// and binding it again raced every other process on a busy host.
+    async fn trap_socket() -> (u16, tokio::net::TcpListener) {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        (listener.local_addr().unwrap().port(), listener)
     }
 
     fn decoy(name: &str, port: u16, banner: Banner) -> DecoyPort {
@@ -413,20 +435,19 @@ mod tests {
 
     #[tokio::test]
     async fn the_trap_listener_answers_as_the_decoy_reached_and_notes_a_port_trip() {
-        let trap = free_port();
+        let (trap, socket) = trap_socket().await;
         let redirect = Redirect::default();
         let (trips, mut rx) = Trips::recording(TripMode::Enforce);
-        let listeners = listen_with(
+        let listeners = serve_on(
             &[
                 decoy("ssh", 2222, Banner::Ssh),
                 decoy("redis", 6379, Banner::Redis),
             ],
             true,
-            trap,
+            socket,
             trips,
             redirect.origin(),
         )
-        .await
         .unwrap();
 
         // The server speaks first: nothing is asked of the client.
@@ -483,17 +504,16 @@ mod tests {
     async fn a_connection_that_names_no_decoy_is_still_a_use_and_is_answered_nothing() {
         // Fail closed: the table lets nothing reach the listener but a redirected decoy; what
         // cannot be named is noted, as `invalid`, never passed over.
-        let trap = free_port();
+        let (trap, socket) = trap_socket().await;
         let redirect = Redirect::default();
         let (trips, mut rx) = Trips::recording(TripMode::Enforce);
-        let _listeners = listen_with(
+        let _listeners = serve_on(
             &[decoy("redis", 6379, Banner::Redis)],
             false,
-            trap,
+            socket,
             trips,
             redirect.origin(),
         )
-        .await
         .unwrap();
         // Going to a port that is no decoy, to the metadata address with that decoy not drawn,
         // and with no original destination at all.
@@ -517,17 +537,16 @@ mod tests {
 
     #[tokio::test]
     async fn every_use_of_a_decoy_validates_as_a_port_event() {
-        let trap = free_port();
+        let (trap, socket) = trap_socket().await;
         let redirect = Redirect::default();
         let (trips, mut rx) = Trips::recording(TripMode::Enforce);
-        let _listeners = listen_with(
+        let _listeners = serve_on(
             &[decoy("dev-server", 41_000, Banner::HttpDev)],
             true,
-            trap,
+            socket,
             trips,
             redirect.origin(),
         )
-        .await
         .unwrap();
         for to in [at(41_000), metadata(), at(9)] {
             let _ = redirect.dial(trap, to, b"GET / HTTP/1.1\r\n\r\n").await;
@@ -573,18 +592,17 @@ mod tests {
     #[tokio::test]
     async fn a_flood_of_connects_is_noted_and_never_answered_past_the_bound() {
         let (trips, mut rx) = Trips::recording(TripMode::Shadow);
-        let trap = free_port();
+        let (trap, socket) = trap_socket().await;
         let redirect = Redirect::default();
         // A decoy that reads first holds its place until the client speaks or the answer's
         // bound passes: silent clients fill every place.
-        let _listeners = listen_with(
+        let _listeners = serve_on(
             &[decoy("redis", 6379, Banner::Redis)],
             false,
-            trap,
+            socket,
             trips,
             redirect.origin(),
         )
-        .await
         .unwrap();
         let mut held = Vec::new();
         for _ in 0..MAX_ANSWERING + 8 {

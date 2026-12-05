@@ -264,7 +264,7 @@ under nsjail as the per-subject user. The jail gives it:
 | The audience's rules | The operator may bound an audience to methods and paths (`audiences[].rules`, nono's `endpoint_rules` shape: `{ method, path }`, `*` one segment, `**` any). A request outside them is refused (`403`) before anything is forwarded; no rules means every method and path |
 | The rootfs (read-only) | Your image's filesystem as pulled: root-owned, setuid bits dropped, no device nodes of its own (more details [here](../adr/0021-sandbox-filesystem-tmpfs-and-rootfs-from-the-registry.md)) |
 | `/dev/null`, `/dev/zero`, `/dev/urandom` | The only device nodes, bind-mounted read-only from the VM (a read-only bind still opens for writing on a device node). Landlock lets the workload write `/dev/null` alone, as a single file; the other two are read-only to it. There is no `/dev` tree, no terminal, no kernel memory. Tools such as `git` fail without `/dev/null` (`could not open '/dev/null'`) |
-| `/work` (writable), tmpfs `/tmp` + `$HOME` | Scratch space; `/work` is your `sb-` user's on the per-claim tmpfs, gone with the unmount at teardown |
+| `/work` and `/tmp` (writable), `$HOME` | Scratch space. `/work` and `/tmp` are your `sb-` user's directories on the per-claim tmpfs, gone with the unmount at teardown: they share its size bound (the pool's `--sandbox-size`, half the member's RAM unless the operator set it), are `nosuid,nodev`, and last across restarts of your workload within the claim. `/tmp` was a fixed 4 MiB tmpfs until 2026-12-04, too small for a `git clone`. `$HOME` is a directory on the same tmpfs too, in every mode (since 2026-12-04; it was a 4 MiB tmpfs when tripwires were off), lasting across restarts like `/work`. When a tripped VM is held for its operator, all of it stays, read-only (more details [here](../adr/0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md)) |
 | `/usr/bin/mediatore` (read-only, the same file the guest runs from) | What `nsjail` execs before your argv, for the confinement below; the rootfs ships nothing of mediatore's (more details [here](../adr/0014-one-binary-roles-as-subcommands.md)). `mediatore token` is still in it, with no socket and no route to the broker: inside the jail it does nothing |
 | What ran, on the record | After the pull and the tables, before your command runs, the guest reports the image's manifest digest, the sandbox ruleset's hash and the host table's hash (or that it was missing) to the broker over the node SVID; `mediatore sandbox get <name>` prints the report once it is there (more details [here](../adr/0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md)), so the record says which bytes and which rules ran |
 | The VM's network, for every uid (with egress gateways) | TCP to the three gateways' data and relay ports, loopback and established traffic, nothing else out and nothing in: the image's host table, loaded before the network (more details [here](../adr/0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md) and [here](../adr/0063-the-image-pull-goes-through-the-claims-proxy-and-the-gateway-like-any-egress.md)). Your image is pulled through the claim's egress proxy and a gateway, so it must live in a registry your namespace was granted, an audience of `role: registry` your claim names (`--audience <registry>`), or the claim is refused with `registry_not_granted`; your workload cannot reach that registry itself (`404 pull_only`) |
@@ -351,10 +351,13 @@ without it.
 
 ```sh
 # Ask for the output when you create the sandbox. Without --logs nothing is captured.
+# --logs only turns the capture on: create returns once the claim is made (Pending), with or
+# without --json, and prints on stderr the `sandbox logs -f` that follows the output.
 mediatore sandbox create --mediatore https://mediatore.sandbox.example --pool pool-a \
   --audience api://trading-data --image ghcr.io/example/agent:1 --arg /agent --arg run --logs
 
-# Stream it as it arrives; the stream ends when the claim does.
+# Stream it as it arrives; the stream ends when the claim does. A broker restart or drain
+# does not end it: it reconnects and resumes after the last record it printed.
 mediatore sandbox logs -f my-agent
 
 # After a one-shot workload has exited: the last 50 records, with the time the guest read each.

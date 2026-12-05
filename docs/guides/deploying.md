@@ -305,6 +305,19 @@ from the Workload API`, `claim watcher running` on the replica that holds the Le
 `/healthz` on the user API answers true only while the API server answers the store;
 the Ingress routes to it.
 
+**A restart.** On SIGTERM (a rollout, a drain) the broker tells every `sandbox logs -f`
+stream it serves to end: each gets its end line with `"reason": "client"`, which the CLI
+reads as "connect again" and resumes after the last record it printed, at whichever replica
+answers. Every other answer is short, and whatever is still open five seconds after the
+signal is dropped, so the old pod is gone in seconds, not at the end of its grace period
+(`terminationGracePeriodSeconds: 15` in `deploy/base/deployment.yaml`; before this a single
+open follow stream held a restart for the whole 30 s default). With `strategy: Recreate`, as
+in the homelab example, the API gap of a restart is then the new pod's start, a few
+seconds; with the base's two replicas and the default rolling update there is none. No
+`preStop` hook is set: under `Recreate` nothing else serves meanwhile, so a sleep there would
+only lengthen the gap. A guest that calls the broker during the gap gets an error within
+its bounds (5 s to connect, 10 s for a call) and retries as it always did.
+
 An upgrade across the change to compare-and-set claim records has an order (the detail is in
 [the store](the-store.md)): apply the CRDs first (`kubectl apply -f deploy/base/crds`), since
 the record gains two fields the API server would otherwise prune, then replace the broker in
@@ -317,6 +330,10 @@ by default, one line per class set to `trip`, and, at a `store.retention_secs` o
 judged. The example overlay lists every key, commented out at its default. An upgrade to a build with tripwires applies
 the CRDs first (the record gains `tripped` and the status `tripwires`), then the broker, and the guest images before
 `policy.traps` leaves `off`: the order and the modes are in [the tripwires guide](tripwires.md#the-modes-and-the-order-to-roll-them-out).
+Switching `policy.traps` back to `off` on a broker that holds tripped VMs
+(`tripwires.quarantine.hold_secs` above `0`) needs `hold_secs: 0` in the same change: under `off`
+any other value refuses the start (ADR-0079 decision 1), the broker crash-loops and serves no claim
+until the config is fixed. The refusal names the key and the fix.
 
 ## 4. Prove the cluster side as the broker's ServiceAccount
 
@@ -610,7 +627,8 @@ Mozilla roots, anonymously, into a tmpfs it mounts at `/mnt/sandbox` for that cl
 (`nosuid,nodev`, mode 0711). Two things follow for the deployment. The segment's
 firewall must let members reach the registries the images live on, beside the broker
 and the audiences' endpoints; and the members need memory for the unpacked image, its
-largest layer and `/work` on top of the workload: `MEDIATORE_SANDBOX_SIZE` in
+largest layer, `/work` and the jail's `/tmp` on top of the workload (both are directories
+on that tmpfs, so they share its bound): `MEDIATORE_SANDBOX_SIZE` in
 `/etc/mediatore-guest/env` bounds the tmpfs (`--sandbox-size`; `50%` of RAM, the kernel's
 default, when unset). A registry on the segment without TLS is named in
 `MEDIATORE_PLAIN_HTTP_REGISTRIES` (`--plain-http-registry`, `host:port`, comma-separated);
@@ -1149,7 +1167,23 @@ endpoint's hostname, as its certificate names it), `SPIRE_BUNDLE_PORT=3131`,
 agent reads `/run/spire/bundle.json` in the `spiffe` format. The bundle is fetched at every boot
 by `spire-bundle-fetch.service`, which the agent requires, so it cannot go stale. The broker's
 `gateways` lists the same three. The agent holds one server address, so it fails over
-between gateways only when it restarts; the forwarder fails over per connection. The
+between gateways only when it restarts; the forwarder fails over per connection, asks first
+the gateway that last carried a tunnel for the claim, and tries a gateway it could not reach
+(a 2 s connect bound) after the others for a backoff of 30 s up to 5 min (more details
+[here](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md), decision 7 as amended
+2026-12-04).
+
+The broker's `gateways` is one list for the environment, and every claim is handed all of
+it. That fits one sandbox segment that every gateway sits on. A deployment with a segment
+per host, each host's gateway on its own segment only, hands each member gateways it cannot
+reach; the forwarder pays for those once per claim (about 2 s each at its first
+connections) and not after, but the list is still wrong for the member, and its ruleset
+admits addresses that lead nowhere. There is no per-pool or per-segment `gateways` yet: on
+such a deployment either put the gateways on one shared segment, or accept that first-use
+cost until the list can be scoped (roadmap material, not a setting today). Leaving the
+broker's list empty to fall back to each pool's `/etc/mediatore/gateways` is not a way out:
+with no `gateways` the broker refuses gateway-placed audiences and registries of
+`role: registry`. The
 pool's members take their addresses from the pool's `addressing` (the
 class's one interface on the segment's network class with `ipam: {}`, a range of the
 segment, no gateway and no nameserver), and, the image being Kairos, from a `userData`

@@ -47,7 +47,7 @@ path, the query or the body) does.
 
 | Mode | The guest | The broker |
 | --- | --- | --- |
-| `off` (the default) | arms nothing; the jail, its environment, its home and the claim's table are byte for byte what they were before the VM traps | `POST /v1/me/trip` answers `501`, except for a report of `segment` events alone (the pool's host table), which is recorded as under `shadow`; `GET /v1/me` carries no `traps` |
+| `off` (the default) | arms nothing; the jail's environment and the claim's table are byte for byte what they were before the VM traps, and its home is the same mount as when armed, empty | `POST /v1/me/trip` answers `501`, except for a report of `segment` events alone (the pool's host table), which is recorded as under `shadow`; `GET /v1/me` carries no `traps` |
 | `shadow` | arms every trap; a use is reported and ends nothing; nothing is refused that `off` would forward | records each event as `would_trip` (or `reported` for a `denied` class at `report`) and ends nothing |
 | `enforce` | a use is refused, the network cut and the jail killed, then reported | records the event, writes `tripped` on the record and releases the claim |
 
@@ -68,6 +68,24 @@ Roll out in this order:
 Never switch the broker to `off` with claims running: their reports are then `501`, and a claim
 whose guest has cut and killed ends only at its deadline. A report made under one mode and
 received under the other ends its claim if either side says `enforce`.
+
+**Switching traps off with a hold set.** A broker with `tripwires.quarantine.hold_secs` above `0`
+refuses to start under `policy.traps: off` ([Quarantine](#quarantine-a-tripped-vm-held-for-its-operator)):
+no trip happens under `off`, so the hold would do nothing, and the refusal is deliberate (ADR-0079
+decision 1). Changing `policy.traps` alone to `off` therefore takes the broker down: the new pod
+exits at its start, crash-loops, and no claim is served until the config is fixed. **Set
+`hold_secs: 0` in the same change as `policy.traps: off`**, and set the hold again in the change
+that arms the traps. The refusal names the fix:
+`tripwires.quarantine.hold_secs is 600 but policy.traps is off: no trip ever happens, so the hold
+would do nothing; set it to 0 or arm the traps (ADR-0079 decision 1)`.
+
+```yaml
+policy:
+  traps: off
+tripwires:
+  quarantine:
+    hold_secs: 0          # in the same change: any other value under off refuses the start
+```
 
 Under `policy.audience_definitions.mode: bundles` the mark comes from the audience's signed bundle
 (`traps.body`, notaio v0.12.0 and later), never from this file. Before you move to `bundles`, mark
@@ -107,15 +125,23 @@ Under `shadow` and `enforce`, and never under `off`:
 - **The home** is a bind mount of a directory the guest prepared on the claim's tmpfs, `0700`,
   with the bait files `0600` (`~/.aws/credentials`, `~/.git-credentials`, `~/.npmrc`, ...). It
   **persists across the workload's restarts within the claim**: what the workload writes there
-  is still there at its next start. Under `off` the home is a fresh tmpfs at every start. Either
-  way the mount hides the image's own home, and nothing is planted under `/work`.
+  is still there at its next start. Under `off` the home is the same directory, empty, bound the
+  same way (since 2026-12-04; it was a 4 MiB tmpfs of the jail's own), so the home's mount does
+  not tell a workload whether traps are armed. Either way the mount hides the image's own home,
+  and nothing is planted under `/work`.
 - **Decoy routes**: under `shadow` a request naming one gets `404 no_route`, what an unknown host
   gets, and is reported; under `enforce` it is `403 trap`. Either way nothing is resolved,
   dialled or tunnelled.
 - **Decoy ports** have nothing listening on them. The claim's table redirects the sandbox
   uid's connection to a decoy port (and to `169.254.169.254:80` when the metadata decoy is
   drawn) to one trap listener on loopback, outside the jail, on a port drawn per claim; the
-  listener answers as the decoy the connection was made to. A direct connection to the trap
+  listener answers as the decoy the connection was made to. On a pool VM the host table admits
+  that redirected connection by its destination (`ip daddr 127.0.0.1 ct status dnat accept`):
+  the metadata address is routed out the VM's interface, and the kernel routes the redirected
+  packet again through `lo`, but the output hook still names the first interface, so `oif
+  "lo"` alone dropped it and the metadata decoy never tripped (fixed 2026-12-04, more details
+  [here](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)).
+  Every other uid's connection to `169.254.169.254` is not redirected and is dropped. A direct connection to the trap
   listener's port is refused for every uid, and Landlock refuses it to the jail. The jail
   cannot list the decoy ports. In its own `/proc/self/net/tcp` it can see the loopback listeners
   beside the proxy's port: the proxy's pull listener (`MEDIATORE_EGRESS_PULL_PORT`, default
@@ -136,7 +162,11 @@ Under `shadow` and `enforce`, and never under `off`:
   which ports are admitted, decoys and chaff mixed, and not which are which.
 - **Decoy names.** A generated decoy port is named `dev-server` (the first port of every draw is
   one, and each later port about half the time), so a record or a log reading `trap=dev-server`
-  several times for one claim is several generated ports, not one port tripped again.
+  several times for one claim is several generated ports, not one port tripped again. A port of
+  the deployment's catalogue is named and answers as a generated port (`dev-server`), unless a
+  seed has the same port: then it is that seed, by name as by banner (catalogue port 25 answers
+  and is reported as `smtp`). So a trip never tells its reader that a port came from the
+  catalogue; the operator, who knows the catalogue, can tell from the port.
 - **The connect ports.** Landlock admits the decoy ports and the chaff ports beside the proxy's
   (and 80 with the metadata decoy). The jail's `confinement applied; exec` line, which reaches the
   owner with the workload's output, then reads `connect_ports=<n> ports`: the number of admitted
@@ -163,7 +193,10 @@ On the VM, in this order, under `enforce`:
    flowing until the cut lands, about 50 ms);
 2. the guest replaces the sandbox uid's table with a drop of everything, in one `nft`
    transaction (the jail and the proxy are cut; the guest's own path to the broker is root's);
-3. it kills every process of the sandbox uid;
+3. it kills every process of the sandbox uid; with attribution on (below, `process=`), the kill
+   first waits until the guest has looked up which process holds the trap's socket, at most
+   100 ms after the verdict, so that process is named before it is killed. The cut has landed
+   by then: nothing of the uid reaches the network while it waits;
 4. it flushes the workload's output with the final line, within two seconds;
 5. it reports `POST /v1/me/trip`, retrying with backoff, and waits at most 120 s for the
    broker's acknowledgement; then it tears down all the same, keeping the cut and the user, and
@@ -254,7 +287,10 @@ What changes, and what does not:
 - **No new way in.** No login, no listener, no route reaches the VM. Inspection is with the
   access the operator already has at the host: the provider's console, and the hypervisor's
   own tools (a memory dump, a snapshot) where it has them. The sandbox's files are under the
-  guest's sandbox root (`/mnt/sandbox` unless `--sandbox-root` says otherwise), read-only.
+  guest's sandbox root (`/mnt/sandbox` unless `--sandbox-root` says otherwise), read-only:
+  `rootfs/` (the image), `work/` and `tmp/` (the jail's `/work` and `/tmp`), `home/` (the
+  jail's home, the bait files in it) and `egress/` (the proxy's files). Since 2026-12-04 the
+  jail's `/tmp` is kept too; before, it was a tmpfs of the jail's own and went with the kill.
 
 What the owner sees: `status.quarantine: {since, until}` and the condition `Quarantined`
 (`True`, reason `Held`, the `until` in its message, while held; `False`, reason `Released`,
@@ -332,19 +368,31 @@ tripwire counts are a lower bound of what was reported, not a ledger
     removed after it was started), `anonymous` (run from memory, no file at all), `outside` (not
     from the sandbox at all: the VM's own binaries).
   - `jail=false` is a process of the sandbox user outside the jail: the escape the classes beyond the sandbox look for,
-    seen. Treat it as the most serious trip there is.
+    seen. Treat it as the most serious trip there is. It is only ever read before the kill: a
+    holder whose ancestry the kill had already broken is not named (`late`).
   - The name is the file's, which the workload chooses: a copy of `curl` named `git` reads
     `git`, with `origin=writable` and a hash that is not the image's `git`. Compare the hash
     with the image's own file before trusting the name. `invalid` is a name outside the
     grammar, or one with a bait value in it.
   - An interpreter is the identity of everything it runs: a trip from a script says `python3`
     or `node`, never the script.
-  - `unattributed(...)` says why no process is named, never a guess: `gone` (the client closed
-    before the guest looked, as a connect-and-close does, or the socket was not found), `late`
-    (the kill came first), `ambiguous` (holders of more than one executable), `unreadable` (the
-    guest's scan of `/proc` passed its bounds, or a read failed). A `denied` use is attributed
-    only when its connection is still waiting (a blocking connect the chain dropped), so
-    `gone` is common there.
+  - `unattributed(...)` says why no process is named, never a guess:
+    - `gone`: the guest looked before any kill and found no socket for the use, or nobody
+      holding it. A connect-and-close is `gone`, and so is a client of the proxy that reads its
+      `403` and closes at once (busybox `wget`): the proxy answers without waiting for the
+      lookup. A client that keeps its connection (keep-alive, `python3`) is named.
+    - `late`: the kill came first. Under `enforce` the kill waits, after the cut, until the
+      guest has looked the holders up, at most 100 ms after the verdict; `late` means the
+      lookup took longer than that.
+    - `ambiguous`: holders of more than one executable (a shell whose children inherit the
+      socket).
+    - `unreadable`: the guest's scan of `/proc` passed its bounds (4096 processes, 50 ms), a
+      read failed, nothing was ready when the report left (500 ms after the verdict), or, for a
+      use that ends nothing, four attributions were already under way.
+
+    A `denied` or chaff use is attributed only while its connection still waits (a connect the
+    chain dropped stays in `SYN_SENT`), so `gone` is common for a non-blocking connect the
+    workload gave up on.
   - Never shown or recorded: the command line, the path, the pid, the environment.
 
 With `kubectl`, as anyone who may `get` the sandbox:
@@ -783,8 +831,13 @@ Built and `off` or `report` by default: everything above but the items below.
 
 **Not built:**
 
-- **OpenTelemetry** for either part: no exporter exists (roadmap 15). The audit lines and the
-  status are the record.
+- **OpenTelemetry for the classes past the jail** ([the tripwires beyond the sandbox](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)
+  decision 8: `mediatore.trips` with the `protocol` and `segment` kinds and the `class` label).
+  The VM part's signals are built ([the telemetry export](../adr/0086-telemetry-exported-over-otlp-http-on-the-brokers-svid-a-closed-schema-off-by-default.md),
+  2026-12-04): with a `telemetry` section the broker exports the `mediatore.trip.report` span,
+  its events and the five instruments of [the VM tripwires](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)
+  decision 11 (see [Observability](observability.md)). The audit lines and the status are the
+  record either way.
 - **The deployment's catalogue signed by notaio** (`tripwires.catalogue.source: bundle`, with its floor and its Role): notaio does not carry the kind. `source: file` is
   built. The bundle's `traps` section and `P017` are no longer planned (the VM traps design is
   superseded); see [the policy bundle](the-policy-bundle.md#traps-not-in-the-bundle).
@@ -794,7 +847,7 @@ Built and `off` or `report` by default: everything above but the items below.
 | What | How |
 | --- | --- |
 | The draw, the matcher, containment against a fake `nft`, the proxy's refusals, the route, the record, the summary, every class, the canary scans | hermetic: unit and e2e tests in `make check` |
-| Every drawn port trips from a real jail, through the redirect to the trap listener; nothing open under `off`; after a trip nothing of the uid leaves and no jail process remains; containment with the broker unreachable; bait files and `env` trip nothing; a closed port Landlock refuses trips nothing; the jail cannot read its connect ports, and lists no decoy port in any table it can read (the listeners it sees are the trap listener, which Landlock refuses it, and the proxy's); the metadata redirect | live on the build host: the first nine tripwire tests of `crates/mediatore/tests/jail_exec_live.rs` in a throwaway namespace, a debug build ([testing](testing.md#tripwires-by-hand-on-the-build-host)) |
+| Every drawn port trips from a real jail, through the redirect to the trap listener; nothing open under `off`; after a trip nothing of the uid leaves and no jail process remains; containment with the broker unreachable; bait files and `env` trip nothing; a closed port Landlock refuses trips nothing; the jail cannot read its connect ports, and lists no decoy port in any table it can read (the listeners it sees are the trap listener, which Landlock refuses it, and the proxy's); the metadata redirect, with the address routed out an interface beside the pool VM's host table (both renders) | live on the build host: the first nine tripwire tests of `crates/mediatore/tests/jail_exec_live.rs` in a throwaway namespace, a debug build ([testing](testing.md#tripwires-by-hand-on-the-build-host)) |
 | A chaff port is a use at any address and in either family, and a probe of one ends the run under `enforce` (more details [here](../adr/0077-chaff-ports-a-probe-of-the-ports-the-jail-admits-is-a-use.md)) | live on the build host: two more tests of the same file |
 | After a trip under the hold no process of the uid remains, the tmpfs is `ro,nosuid,nodev,noexec` with the workload's file, the cut stays (more details [here](../adr/0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md)) | live on the build host: `teardown_after_a_trip_keeps_the_tmpfs_read_only_under_quarantine` |
 | The hold in the status of both served versions, kept through the owner's delete and the retention sweep, the claim deleted at `until` (more details [here](../adr/0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md)) | kind: `make kind-e2e-sandbox`, the `sb-held` step (the hold written as the reconciler writes it) |

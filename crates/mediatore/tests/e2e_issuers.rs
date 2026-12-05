@@ -125,6 +125,7 @@ impl Harness {
         let store = MemoryStore::shared();
         let state = Arc::new(AppState {
             tripwires: mediatore_api::Tripwires::default(),
+            telemetry: mediatore_api::Telemetry::disabled(),
             inject: std::collections::BTreeMap::new(),
             inject_port: None,
             audience_catalog: None,
@@ -452,6 +453,7 @@ async fn claim_through_gate(gate: IssuerGate, groups: &[&str]) -> (u16, String) 
     }]);
     let state = Arc::new(AppState {
         tripwires: mediatore_api::Tripwires::default(),
+        telemetry: mediatore_api::Telemetry::disabled(),
         inject: std::collections::BTreeMap::new(),
         inject_port: None,
         audience_catalog: None,
@@ -681,6 +683,7 @@ impl TwoDirectories {
         .with_subject_prefixes(prefixes);
         let state = Arc::new(AppState {
             tripwires: mediatore_api::Tripwires::default(),
+            telemetry: mediatore_api::Telemetry::disabled(),
             inject: std::collections::BTreeMap::new(),
             inject_port: None,
             audience_catalog: None,

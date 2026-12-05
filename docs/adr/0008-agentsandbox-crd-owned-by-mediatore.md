@@ -3,7 +3,7 @@
 
 # ADR-0008: AgentSandbox is a mediatore CRD, reconciled by mediatore
 
-**Status:** Implemented · **Date:** 2026-10-12 · **Accepted:** 2026-10-14 · **Implemented:** 2026-10-14 (roadmap 08; the implementation notes below) · **Amended:** 2026-11-01 (a new optional, immutable `spec.policyRef`, [ADR-0026](0026-notaio-bundles-verified-in-shadow.md) decision 6); 2026-11-09 (decision 8, `spec.workload.restart`, [ADR-0033](0033-a-one-shot-workload-the-restart-policy-and-the-claim-released-when-it-is-done.md)); 2026-11-09 (decision 12, the store: the claim record is `status.record` on the `AgentSandbox`, sessions are Secrets and nodes are `SandboxNode` resources, no tables, [ADR-0034](0034-the-kubernetes-api-as-the-brokers-store.md)); 2026-11-10 (a delegation per audience on the request and the `DelegationsPending` condition, [ADR-0035](0035-a-requesters-own-session-delegated-at-claim-time.md)); 2026-11-16 (decision 7, `spec.poolRef` optional beside `spec.poolSelector`, exactly one, and `status.poolRef` the pool bound from, [ADR-0044](0044-a-sandbox-selects-its-pool-by-label.md)); 2026-11-17 (the Namespace paragraph, the claim's namespace chosen from the caller's groups, [ADR-0046](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)); 2026-11-18 (decision 7, an optional, immutable `spec.selection`, the strategy banlieue picks the member by, [ADR-0047](0047-a-sandbox-chooses-its-member-by-strategy.md)); 2026-11-18 (decision 1, served as `mediatore.io/v1beta1`, [ADR-0048](0048-agentsandbox-served-as-v1beta1.md)); 2026-11-18 (decision 1, `v1alpha1` served beside `v1beta1`, deprecated, [ADR-0049](0049-agentsandbox-served-as-v1alpha1-and-v1beta1.md)); 2026-11-26 (decision 9, a broker-wide ceiling on `ttlSeconds`, `sandboxes.max_ttl_seconds`, one day by default); 2026-11-27 (decision 5 corrected: what admission pins of `spec.subject.issuer`, the broker's mark on what it creates and `sandboxes.declarative_issuers`, [ADR-0072](0072-a-hand-created-sandbox-names-only-an-issuer-its-creator-can-come-from.md))
+**Status:** Implemented · **Date:** 2026-10-12 · **Accepted:** 2026-10-14 · **Implemented:** 2026-10-14 (roadmap 08; the implementation notes below) · **Amended:** 2026-11-01 (a new optional, immutable `spec.policyRef`, [ADR-0026](0026-notaio-bundles-verified-in-shadow.md) decision 6); 2026-11-09 (decision 8, `spec.workload.restart`, [ADR-0033](0033-a-one-shot-workload-the-restart-policy-and-the-claim-released-when-it-is-done.md)); 2026-11-09 (decision 12, the store: the claim record is `status.record` on the `AgentSandbox`, sessions are Secrets and nodes are `SandboxNode` resources, no tables, [ADR-0034](0034-the-kubernetes-api-as-the-brokers-store.md)); 2026-11-10 (a delegation per audience on the request and the `DelegationsPending` condition, [ADR-0035](0035-a-requesters-own-session-delegated-at-claim-time.md)); 2026-11-16 (decision 7, `spec.poolRef` optional beside `spec.poolSelector`, exactly one, and `status.poolRef` the pool bound from, [ADR-0044](0044-a-sandbox-selects-its-pool-by-label.md)); 2026-11-17 (the Namespace paragraph, the claim's namespace chosen from the caller's groups, [ADR-0046](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)); 2026-11-18 (decision 7, an optional, immutable `spec.selection`, the strategy banlieue picks the member by, [ADR-0047](0047-a-sandbox-chooses-its-member-by-strategy.md)); 2026-11-18 (decision 1, served as `mediatore.io/v1beta1`, [ADR-0048](0048-agentsandbox-served-as-v1beta1.md)); 2026-11-18 (decision 1, `v1alpha1` served beside `v1beta1`, deprecated, [ADR-0049](0049-agentsandbox-served-as-v1alpha1-and-v1beta1.md)); 2026-11-26 (decision 9, a broker-wide ceiling on `ttlSeconds`, `sandboxes.max_ttl_seconds`, one day by default); 2026-11-27 (decision 5 corrected: what admission pins of `spec.subject.issuer`, the broker's mark on what it creates and `sandboxes.declarative_issuers`, [ADR-0072](0072-a-hand-created-sandbox-names-only-an-issuer-its-creator-can-come-from.md)); 2026-12-04 (the implementation notes: a claim that ran to its deadline ends `Failed` with `deadline_reached`, never `delegation_required`; and `ClaimResponse.reason`, the status's reason on the user API)
 
 Supersedes banlieue
 [ADR-0055](https://github.com/firestoned/banlieue/blob/main/docs/adr/0055-agentsandbox.md)
@@ -206,6 +206,18 @@ What roadmap 08 fixed within the decisions above, so a reader of the code finds 
   `status.claimRef` is set, a claim that later disappears (banlieue deleted it after the
   TTL, or the watcher failed it) turns the sandbox `Failed`; it is never recreated. A new
   VM is a new request.
+  *Amended 2026-12-04:* a claim that ran to its deadline says so. From the pass that finds the
+  record's `expiresAt` passed, the status is `ready: false` with `reason: deadline_reached: the
+  claim reached its deadline at <time> ...`, and it keeps that reason when the claim is gone and
+  the phase turns `Failed` (a sandbox whose claim went before any pass said so reads the
+  deadline from its own `status.expiresAt`). `Failed` stays the end of every sandbox, a deadline
+  included: the phase is the claim's, banlieue has no other, and the reason says why. Before,
+  the end read `claim gone`, or, for a sandbox with a delegated audience, `delegation_required`
+  with its claim deleted by the reconciler: the credential's envelope expires at or just before
+  the deadline (creation plus TTL, ADR-0043 decision 4) and the session sweep deleted it from a
+  still-live record. The reconciler's `delegation_required` refusal now applies to a record not
+  yet bound only: delegations reach a record once, when it is created, so after the bind an
+  absent one has expired there (`delegation_missing`, `crates/mediatore-claims/src/sandbox.rs`).
 - **The store record follows the claim's UID.** The reconciler creates the claim, then
   writes the `ClaimRecord` keyed by the claim's `metadata.uid` (decision 12; [the claim watcher](0011-claim-watcher.md)
   decision 1). The claim watcher requeues a `Bound` claim it has no record for, so a
@@ -224,6 +236,18 @@ What roadmap 08 fixed within the decisions above, so a reader of the code finds 
   store writes, [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md) decision 1, 2026-11-09; and `conditions`, `PolicyConformant` from
   [the policy bundles](0026-notaio-bundles-verified-in-shadow.md) decision 7 and `DelegationsPending` from [the delegated session](0035-a-requesters-own-session-delegated-at-claim-time.md);
   `crates/mediatore-claims/src/sandbox.rs`.)
+  *Amended 2026-12-04 (API surface):* `ClaimResponse` gains an optional `reason`, the
+  sandbox's `status.reason` as the reconciler wrote it, on `GET /v1/claims/{name}` and on the
+  create's answer (`response_of`, `crates/mediatore-api/src/lib.rs`). Additive: absent while
+  nothing ended or refused the sandbox, in `dev_mode`, and from an older broker, and an older
+  client ignores it. A reader matches on the code before the first colon
+  (`deadline_reached`, `tripped`, `delegation_required`, `record_not_own`, `policy_not_resolved`,
+  and the refusals' words before then), never on the words after it. Until now only `kubectl`
+  showed why a sandbox ended; `mediatore sandbox get` and `create` print it as a `reason=` line
+  (`reason_lines`, `crates/mediatore-client/src/cli.rs`). The OpenAPI document
+  ([the OpenAPI document](0083-the-user-api-described-by-an-openapi-document-generated-from-the-code.md))
+  is regenerated. The text carries nothing the owner could not read on the status already: no
+  token, no bait, a trip's kind and not its trap or target.
 - **Namespace.** `POST /v1/claims` creates the resource in `sandboxes.namespace` from
   `mediatore.yaml`; the pool it names must live there, since `poolRef` is a same-namespace
   reference on the claim. *Amended by [the group gate](0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md) (2026-11-17):* with `sandboxes.namespaces` set,

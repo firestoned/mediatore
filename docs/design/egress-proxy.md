@@ -44,7 +44,7 @@ leave.
 
 | `credential` on the route | The proxy |
 | --- | --- |
-| `token` | swaps the phantom for a token it fetched from the broker over the claim's identity (`POST /v1/token`), cached until shortly before expiry, then forwards to the upstream over TLS 1.3 |
+| `token` | swaps the phantom for a token it fetched from the broker over the claim's identity (`POST /v1/token`), cached until shortly before expiry (one fetch at a time per audience, each bounded at 15 s: a fetch the broker does not answer, as across a broker restart, is `502 token_unavailable` and the next request asks again), then forwards to the upstream over TLS 1.3 |
 | `none` | drops the phantom and forwards bare: a direct-egress entry of a policy, or an audience that mints nothing |
 | `gateway` | **never asks for a token and holds none.** Strips the phantom and sends the request in origin form to a gateway's inject listener, which places the credential (below) |
 
@@ -57,6 +57,18 @@ How a request leaves depends on the environment (`Dialer`):
   upstream's own TLS inside the tunnel. A gateway's own `5xx` or a connection failure moves the forwarder to the next
   gateway; a `4xx` is the verdict and is not retried. A tunnel the gateway's authorizer refuses is `502` with the
   authorizer's code.
+- **Which gateway first** (`Forwarder` in `forward.rs`, ADR-0028 decision 7 as amended 2026-12-04): the one that last
+  carried a tunnel for this proxy, or a random one while none has. The TCP connect to a gateway is bounded at 2 s
+  (`CONNECT_TIMEOUT`) inside the attempt's 10 s; a gateway that cannot be reached (no connect, no handshake, no answer in
+  time) is tried after the others for 30 s, doubled at each failure in a row up to 5 min, and is still asked when
+  nothing else answers, so one pass asks every gateway before it is `502 gateway_unreachable`. A gateway that answers
+  with its own `5xx` was reached and keeps its place. What the proxy learns is in its memory only: each claim starts
+  knowing nothing, and pays for a gateway it cannot reach (a list that names other segments' gateways) once, not on
+  every connection.
+- **The broker** (tokens) is reached over the same `SandboxClient` as the guest's other calls, every call bounded
+  (`client.rs`): a 5 s connect and a 10 s total for a control call (`/v1/token`, `/v1/me`, the report, the exit, a
+  trip), a 5 s connect and a 30 s idle bound for the log shipper's posts. A call past its bound is the broker
+  unreachable, handled as it always was: retried where it was retried, `502 token_unavailable` here.
 - **Without gateways**: the upstream is dialled directly, and the guest's firewall rules admit the audiences' endpoints.
 - The proxy's own TLS to an upstream trusts the public roots, plus the route's CA when it has one, or the CA the guest
   hands it for hosts a policy lists (`--upstream-ca`), at a minimum TLS version of 1.3 unless the operator allows 1.2

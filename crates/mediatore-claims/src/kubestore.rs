@@ -545,10 +545,15 @@ impl KubeStore {
             record.namespace.clone_from(&sb.metadata.namespace);
         }
         if stored_record_of(sb) != Some(&record) {
-            let patch = serde_json::json!({
+            let mut patch = serde_json::json!({
                 "metadata": { "resourceVersion": read_at },
                 "status": { "record": record },
             });
+            // A merge patch keeps a field it does not name: the follow verdict, the one field a
+            // write clears (ADR-0061 decision 5), is named as `null` to be removed.
+            if record.follow.is_none() {
+                patch["status"]["record"]["follow"] = serde_json::Value::Null;
+            }
             self.sandboxes_of(sb)
                 .patch_status(name, &PatchParams::default(), &Patch::Merge(patch))
                 .await

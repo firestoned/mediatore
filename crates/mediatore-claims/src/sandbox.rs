@@ -792,12 +792,30 @@ pub fn quarantined_condition(
     let Some(q) = held else {
         return conditions;
     };
+    hold_condition(conditions, q, now < q.until, generation)
+}
+
+/// Whether `conditions` say a hold is in force (`Quarantined=True`).
+fn held_now(conditions: &[Condition]) -> bool {
+    conditions
+        .iter()
+        .any(|c| c.type_ == QUARANTINED && c.status == "True")
+}
+
+/// `conditions` with `Quarantined` for the hold `q`: `True` while `in_force`, `False` once it
+/// ended, at its `until` or earlier, when the operator deleted the claim (decision 7).
+fn hold_condition(
+    conditions: Vec<Condition>,
+    q: &QuarantineStatus,
+    in_force: bool,
+    generation: Option<i64>,
+) -> Vec<Condition> {
     let previous = conditions.iter().find(|c| c.type_ == QUARANTINED).cloned();
     let mut out: Vec<Condition> = conditions
         .into_iter()
         .filter(|c| c.type_ != QUARANTINED)
         .collect();
-    let (status, reason, message) = if now < q.until {
+    let (status, reason, message) = if in_force {
         (
             "True",
             "Held",
@@ -829,6 +847,16 @@ pub fn quarantined_condition(
         last_transition_time,
     });
     out
+}
+
+/// `status.reason` of a sandbox whose claim ran to its deadline, once `deadline` has passed:
+/// `deadline_reached`, the code leading as in `delegation_required`. `None` before it.
+fn deadline_reason(deadline: Timestamp) -> Option<String> {
+    (deadline <= Timestamp::now()).then(|| {
+        format!(
+            "deadline_reached: the claim reached its deadline at {deadline} (ttlSeconds from the bind); banlieue destroys the VM"
+        )
+    })
 }
 
 /// When banlieue destroys the claim's VM whatever mediatore does (`ttlSeconds` is a hard
@@ -1428,7 +1456,9 @@ impl Watcher {
         let name = sb.name_any();
         let namespace = sb.namespace().unwrap_or_default();
         if sb.metadata.deletion_timestamp.is_some() {
-            return self.finalize_sandbox(sb).await;
+            // Boxed, as `fail_tripped` is: the hold read as written would otherwise grow every
+            // pass's future.
+            return Box::pin(self.finalize_sandbox(sb)).await;
         }
         if !sb.finalizers().iter().any(|f| f == FINALIZER) {
             // The patch raises the event that runs the next pass.
@@ -1493,6 +1523,12 @@ impl Watcher {
             &record,
             sb.metadata.generation,
         );
+        // Past its deadline the claim is banlieue's to destroy: not ready, and the reason says
+        // why it ends, whatever goes first (the envelopes' sweep, the release, the claim).
+        if let Some(reason) = record.expires_at.and_then(deadline_reason) {
+            status.ready = false;
+            status.reason = Some(reason);
+        }
         // The entry is set (on Bound) or retracted (on Releasing / Failed) by the claim
         // watcher and recorded in the store, which raises no event here: poll until the
         // status agrees with the record, or until the watcher fails the claim.
@@ -2060,6 +2096,12 @@ impl Watcher {
                     .as_ref()
                     .and_then(tripped_reason)
                     .or_else(|| current.reason.clone())
+                    .or_else(|| {
+                        current
+                            .expires_at
+                            .as_ref()
+                            .and_then(|e| deadline_reason(e.0))
+                    })
                     .or_else(|| Some("claim gone".into())),
                 observed_generation: sb.metadata.generation,
                 conditions,
@@ -2088,6 +2130,19 @@ impl Watcher {
     ) -> Result<Action, WatchError> {
         let name = sb.name_any();
         let namespace = sb.namespace().unwrap_or_default();
+        // The trip, and the hold, are decided and said from the object as the API server holds
+        // it (ADR-0079): a copy from the cache that predates this reconciler's own last write
+        // would say the trip again, decide a second hold, or end one twice. One read per pass
+        // of a tripped sandbox only.
+        let fresh = self.fresh(sb).await?;
+        let fresh_status;
+        let (sb, current) = match &fresh {
+            Some(f) => {
+                fresh_status = f.status.clone().unwrap_or_default();
+                (f, &fresh_status)
+            }
+            None => (sb, current),
+        };
         let reason = tripped_reason(record);
         // Said once: the status patch below raises the event of the next pass.
         if current.reason != reason {
@@ -2104,8 +2159,9 @@ impl Watcher {
         // deletion of the claim, decided here, after the release.
         let now = Timestamp::now();
         let held = self.held(sb, claim, record, current, now).await?;
+        // A hold in force that this pass ends: said once the status says so.
+        let ending = held.is_none() && held_now(&current.conditions);
         if held.is_none() {
-            Self::end_hold(sb, current);
             // One held by banlieue's finalizer is already going: deleted once.
             if claim.metadata.deletion_timestamp.is_none() {
                 self.claims.delete_claim(&namespace, &name).await?;
@@ -2117,21 +2173,26 @@ impl Watcher {
         status.ready = false;
         status.reason = reason;
         status.quarantine = held.clone().or_else(|| current.quarantine.clone());
-        status.conditions = quarantined_condition(
-            tripped_condition(
-                followed(
-                    self.conditions(sb, &current.conditions),
-                    record,
-                    sb.metadata.generation,
-                ),
+        let conditions = tripped_condition(
+            followed(
+                self.conditions(sb, &current.conditions),
                 record,
                 sb.metadata.generation,
             ),
-            status.quarantine.as_ref(),
-            now,
+            record,
             sb.metadata.generation,
         );
+        // In force while `held` says so; ended otherwise, at `until` or before it when the
+        // claim is already going (the operator's early end, decision 7).
+        status.conditions = match status.quarantine.as_ref() {
+            Some(q) => hold_condition(conditions, q, held.is_some(), sb.metadata.generation),
+            None => conditions,
+        };
+        let ended = status.quarantine.clone().filter(|_| ending);
         self.mirror(sb, status).await?;
+        if let Some(q) = &ended {
+            Self::hold_ended(sb, q);
+        }
         match held {
             Some(q) => self.keep_held(record, &q, now).await,
             None => Ok(Action::await_change()),
@@ -2166,11 +2227,7 @@ impl Watcher {
             }
             return Ok((now < q.until).then(|| q.clone()));
         }
-        if current
-            .conditions
-            .iter()
-            .any(|c| c.type_ == QUARANTINED && c.status == "True")
-        {
+        if held_now(&current.conditions) {
             tracing::warn!(sandbox = %name, %namespace, claim_uid = %record.uid, "Quarantined=True with no status.quarantine this build reads: the hold fails towards destruction, the claim is deleted (ADR-0079 decision 5)");
             return Ok(None);
         }
@@ -2198,12 +2255,17 @@ impl Watcher {
             Ok(all) => all
                 .iter()
                 .filter(|other| other.metadata.uid != sb.metadata.uid)
+                // A hold in force: `until` ahead and not ended early. A hold the operator ended
+                // (decision 7) keeps its `until` as history and says `Quarantined=False`: it
+                // holds nothing and takes no slot. One with no condition at all counts.
                 .filter(|other| {
-                    other
-                        .status
-                        .as_ref()
-                        .and_then(|s| s.quarantine.as_ref())
-                        .is_some_and(|q| now < q.until)
+                    other.status.as_ref().is_some_and(|s| {
+                        s.quarantine.as_ref().is_some_and(|q| now < q.until)
+                            && !s
+                                .conditions
+                                .iter()
+                                .any(|c| c.type_ == QUARANTINED && c.status == "False")
+                    })
                 })
                 .count(),
             Err(e) => {
@@ -2232,25 +2294,38 @@ impl Watcher {
         Ok(Some(q))
     }
 
-    /// Said once, when a hold that was in force ends: the claim is about to be deleted.
-    fn end_hold(sb: &AgentSandbox, current: &AgentSandboxStatus) {
-        let Some(q) = &current.quarantine else {
-            return;
-        };
-        let was_held = current
-            .conditions
-            .iter()
-            .any(|c| c.type_ == QUARANTINED && c.status == "True");
-        if was_held {
-            tracing::warn!(
-                sandbox = %sb.name_any(),
-                namespace = %sb.namespace().unwrap_or_default(),
-                claim_uid = current.claim_uid.as_deref().unwrap_or("-"),
-                since = %q.since,
-                until = %q.until,
-                "quarantine ended: the claim is deleted and banlieue destroys the VM (ADR-0079)"
-            );
+    /// Said once, by the pass whose status write turned `Quarantined` from `True` to `False`:
+    /// the claim is deleted.
+    fn hold_ended(sb: &AgentSandbox, q: &QuarantineStatus) {
+        tracing::warn!(
+            sandbox = %sb.name_any(),
+            namespace = %sb.namespace().unwrap_or_default(),
+            claim_uid = sb.status.as_ref().and_then(|s| s.claim_uid.as_deref()).unwrap_or("-"),
+            since = %q.since,
+            until = %q.until,
+            "quarantine ended: the claim is deleted and banlieue destroys the VM (ADR-0079)"
+        );
+    }
+
+    /// The sandbox as the API server holds it now, when a hold is on or the copy names one
+    /// (ADR-0079); `None` otherwise, and when it is gone or another object took its name.
+    /// The controller's cache can be one write behind the reconciler's own.
+    async fn as_written(&self, sb: &AgentSandbox) -> Result<Option<AgentSandbox>, WatchError> {
+        let names_a_hold = sb.status.as_ref().is_some_and(|s| s.quarantine.is_some());
+        if !self.cfg.quarantine.is_on() && !names_a_hold {
+            return Ok(None);
         }
+        self.fresh(sb).await
+    }
+
+    /// The sandbox as the API server holds it now; `None` when it is gone or another object
+    /// took its name.
+    async fn fresh(&self, sb: &AgentSandbox) -> Result<Option<AgentSandbox>, WatchError> {
+        let fresh = self
+            .claims
+            .get_sandbox(&sb.namespace().unwrap_or_default(), &sb.name_any())
+            .await?;
+        Ok(fresh.filter(|f| f.metadata.uid == sb.metadata.uid))
     }
 
     /// While a hold is in force: the held VM's node entry once the grace has passed (decision
@@ -2320,7 +2395,15 @@ impl Watcher {
         // the delegations with the refresh material (`revoke_claim`). Its sandbox ended for
         // the reason that released it (a deadline, a refused bind, a trap, a deletion), and
         // says that one; `delegation_required` is about a live record only.
-        if record.revoked_at.is_some() {
+        //
+        // And about one not yet bound. Delegations reach a record once, when it is created
+        // (`record_of`), so a record created without one is refused before its claim binds.
+        // Once bound (`expires_at` set), an absent credential is one that reached the record
+        // and expired there: its envelope expires no later than the claim's creation plus its
+        // TTL (ADR-0043 decision 4), at or a little before the deadline, which counts from
+        // the bind, and the session sweep deletes it then (found live, 2026-12-04). That is
+        // the claim's deadline coming, not a credential that never arrived.
+        if !record.is_live(Timestamp::now()) || record.expires_at.is_some() {
             return None;
         }
         let namespace = sb.namespace().unwrap_or_default();
@@ -2356,7 +2439,17 @@ impl Watcher {
         let current = sb.status.clone().unwrap_or_default();
         let now = Timestamp::now();
         let Some(q) = self.held(sb, claim, &record, &current, now).await? else {
-            Self::end_hold(sb, &current);
+            if let Some(q) = current
+                .quarantine
+                .as_ref()
+                .filter(|_| held_now(&current.conditions))
+            {
+                let mut status = current.clone();
+                status.conditions =
+                    hold_condition(status.conditions, q, false, sb.metadata.generation);
+                self.mirror(sb, status).await?;
+                Self::hold_ended(sb, q);
+            }
             return Ok(None);
         };
         if current.quarantine.as_ref() == Some(&q) {
@@ -2402,6 +2495,9 @@ impl Watcher {
             Some(claim) if owned_by(&claim, sb) => {
                 if let Some(uid) = claim_uid_of(&claim) {
                     self.reconciler.release(uid).await?;
+                    // As in `fail_tripped`: a hold is read, and ended, as written.
+                    let fresh = self.as_written(sb).await?;
+                    let sb = fresh.as_ref().unwrap_or(sb);
                     self.mirror_released(sb).await?;
                     // ADR-0079 decision 7: the owner's delete does not shorten a hold; the
                     // finalizer keeps the claim, and the sandbox stays Terminating, until it ends.
@@ -2995,6 +3091,153 @@ mod tests {
             .unwrap();
         assert_eq!(st.phase, SandboxPhase::Failed);
         assert_eq!(st.reason.as_deref(), Some("claim gone"));
+    }
+
+    /// Found live (2026-12-04, the hour-long soak): a delegated credential's envelope expires
+    /// no later than the claim's creation plus its TTL (ADR-0043 decision 4), so at or a little
+    /// before the claim's deadline, which counts from the bind. The session sweep deleted it
+    /// while the record was still live, and the next sandbox pass read the gap as a credential
+    /// that never arrived: `sandbox refused: its delegated credential is gone`, the claim deleted
+    /// by the reconciler, `delegation_required` on the status. A credential that reached the
+    /// record and expired there is not a missing one.
+    #[tokio::test]
+    async fn a_delegation_swept_at_its_expiry_before_the_deadline_is_not_read_as_missing() {
+        let r = rig(WatcherConfig {
+            delegated_audiences: ["api.example".to_owned()].into_iter().collect(),
+            ..cfg()
+        });
+        r.store
+            .put_session(mediatore_store::SessionRecord {
+                audience: Some("api.example".into()),
+                ..parked_session()
+            })
+            .await
+            .unwrap();
+        let (sb, uid) = bound(&r).await;
+        // Bound with a deadline 30 s away; the credential's envelope expired a second ago.
+        let now = Timestamp::now();
+        mediatore_store::modify_claim(r.store.as_ref(), uid, |mut rec| {
+            rec.expires_at = Some(now + jiff::SignedDuration::from_secs(30));
+            for d in rec.delegations.values_mut() {
+                d.expires_at = Some(now - jiff::SignedDuration::from_secs(1));
+            }
+            Some(rec)
+        })
+        .await
+        .unwrap();
+        r.store.sweep_sessions(now).await.unwrap();
+        let rec = r.store.get_claim(uid).await.unwrap();
+        assert!(
+            rec.revoked_at.is_none() && rec.delegations.is_empty(),
+            "the sweep took the expired envelope from a live record, as KubeStore does"
+        );
+        r.watcher.reconcile_sandbox(&sb).await.unwrap();
+        let st = current_sb(&r).status.unwrap();
+        assert_ne!(st.phase, SandboxPhase::Failed, "{:?}", st.reason);
+        assert!(
+            !st.reason
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("delegation_required"),
+            "{:?}",
+            st.reason
+        );
+        assert_eq!(
+            r.claims.deleted(),
+            Vec::<(String, String)>::new(),
+            "the claim is banlieue's to destroy at its deadline"
+        );
+    }
+
+    /// A claim that ran to its deadline says so (the soak, 2026-12-04): `deadline_reached`
+    /// from the pass that finds the deadline passed, kept once banlieue destroyed the claim,
+    /// never `claim gone` alone or a credential's absence.
+    #[tokio::test]
+    async fn a_claim_that_reached_its_deadline_says_deadline_reached() {
+        let r = rig(WatcherConfig {
+            delegated_audiences: ["api.example".to_owned()].into_iter().collect(),
+            ..cfg()
+        });
+        r.store
+            .put_session(mediatore_store::SessionRecord {
+                audience: Some("api.example".into()),
+                ..parked_session()
+            })
+            .await
+            .unwrap();
+        let (sb, uid) = bound(&r).await;
+        let deadline = Timestamp::now() - jiff::SignedDuration::from_secs(10);
+        r.claims.patch_claim_status(
+            "sandboxes",
+            "sb-1",
+            &json!({ "phase": "Bound", "virtualMachineRef": { "name": "member-1" }, "expiresAt": deadline.to_string() }),
+        );
+        mediatore_store::modify_claim(r.store.as_ref(), uid, |mut rec| {
+            rec.expires_at = Some(deadline);
+            Some(rec)
+        })
+        .await
+        .unwrap();
+        // The sweep takes every envelope of an ended claim before banlieue moves the claim.
+        r.store.sweep_sessions(Timestamp::now()).await.unwrap();
+        r.watcher.reconcile_sandbox(&sb).await.unwrap();
+        let st = current_sb(&r).status.unwrap();
+        assert!(
+            st.reason
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("deadline_reached"),
+            "{:?}",
+            st.reason
+        );
+        assert!(!st.ready);
+        assert_eq!(
+            r.claims.deleted(),
+            Vec::<(String, String)>::new(),
+            "not refused: banlieue destroys the claim at its deadline"
+        );
+        // banlieue destroys it: Failed, the end of every sandbox, with the deadline as reason.
+        r.claims.remove_claim("sandboxes", "sb-1");
+        r.watcher.reconcile_sandbox(&current_sb(&r)).await.unwrap();
+        let st = current_sb(&r).status.unwrap();
+        assert_eq!(st.phase, SandboxPhase::Failed);
+        assert!(
+            st.reason
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("deadline_reached"),
+            "{:?}",
+            st.reason
+        );
+
+        // A sandbox whose claim went with its deadline before any pass said so: the status's
+        // own `expiresAt` tells.
+        let r = rig(cfg());
+        let (_, _) = bound(&r).await;
+        r.claims.patch_claim_status(
+            "sandboxes",
+            "sb-1",
+            &json!({ "phase": "Bound", "virtualMachineRef": { "name": "member-1" }, "expiresAt": deadline.to_string() }),
+        );
+        let mut sb = current_sb(&r);
+        sb.status.as_mut().unwrap().expires_at = Some(Time(deadline));
+        r.claims.put_sandbox(sb);
+        r.claims.remove_claim("sandboxes", "sb-1");
+        r.watcher.reconcile_sandbox(&current_sb(&r)).await.unwrap();
+        let st = current_sb(&r).status.unwrap();
+        assert_eq!(st.phase, SandboxPhase::Failed);
+        assert!(
+            st.reason
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("deadline_reached"),
+            "{:?}",
+            st.reason
+        );
+    }
+
+    fn current_sb(r: &Rig) -> AgentSandbox {
+        r.claims.sandbox("sandboxes", "sb-1").expect("the sandbox")
     }
 
     const OTHER_UID: &str = "1b2c3d4e-5f60-4718-892a-3b4c5d6e7f80";
@@ -8010,6 +8253,195 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
             assert!(r.claims.claim("sandboxes", "sb-1").is_none());
         }
         assert_eq!(r.claims.deleted().len(), 1);
+    }
+
+    /// The controller's cache can hand a pass the object as it was before the reconciler's own
+    /// last write: seen live, a second `quarantine started` 140 ms after the first, with
+    /// `since` rewritten. The fake returns what was written, as the API server does; these
+    /// passes are given the copy from before, as the cache does.
+    #[tokio::test]
+    async fn a_pass_on_a_copy_from_before_the_hold_never_rewrites_it_and_it_starts_once() {
+        crate::eligibility::test_logs::capture();
+        let r = rig(held_cfg(HOUR, 2));
+        let (sb, uid) =
+            bound_until(&r, Timestamp::now() + jiff::SignedDuration::from_hours(8)).await;
+        trip_contained(&r, uid, Timestamp::now(), true).await;
+        r.watcher.reconcile_sandbox(&sb).await.unwrap();
+        let q = current(&r).status.unwrap().quarantine.expect("held");
+        // Late enough that a second decision would write another `since`.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        for _ in 0..2 {
+            r.watcher.reconcile_sandbox(&sb).await.unwrap();
+        }
+        assert_eq!(
+            current(&r).status.unwrap().quarantine,
+            Some(q),
+            "since and until are written once"
+        );
+        assert_eq!(r.claims.deleted(), Vec::<(String, String)>::new());
+        assert_eq!(
+            crate::eligibility::test_logs::lines_with("quarantine started").len(),
+            1,
+            "the start is said once"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_hold_is_said_once_whatever_copy_the_passes_get() {
+        let r = rig(held_cfg(HOUR, 2));
+        let (sb, uid) =
+            bound_until(&r, Timestamp::now() + jiff::SignedDuration::from_hours(8)).await;
+        trip_contained(&r, uid, Timestamp::now(), true).await;
+        r.watcher.reconcile_sandbox(&sb).await.unwrap();
+        expire_the_hold(&r);
+        // banlieue's finalizer keeps the claim, deleting, while the VM is destroyed.
+        r.claims.hold_deleted_claims(true);
+        let held = current(&r);
+        crate::eligibility::test_logs::capture();
+        for _ in 0..3 {
+            r.watcher.reconcile_sandbox(&held).await.unwrap();
+        }
+        assert_eq!(r.claims.deleted().len(), 1, "deleted once");
+        let c = quarantined_of(&current(&r).status.unwrap())
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            (c.status.as_str(), c.reason.as_str()),
+            ("False", "Released")
+        );
+        assert_eq!(
+            crate::eligibility::test_logs::lines_with("quarantine ended").len(),
+            1,
+            "the end is said once"
+        );
+
+        // The same through the sandbox's deletion (ADR-0079 decision 7).
+        let r = rig(held_cfg(HOUR, 2));
+        let (sb, uid) =
+            bound_until(&r, Timestamp::now() + jiff::SignedDuration::from_hours(8)).await;
+        trip_contained(&r, uid, Timestamp::now(), true).await;
+        r.watcher.reconcile_sandbox(&sb).await.unwrap();
+        let mut deleting = current(&r);
+        deleting.metadata.deletion_timestamp = Some(Time(k8s_openapi::jiff::Timestamp::now()));
+        r.claims.put_sandbox(deleting);
+        expire_the_hold(&r);
+        r.claims.hold_deleted_claims(true);
+        let held = current(&r);
+        crate::eligibility::test_logs::capture();
+        for _ in 0..3 {
+            r.watcher.reconcile_sandbox(&held).await.unwrap();
+        }
+        assert_eq!(r.claims.deleted().len(), 1, "deleted once");
+        let c = quarantined_of(&current(&r).status.unwrap())
+            .cloned()
+            .unwrap();
+        assert_eq!(c.status, "False", "the status says the hold ended");
+        assert_eq!(
+            crate::eligibility::test_logs::lines_with("quarantine ended").len(),
+            1,
+            "the end is said once"
+        );
+    }
+
+    /// An operator's early end (ADR-0079 decision 7): deleting the `VirtualMachineClaim` ends
+    /// the hold before its `until`, and the status says it ended, once.
+    #[tokio::test]
+    async fn an_operators_delete_of_the_claim_ends_the_hold_and_the_status_says_so() {
+        let r = rig(held_cfg(HOUR, 2));
+        let (sb, uid) =
+            bound_until(&r, Timestamp::now() + jiff::SignedDuration::from_hours(8)).await;
+        trip_contained(&r, uid, Timestamp::now(), true).await;
+        r.watcher.reconcile_sandbox(&sb).await.unwrap();
+        let q = current(&r).status.unwrap().quarantine.expect("held");
+        let mut claim = r.claims.claim("sandboxes", "sb-1").unwrap();
+        claim.metadata.deletion_timestamp = Some(Time(k8s_openapi::jiff::Timestamp::now()));
+        r.claims.put_claim(claim);
+        let held = current(&r);
+        crate::eligibility::test_logs::capture();
+        for _ in 0..2 {
+            assert_eq!(
+                r.watcher.reconcile_sandbox(&held).await.unwrap(),
+                Action::await_change()
+            );
+        }
+        let status = current(&r).status.unwrap();
+        assert_eq!(status.quarantine, Some(q), "the hold stays as history");
+        let c = quarantined_of(&status).cloned().unwrap();
+        assert_eq!(
+            (c.status.as_str(), c.reason.as_str()),
+            ("False", "Released")
+        );
+        assert_eq!(
+            crate::eligibility::test_logs::lines_with("quarantine ended").len(),
+            1
+        );
+    }
+
+    /// `sandbox tripped` is said by the pass that writes the trip's reason, once, whatever copy
+    /// the later passes are handed (seen live: twice per trip), with the hold off too.
+    #[tokio::test]
+    async fn sandbox_tripped_is_said_once_whatever_copy_the_passes_get() {
+        crate::eligibility::test_logs::capture();
+        let r = rig(cfg());
+        let (sb, uid) =
+            bound_until(&r, Timestamp::now() + jiff::SignedDuration::from_hours(8)).await;
+        trip_contained(&r, uid, Timestamp::now(), false).await;
+        // banlieue's finalizer keeps the claim, deleting, while the VM is destroyed.
+        r.claims.hold_deleted_claims(true);
+        for _ in 0..3 {
+            r.watcher.reconcile_sandbox(&sb).await.unwrap();
+        }
+        assert_eq!(r.claims.deleted().len(), 1, "deleted once");
+        assert_eq!(
+            current(&r).status.unwrap().reason.as_deref(),
+            Some("tripped: credential")
+        );
+        assert_eq!(
+            crate::eligibility::test_logs::lines_with("sandbox tripped").len(),
+            1,
+            "the trip is said once"
+        );
+    }
+
+    /// A hold the operator ended early (decision 7) keeps `until` in the future as history,
+    /// but it holds nothing: it must not take a `max_held` slot (seen live on v0.5.4, where it
+    /// still said `Quarantined=True` and counted until its `until`).
+    #[tokio::test]
+    async fn a_hold_ended_early_frees_its_slot_for_the_next_trip() {
+        // One sandbox held, then ended early by deleting its VirtualMachineClaim.
+        let r = rig(held_cfg(HOUR, 1));
+        let (sb, uid) =
+            bound_until(&r, Timestamp::now() + jiff::SignedDuration::from_hours(8)).await;
+        trip_contained(&r, uid, Timestamp::now(), true).await;
+        r.watcher.reconcile_sandbox(&sb).await.unwrap();
+        let mut claim = r.claims.claim("sandboxes", "sb-1").unwrap();
+        claim.metadata.deletion_timestamp = Some(Time(k8s_openapi::jiff::Timestamp::now()));
+        r.claims.put_claim(claim);
+        r.watcher.reconcile_sandbox(&current(&r)).await.unwrap();
+        let ended = current(&r).status.unwrap();
+        assert!(
+            ended
+                .quarantine
+                .as_ref()
+                .is_some_and(|q| q.until > Timestamp::now()),
+            "until stays as history"
+        );
+
+        // The next trip, with max_held 1, finds the slot free: held, not destroyed.
+        let r2 = rig(held_cfg(HOUR, 1));
+        let (sb2, uid2) =
+            bound_until(&r2, Timestamp::now() + jiff::SignedDuration::from_hours(8)).await;
+        let mut other = another_held("ended-early", Timestamp::now());
+        other.status = Some(ended);
+        r2.claims.put_sandbox(other);
+        trip_contained(&r2, uid2, Timestamp::now(), true).await;
+        r2.watcher.reconcile_sandbox(&sb2).await.unwrap();
+        assert_eq!(
+            r2.claims.deleted(),
+            Vec::<(String, String)>::new(),
+            "an ended hold takes no slot"
+        );
+        assert!(current(&r2).status.unwrap().quarantine.is_some(), "held");
     }
 
     #[tokio::test]

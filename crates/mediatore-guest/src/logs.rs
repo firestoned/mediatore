@@ -43,7 +43,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncRead, BufReader};
 use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
-use crate::client::SandboxClient;
+use crate::client::{CallClass, SandboxClient};
 use crate::redact::Redactor;
 
 /// Record text the guest queues before it drops the oldest (ADR-0045 decision 8).
@@ -657,9 +657,10 @@ impl BrokerSink {
 #[async_trait::async_trait]
 impl LogSink for BrokerSink {
     async fn post(&self, batch: &LogBatch) -> anyhow::Result<PostOutcome> {
+        // Sustained for the claim's life: an idle bound, not a total one.
         let resp = self
             .client
-            .send(Method::POST, "/v1/me/logs", Some(batch))
+            .send_as(CallClass::Stream, Method::POST, "/v1/me/logs", Some(batch))
             .await?;
         let status = resp.status();
         let outcome = classify(
@@ -873,6 +874,32 @@ async fn deliver(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::testing::{NEVER, Silence, SilentBroker, short};
+
+    #[tokio::test]
+    async fn a_log_post_to_a_broker_that_never_answers_ends_in_the_idle_bound() {
+        // A transport error, which the batcher retries with its backoff (`deliver`).
+        let silent = SilentBroker::start(Silence::AfterHandshake).await;
+        let sink = BrokerSink::new(Arc::new(silent.client(short())), Uuid::new_v4());
+        let batch = LogBatch {
+            records: vec![LogRecord {
+                seq: 1,
+                stream: LogStream::Stdout,
+                ts: Timestamp::now(),
+                text: "a line".into(),
+                partial: false,
+            }],
+            ..LogBatch::default()
+        };
+        let started = std::time::Instant::now();
+        let r = tokio::time::timeout(NEVER, sink.post(&batch)).await;
+        assert!(r.expect("bounded").is_err());
+        assert!(
+            started.elapsed() < short().idle + Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
+    }
 
     const PHANTOM: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 

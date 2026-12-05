@@ -198,6 +198,11 @@ live!(
     nothing_is_open_under_off
 );
 live!(
+    /// ADR-0069 decision 2, amended 2026-12-04: the jail's view of its home, `/tmp` and `/work` (the mount's
+    /// filesystem, size and flags, from its own mountinfo) is the same under `off` and armed.
+    the_jails_home_tmp_and_work_mount_alike_armed_and_off
+);
+live!(
     /// Under `enforce` a connect to a decoy port ends the run: the uid is cut, every process of it is gone, and the
     /// measured figure is in the report.
     after_a_trip_nothing_from_the_sandbox_uid_leaves_and_no_jail_process_remains
@@ -222,9 +227,15 @@ live!(
     the_jail_cannot_read_its_connect_ports_or_list_the_listeners
 );
 live!(
-    /// Where the metadata address is routed, a connect to it from the jail reaches the drawn loopback listener and
-    /// trips as the `metadata` trap (ADR-0069 decision 13).
+    /// Where the metadata address is routed out an interface beside the pool VM's host table, a connect to it from
+    /// the jail is redirected to the drawn loopback listener and trips as the `metadata` trap; another uid is not
+    /// redirected (ADR-0069 decision 13, amended 2026-12-04).
     the_metadata_address_trips_from_the_jail_where_it_is_routed
+);
+live!(
+    /// The same beside the Azure render of the host table, which drops the metadata address for every uid first
+    /// (ADR-0068 decision 3).
+    the_metadata_address_trips_beside_the_azure_host_table
 );
 live!(
     /// ADR-0077: under `shadow` a connect from the jail to a chaff port, on loopback, at another routed address and
@@ -403,7 +414,12 @@ while True:
             let to = rootfs.join(file.strip_prefix("/").expect("absolute"));
             std::fs::create_dir_all(to.parent().expect("a parent")).expect("mkdir in the rootfs");
             if !to.exists() {
-                std::fs::copy(&file, &to).expect("copy into the rootfs");
+                // Copied by `cp`, never held open for writing here: a test that forks meanwhile
+                // would otherwise make an exec of it fail with `ETXTBSY` ("Text file busy").
+                let mode = std::os::unix::fs::PermissionsExt::mode(
+                    &std::fs::metadata(&file).expect("stat").permissions(),
+                ) & 0o7777;
+                mediatore_testkit::exec::copy_executable(&file, &to, mode);
             }
         }
     }
@@ -418,6 +434,7 @@ while True:
         gid: u32,
         rootfs: PathBuf,
         work: PathBuf,
+        tmp: PathBuf,
     }
 
     impl Live {
@@ -515,6 +532,7 @@ while True:
                 gid,
                 rootfs: layout.rootfs,
                 work: layout.work,
+                tmp: layout.tmp,
             }
         }
 
@@ -605,10 +623,22 @@ while True:
             proxy: &mut tokio::process::Child,
             script: &str,
         ) -> (Outcome, Vec<String>) {
+            // The guest's home: the planted one when armed, an empty one made the same way
+            // otherwise (ADR-0069 decision 2, amended 2026-12-04). A test that runs the jail
+            // twice under `off` keeps the first run's.
+            let home = if loaded.is_armed() || self.root.join(sandboxfs::HOME_DIR).exists() {
+                self.root.join(sandboxfs::HOME_DIR)
+            } else {
+                loaded
+                    .jail_home(&self.root, self.uid, self.gid)
+                    .expect("the unarmed home")
+            };
             let spec = JailSpec {
                 user: self.user.clone(),
                 rootfs: self.rootfs.clone(),
                 work: self.work.clone(),
+                tmp: self.tmp.clone(),
+                home,
                 agent_binary: PathBuf::from(env!("CARGO_BIN_EXE_mediatore")),
                 argv: vec!["/usr/bin/bash".into(), "-c".into(), script.to_owned()],
                 rlimit_as_mib: 8192,
@@ -799,7 +829,9 @@ while True:
             !listing.contains("chaff"),
             "no chaff in the table (ADR-0077)"
         );
-        assert!(!live.root.join("home").exists(), "no home was planted");
+        let home = std::fs::read_dir(live.root.join("home"))
+            .expect("the unarmed home, on the claim's tmpfs");
+        assert_eq!(home.count(), 0, "nothing was planted in it");
         assert!(
             !live
                 .socket_dir
@@ -824,6 +856,65 @@ while True:
         );
         drop(loaded);
         let _ = proxy.start_kill();
+        supervise::teardown_after(&live.root, &live.user, false).await;
+    }
+
+    /// The jail's own mountinfo lines for its home, `/tmp` and `/work`, with what names a mount
+    /// instance (its id, its parent's, the device number and the propagation fields) left out:
+    /// the root inside the filesystem, the mount point, the per-mount flags, the filesystem
+    /// type, the source and the superblock options (the tmpfs size among them).
+    async fn writable_mounts(live: &Live, mode: Option<TripMode>) -> Vec<String> {
+        let broker = Arc::new(Broker::default());
+        let (mut loaded, mut proxy) = live.load(mode, DeniedSwitches::default(), &broker).await;
+        assert_eq!(loaded.is_armed(), mode.is_some());
+        let script = "while read -r l; do case \"$l\" in *' /home/sandbox '*|*' /tmp '*|*' /work '*) echo \"mount $l\";; esac; done < /proc/self/mountinfo; echo done";
+        let (outcome, lines) = live.jail(&mut loaded, &mut proxy, script).await;
+        assert!(
+            matches!(outcome, Outcome::WorkloadDone { status, .. } if status.success()),
+            "{lines:?}"
+        );
+        assert!(broker.events().is_empty(), "reading mountinfo tripped");
+        let mut mounts: Vec<String> = lines
+            .iter()
+            .filter_map(|l| l.strip_prefix("mount "))
+            .map(|l| {
+                let fields: Vec<&str> = l.split_whitespace().collect();
+                let dash = fields
+                    .iter()
+                    .position(|f| *f == "-")
+                    .expect("a mountinfo line");
+                let mut kept = fields[3..6].to_vec();
+                kept.extend(&fields[dash + 1..]);
+                kept.join(" ")
+            })
+            .collect();
+        mounts.sort();
+        drop(loaded);
+        let _ = proxy.start_kill();
+        let _ = proxy.wait().await;
+        mounts
+    }
+
+    pub async fn the_jails_home_tmp_and_work_mount_alike_armed_and_off() {
+        let live = Live::start().await;
+        let off = writable_mounts(&live, None).await;
+        assert_eq!(off.len(), 3, "the home, /tmp and /work: {off:?}");
+        assert!(
+            off.iter()
+                .all(|m| m.contains(" tmpfs ") && !m.contains("size=4096k")),
+            "each on the claim's tmpfs, none nsjail's 4 MiB one: {off:?}"
+        );
+        // The arming plants its own home: the empty one goes first, as with a fresh claim.
+        std::fs::remove_dir_all(live.root.join(sandboxfs::HOME_DIR)).expect("the unarmed home");
+        let armed = writable_mounts(&live, Some(TripMode::Shadow)).await;
+        assert_eq!(
+            armed, off,
+            "the jail can tell an armed home from an unarmed one"
+        );
+        println!(
+            "LIVE the_jails_home_tmp_and_work_mount_alike_armed_and_off: {}",
+            off.join(" | ")
+        );
         supervise::teardown_after(&live.root, &live.user, false).await;
     }
 
@@ -1000,6 +1091,8 @@ while True:
             user: live.user.clone(),
             rootfs: live.rootfs.clone(),
             work: live.work.clone(),
+            tmp: live.tmp.clone(),
+            home: live.root.join(sandboxfs::HOME_DIR),
             agent_binary: PathBuf::from(env!("CARGO_BIN_EXE_mediatore")),
             argv: vec![],
             rlimit_as_mib: 0,
@@ -1229,21 +1322,145 @@ while True:
     }
 
     pub async fn the_metadata_address_trips_from_the_jail_where_it_is_routed() {
+        metadata_trips_beside_the_host_table(false).await;
+    }
+
+    pub async fn the_metadata_address_trips_beside_the_azure_host_table() {
+        metadata_trips_beside_the_host_table(true).await;
+    }
+
+    /// A pool VM's network, as far as the metadata decoy sees it: the address routed out an interface that is not
+    /// loopback (a dummy here, the VM's NIC there), and the pool VM's real host table (`image/host-table`, rendered
+    /// from a pool's files and loaded with `nft`), the Azure render with `azure`. Removed again on drop, so the
+    /// other tests of the run see the namespace as they found it.
+    struct PoolNetwork;
+
+    /// The interface the metadata address is routed through in these tests.
+    const POOL_NIC: &str = "pool0";
+
+    impl PoolNetwork {
+        fn up(scratch: &Path, azure: bool) -> Self {
+            let dir = scratch.join("pool");
+            std::fs::create_dir_all(&dir).expect("the pool's files");
+            let files = [
+                ("gateways", "198.51.100.1:8443\n"),
+                ("env", "MEDIATORE_URL=https://198.51.100.1:3130\n"),
+                (
+                    "agent.conf",
+                    "agent {\n  server_address = \"198.51.100.1\"\n  server_port = \"3129\"\n}\n",
+                ),
+                (
+                    "asset-tag",
+                    if azure {
+                        "7783-7084-3265-9085-8269-3286-77\n"
+                    } else {
+                        "\n"
+                    },
+                ),
+            ];
+            for (name, text) in files {
+                std::fs::write(dir.join(name), text).expect("a pool file");
+            }
+            let render = std::process::Command::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../image/host-table"
+            ))
+            .arg("--render")
+            .args(["gateways", "registries", "env", "agent.conf"].map(|f| dir.join(f)))
+            .env("CHASSIS_ASSET_TAG_FILE", dir.join("asset-tag"))
+            .output()
+            .expect("image/host-table");
+            assert!(
+                render.status.success(),
+                "the host table did not render: {}",
+                String::from_utf8_lossy(&render.stderr)
+            );
+            let table = String::from_utf8(render.stdout).expect("text");
+            assert_eq!(
+                table.contains("169.254.169.254"),
+                azure,
+                "the render is not the one asked for"
+            );
+            let mut nft = std::process::Command::new("nft")
+                .args(["-f", "-"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .expect("nft");
+            std::io::Write::write_all(&mut nft.stdin.take().expect("stdin"), table.as_bytes())
+                .expect("the table to nft");
+            assert!(
+                nft.wait().expect("nft").success(),
+                "nft refused the host table"
+            );
+            let _ = sh("ip", &["link", "del", POOL_NIC]);
+            for args in [
+                &["link", "add", POOL_NIC, "type", "dummy"][..],
+                &["addr", "add", "192.0.2.33/24", "dev", POOL_NIC],
+                &["link", "set", POOL_NIC, "up"],
+                &["route", "replace", "169.254.169.254/32", "dev", POOL_NIC],
+            ] {
+                assert!(
+                    sh("ip", args).status.success(),
+                    "ip {args:?} failed in this namespace"
+                );
+            }
+            Self
+        }
+    }
+
+    impl Drop for PoolNetwork {
+        fn drop(&mut self) {
+            let _ = sh("nft", &["delete", "table", "inet", "mediatore_host"]);
+            let _ = sh("ip", &["link", "del", POOL_NIC]);
+        }
+    }
+
+    /// Whether a TCP connect to `address:port` as `uid` succeeds within a second.
+    fn connects_as(uid: u32, address: &str, port: u16) -> bool {
+        use std::os::unix::process::CommandExt as _;
+        std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                "import socket,sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), 1)",
+                address,
+                &port.to_string(),
+            ])
+            .uid(uid)
+            .gid(uid)
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("python3")
+            .success()
+    }
+
+    /// ADR-0069 decision 13, amended 2026-12-04: the sandbox uid's connect to the metadata address, routed out the
+    /// pool VM's interface, is redirected to the trap listener past the host table and trips as `metadata`; another
+    /// uid is not redirected (the host table drops it), and no address is added that any uid sees.
+    async fn metadata_trips_beside_the_host_table(azure: bool) {
         let live = Live::start().await;
-        // A route to the metadata address in this namespace: without one a connect fails before any hook.
-        let routed = sh("ip", &["route", "add", "169.254.169.254/32", "dev", "lo"]);
-        assert!(
-            routed.status.success(),
-            "the route could not be added in this namespace"
-        );
+        let scratch = live
+            .root
+            .parent()
+            .expect("the scratch directory")
+            .to_owned();
+        let _pool = PoolNetwork::up(&scratch, azure);
         assert!(
             arm::metadata_is_routed(),
             "the guest does not see the route"
         );
+        let route =
+            String::from_utf8_lossy(&sh("ip", &["-4", "route", "get", "169.254.169.254"]).stdout)
+                .into_owned();
+        assert!(
+            route.contains(&format!("dev {POOL_NIC}")),
+            "the metadata address is not routed out the pool's interface: {route}"
+        );
         let broker = Arc::new(Broker::default());
-        // The metadata decoy is drawn or not: arm until it is.
+        // The metadata decoy is drawn or not, in about one draw in eighteen with the built-in counts: arm until it
+        // is. Two hundred draws all without it is about one run in a hundred thousand (forty was one in ten).
         let mut armed = None;
-        for _ in 0..40 {
+        for _ in 0..200 {
             let (loaded, mut proxy) = live
                 .load(Some(TripMode::Enforce), DeniedSwitches::default(), &broker)
                 .await;
@@ -1257,17 +1474,34 @@ while True:
             let _ = std::fs::remove_dir_all(live.root.join("home"));
         }
         let (mut loaded, mut proxy) =
-            armed.expect("the metadata decoy was not drawn in forty draws");
+            armed.expect("the metadata decoy was not drawn in two hundred draws");
         assert!(
             table().contains("nat_out"),
             "the redirect is not in the loaded table"
         );
+        // Decision 13's reason: no address on any interface that other uids would reach.
+        let addresses = String::from_utf8_lossy(&sh("ip", &["-4", "addr"]).stdout).into_owned();
+        assert!(
+            !addresses.contains("169.254.169.254"),
+            "the metadata address is on an interface: {addresses}"
+        );
+        // Another uid is not redirected: the host table drops its SYN and nothing trips.
+        assert!(
+            !connects_as(65_534, "169.254.169.254", 80),
+            "another uid reached something at the metadata address"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            loaded.cause().is_none() && broker.events().is_empty(),
+            "another uid's connect tripped"
+        );
         let script = "exec 3<>/dev/tcp/169.254.169.254/80; printf 'GET /latest/meta-data/ HTTP/1.0\\r\\n\\r\\n' >&3; echo asked; while true; do /usr/bin/sleep 1; done";
+        let started = Instant::now();
         let (outcome, _lines) = live.jail(&mut loaded, &mut proxy, script).await;
         assert_eq!(
             outcome,
             Outcome::Tripped,
-            "the metadata address did not trip"
+            "the metadata address did not trip beside the host table (azure: {azure})"
         );
         let cause = loaded.cause().expect("a cause");
         assert_eq!(cause.kind, TripKind::Port);
@@ -1285,7 +1519,9 @@ while True:
             "a process of the sandbox uid survived the trip"
         );
         println!(
-            "LIVE the_metadata_address_trips_from_the_jail_where_it_is_routed: the redirect carried the jail's connect to the drawn listener; tripped as `metadata`"
+            "LIVE metadata beside the host table (azure: {azure}): routed {}; another uid dropped, no trip; the jail's connect redirected past the host table, tripped as `metadata` in {} ms",
+            route.lines().next().unwrap_or_default().trim(),
+            started.elapsed().as_millis()
         );
         supervise::teardown_after(&live.root, &live.user, true).await;
     }
@@ -1441,9 +1677,13 @@ while True:
         let ports = decoy_ports(&loaded);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
         let reachable = listener.local_addr().expect("addr").port();
-        // The workload leaves a file, starts a child, takes a decoy, and would go on for ever.
+        // The workload leaves a file in /work and two in /tmp, one of them 8 MiB (twice nsjail's
+        // own tmpfs: the jail's /tmp is the claim's `tmp/` since ADR-0079's amendment of
+        // 2026-12-04), starts a child, takes a decoy, and would go on for ever.
         let script = format!(
-            "echo evidence > /work/left-by-the-workload; /usr/bin/sleep 300 & echo started; exec 3<>/dev/tcp/127.0.0.1/{}; while true; do /usr/bin/sleep 1; echo alive; done",
+            "echo evidence > /work/left-by-the-workload; echo staged > /tmp/.b; \
+             m=$(printf '%1048576s' ''); for i in 1 2 3 4 5 6 7 8; do printf '%s' \"$m\" >> /tmp/big || exit 9; done; \
+             /usr/bin/sleep 300 & echo started; exec 3<>/dev/tcp/127.0.0.1/{}; while true; do /usr/bin/sleep 1; echo alive; done",
             ports[0]
         );
         let (outcome, lines) = live.jail(&mut loaded, &mut proxy, &script).await;
@@ -1476,6 +1716,15 @@ while True:
             std::fs::read_to_string(live.work.join("left-by-the-workload")).expect("kept"),
             "evidence\n"
         );
+        assert_eq!(
+            std::fs::read_to_string(live.tmp.join(".b")).expect("the jail's /tmp kept"),
+            "staged\n"
+        );
+        assert_eq!(
+            std::fs::metadata(live.tmp.join("big")).expect("kept").len(),
+            8 * 1024 * 1024,
+            "the jail's /tmp holds more than nsjail's 4 MiB"
+        );
         assert!(
             live.rootfs.join("usr/bin/bash").exists(),
             "the rootfs was wiped"
@@ -1496,7 +1745,7 @@ while True:
             "a binary on the tmpfs ran"
         );
         println!(
-            "LIVE teardown_after_a_trip_keeps_the_tmpfs_read_only_under_quarantine: no process of the uid, the cut loaded, the tmpfs mounted {options}, the workload's file kept"
+            "LIVE teardown_after_a_trip_keeps_the_tmpfs_read_only_under_quarantine: no process of the uid, the cut loaded, the tmpfs mounted {options}, the workload's files kept, /work's and /tmp's"
         );
         // Clean up the way the VM's destruction would: the mount goes, then everything else.
         sandboxfs::unmount(&live.root).await;
@@ -1560,9 +1809,7 @@ while True:
             install(&live.rootfs, &host, true);
         }
         let xbash = live.rootfs.join("usr/bin/xbash");
-        std::fs::copy(live.rootfs.join("usr/bin/bash"), &xbash).expect("copy bash");
-        std::fs::set_permissions(&xbash, std::os::unix::fs::PermissionsExt::from_mode(0o711))
-            .expect("chmod");
+        mediatore_testkit::exec::copy_executable(&live.rootfs.join("usr/bin/bash"), &xbash, 0o711);
         let broker = Arc::new(Broker::default());
         let (mut loaded, mut proxy) = live
             .load(Some(TripMode::Shadow), DeniedSwitches::default(), &broker)

@@ -154,6 +154,7 @@ nav:
       - Multi-tenant authorization: guides/multi-tenant-authorization.md
       - The store: guides/the-store.md
       - Tripwires: guides/tripwires.md
+      - Observability (OpenTelemetry): guides/observability.md
       - The Entra path: guides/the-entra-path.md
       - Enterprise SPIRE topology: guides/enterprise-spire-topology.md
       - Testing tiers: guides/testing.md
@@ -264,6 +265,7 @@ nav:
       - "ADR-0083: The user API is described by an OpenAPI document generated from the code": adr/0083-the-user-api-described-by-an-openapi-document-generated-from-the-code.md
       - "ADR-0084: A bundle audience's CA reference is read live and pinned on its route": adr/0084-a-bundle-audiences-ca-reference-is-read-live-and-pinned-on-its-route.md
       - "ADR-0085: notaio's hybrid bundle signatures: an algorithm per trusted key, and a signature requirement": adr/0085-notaios-hybrid-bundle-signatures-an-algorithm-per-key-and-a-signature-requirement.md
+      - "ADR-0086: Telemetry exported over OTLP/HTTP on the broker's SVID, a closed schema, off by default": adr/0086-telemetry-exported-over-otlp-http-on-the-brokers-svid-a-closed-schema-off-by-default.md
   - Security:
       - Threat model: security/threat-model.md
       - NIST AI 800-1 crosswalk: security/nist-ai-800-1.md

@@ -33,6 +33,16 @@
 # rotated and the next tunnel carries the new one with the same broker pod, and a sandbox in
 # another namespace naming the team audience is refused as one not configured.
 #
+# Then ADR-0061, on the same claim: its record holds what the node pod's first `GET /v1/me`
+# handed it (the bundle version it was bound under, e2e-egress to the destination with no
+# rules). The broker moves to `policy.audiences: enforce` with `policy.follow: shadow`, and
+# notaio publishes a version narrowing e2e-egress to `GET /narrow/**`: the next mint is served,
+# the broker logs `rendered_wider` and the sandbox reads `PolicyFollowed False WouldRefuse`.
+# Under `policy.follow: enforce` the mint is `403 policy_changed` (the workload sees `502
+# token_unavailable`) and the gateway's answer is a released claim's 404 (`claim_gone`), the
+# claim itself kept. A version back inside is still refused while enforce stands; under shadow
+# again the claim is served and the verdict cleared.
+#
 # What it proves: the workload's request reaches its one destination through the proxy's
 # tunnel, with the STS token swapped in, and the destination answers; a second host and a
 # second port are refused by the authorizer and the workload sees 502 gateway_refused with
@@ -113,16 +123,19 @@ verdict()     { sandbox "$1" | jq -r '.status.conditions[]? | select(.type == "P
 verdict_has() { verdict sb-gw | grep -F "$1" | grep -qF "${2:-}"; }
 bundle_version() { "${K[@]}" -n "$NS" get configmap "$BUNDLE_CM" -o jsonpath="{.metadata.annotations.$VERSION_ANN}" 2>/dev/null || true; }
 
-PROBES=(probe-claim probe-node probe-enforce probe-b-mapped probe-b-unmapped probe-a-kept probe-aud-1 probe-aud-2 probe-warm probe-outage-1 probe-outage-2 probe-released)
+PROBES=(probe-claim probe-node probe-enforce probe-b-mapped probe-b-unmapped probe-a-kept probe-aud-1 probe-aud-2 probe-follow-1 probe-follow-2 probe-follow-3 probe-follow-4 probe-follow-5 probe-follow-6 probe-warm probe-outage-1 probe-outage-2 probe-released)
 
 dump() {
-  printf '\n--- broker (last 40 lines)\n'; broker_logs | tail -40
+  # A watch retried every second on a namespace this tier never grants drowns the tail otherwise.
+  printf '\n--- broker (last 40 lines, the watch-list 403 retries left out)\n'; broker_logs | grep -vF "is forbidden" | tail -40
   printf '\n--- envoy (last 40 lines)\n'; envoy_logs | tail -40
   printf '\n--- authorizer (last 40 lines)\n'; authz_logs | tail -40
   printf '\n--- destination (last 20 lines)\n'; dest_logs | tail -20
   if [ -n "$POLICY_STATE" ]; then
     printf '\n--- destination, direct port (last 10 lines)\n'; direct_logs | tail -10
     printf '\n--- sb-gw verdict: %s\n' "$(verdict sb-gw)"
+    printf '\n--- sb-gw PolicyFollowed (ADR-0061): %s\n' "$(sandbox sb-gw | jq -c '[.status.conditions[]? | select(.type == "PolicyFollowed")], .status.record.follow')"
+    printf '\n--- broker, ADR-0061 lines\n'; broker_logs | grep -F "ADR-0061" | tail -10
     printf '\n--- notaio (last 20 lines)\n'; "${K[@]}" -n notaio-system logs deploy/notaio --tail=20 2>/dev/null | plain || true
   fi
   printf '\n--- %s pods\n' "$NS"; "${K[@]}" -n "$NS" get pods -o wide 2>/dev/null || true
@@ -808,7 +821,7 @@ fi
 say "a node SVID: the proxy's handshake refused by Envoy's validator, no check made, 502 gateway_unreachable at the workload"
 probe probe-node node bare "$DESTINATION=502:gateway_unreachable"
 # TLS 1.3: the validator's refusal reaches the client as a fatal alert on its first read.
-wait_for "$LOG_WAIT" "the validator's alert in the proxy's log" proxy_has probe-node "gateway unreachable; trying the next" "fatal alert"
+wait_for "$LOG_WAIT" "the validator's alert in the proxy's log" proxy_has probe-node "gateway could not carry the tunnel; trying the next" "fatal alert"
 authz_logs | grep -F "peer=spiffe://$TD/banlieue/node/$EK_HASH" && fail "the node reached the authorizer"
 echo "handshake refused before any check; no gateway carried the tunnel"
 
@@ -1010,7 +1023,7 @@ YAML
   echo "notaio published the three audience bundles (e2e-registry under audience-bundle/v2, the API ones under v1); platform audience namespace $NSPLAT"
 
   say "ADR-0055: the broker restarted once into policy.audience_definitions.mode: bundles, audiences[] removed"
-  BUNDLES_MODE=1 broker_policy_config enforce "$NS" "$(cat <<CFG
+  AUD_CFG=$(cat <<CFG
   audience_definitions:
     mode: bundles
     platform_namespace: $NSPLAT
@@ -1020,7 +1033,8 @@ YAML
       ca_file: /etc/mediatore-openbao/ca.pem
       role: mediatore
 CFG
-)"
+)
+  BUNDLES_MODE=1 broker_policy_config enforce "$NS" "$AUD_CFG"
   wait_for "$TIMEOUT" "'policy.audience_definitions' mode=bundles in the broker log" log_has "policy.audience_definitions (ADR-0055)" "mode=bundles"
   wait_for "$TIMEOUT" "the team definition admitted" log_has "audience definition admitted" "audience=e2e-egress"
   broker_logs | grep -F "audience definition admitted" | grep -F "audience=e2e-egress" | grep -qF "kind=team" || fail "e2e-egress was not admitted as a team audience"
@@ -1076,6 +1090,84 @@ YAML
   "${K[@]}" -n "$NSB" get virtualmachineclaim sb-c >/dev/null 2>&1 && fail "sb-c got a claim"
   "${K[@]}" -n "$NSB" delete agentsandbox sb-c --wait=false >/dev/null
   echo "sb-c in $NSB: Failed, \"$reason_c\", no claim"
+
+  # ADR-0061: sb-gw's record holds what the node pod's first GET /v1/me handed it, at bind
+  # time. The broker moves to `policy.audiences: enforce` (the routes come from the bundle,
+  # so the rendered leg can fire) with `policy.follow: shadow`, then `enforce`.
+  follow_config() { # <shadow|enforce>
+    BUNDLES_MODE=1 broker_policy_config enforce "$NS" "$AUD_CFG
+  audiences: enforce
+  follow: $1"
+    local enforced=false
+    [ "$1" = enforce ] && enforced=true
+    wait_for "$TIMEOUT" "'policy.follow' mode=$1 enforced=$enforced in the broker log" log_has "policy.follow" "mode=$1 enforced=$enforced"
+    wait_for "$TIMEOUT" "lease mediatore-watcher held by ${BROKER_POD#pod/}" holder_is_pod
+    wait_for "$TIMEOUT" "'claim watcher running' in the new broker log" log_has "claim watcher running"
+    # The authorizer's fresh answers from before the restart age out, so the next tunnel asks.
+    sleep $((FRESH_SECS + 1))
+  }
+  followed() { sandbox sb-gw | jq -r '.status.conditions[]? | select(.type == "PolicyFollowed") | "\(.status) \(.reason) \(.message)"'; }
+  followed_is() { followed | grep -qF "$1"; }
+  follow_line() { broker_logs | grep -F "not inside its policy's current bundle (ADR-0061)" | grep -F "claim_uid=$CLAIM_UID" | grep -F "reason=$1" | grep -qF "enforced=$2"; }
+  # A new SandboxPolicy spec for e2e-egress's rules; waits for notaio's next version and the
+  # broker admitting it, left in $REPUBLISHED (not printed: a fail in a subshell loses its dump).
+  REPUBLISHED=""
+  republish() { # <rules as JSON>
+    local before rules=$1
+    before=$(bundle_version)
+    "${K[@]}" -n "$NS" get sandboxpolicy "$POLICY" -o json \
+      | jq --argjson r "$rules" '.spec.audiences[0].rules = $r' \
+      | "${K[@]}" replace -f - >/dev/null
+    newer() { local v; v=$(bundle_version); [ -n "$v" ] && [ "$v" -gt "$before" ]; }
+    wait_for "$TIMEOUT" "a bundle version after v$before" newer
+    REPUBLISHED=$(bundle_version)
+    wait_for "$TIMEOUT" "'policy bundle admitted' version=$REPUBLISHED in the broker log" log_has "policy bundle admitted" "version=$REPUBLISHED"
+  }
+
+  say "ADR-0061 decision 2: the first answer recorded what the guest was handed; the broker in policy.audiences: enforce, policy.follow: shadow"
+  RENDERED_V=$(field sb-gw '.status.record.rendered.bundle_version')
+  [ -n "$RENDERED_V" ] || fail "sb-gw's record holds no rendered (the node pod's first GET /v1/me writes it)"
+  [ "$RENDERED_V" = "$BUNDLE_V" ] || fail "sb-gw rendered under v$RENDERED_V, not v$BUNDLE_V, the version it was bound under"
+  sandbox sb-gw | jq -e --arg h "$DEST_HOST" '[.status.record.rendered.routes[] | select(.audience == "e2e-egress" and .endpoint.host == $h and .endpoint.port == 8443 and (.rules | length) == 0)] | length == 1' >/dev/null \
+    || fail "sb-gw's rendered routes are not e2e-egress to $DESTINATION with no rules: $(sandbox sb-gw | jq -c '.status.record.rendered.routes')"
+  [ -z "$(field sb-gw '.status.record.follow')" ] || fail "sb-gw holds a follow verdict before any newer version: $(field sb-gw '.status.record.follow')"
+  follow_config shadow
+  probe probe-follow-1 claim phantom "$DESTINATION=200"
+  wait_for "$TIMEOUT" "sb-gw's PolicyFollowed True Inside" followed_is "True Inside inside its policy's current bundle (rendered under v$RENDERED_V)"
+  echo "rendered under v$RENDERED_V: e2e-egress to $DESTINATION, every path; PolicyFollowed: $(followed)"
+
+  say "ADR-0061 under shadow: a version narrowing e2e-egress to GET /narrow/**, which the guest rendered wider; recorded and logged, nothing refused"
+  republish '[{"method": "GET", "path": "/narrow/**"}]'
+  NARROW_V=$REPUBLISHED
+  probe probe-follow-2 claim phantom "$DESTINATION=200"
+  wait_for "$LOG_WAIT" "the broker's rendered_wider line for sb-gw, enforced=false" follow_line rendered_wider false
+  wait_for "$TIMEOUT" "sb-gw's PolicyFollowed False WouldRefuse" followed_is "False WouldRefuse rendered_wider: rendered under bundle v$RENDERED_V, current v$NARROW_V"
+  # Not `field`: its `// empty` reads a `false` as absent.
+  [ "$(sandbox sb-gw | jq -r '.status.record.follow.enforced')" = false ] || fail "the shadow verdict was not recorded as unenforced: $(sandbox sb-gw | jq -c '.status.record.follow')"
+  echo "v$NARROW_V: the token minted and the tunnel opened; PolicyFollowed: $(followed)"
+
+  say "ADR-0061 under enforce (decisions 4 and 5): the mint refused with policy_changed, the gateway's answer the 404 of a released claim"
+  follow_config enforce
+  probe probe-follow-3 claim phantom "$DESTINATION=502:token_unavailable"
+  wait_for "$LOG_WAIT" "the mint's policy_changed in the proxy's log" proxy_has probe-follow-3 "mediatore refused a token for e2e-egress" "policy_changed"
+  wait_for "$LOG_WAIT" "the broker's rendered_wider line for sb-gw, enforced=true" follow_line rendered_wider true
+  probe probe-follow-4 claim bare "$DESTINATION=502:gateway_refused"
+  wait_for "$LOG_WAIT" "the gateway's claim_gone in the proxy's log" proxy_has probe-follow-4 "the gateway refused the tunnel" "claim_gone"
+  wait_for "$TIMEOUT" "sb-gw's PolicyFollowed False Refused" followed_is "False Refused rendered_wider"
+  "${K[@]}" -n "$NS" get virtualmachineclaim sb-gw >/dev/null 2>&1 || fail "the refusal released sb-gw's claim; ADR-0061 refuses answers, it does not release"
+  echo "403 policy_changed at the mint (502 token_unavailable at the workload); claim_gone at the gateway; PolicyFollowed: $(followed)"
+
+  say "ADR-0061 decision 4: final while enforce stands; a version back inside still refused, then served again under shadow"
+  republish '[]'
+  WIDE_V=$REPUBLISHED
+  sleep $((FRESH_SECS + 1))
+  probe probe-follow-5 claim bare "$DESTINATION=502:gateway_refused"
+  wait_for "$LOG_WAIT" "the gateway's claim_gone in the proxy's log at v$WIDE_V" proxy_has probe-follow-5 "the gateway refused the tunnel" "claim_gone"
+  follow_config shadow
+  probe probe-follow-6 claim phantom "$DESTINATION=200"
+  wait_for "$TIMEOUT" "sb-gw's PolicyFollowed True Inside again" followed_is "True Inside"
+  [ -z "$(field sb-gw '.status.record.follow')" ] || fail "the verdict was not cleared with sb-gw back inside: $(field sb-gw '.status.record.follow')"
+  echo "v$WIDE_V under enforce: still refused; under shadow: served, the verdict cleared; PolicyFollowed: $(followed)"
 fi
 
 say "the broker gone: the cached allowlist stands in, then the outage is a refusal"
@@ -1099,15 +1191,20 @@ wait_for "$TIMEOUT" "lease mediatore-watcher held by ${BROKER_POD#pod/}" holder_
 wait_for "$TIMEOUT" "'claim watcher running' in the new broker log" log_has "claim watcher running"
 
 say "released: the sandbox is deleted; once stale, the claim is cut off with claim_gone"
+# The ADR-0061 stage already drew claim_gone for this claim: only a line after this one counts.
+gone_count() { authz_logs | grep -F "claim_uid=$CLAIM_UID" | grep -F "verdict=deny" | grep -cF "reason=claim_gone" || true; }
+GONE_BEFORE=$(gone_count)
+gone_since() { [ "$(gone_count)" -gt "$GONE_BEFORE" ]; }
 "${K[@]}" -n "$NS" delete agentsandbox sb-gw --wait=false >/dev/null
 claim_gone() { ! "${K[@]}" -n "$NS" get virtualmachineclaim sb-gw >/dev/null 2>&1; }
 wait_for "$TIMEOUT" "claim sb-gw gone" claim_gone
 sleep $((FRESH_SECS + 1))
 probe probe-released claim bare "$DESTINATION=502:gateway_refused"
-wait_for "$LOG_WAIT" "the authorizer's claim_gone" authz_has "claim_uid=$CLAIM_UID" "verdict=deny" "reason=claim_gone"
+wait_for "$LOG_WAIT" "the authorizer's claim_gone" gone_since
 wait_for "$LOG_WAIT" "the gateway's claim_gone in the proxy's log" proxy_has probe-released "the gateway refused the tunnel" "claim_gone"
 echo "cut off: the broker's 404 dropped the cache; the workload sees 502 gateway_refused"
 
+[ -z "$AUDIENCES" ] || say "PASS: ADR-0061 holds against a real Envoy: the first answer recorded what the guest was handed; a newer version the guest rendered wider is recorded and logged under shadow with nothing refused, refused at the mint (policy_changed) and at the gateway (claim_gone) under enforce, still refused when a later version is back inside, and served again with the verdict cleared under shadow"
 [ -z "$AUDIENCES" ] || say "PASS: ADR-0055 holds against a real Envoy: notaio's signed audience bundles serve under bundles mode, a team SandboxAudience's Secret reaches the claim's destination and its rotation is served with no broker restart, a platform audience is read from OpenBao KV, the team audience is refused from another namespace, a registry audience is signed under audience-bundle/v2 and admitted as role=registry (notaio ADR-0022), and no credential is logged"
 [ -z "$POLICY_STATE" ] || say "PASS: ADR-0030 holds against a real Envoy: under shadow the gateway's answer is today's and the broker logs what it would add; under enforce the bundle's exact entry opens at the gateway and the destination answers through it, an entry with rules is never served (P007), the audience endpoints stand; and ADR-0054 decision 6: two sandboxes in two namespaces naming one policy, the second port withdrawn for the one whose namespace no longer draws from the policy's and open for the other"
 say "PASS: ADR-0028 decisions 2 to 5, 7 and 8 hold against a real Envoy through the real forwarder (SDS identity, the validator, the proxy's tunnel through the authorizer with the token swapped in, the cache bounds, the outage, the release)"

@@ -16,6 +16,7 @@
 
 pub mod ek;
 pub mod entra;
+pub mod exec;
 pub mod gateway;
 pub mod https;
 pub mod pem;
@@ -23,6 +24,7 @@ pub mod policy;
 pub mod registry;
 pub mod sandboxes;
 pub mod svid;
+pub mod telemetry;
 pub mod transit;
 pub mod x509pop;
 

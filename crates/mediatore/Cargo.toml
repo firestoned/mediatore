@@ -42,6 +42,7 @@ mediatore-claims.workspace = true
 mediatore-guest.workspace = true
 mediatore-gateway.workspace = true
 mediatore-client.workspace = true
+mediatore-telemetry.workspace = true
 tokio.workspace = true
 axum.workspace = true
 clap.workspace = true

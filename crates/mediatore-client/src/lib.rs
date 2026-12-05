@@ -648,19 +648,9 @@ impl Api {
         namespace: Option<&str>,
         query: &logs::LogsQuery,
     ) -> anyhow::Result<reqwest::Response> {
-        let mut url = format!("{}/v1/claims/{name}/logs", self.base);
-        let mut params = vec![query.to_query()];
-        if let Some(ns) = namespace {
-            params.push(format!("namespace={}", encode(ns)));
-        }
-        let params: Vec<String> = params.into_iter().filter(|p| !p.is_empty()).collect();
-        if !params.is_empty() {
-            url.push('?');
-            url.push_str(&params.join("&"));
-        }
         let resp = self
             .http
-            .get(url)
+            .get(self.logs_url(name, namespace, query))
             .bearer_auth(&session.id_token)
             .send()
             .await?;
@@ -672,6 +662,57 @@ impl Api {
             );
         }
         Ok(resp)
+    }
+
+    /// One try at `GET /v1/claims/{name}/logs` for a follower ([`logs::follow`]): the broker
+    /// unreachable, a `5xx` or a `429` is worth another try (a restart, a drain); a `401` is
+    /// the session expired; any other refusal is not worth another try.
+    pub async fn logs_attempt(
+        &self,
+        session: &Session,
+        name: &str,
+        namespace: Option<&str>,
+        query: &logs::LogsQuery,
+    ) -> logs::Attempt {
+        let resp = match self
+            .http
+            .get(self.logs_url(name, namespace, query))
+            .bearer_auth(&session.id_token)
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(e) => return logs::Attempt::Transient(e.to_string()),
+        };
+        let status = resp.status();
+        if status.is_success() {
+            return logs::Attempt::Stream(resp);
+        }
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return logs::Attempt::Expired;
+        }
+        if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return logs::Attempt::Transient(format!("mediatore: {status}"));
+        }
+        logs::Attempt::Fatal(anyhow::anyhow!(
+            "mediatore: {} {}",
+            status,
+            resp.text().await.unwrap_or_default()
+        ))
+    }
+
+    fn logs_url(&self, name: &str, namespace: Option<&str>, query: &logs::LogsQuery) -> String {
+        let mut url = format!("{}/v1/claims/{name}/logs", self.base);
+        let mut params = vec![query.to_query()];
+        if let Some(ns) = namespace {
+            params.push(format!("namespace={}", encode(ns)));
+        }
+        let params: Vec<String> = params.into_iter().filter(|p| !p.is_empty()).collect();
+        if !params.is_empty() {
+            url.push('?');
+            url.push_str(&params.join("&"));
+        }
+        url
     }
 
     /// `DELETE /v1/claims/{name}`, with `?namespace=` when one is given (ADR-0046 decision 5).

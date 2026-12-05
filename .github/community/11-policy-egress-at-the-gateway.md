@@ -91,7 +91,9 @@ still inside it (the lease, the policy's name, nothing the guest rendered wider)
       policy_changed`; the `PolicyFollowed` condition; `policy.follow` validated at start
 - [x] Unit tests and tests over the real routers; `make check` (2026-11-21)
 - [x] Guide, README, ADR-0053 amended; threat-model full pass, stamp bumped
-- [ ] A kind tier that runs a bound claim across a newer bundle version, under both modes
+- [x] A kind tier that runs a bound claim across a newer bundle version, under both modes
+      (`make kind-e2e-gateway-audience`, green 2026-11-22; it found a cleared verdict kept on the
+      Kubernetes store, fixed test first)
 - [ ] Rollout, after `policy.audiences: enforce` is live: a week of `shadow` reading the
       `WouldRefuse` conditions, then `enforce`
 - [ ] The knob and tool legs, with the guest rendering from the bundle (notaio phase 3, D4)

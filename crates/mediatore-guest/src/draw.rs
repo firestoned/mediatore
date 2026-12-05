@@ -388,9 +388,10 @@ const PORT_SEEDS: [PortSeed; 21] = [
     port_seed(27_017, "mongodb", Banner::HttpDev),
 ];
 
-/// The name of a generated port's decoy, and of a deployment's.
+/// The name of a generated port's decoy, and of a deployment's on a port no seed has (one on a
+/// seed's port takes that seed's name): a report never says that a port came from the catalogue
+/// (ADR-0080 decision 5).
 const GENERATED_PORT: &str = "dev-server";
-const DEPLOYMENT_PORT: &str = "service";
 /// The name of the metadata decoy, for the report of a trip on it: it is a redirect to the
 /// trap listener and has no [`DecoyPort`] of its own to carry a name.
 pub const METADATA_TRAP: &str = "metadata";
@@ -409,13 +410,16 @@ fn port_candidate(
     let deployment: &[u16] = inputs.catalogue.map_or(&[], |c| c.ports.as_slice());
     Ok(match source {
         Source::Deployment => {
+            // A deployment's port that a seed has is that seed, by name as by banner; one no seed
+            // has is a generated port's, by name as by banner. The report never singles the port
+            // out as the catalogue's (ADR-0080 decision 5).
             let port = *rng.pick(deployment)?;
-            let banner = PORT_SEEDS
+            let (name, banner) = PORT_SEEDS
                 .iter()
                 .find(|s| s.port == port)
-                .map_or(Banner::HttpDev, |s| s.banner);
+                .map_or((GENERATED_PORT, Banner::HttpDev), |s| (s.name, s.banner));
             PortCandidate::Listener(DecoyPort {
-                name: DEPLOYMENT_PORT.to_owned(),
+                name: name.to_owned(),
                 port,
                 banner,
             })
@@ -2331,6 +2335,53 @@ mod tests {
             control += usize::from(variables(&seeded(seed, &without)).contains(&"GH_TOKEN"));
         }
         assert!(control > 50, "without the phantom the variable is drawn");
+    }
+
+    #[test]
+    fn a_catalogue_port_reads_as_a_seed_or_a_generated_port_never_as_the_catalogues() {
+        // A deployment's port 25 answers as the `smtp` seed does; its report names it `smtp`
+        // too, so a trip on it reads as the seed's would (ADR-0080 decision 5: a trip carries no
+        // part of the catalogue it need not). A port no seed has reads as a generated one.
+        let catalogue = TrapCatalogue {
+            ports: vec![25, 3306, 7001],
+            ..TrapCatalogue::default()
+        };
+        let with = DrawInputs {
+            catalogue: Some(&catalogue),
+            ..inputs()
+        };
+        let (mut on_seed, mut own) = (0, 0);
+        for seed in 0..2000 {
+            for port in seeded(seed, &with).ports {
+                if let Some(s) = PORT_SEEDS.iter().find(|s| s.port == port.port) {
+                    assert_eq!(
+                        port.name, s.name,
+                        "port {} named apart from its seed",
+                        port.port
+                    );
+                    assert_eq!(
+                        port.banner, s.banner,
+                        "port {} answers apart from its seed",
+                        port.port
+                    );
+                    on_seed += usize::from(port.port == 25 || port.port == 3306);
+                } else {
+                    // A catalogue port no seed has reads as a generated port does, by name and
+                    // banner: a trip does not say which source the port came from.
+                    assert_eq!(
+                        port.name, GENERATED_PORT,
+                        "port {} named apart from the generated ports",
+                        port.port
+                    );
+                    assert_eq!(port.banner, Banner::HttpDev);
+                    own += usize::from(port.port == 7001);
+                }
+            }
+        }
+        assert!(
+            on_seed > 100 && own > 100,
+            "the catalogue's ports are drawn: {on_seed} {own}"
+        );
     }
 
     #[test]

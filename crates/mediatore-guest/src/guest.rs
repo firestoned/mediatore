@@ -916,6 +916,8 @@ async fn serve_claim(
         user: username.to_string(),
         rootfs: layout.rootfs,
         work: layout.work,
+        tmp: layout.tmp,
+        home: loaded.jail_home(&args.sandbox_root, uid, gid)?,
         agent_binary: args.agent_binary.clone(),
         argv: me.workload.args.clone(),
         rlimit_as_mib: jail::DEFAULT_RLIMIT_AS_MIB,

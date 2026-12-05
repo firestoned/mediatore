@@ -1315,10 +1315,11 @@ mod tests {
             e.to_string().contains("refused: 404"),
             "the text reads as before: {e}"
         );
-        // Nothing listening.
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // Nothing listening: a socket bound and never listening holds the port, so a connect is
+        // refused and no other process can take the port meanwhile (a closed probe could be).
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = closed.local_addr().unwrap().to_string();
-        drop(closed);
         let e = failed(
             &Puller::new(std::slice::from_ref(&addr)).unwrap(),
             &r(&format!("{addr}/team/tool:v1")),

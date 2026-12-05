@@ -11,7 +11,9 @@ registry consequence: a gateway-era pool pulls from a registry declared on the s
 and the root rules admit it); 2026-11-15 by
 [ADR-0038](0038-the-pull-reaches-the-operators-registry-through-a-fourth-relay-leg.md)
 (the pull through the relay's fourth leg where no registry can sit on the segment,
-`reach: relay`)
+`reach: relay`); 2026-12-04 by
+[ADR-0079](0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md)
+(the jail's `/tmp` a directory on the claim's tmpfs, decision 1)
 
 Roadmap 06, the two filesystem items. Implements the second half of
 [ADR-0008](0008-agentsandbox-crd-owned-by-mediatore.md) decision 8 (the workload comes from
@@ -57,6 +59,9 @@ rely on: a container runtime in the VM (none is baked, and none should be, the j
    since the immutable root cannot grow it at claim time.
    Anything left mounted there from an earlier attempt is unmounted first. The whole
    tree disappears with one `umount` at teardown; a wipe that fails is logged.
+   *Amended 2026-12-04:* `tmp/` joins `work/`, the sandbox user's, mode 0700, bound at the
+   jail's `/tmp` in place of `nsjail`'s 4 MiB tmpfs, so `/tmp` shares the claim's size bound
+   and a held VM keeps it ([the tripped VM hold](0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md) decision 2, amended that day).
 
 2. **The guest pulls the image itself, over HTTPS, with the distribution API.** No
    `skopeo`, `umoci` or `podman` in the VM: the guest speaks the OCI distribution

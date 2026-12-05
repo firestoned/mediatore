@@ -77,6 +77,11 @@ aws-lc-rs.workspace = true
 sandboxpolicy-bundle.workspace = true
 # An audience definition signed the same way (ADR-0055).
 sandboxpolicy-types.workspace = true
+# The canary harness of roadmap 15 (ADR-0086): a telemetry pipeline over the SDK's in-memory
+# exporters (its `testing` feature; this crate is never a dependency of a shipped binary).
+mediatore-telemetry.workspace = true
+opentelemetry.workspace = true
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

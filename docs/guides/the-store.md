@@ -66,7 +66,9 @@ returned no session Secret of the sandbox exists and none can come back.
 A released record therefore holds no delegated credential, whatever it held before: the
 release clears `delegations` with the refresh material. The reconciler reads an empty map as
 `delegation_required` (a credential that never reached the record) only while the record is
-live. A sandbox whose record was released first (its deadline, a refused bind, a trap, a
+live and not yet bound: a credential's envelope expires at or just before the claim's deadline
+and the session sweep deletes it then, so after the bind an absent one expired there (up to
+v0.5.5 that read as `delegation_required` at the deadline). A sandbox whose record was released first (its deadline, a refused bind, a trap, a
 deletion) keeps the status of that end: `Releasing` while its claim goes, then `Failed`
 with `claim gone` or the reason it already had. Up to v0.5.0-rc.1 a delegated sandbox that
 reached its deadline was reported as `delegation_required: no delegated credential ... reached

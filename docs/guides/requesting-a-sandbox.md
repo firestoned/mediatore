@@ -301,8 +301,15 @@ Without it every claim mediatore creates is denied at admission, the sandbox sta
 | `conditions` | `PolicyConformant`, with a `policy` section configured ([the policy bundle](the-policy-bundle.md#reading-the-findings)) |
 
 A sandbox gets one claim, ever. When the claim's TTL fires, banlieue destroys the member
-and the claim leaves `Bound`; the sandbox goes `Releasing`, then `Failed` with reason
-`claim gone` once the claim is deleted. It is never rebound: a new VM is a new request.
+and the claim leaves `Bound`. From the deadline (`status.expiresAt`) the sandbox says
+`ready: false` and `reason: deadline_reached: the claim reached its deadline at <time> ...`;
+it goes `Releasing`, then `Failed` with that reason once the claim is deleted. `Failed` is
+how every sandbox ends, a deadline included: read `reason` for why (on the status, and on
+`GET /v1/claims/{name}` too, which `mediatore sandbox get` prints as a `reason=` line: `deadline_reached`,
+`tripped: <kind>`, `delegation_required`, `claim gone` for a claim that went otherwise). Up
+to v0.5.5 a sandbox with a delegated audience could end at its deadline as
+`delegation_required`, its claim deleted by the reconciler a few seconds after the deadline:
+that was the deadline, not a lost credential. It is never rebound: a new VM is a new request.
 
 ## Deleting
 
@@ -312,7 +319,12 @@ then the store record is revoked (tokens stop at once), then the claim is delete
 which makes banlieue destroy the VM. The object disappears only once the claim is gone.
 From the pass that revokes the record, the status says `Releasing` with `ready: false` and
 `entrySet: false` (a sandbox already `Failed` keeps that phase and its reason), for as long as
-the object stays, the store's retention window included. A workload run with `restart: never`
+the object stays, the store's retention window included. That is the designed state of a
+deleted sandbox whose claim and VM are already gone: `Terminating` (a `deletionTimestamp`),
+`Releasing`, the finalizer kept until the store's sweep deletes it `store.retention_secs`
+after the release (an hour at `3600`), so that `GET /v1/claims/{name}` still answers
+meanwhile. A `Releasing` sandbox with no `deletionTimestamp`, or one still there well
+past the retention window, is not that state. A workload run with `restart: never`
 deletes its sandbox when it exits, so this is what such a sandbox shows after its run (up to
 v0.5.2 it went on reading `Bound` and `ready: true` until it was swept).
 A caller watching for deletion never sees success while the VM, or an identity that can

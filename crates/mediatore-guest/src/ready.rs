@@ -310,31 +310,17 @@ mod tests {
         assert_eq!(names, ["phase"]);
     }
 
+    /// A stand-in `vmware-rpctool`. Written by a child, never held open for writing here: a
+    /// test that forks meanwhile would otherwise make running it fail with `ETXTBSY`.
     #[cfg(unix)]
     fn fake_tool(d: &Path, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let p = d.join("vmware-rpctool");
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mediatore_testkit::exec::write_executable(
+            &p,
+            format!("#!/bin/sh\n{body}\n").as_bytes(),
+            0o755,
+        );
         p
-    }
-
-    /// `announce`, past the one failure the test process itself causes: another test forking
-    /// while `fake_tool` still has the script open for writing leaves that child holding the
-    /// descriptor until its exec, and running the script in that window is `ETXTBSY`. The
-    /// window is a few microseconds; a tool that exists on a real guest is never being written.
-    #[cfg(unix)]
-    async fn announce_once_the_tool_is_free(ch: &Channels) -> Announced {
-        for _ in 0..50 {
-            let out = announce(ch).await;
-            match &out.rpctool {
-                Outcome::Failed(e) if e.contains("Text file busy") => {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-                _ => return out,
-            }
-        }
-        panic!("the fake tool stayed busy");
     }
 
     #[cfg(unix)]
@@ -346,7 +332,7 @@ mod tests {
             &d,
             "printf '%s\\n' \"$@\" > \"$(dirname \"$0\")/args\"",
         ));
-        let out = announce_once_the_tool_is_free(&ch).await;
+        let out = announce(&ch).await;
         assert_eq!(out.rpctool, Outcome::Announced);
         assert_eq!(
             std::fs::read_to_string(d.join("args")).unwrap(),
@@ -361,7 +347,7 @@ mod tests {
         let d = scratch();
         let mut ch = channels(&d);
         ch.rpctool = Some(fake_tool(&d, "echo 'no VMware backdoor' >&2; exit 1"));
-        let out = announce_once_the_tool_is_free(&ch).await;
+        let out = announce(&ch).await;
         assert!(matches!(out.rpctool, Outcome::Failed(ref e) if e.contains("no VMware backdoor")));
         assert_eq!(out.file, Outcome::Announced);
         assert!(out.any());
