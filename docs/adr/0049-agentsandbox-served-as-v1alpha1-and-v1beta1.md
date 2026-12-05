@@ -3,6 +3,8 @@
 
 # ADR-0049: AgentSandbox is served as v1alpha1 and v1beta1
 
+*Number shared with [a guest without a vTPM attests with x509pop](0049-a-guest-without-a-vtpm-attests-with-x509pop-and-a-certificate-its-host-signs.md), merged the same week; ADRs are never renumbered. Cite this one by link, or as `ADR-0049 (CRD versions)`.*
+
 **Status:** Accepted and implemented 2026-11-18, released in v0.4.0 (proposed the same day; `v1alpha1` served again beside `v1beta1`, deprecated, the same schema, `v1beta1` stored) · **Date:** 2026-11-18
 
 Roadmap 08 (the `AgentSandbox` CRD). Amends [ADR-0048](0048-agentsandbox-served-as-v1beta1.md)

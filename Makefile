@@ -4,7 +4,7 @@
 # All CI logic lives here (rules/github-workflows.md): workflows install tools
 # and call these targets, and every target runs identically locally.
 
-.PHONY: all help fmt fmt-check lint test deny audit openapi check ci-preempt sbom dist dist-e2e dist-chmod image base-image guest-image guest-image-check crds e2e live-admission-test release-assets release-assets-test dist-darwin set-version set-version-test \
+.PHONY: all help fmt fmt-check lint test deny audit openapi adr-numbers adr-numbers-test check ci-preempt sbom dist dist-e2e dist-chmod image base-image guest-image guest-image-check crds e2e live-admission-test release-assets release-assets-test dist-darwin set-version set-version-test \
         kind-install kind-create kind-delete kind-down kind-spire kind-deploy kind-up \
         kind-images kind-dex kind-openbao kind-broker kind-banlieue-crds kind-e2e-entries kind-e2e-mtls kind-e2e-watcher kind-e2e-sandbox \
         kind-e2e-dex kind-e2e kind-e2e-ci kind-e2e-logs \
@@ -111,7 +111,20 @@ audit: ## cargo-audit advisory scan (CI uses the security-scan composite action)
 openapi: ## Regenerate docs/api/openapi.json from the code (the test fails when the file is stale)
 	UPDATE_OPENAPI=1 cargo test -p mediatore-api --lib openapi::tests::the_committed_file_is_the_generated_document
 
-check: fmt lint test deny ## The pre-commit gate: fmt + clippy + test + deny
+check: fmt lint test deny adr-numbers ## The pre-commit gate: fmt + clippy + test + deny + one file per ADR number
+
+adr-numbers: ## Refuse an ADR number used by two files in docs/adr (two pairs grandfathered by name)
+	./scripts/check-adr-numbers.sh docs/adr
+
+adr-numbers-test: ## Prove adr-numbers passes the tree and refuses a new duplicate and a third file on a grandfathered number
+	@tmp=$$(mktemp -d); trap 'rm -f "$$tmp"/*.md; rmdir "$$tmp"' EXIT; \
+	  cp docs/adr/[0-9][0-9][0-9][0-9]-*.md "$$tmp/" && \
+	  ./scripts/check-adr-numbers.sh "$$tmp" >/dev/null || { echo "adr-numbers-test: the tree itself was refused"; exit 1; }; \
+	  touch "$$tmp/0001-a-second-first-decision.md"; \
+	  if ./scripts/check-adr-numbers.sh "$$tmp" >/dev/null; then echo "adr-numbers-test: a new duplicate passed"; exit 1; fi; \
+	  rm -f "$$tmp/0001-a-second-first-decision.md"; touch "$$tmp/0049-a-third.md"; \
+	  if ./scripts/check-adr-numbers.sh "$$tmp" >/dev/null; then echo "adr-numbers-test: a third 0049 passed"; exit 1; fi; \
+	  echo "adr-numbers-test: ok"
 
 ci-preempt: ## Cancel the CI runs CI_PREEMPT_EVENT supersedes (push: the runs of the PR that GITHUB_SHA merged; release: main's runs); needs gh and GH_REPO
 	./scripts/ci-preempt.sh $(CI_PREEMPT_EVENT)
