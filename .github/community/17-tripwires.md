@@ -433,11 +433,14 @@ by default (decision 10); the canaries are not kept or hashed after the claim.
       `an_event_that_differs_only_in_tripwires_does_not_reach_the_reconciler_and_any_other_change_does` in `watch.rs`;
       `both_served_versions_carry_tripwires_with_its_bounds` in `sandbox.rs`; the schema in kind. The broker's own
       status patch against a real API server is not proven.)
-- [ ] OpenTelemetry in the broker (ADR-0069 decision 11), once roadmap 15's foundations exist: the
+- [x] OpenTelemetry in the broker (ADR-0069 decision 11), once roadmap 15's foundations exist: the
       `mediatore.trip.report` span and its events, the five instruments, the schema additions;
       `drawn` targets exported, `workload` targets as their class only. The cardinality test and
       the bait canary scan over every exported signal.
       *2026-11-27: not buildable: no exporter, no `mediatore-telemetry`, roadmap 15 not started. Waits there.*
+      *2026-12-04: built on ADR-0086 (roadmap 15 phases 0 to 2 in part), exported only with a `telemetry`
+      section; proven in `make check` by the trip route's canary test and `crates/mediatore-telemetry/tests/pipeline.rs`.
+      Not live: no broker has exported to a collector yet.*
 - [x] e2e in `crates/mediatore/tests/e2e_dev.rs`: a trip ends the claim; a trip from a
       non-node peer, from another claim's node and for a revoked claim are refused or no-ops; a
       second trip is idempotent.

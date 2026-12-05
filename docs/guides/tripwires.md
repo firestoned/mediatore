@@ -831,8 +831,13 @@ Built and `off` or `report` by default: everything above but the items below.
 
 **Not built:**
 
-- **OpenTelemetry** for either part: no exporter exists (roadmap 15). The audit lines and the
-  status are the record.
+- **OpenTelemetry for the classes past the jail** ([the tripwires beyond the sandbox](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)
+  decision 8: `mediatore.trips` with the `protocol` and `segment` kinds and the `class` label).
+  The VM part's signals are built ([the telemetry export](../adr/0086-telemetry-exported-over-otlp-http-on-the-brokers-svid-a-closed-schema-off-by-default.md),
+  2026-12-04): with a `telemetry` section the broker exports the `mediatore.trip.report` span,
+  its events and the five instruments of [the VM tripwires](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)
+  decision 11 (see [Observability](observability.md)). The audit lines and the status are the
+  record either way.
 - **The deployment's catalogue signed by notaio** (`tripwires.catalogue.source: bundle`, with its floor and its Role): notaio does not carry the kind. `source: file` is
   built. The bundle's `traps` section and `P017` are no longer planned (the VM traps design is
   superseded); see [the policy bundle](the-policy-bundle.md#traps-not-in-the-bundle).

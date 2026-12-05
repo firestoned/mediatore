@@ -14,8 +14,10 @@ the planted environment and home (`jail.rs`, `sandboxfs.rs`), the wire types
 (`crates/mediatore-api/src/trip.rs`), `Tripped`, `status.tripwires` and the watch filter
 (`crates/mediatore-claims/src/sandbox.rs`, `kubestore.rs`, `watch.rs`), `policy.traps`,
 `policy.traps_denied` and `audiences[].traps_body` (`crates/mediatore/src/config.rs`) and the
-CLI's view (`crates/mediatore-client/src/cli.rs`). **Not built:** the OpenTelemetry of decision
-11 (no exporter exists, roadmap 15) and, on notaio's schemas, the bundle's `traps` section,
+CLI's view (`crates/mediatore-client/src/cli.rs`). The OpenTelemetry of decision 11 built
+2026-12-04 on [the telemetry export](0086-telemetry-exported-over-otlp-http-on-the-brokers-svid-a-closed-schema-off-by-default.md)
+(`crates/mediatore-telemetry/src/signals.rs`, `crates/mediatore-api/src/trip.rs`), exported only
+with a `telemetry` section. **Not built:** on notaio's schemas, the bundle's `traps` section,
 `traps.body` in a `SandboxAudience` bundle and the admission code `P017` (decision 4; the
 section and `P017` dropped 2026-11-28, decision 4 superseded by ADR-0080; `traps.body` built
 2026-12-03 on notaio v0.12.0, decisions 5 and 6 amended). A fix
@@ -751,6 +753,27 @@ What already exists and shapes the answer:
     *Amended 2026-11-27: not built. There is no exporter to add to: no `opentelemetry`
     dependency is in any `Cargo.toml`, no `mediatore-telemetry` crate exists and roadmap 15 is
     not started. The audit line and the status are the record, as this decision already says.*
+
+    *Amended 2026-12-04: built, on [the telemetry export](0086-telemetry-exported-over-otlp-http-on-the-brokers-svid-a-closed-schema-off-by-default.md)
+    (roadmap 15 phases 0 to 2 in part), and exported only when the broker has a `telemetry`
+    section. `POST /v1/me/trip` opens `mediatore.trip.report`, a fresh root (no header is read
+    for a trace context), with `mediatore.trip.record` and `mediatore.trip.release` around the
+    `tripped` write and the release in `end_claim_traced`, and `mediatore.trip.status` around
+    the fold (`crates/mediatore-api/src/trip.rs`). Each event first seen, `segment` events
+    included, is one `mediatore.trip` span event with `mediatore.trip.count` and one add to
+    `mediatore.trips`; the event that ends the claim (else the first) sets the span's kind,
+    source and target attributes. `mediatore.trip.port` is exported for a port target whatever
+    the source (an integer); `mediatore.trip.target_class` is the event's `class`, or
+    `route_host` for a `route` event without one. `refused` is the result of a report answered
+    `400`, `403`, `429` or `501`, counted on `mediatore.trip.reports.refused` by a closed code
+    (`not_implemented`, `invalid_trip`, `not_a_node`, `too_many_trips`, `other`) and labelled
+    `mediatore.trip.refusal`; a report accepted and then failed (the release) ends its span
+    `recorded` with an error status. The subject is set on the span only with
+    `telemetry.include_subject`. Proven by
+    `trip::tests::a_trip_is_exported_as_adr_0069_decision_11_says_and_carries_no_secret_or_workload_target`
+    (a bait value as the workload's target, canaries in the request's headers and a refused
+    body, none of them in anything exported) and by `crates/mediatore-telemetry/tests/pipeline.rs`.
+    Not live: no broker has exported to a collector yet (roadmap 15 phase 6).*
 
 12. **Never log the bait.** No log line, status field, span, event or metric carries a bait value,
     a phantom, a request path, a header or a body. A test plants bait in every position the proxy
