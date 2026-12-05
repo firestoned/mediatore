@@ -403,7 +403,12 @@ while True:
             let to = rootfs.join(file.strip_prefix("/").expect("absolute"));
             std::fs::create_dir_all(to.parent().expect("a parent")).expect("mkdir in the rootfs");
             if !to.exists() {
-                std::fs::copy(&file, &to).expect("copy into the rootfs");
+                // Copied by `cp`, never held open for writing here: a test that forks meanwhile
+                // would otherwise make an exec of it fail with `ETXTBSY` ("Text file busy").
+                let mode = std::os::unix::fs::PermissionsExt::mode(
+                    &std::fs::metadata(&file).expect("stat").permissions(),
+                ) & 0o7777;
+                mediatore_testkit::exec::copy_executable(&file, &to, mode);
             }
         }
     }
@@ -1560,9 +1565,7 @@ while True:
             install(&live.rootfs, &host, true);
         }
         let xbash = live.rootfs.join("usr/bin/xbash");
-        std::fs::copy(live.rootfs.join("usr/bin/bash"), &xbash).expect("copy bash");
-        std::fs::set_permissions(&xbash, std::os::unix::fs::PermissionsExt::from_mode(0o711))
-            .expect("chmod");
+        mediatore_testkit::exec::copy_executable(&live.rootfs.join("usr/bin/bash"), &xbash, 0o711);
         let broker = Arc::new(Broker::default());
         let (mut loaded, mut proxy) = live
             .load(Some(TripMode::Shadow), DeniedSwitches::default(), &broker)

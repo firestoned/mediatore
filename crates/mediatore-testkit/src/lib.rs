@@ -16,6 +16,7 @@
 
 pub mod ek;
 pub mod entra;
+pub mod exec;
 pub mod gateway;
 pub mod https;
 pub mod pem;
