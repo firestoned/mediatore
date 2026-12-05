@@ -692,12 +692,45 @@ impl Limiter {
 /// claim ([`LogWakes::follow`]) and removed when the last one goes ([`LogWake`]'s drop), and
 /// a batch for a claim nobody follows on this replica makes none. In process memory, per
 /// replica: a follower on the replica that did not take the write is served by its poll.
-#[derive(Default)]
+///
+/// It also ends them: at shutdown ([`LogWakes::close`]) every follower on this replica sends
+/// its end line (`client`, which a reader takes as "connect again") and its stream closes, so a
+/// restart is not held for its grace period by streams that would never end on their own
+/// (ADR-0045 decision 9, amended 2026-12-04).
 pub struct LogWakes {
     claims: std::sync::Mutex<HashMap<Uuid, tokio::sync::watch::Sender<u64>>>,
+    /// `true` once the broker is shutting down; never set back.
+    closing: tokio::sync::watch::Sender<bool>,
+}
+
+impl Default for LogWakes {
+    fn default() -> Self {
+        Self {
+            claims: std::sync::Mutex::default(),
+            closing: tokio::sync::watch::channel(false).0,
+        }
+    }
 }
 
 impl LogWakes {
+    /// The broker is shutting down: every follower, now and later, ends its stream.
+    pub fn close(&self) {
+        self.closing.send_replace(true);
+    }
+
+    /// Whether [`Self::close`] was called.
+    #[must_use]
+    pub fn is_closing(&self) -> bool {
+        *self.closing.borrow()
+    }
+
+    /// Wait until [`Self::close`] is called; at once if it was.
+    pub async fn closed(&self) {
+        let mut closing = self.closing.subscribe();
+        // The sender lives as long as `self`, so the wait cannot fail while it is borrowed.
+        let _ = closing.wait_for(|c| *c).await;
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, tokio::sync::watch::Sender<u64>>> {
         self.claims
             .lock()
@@ -2248,9 +2281,10 @@ async fn stream_logs(
 /// The `follow` loop (decision 9, amended 2026-11-20): read the store from `cursor` when a
 /// batch for the claim is stored through this replica ([`LogWakes`]) or after
 /// [`LOG_FOLLOW_POLL`], whichever comes first, send what is new, end with the claim
-/// (`claim_ended`), with its record's sweep (`ttl`) or with the reader (`client`, not sent); an
-/// empty line every [`LOG_KEEPALIVE_SECS`] of silence. A wake carries nothing: what a follower
-/// is sent is always what a read of the store returned.
+/// (`claim_ended`), with its record's sweep (`ttl`), with the reader (`client`, not sent) or with
+/// the broker's shutdown (`client`, sent: [`LogWakes::close`]); an empty line every
+/// [`LOG_KEEPALIVE_SECS`] of silence. A wake carries nothing: what a follower is sent is always
+/// what a read of the store returned.
 async fn follow_logs(
     st: &AppState,
     out: &mut Outgoing,
@@ -2268,9 +2302,15 @@ async fn follow_logs(
             tokio::select! {
                 () = wake.woken() => {}
                 () = tokio::time::sleep(LOG_FOLLOW_POLL) => {}
+                () = st.log_wakes.closed() => {}
             }
         }
         waits = true;
+        if st.log_wakes.is_closing() {
+            // The broker is going: the reader is told to connect again, and resumes after the
+            // last record it printed (`since`) at whichever replica answers.
+            return out.end(LogEnd::Client).await;
+        }
         // Before the read, so a batch stored during it is one more read and not a lost wake.
         wake.mark_seen();
         if out.tx.is_closed() {
@@ -9047,6 +9087,49 @@ mod tests {
         let sent: LogEntry = serde_json::from_slice(&line).unwrap();
         assert!(matches!(&sent, LogEntry::Record(r) if r.text == "found-by-the-poll"));
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_follow_stream_is_ended_with_its_end_line_at_shutdown() {
+        // The roll-stall finding: a restart took the old pod's whole grace period, held by
+        // `logs -f` streams that end only with their claim.
+        let (b, rec, _peer) = followed_claim().await;
+        let (task, mut lines) = follower(&b.st, &rec).await;
+        let started = std::time::Instant::now();
+        b.st.log_wakes.close();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("the follower ends within a second of the shutdown, not at its poll or never")
+            .unwrap();
+        assert_eq!(ended, LogEnd::Client, "the reader is told to connect again");
+        assert!(
+            started.elapsed() < LOG_FOLLOW_POLL,
+            "{:?}",
+            started.elapsed()
+        );
+        let mut last = None;
+        while let Ok(Some(line)) =
+            tokio::time::timeout(std::time::Duration::from_millis(100), lines.recv()).await
+        {
+            last = Some(line.unwrap());
+        }
+        let last: serde_json::Value = serde_json::from_slice(&last.expect("an end line")).unwrap();
+        assert_eq!(last["end"], true);
+        assert_eq!(last["reason"], "client");
+        // A follower that starts while the broker is going ends at once, the same way.
+        let (tx, _lines) = tokio::sync::mpsc::channel(32);
+        let mut out = Outgoing {
+            tx,
+            bytes: 0,
+            records: 0,
+        };
+        let late = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            follow_logs(&b.st, &mut out, rec, None, 0),
+        )
+        .await
+        .expect("at once");
+        assert_eq!(late, LogEnd::Client);
     }
 
     #[tokio::test]

@@ -139,7 +139,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     match Cli::parse().cmd {
-        Cmd::Serve { config } => serve(&config).await,
+        Cmd::Serve { config } => Box::pin(serve(&config)).await,
         Cmd::Guest(args) => mediatore_guest::guest::run(args).await,
         Cmd::NodeCert(args) => Ok(mediatore_guest::nodecert::run(args).await?),
         Cmd::X509popBundle {
@@ -257,7 +257,7 @@ async fn serve(path: &std::path::Path) -> anyhow::Result<()> {
     tracing::info!(user = %cfg.listen.user, sandbox = %cfg.listen.sandbox, "listening");
 
     let u = axum::serve(user, mediatore_api::user_router(state.clone()))
-        .with_graceful_shutdown(shutdown());
+        .with_graceful_shutdown(close_follows_at_shutdown(state.clone()));
     let sandbox_router = mediatore_api::sandbox_router(state.clone());
     if let (Some(spire), Some(client)) = (
         (!cfg.dev_mode).then_some(cfg.spire.as_ref()).flatten(),
@@ -288,7 +288,7 @@ async fn serve(path: &std::path::Path) -> anyhow::Result<()> {
                 .map_err(std::io::Error::other)
         };
         let cache = machine_cache(machines_client, state.tripwires.machines.clone());
-        tokio::try_join!(u, s, w, p, aud, cache)?;
+        until_drained(async { tokio::try_join!(u, s, w, p, aud, cache) }).await?;
     } else {
         // No cluster to watch (ADR-0078 decision 1): the cache lists nothing at once, so only the
         // declared segment hosts are named.
@@ -298,7 +298,7 @@ async fn serve(path: &std::path::Path) -> anyhow::Result<()> {
             tracing::warn!("policy configured but no cluster client (dev_mode): no bundle is read");
         }
         let s = axum::serve(sandbox, sandbox_router).with_graceful_shutdown(shutdown());
-        tokio::try_join!(u, s)?;
+        until_drained(async { tokio::try_join!(u, s) }).await?;
     }
     Ok(())
 }
@@ -1037,6 +1037,51 @@ async fn prove_entries_admission(spire: &dyn EntryManager) -> anyhow::Result<()>
     })
 }
 
+/// How long the broker gives its listeners and tasks to finish once the signal came. The follow
+/// streams end at once ([`mediatore_api::LogWakes::close`]) and every other answer is short, so
+/// this is only reached by a connection that does not go: the broker then exits anyway, well
+/// inside a pod's grace period, instead of being killed at its end
+/// (`deploy/base/deployment.yaml`, `terminationGracePeriodSeconds`).
+const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The user listener's shutdown: at the signal the follow streams are told to end (ADR-0045
+/// decision 9, amended 2026-12-04), so the graceful shutdown is not held by readers that never
+/// leave.
+async fn close_follows_at_shutdown(state: Arc<AppState>) {
+    shutdown().await;
+    state.log_wakes.close();
+}
+
+/// The broker's listeners and tasks, to their end or to [`DRAIN_TIMEOUT`] after the signal.
+async fn until_drained<T, E>(work: impl Future<Output = Result<T, E>>) -> Result<(), E> {
+    match Box::pin(drained(work, shutdown(), DRAIN_TIMEOUT)).await {
+        Some(r) => r.map(|_| ()),
+        None => Ok(()),
+    }
+}
+
+/// Run `work` to its end; once `signal` fires, give it `grace` more and no longer. `None` when
+/// the grace ran out first (said at `warn`): the caller exits with what is left unfinished.
+async fn drained<T>(
+    work: impl Future<Output = T>,
+    signal: impl Future<Output = ()>,
+    grace: std::time::Duration,
+) -> Option<T> {
+    tokio::pin!(work);
+    tokio::select! {
+        r = &mut work => return Some(r),
+        () = signal => {}
+    }
+    let r = tokio::time::timeout(grace, work).await.ok();
+    if r.is_none() {
+        tracing::warn!(
+            grace_secs = grace.as_secs(),
+            "connections still open after the drain bound: exiting without them"
+        );
+    }
+    r
+}
+
 /// SIGINT or SIGTERM: the latter is what a rollout sends, and without it every restart
 /// waited for the kill.
 async fn shutdown() {
@@ -1100,6 +1145,35 @@ fn registries(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn the_drain_ends_with_the_work_or_at_its_bound_after_the_signal() {
+        let quick = std::time::Duration::from_millis(100);
+        // Work that ends on its own: its result, signal or not.
+        let done = super::drained(async { 7 }, std::future::pending(), quick).await;
+        assert_eq!(done, Some(7));
+        // Work that never ends: the signal, then the bound, then out.
+        let started = std::time::Instant::now();
+        let stuck = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::drained(std::future::pending::<()>(), async {}, quick),
+        )
+        .await
+        .expect("the drain is bounded");
+        assert_eq!(stuck, None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        // Work that ends inside the bound after the signal: its result.
+        let late = super::drained(
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                3
+            },
+            async {},
+            quick,
+        )
+        .await;
+        assert_eq!(late, Some(3));
+    }
+
     use clap::CommandFactory;
 
     use super::*;
