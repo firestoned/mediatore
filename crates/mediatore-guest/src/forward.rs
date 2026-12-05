@@ -1088,9 +1088,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_direct_dial_to_nothing_is_a_connect_error_with_the_upstream_code() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        // Bound and never listening: the connect is refused, and no other process can take the
+        // port between choosing it and dialling it.
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = closed.local_addr().unwrap().port();
         let err = Dialer::Direct
             .dial(&ep(&format!("127.0.0.1:{port}")))
             .await
