@@ -3,7 +3,7 @@
 
 # ADR-0061: A running claim follows a new bundle version only while it is still inside it
 
-**Status:** Accepted 2026-11-21 (the four open questions decided by the maintainer at their recommendations); implemented 2026-11-21, released in v0.4.0, behind `policy.follow: shadow` by default (decisions 1 to 6; amended at implementation, see *Implementation notes*); not yet run on a cluster · **Date:** 2026-11-21
+**Status:** Accepted 2026-11-21 (the four open questions decided by the maintainer at their recommendations); implemented 2026-11-21, released in v0.4.0, behind `policy.follow: shadow` by default (decisions 1 to 6; amended at implementation, see *Implementation notes*); not yet run on a cluster; proven in kind 2026-11-22 (`make kind-e2e-gateway-audience`) · **Date:** 2026-11-21
 
 Amends [ADR-0053](0053-an-audience-scoped-to-namespaces-each-with-its-own-rules.md) decision 12
 (every use reads the current bundle). Builds on [ADR-0026](0026-notaio-bundles-verified-in-shadow.md)
@@ -166,6 +166,10 @@ amendments made at implementation:
   when it changes (and clears a shadow one when the claim is inside again), with one line
   (`info`, `warn` for `rendered_wider` and `bundle_changed_in_place`) naming the claim, the policy
   `uid`, the admitted, rendered and current versions, the reason and whether it was enforced.
+  On the Kubernetes store the record is written as a JSON merge patch, which keeps a field it
+  does not name, so a cleared verdict is written as `follow: null` (`write_record` in
+  `crates/mediatore-claims/src/kubestore.rs`); the kind tier found it, the shared store case
+  now clears one.
   The reconciler mirrors it as `PolicyFollowed` (`followed` in
   `crates/mediatore-claims/src/sandbox.rs`): `False` with `Refused` or `WouldRefuse`, `True` with
   `Inside` once the guest rendered, absent before.
@@ -185,8 +189,19 @@ amendments made at implementation:
   and staying ended, the shadow report and its clearing under both shadow combinations, a lease
   shortened below the claim's lifetime, a record from before the ADR, a claim with no policy left
   alone.
-- Not proven on a cluster: no kind tier runs a bound claim across a bundle version yet, and no
-  live broker runs `policy.audiences: enforce`, so `policy.follow: enforce` cannot bite anywhere.
+- `make kind-e2e-gateway-audience`, green on the build host 2026-11-22, against notaio v0.7.0, a
+  real Envoy and the real egress proxy: the node's first `GET /v1/me` recorded v1 (e2e-egress to
+  the destination, no rules) and the sandbox read `PolicyFollowed True Inside`; with the broker in
+  `policy.audiences: enforce`, notaio's v2 narrowing e2e-egress to `GET /narrow/**` was served
+  under `policy.follow: shadow` with a `rendered_wider` line (`enforced=false`) and `False
+  WouldRefuse`; under `enforce` the mint was `403 policy_changed` (`502 token_unavailable` at the
+  workload), the gateway's answer `claim_gone`, the claim kept, `False Refused`; v3, back inside,
+  was still refused under `enforce`, and served with the verdict cleared and `True Inside` under
+  `shadow`. Its first full run found the merge-patch finding above (a cleared verdict kept on the
+  Kubernetes store), fixed test first.
+- Not proven live: no live broker runs `policy.audiences: enforce`, so `policy.follow: enforce`
+  cannot bite anywhere yet; the `/v1/me` refusal and the lease and name legs are proven over the
+  real routers only.
 
 ## Consequences
 

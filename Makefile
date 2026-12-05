@@ -642,7 +642,7 @@ kind-e2e-gateway-policy: kind-banlieue-crds kind-broker kind-notaio kind-gateway
 	$(KIND_KUBECTL) -n mediatore-system rollout status deploy/mediatore --timeout=300s
 	./dev/kind/gateway-e2e.sh $(KIND_KUBECONFIG) $(KIND_SA_KUBECONFIG) $(SPIRE_TRUST_DOMAIN) $(KIND_DIR)/ek.pem $(KIND_DIR)/ek.hash $(KIND_DIR)/gateway/ca.pem $(KIND_DIR)
 
-kind-e2e-gateway-audience: kind-banlieue-crds kind-broker kind-notaio kind-gateway ## ADR-0055 live: the gateway-policy tier, then the broker in policy.audience_definitions.mode: bundles; a team SandboxAudience's Secret placed on the claim's tunnel and rotated with no broker restart, a platform audience read from OpenBao KV, the team audience refused from another namespace
+kind-e2e-gateway-audience: kind-banlieue-crds kind-broker kind-notaio kind-gateway ## ADR-0055 live: the gateway-policy tier, then the broker in policy.audience_definitions.mode: bundles; a team SandboxAudience's Secret placed on the claim's tunnel and rotated with no broker restart, a platform audience read from OpenBao KV, the team audience refused from another namespace; then ADR-0061: what the guest was handed recorded at its first answer, a narrowing it rendered wider logged under policy.follow shadow, refused at the mint and the gateway under enforce, final until shadow
 	$(KIND_KUBECTL) -n mediatore-system rollout restart deploy/mediatore
 	$(KIND_KUBECTL) -n mediatore-system rollout status deploy/mediatore --timeout=300s
 	./dev/kind/gateway-e2e.sh $(KIND_KUBECONFIG) $(KIND_SA_KUBECONFIG) $(SPIRE_TRUST_DOMAIN) $(KIND_DIR)/ek.pem $(KIND_DIR)/ek.hash $(KIND_DIR)/gateway/ca.pem $(KIND_DIR) audiences
