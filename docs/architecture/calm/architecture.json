@@ -276,6 +276,15 @@
       "metadata": {
         "status": "implemented"
       }
+    },
+    {
+      "unique-id": "ecosystem-otel-collector",
+      "node-type": "ecosystem",
+      "name": "OpenTelemetry Collector (the operator's)",
+      "description": "Receives the broker's traces and metrics over OTLP/HTTP with protobuf bodies (ADR-0086, roadmap 15), on a TLS server certificate that is an SVID of the broker's trust domain whose SPIFFE ID the broker pins (telemetry.collector_spiffe_id, suggested spiffe://<td>/telemetry/collector, declared by the operator's own ClusterSPIFFEID; never an identity the broker trusts for anything else). Run and operated by the deployment, not by mediatore. A lower-trust store than the audit log: it holds claim UIDs, SPIFFE IDs, audiences, timings and, for drawn traps, trap names and targets; never a token, a bait value, a request's path or header, or the subject unless include_subject is set. Absent from a deployment without a telemetry section, which exports nothing. Only the broker exports in this release: the gateway, the guest, the egress proxy and the CLI send it nothing.",
+      "metadata": {
+        "status": "implemented"
+      }
     }
   ],
   "relationships": [
@@ -1309,6 +1318,24 @@
       "metadata": {
         "status": "implemented"
       }
+    },
+    {
+      "unique-id": "rel-mediatore-otel-collector",
+      "description": "Telemetry export (ADR-0086): the broker pushes batches of spans to /v1/traces and metric points to /v1/metrics, over mutual TLS 1.3 on aws-lc-rs with its own SVID as the client certificate and the collector accepted only under the configured SPIFFE ID. Only attributes of a closed schema leave (the allowlist layer, the typed request and trip signals); no trace context is read from or sent to anyone. Off the request path: a bounded queue that drops when full, an export timeout, at most three capped retries, and a dropped-signal counter; a collector that is down costs batches, never a request. No listener is opened for it.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "system-mediatore"
+          },
+          "destination": {
+            "node": "ecosystem-otel-collector"
+          }
+        }
+      },
+      "protocol": "mTLS",
+      "metadata": {
+        "status": "implemented"
+      }
     }
   ],
   "flows": [
@@ -1745,6 +1772,7 @@
     "docs/adr/0075-a-clusterspiffeid-renders-none-of-the-identities-the-broker-trusts.md",
     "docs/adr/0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md",
     "docs/adr/0080-the-deployments-trap-catalogue-read-by-the-broker-alone-each-claim-handed-a-slice.md",
-    "docs/adr/0081-a-trip-names-the-executable-that-took-the-bait.md"
+    "docs/adr/0081-a-trip-names-the-executable-that-took-the-bait.md",
+    "docs/adr/0086-telemetry-exported-over-otlp-http-on-the-brokers-svid-a-closed-schema-off-by-default.md"
   ]
 }

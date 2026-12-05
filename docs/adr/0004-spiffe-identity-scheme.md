@@ -10,7 +10,9 @@
 [ADR-0034](0034-the-kubernetes-api-as-the-brokers-store.md) (the node register is a
 `SandboxNode` resource, not a table); 2026-11-19 by
 [ADR-0053](0053-the-gateways-authorizer-has-an-identity-of-its-own.md) (a sixth
-identity, `spiffe://<td>/gateway/authorizer`, so `/gateway` is no longer a leaf)
+identity, `spiffe://<td>/gateway/authorizer`, so `/gateway` is no longer a leaf); 2026-12-04 by
+[ADR-0086](0086-telemetry-exported-over-otlp-http-on-the-brokers-svid-a-closed-schema-off-by-default.md)
+(the operator's collector identity, pinned by the broker)
 
 ## Context
 
@@ -59,6 +61,16 @@ table gains `spiffe://<td>/gateway/authorizer`, held by `mediatore gateway` as i
 identity to the broker (`Naming::gateway_authorizer_id`, `is_gateway_authorizer`), declared the
 same way; the two gateway IDs are each matched exactly and neither predicate accepts the other,
 so "nothing under it" now reads "nothing under it but the authorizer's".
+
+*Amended 2026-12-04 by
+[the telemetry export](0086-telemetry-exported-over-otlp-http-on-the-brokers-svid-a-closed-schema-off-by-default.md)
+decision 5:* the trust domain may hold one more identity, the OpenTelemetry collector's, which the
+operator declares with a `ClusterSPIFFEID` of its own (suggested `spiffe://<td>/telemetry/collector`)
+and names in the broker's `telemetry.collector_spiffe_id`. mediatore never issues it. The broker pins
+it as the only server it exports to, and refuses at start an ID of another trust domain or one of
+the identities above (`/mediatore`, `/gateway`, anything under `/gateway/`, `/banlieue/` or
+`/spire/`), so no holder of an identity the broker already trusts can read the stream
+(`check_collector_id` in `crates/mediatore-telemetry/src/lib.rs`).
 
 **Username derivation**, implemented in `mediatore-proto::Subject::sandbox_username`:
 `sb-` followed by the first 12 lowercase hex characters of

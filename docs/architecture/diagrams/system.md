@@ -165,6 +165,7 @@ flowchart LR
     service-mediatore-sandbox-api -->|HTTPS| data-asset-claim-store
     service-egress-gateway --> service-egress-gateway
     service-mediatore-sandbox-api -->|HTTPS| service-kubernetes-api
+    system-mediatore -->|mTLS| ecosystem-otel-collector
 ```
 
 <sub>Source: nodes and relationships in `architecture.json`.</sub>
