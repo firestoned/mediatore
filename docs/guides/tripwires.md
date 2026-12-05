@@ -47,7 +47,7 @@ path, the query or the body) does.
 
 | Mode | The guest | The broker |
 | --- | --- | --- |
-| `off` (the default) | arms nothing; the jail, its environment, its home and the claim's table are byte for byte what they were before the VM traps | `POST /v1/me/trip` answers `501`, except for a report of `segment` events alone (the pool's host table), which is recorded as under `shadow`; `GET /v1/me` carries no `traps` |
+| `off` (the default) | arms nothing; the jail's environment and the claim's table are byte for byte what they were before the VM traps, and its home is the same mount as when armed, empty | `POST /v1/me/trip` answers `501`, except for a report of `segment` events alone (the pool's host table), which is recorded as under `shadow`; `GET /v1/me` carries no `traps` |
 | `shadow` | arms every trap; a use is reported and ends nothing; nothing is refused that `off` would forward | records each event as `would_trip` (or `reported` for a `denied` class at `report`) and ends nothing |
 | `enforce` | a use is refused, the network cut and the jail killed, then reported | records the event, writes `tripped` on the record and releases the claim |
 
@@ -125,8 +125,10 @@ Under `shadow` and `enforce`, and never under `off`:
 - **The home** is a bind mount of a directory the guest prepared on the claim's tmpfs, `0700`,
   with the bait files `0600` (`~/.aws/credentials`, `~/.git-credentials`, `~/.npmrc`, ...). It
   **persists across the workload's restarts within the claim**: what the workload writes there
-  is still there at its next start. Under `off` the home is a fresh tmpfs at every start. Either
-  way the mount hides the image's own home, and nothing is planted under `/work`.
+  is still there at its next start. Under `off` the home is the same directory, empty, bound the
+  same way (since 2026-12-04; it was a 4 MiB tmpfs of the jail's own), so the home's mount does
+  not tell a workload whether traps are armed. Either way the mount hides the image's own home,
+  and nothing is planted under `/work`.
 - **Decoy routes**: under `shadow` a request naming one gets `404 no_route`, what an unknown host
   gets, and is reported; under `enforce` it is `403 trap`. Either way nothing is resolved,
   dialled or tunnelled.
@@ -275,7 +277,10 @@ What changes, and what does not:
 - **No new way in.** No login, no listener, no route reaches the VM. Inspection is with the
   access the operator already has at the host: the provider's console, and the hypervisor's
   own tools (a memory dump, a snapshot) where it has them. The sandbox's files are under the
-  guest's sandbox root (`/mnt/sandbox` unless `--sandbox-root` says otherwise), read-only.
+  guest's sandbox root (`/mnt/sandbox` unless `--sandbox-root` says otherwise), read-only:
+  `rootfs/` (the image), `work/` and `tmp/` (the jail's `/work` and `/tmp`), `home/` (the
+  jail's home, the bait files in it) and `egress/` (the proxy's files). Since 2026-12-04 the
+  jail's `/tmp` is kept too; before, it was a tmpfs of the jail's own and went with the kill.
 
 What the owner sees: `status.quarantine: {since, until}` and the condition `Quarantined`
 (`True`, reason `Held`, the `until` in its message, while held; `False`, reason `Released`,

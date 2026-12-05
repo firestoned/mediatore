@@ -300,12 +300,8 @@ async fn arm_once(
         .collect();
     let home = sandboxfs::plant_home(arming.sandbox_root, arming.uid, arming.gid, &files)?;
     let armed = async {
-        let jail = JailTraps::new(
-            &drawn,
-            &format!("http://127.0.0.1:{}", arming.proxy_port),
-            home.clone(),
-        )?
-        .with_chaff(&chaff);
+        let jail = JailTraps::new(&drawn, &format!("http://127.0.0.1:{}", arming.proxy_port))?
+            .with_chaff(&chaff);
         let wire = trip::start_with(
             arming.mode,
             arming.policy.denied,
@@ -602,6 +598,21 @@ impl Loaded {
     #[must_use]
     pub fn jail_traps(&self) -> Option<JailTraps> {
         self.armed.as_ref().map(Armed::jail_traps)
+    }
+
+    /// The jail's home on the claim's tmpfs under `sandbox_root`: the planted one when armed,
+    /// and otherwise an empty one made the same way (`sandboxfs::plant_home` with no file), so
+    /// the jail's home is the same mount in every mode (ADR-0069 decision 2, amended
+    /// 2026-12-04). Called once per claim, after the proxy started (a `shadow` fall-back has
+    /// removed the planted home by then).
+    ///
+    /// # Errors
+    /// Unarmed, a home that already exists, or any filesystem failure: no jail starts.
+    pub fn jail_home(&self, sandbox_root: &Path, uid: u32, gid: u32) -> anyhow::Result<PathBuf> {
+        match &self.armed {
+            Some(armed) => Ok(armed.home.clone()),
+            None => sandboxfs::plant_home(sandbox_root, uid, gid, &[]),
+        }
     }
 
     /// The signal the supervision watches for the first trip.

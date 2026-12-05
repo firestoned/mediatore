@@ -198,6 +198,11 @@ live!(
     nothing_is_open_under_off
 );
 live!(
+    /// ADR-0069 decision 2, amended 2026-12-04: the jail's view of its home, `/tmp` and `/work` (the mount's
+    /// filesystem, size and flags, from its own mountinfo) is the same under `off` and armed.
+    the_jails_home_tmp_and_work_mount_alike_armed_and_off
+);
+live!(
     /// Under `enforce` a connect to a decoy port ends the run: the uid is cut, every process of it is gone, and the
     /// measured figure is in the report.
     after_a_trip_nothing_from_the_sandbox_uid_leaves_and_no_jail_process_remains
@@ -423,6 +428,7 @@ while True:
         gid: u32,
         rootfs: PathBuf,
         work: PathBuf,
+        tmp: PathBuf,
     }
 
     impl Live {
@@ -520,6 +526,7 @@ while True:
                 gid,
                 rootfs: layout.rootfs,
                 work: layout.work,
+                tmp: layout.tmp,
             }
         }
 
@@ -610,10 +617,22 @@ while True:
             proxy: &mut tokio::process::Child,
             script: &str,
         ) -> (Outcome, Vec<String>) {
+            // The guest's home: the planted one when armed, an empty one made the same way
+            // otherwise (ADR-0069 decision 2, amended 2026-12-04). A test that runs the jail
+            // twice under `off` keeps the first run's.
+            let home = if loaded.is_armed() || self.root.join(sandboxfs::HOME_DIR).exists() {
+                self.root.join(sandboxfs::HOME_DIR)
+            } else {
+                loaded
+                    .jail_home(&self.root, self.uid, self.gid)
+                    .expect("the unarmed home")
+            };
             let spec = JailSpec {
                 user: self.user.clone(),
                 rootfs: self.rootfs.clone(),
                 work: self.work.clone(),
+                tmp: self.tmp.clone(),
+                home,
                 agent_binary: PathBuf::from(env!("CARGO_BIN_EXE_mediatore")),
                 argv: vec!["/usr/bin/bash".into(), "-c".into(), script.to_owned()],
                 rlimit_as_mib: 8192,
@@ -804,7 +823,9 @@ while True:
             !listing.contains("chaff"),
             "no chaff in the table (ADR-0077)"
         );
-        assert!(!live.root.join("home").exists(), "no home was planted");
+        let home = std::fs::read_dir(live.root.join("home"))
+            .expect("the unarmed home, on the claim's tmpfs");
+        assert_eq!(home.count(), 0, "nothing was planted in it");
         assert!(
             !live
                 .socket_dir
@@ -829,6 +850,65 @@ while True:
         );
         drop(loaded);
         let _ = proxy.start_kill();
+        supervise::teardown_after(&live.root, &live.user, false).await;
+    }
+
+    /// The jail's own mountinfo lines for its home, `/tmp` and `/work`, with what names a mount
+    /// instance (its id, its parent's, the device number and the propagation fields) left out:
+    /// the root inside the filesystem, the mount point, the per-mount flags, the filesystem
+    /// type, the source and the superblock options (the tmpfs size among them).
+    async fn writable_mounts(live: &Live, mode: Option<TripMode>) -> Vec<String> {
+        let broker = Arc::new(Broker::default());
+        let (mut loaded, mut proxy) = live.load(mode, DeniedSwitches::default(), &broker).await;
+        assert_eq!(loaded.is_armed(), mode.is_some());
+        let script = "while read -r l; do case \"$l\" in *' /home/sandbox '*|*' /tmp '*|*' /work '*) echo \"mount $l\";; esac; done < /proc/self/mountinfo; echo done";
+        let (outcome, lines) = live.jail(&mut loaded, &mut proxy, script).await;
+        assert!(
+            matches!(outcome, Outcome::WorkloadDone { status, .. } if status.success()),
+            "{lines:?}"
+        );
+        assert!(broker.events().is_empty(), "reading mountinfo tripped");
+        let mut mounts: Vec<String> = lines
+            .iter()
+            .filter_map(|l| l.strip_prefix("mount "))
+            .map(|l| {
+                let fields: Vec<&str> = l.split_whitespace().collect();
+                let dash = fields
+                    .iter()
+                    .position(|f| *f == "-")
+                    .expect("a mountinfo line");
+                let mut kept = fields[3..6].to_vec();
+                kept.extend(&fields[dash + 1..]);
+                kept.join(" ")
+            })
+            .collect();
+        mounts.sort();
+        drop(loaded);
+        let _ = proxy.start_kill();
+        let _ = proxy.wait().await;
+        mounts
+    }
+
+    pub async fn the_jails_home_tmp_and_work_mount_alike_armed_and_off() {
+        let live = Live::start().await;
+        let off = writable_mounts(&live, None).await;
+        assert_eq!(off.len(), 3, "the home, /tmp and /work: {off:?}");
+        assert!(
+            off.iter()
+                .all(|m| m.contains(" tmpfs ") && !m.contains("size=4096k")),
+            "each on the claim's tmpfs, none nsjail's 4 MiB one: {off:?}"
+        );
+        // The arming plants its own home: the empty one goes first, as with a fresh claim.
+        std::fs::remove_dir_all(live.root.join(sandboxfs::HOME_DIR)).expect("the unarmed home");
+        let armed = writable_mounts(&live, Some(TripMode::Shadow)).await;
+        assert_eq!(
+            armed, off,
+            "the jail can tell an armed home from an unarmed one"
+        );
+        println!(
+            "LIVE the_jails_home_tmp_and_work_mount_alike_armed_and_off: {}",
+            off.join(" | ")
+        );
         supervise::teardown_after(&live.root, &live.user, false).await;
     }
 
@@ -1005,6 +1085,8 @@ while True:
             user: live.user.clone(),
             rootfs: live.rootfs.clone(),
             work: live.work.clone(),
+            tmp: live.tmp.clone(),
+            home: live.root.join(sandboxfs::HOME_DIR),
             agent_binary: PathBuf::from(env!("CARGO_BIN_EXE_mediatore")),
             argv: vec![],
             rlimit_as_mib: 0,
@@ -1446,9 +1528,13 @@ while True:
         let ports = decoy_ports(&loaded);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
         let reachable = listener.local_addr().expect("addr").port();
-        // The workload leaves a file, starts a child, takes a decoy, and would go on for ever.
+        // The workload leaves a file in /work and two in /tmp, one of them 8 MiB (twice nsjail's
+        // own tmpfs: the jail's /tmp is the claim's `tmp/` since ADR-0079's amendment of
+        // 2026-12-04), starts a child, takes a decoy, and would go on for ever.
         let script = format!(
-            "echo evidence > /work/left-by-the-workload; /usr/bin/sleep 300 & echo started; exec 3<>/dev/tcp/127.0.0.1/{}; while true; do /usr/bin/sleep 1; echo alive; done",
+            "echo evidence > /work/left-by-the-workload; echo staged > /tmp/.b; \
+             m=$(printf '%1048576s' ''); for i in 1 2 3 4 5 6 7 8; do printf '%s' \"$m\" >> /tmp/big || exit 9; done; \
+             /usr/bin/sleep 300 & echo started; exec 3<>/dev/tcp/127.0.0.1/{}; while true; do /usr/bin/sleep 1; echo alive; done",
             ports[0]
         );
         let (outcome, lines) = live.jail(&mut loaded, &mut proxy, &script).await;
@@ -1481,6 +1567,15 @@ while True:
             std::fs::read_to_string(live.work.join("left-by-the-workload")).expect("kept"),
             "evidence\n"
         );
+        assert_eq!(
+            std::fs::read_to_string(live.tmp.join(".b")).expect("the jail's /tmp kept"),
+            "staged\n"
+        );
+        assert_eq!(
+            std::fs::metadata(live.tmp.join("big")).expect("kept").len(),
+            8 * 1024 * 1024,
+            "the jail's /tmp holds more than nsjail's 4 MiB"
+        );
         assert!(
             live.rootfs.join("usr/bin/bash").exists(),
             "the rootfs was wiped"
@@ -1501,7 +1596,7 @@ while True:
             "a binary on the tmpfs ran"
         );
         println!(
-            "LIVE teardown_after_a_trip_keeps_the_tmpfs_read_only_under_quarantine: no process of the uid, the cut loaded, the tmpfs mounted {options}, the workload's file kept"
+            "LIVE teardown_after_a_trip_keeps_the_tmpfs_read_only_under_quarantine: no process of the uid, the cut loaded, the tmpfs mounted {options}, the workload's files kept, /work's and /tmp's"
         );
         // Clean up the way the VM's destruction would: the mount goes, then everything else.
         sandboxfs::unmount(&live.root).await;

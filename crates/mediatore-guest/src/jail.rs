@@ -7,15 +7,17 @@
 //! broker, a phantom token in the environment.
 //!
 //! Under an armed tripwire (ADR-0069) the jail also gets what the guest drew for the claim
-//! ([`JailTraps`]): the decoy routes' and the bait's variables, a home prepared by the guest
-//! with the bait files in it, and the decoy ports and the chaff ports (ADR-0077) as ports it may
+//! ([`JailTraps`]): the decoy routes' and the bait's variables, the bait files in the home the
+//! guest prepared, and the decoy ports and the chaff ports (ADR-0077) as ports it may
 //! connect to. With no tripwire nothing of that exists and the jail is what it always was.
 
 use std::path::PathBuf;
 
 use crate::egress::{PHANTOM_ENV, PROXY_URL_ENV, Phantom};
 
-/// The jail's home, a tmpfs of its own unless a tripwire is armed.
+/// The jail's home: in every mode a directory on the claim's tmpfs, `<sandbox root>/home`,
+/// bound here; empty under `off`, the bait files in it when a tripwire is armed (ADR-0069
+/// decision 2, amended 2026-12-04), so the mount itself never tells the two apart.
 pub const JAIL_HOME: &str = "/home/sandbox";
 
 /// What an armed tripwire adds to the jail (ADR-0069 decisions 2, 3 and 10). It prints no
@@ -28,9 +30,6 @@ pub struct JailTraps {
     /// The TCP ports the workload may connect to beside the proxy's: the decoy ports, 80 when
     /// the metadata decoy was drawn (decision 10), and the chaff ports (ADR-0077).
     connect_ports: Vec<u16>,
-    /// The guest-prepared home on the claim's tmpfs, with the bait files in it
-    /// ([`crate::sandboxfs::plant_home`]), bound at [`JAIL_HOME`] in place of the tmpfs.
-    home: PathBuf,
     /// Every bait value, for the output redactor ([`JailSpec::secret_values`]).
     secrets: Vec<String>,
 }
@@ -46,14 +45,15 @@ impl std::fmt::Debug for JailTraps {
 }
 
 impl JailTraps {
-    /// What `draw` plants in a jail whose proxy is at `proxy_url` and whose home was prepared
-    /// at `home`.
+    /// What `draw` plants in a jail whose proxy is at `proxy_url`. The bait files are planted
+    /// in the home by [`crate::sandboxfs::plant_home`]; the home is the spec's
+    /// ([`JailSpec::home`]), the same mount as under `off`.
     ///
     /// # Errors
     /// A variable that is not a plain name, or one the guest sets itself: it would put a
     /// value on `nsjail`'s argument list, or replace the phantom or the proxy's address. The
     /// draw never makes one; the jail is not started on one.
-    pub fn new(draw: &crate::draw::Draw, proxy_url: &str, home: PathBuf) -> anyhow::Result<Self> {
+    pub fn new(draw: &crate::draw::Draw, proxy_url: &str) -> anyhow::Result<Self> {
         let env = draw.env(proxy_url);
         for (name, _) in &env {
             let plain = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -66,7 +66,6 @@ impl JailTraps {
         Ok(Self {
             env,
             connect_ports: draw.connect_ports(),
-            home,
             secrets: draw.secret_values(),
         })
     }
@@ -95,7 +94,8 @@ pub const DEFAULT_RLIMIT_AS_MIB: u64 = 8192;
 pub const JAIL_BINARY: &str = mediatore_proto::AGENT_BINARY_PATH;
 
 /// What the workload may write inside the jail, and nothing else (ADR-0024 decision 2):
-/// its work dir, a tmpfs `/tmp` and a tmpfs home.
+/// its work dir, its `/tmp` (a directory on the claim's tmpfs, ADR-0079 amended 2026-12-04)
+/// and its home.
 pub const WRITABLE_IN_JAIL: [&str; 3] = ["/work", "/tmp", "/home/sandbox"];
 /// The only device nodes the jail has, bind-mounted from the VM: a sink, zeros and the
 /// kernel's random source. The image's root has no device nodes (ADR-0021), and tools expect
@@ -120,6 +120,13 @@ pub struct JailSpec {
     pub rootfs: PathBuf,
     /// Writable work dir bound at `/work`.
     pub work: PathBuf,
+    /// Writable dir on the claim's tmpfs bound at `/tmp` ([`crate::sandboxfs::Layout::tmp`]):
+    /// as large as the claim's tmpfs allows, and kept, frozen, when a tripped VM is held.
+    pub tmp: PathBuf,
+    /// The home on the claim's tmpfs (`<sandbox root>/home`, the sandbox user's, mode 0700),
+    /// bound at [`JAIL_HOME`] in every mode: empty under `off`
+    /// (`sandboxfs::plant_home` with no file), the bait files in it when armed.
+    pub home: PathBuf,
     /// The one mediatore binary on the host (the pinned path, not `current_exe`), mounted
     /// read-only at [`JAIL_BINARY`] so `nsjail` can exec its `jail-exec` role (ADR-0014
     /// decision 4, ADR-0024).
@@ -164,19 +171,20 @@ impl JailSpec {
             format!("{}:{JAIL_BINARY}", self.agent_binary.display()),
             "--bindmount".into(),
             format!("{}:/work", self.work.display()),
-            "--tmpfsmount".into(),
-            "/tmp".into(),
+            // Not `--tmpfsmount`: that is a 4 MiB tmpfs (nsjail's fixed `size=4194304`) in the
+            // jail's own mount namespace, too small for a clone and gone with the jail, so a
+            // held VM kept nothing of it (ADR-0079 decision 2, amended 2026-12-04).
+            "--bindmount".into(),
+            format!("{}:/tmp", self.tmp.display()),
         ];
-        // The home: a tmpfs of the jail's own, or, under an armed tripwire, the directory the
-        // guest prepared on the claim's tmpfs with the bait files in it (ADR-0069 decision 2).
+        // The home: the directory the guest prepared on the claim's tmpfs, in every mode, so
+        // an armed jail's home is the same filesystem, size and flags as an unarmed one's
+        // (ADR-0069 decision 2, amended 2026-12-04). It was nsjail's 4 MiB tmpfs under `off`.
         // Never under `/work`.
-        match &self.traps {
-            None => a.extend(["--tmpfsmount".into(), JAIL_HOME.into()]),
-            Some(traps) => a.extend([
-                "--bindmount".into(),
-                format!("{}:{JAIL_HOME}", traps.home.display()),
-            ]),
-        }
+        a.extend([
+            "--bindmount".into(),
+            format!("{}:{JAIL_HOME}", self.home.display()),
+        ]);
         // Read-only mounts: the flag covers files, directories and symlinks, not device nodes,
         // so `/dev/null` still opens for writing, and the one read-write mount stays `/work`.
         for dev in DEVICES_IN_JAIL {
@@ -314,6 +322,8 @@ mod tests {
             user: "sb-abc".into(),
             rootfs: "/mnt/sandbox/rootfs".into(),
             work: "/mnt/sandbox/work".into(),
+            tmp: "/mnt/sandbox/tmp".into(),
+            home: "/mnt/sandbox/home".into(),
             agent_binary: "/usr/bin/mediatore".into(),
             argv: vec!["/bin/sh".into(), "-c".into(), "id".into()],
             rlimit_as_mib: 8192,
@@ -354,9 +364,7 @@ mod tests {
     fn trapped_spec(draw: &crate::draw::Draw) -> JailSpec {
         let base = spec();
         JailSpec {
-            traps: Some(
-                JailTraps::new(draw, &base.proxy_url(), "/mnt/sandbox/home".into()).unwrap(),
-            ),
+            traps: Some(JailTraps::new(draw, &base.proxy_url()).unwrap()),
             ..base
         }
     }
@@ -475,7 +483,7 @@ mod tests {
         let draw = drawn();
         let chaff = [45_001, 2049, 33_333];
         let base = spec();
-        let traps = JailTraps::new(&draw, &base.proxy_url(), "/mnt/sandbox/home".into())
+        let traps = JailTraps::new(&draw, &base.proxy_url())
             .unwrap()
             .with_chaff(&chaff);
         let printed = format!("{traps:?}");
@@ -519,27 +527,26 @@ mod tests {
             .collect();
         assert_eq!(
             rw,
-            ["/mnt/sandbox/work:/work", "/mnt/sandbox/home:/home/sandbox"],
+            [
+                "/mnt/sandbox/work:/work",
+                "/mnt/sandbox/tmp:/tmp",
+                "/mnt/sandbox/home:/home/sandbox"
+            ],
             "the guest-prepared home, beside the work dir and never inside it"
         );
-        let tmpfs: Vec<&str> = a
-            .windows(2)
-            .filter(|w| w[0] == "--tmpfsmount")
-            .map(|w| w[1].as_str())
-            .collect();
-        assert_eq!(tmpfs, ["/tmp"], "no tmpfs hides the planted home");
+        assert!(
+            !a.iter().any(|x| x == "--tmpfsmount"),
+            "no tmpfs hides the planted home"
+        );
         assert!(
             a.windows(2)
                 .any(|w| w[0] == "--writable" && w[1] == "/home/sandbox"),
             "the home stays writable, as it was"
         );
-        // And with no tripwire, the tmpfs home and one bind mount.
+        // And with no tripwire, the same three bind mounts (ADR-0069 decision 2, amended
+        // 2026-12-04): the home is not a tmpfs of its own under `off` either.
         let plain = spec().to_args();
-        assert!(
-            plain
-                .windows(2)
-                .any(|w| w[0] == "--tmpfsmount" && w[1] == "/home/sandbox")
-        );
+        assert!(!plain.iter().any(|x| x == "--tmpfsmount"));
         for bait in &draw.credentials {
             for (path, _) in &bait.files {
                 assert!(
@@ -547,6 +554,67 @@ mod tests {
                     "a bait file is a path inside the home"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn the_jails_home_is_mounted_alike_armed_and_off() {
+        // ADR-0069's premise is that the jail cannot tell whether it is armed. Under `off` the
+        // home was nsjail's 4 MiB tmpfs and armed it was the claim's tmpfs: `statfs` on
+        // `$HOME` told them apart. Now both are the same bind of the claim's `home/`.
+        let home_mounts = |s: &JailSpec| -> Vec<(String, String)> {
+            let a = s.to_args();
+            let first = a.iter().position(|x| x == "--").unwrap();
+            a[..first]
+                .windows(2)
+                .filter(|w| {
+                    ["--bindmount", "--bindmount_ro", "--tmpfsmount", "--mount"]
+                        .contains(&w[0].as_str())
+                        && w[1].contains(JAIL_HOME)
+                })
+                .map(|w| (w[0].clone(), w[1].clone()))
+                .collect()
+        };
+        let off = home_mounts(&spec());
+        assert_eq!(
+            off,
+            [(
+                "--bindmount".to_owned(),
+                "/mnt/sandbox/home:/home/sandbox".to_owned()
+            )]
+        );
+        for _ in 0..20 {
+            assert_eq!(home_mounts(&trapped_spec(&drawn())), off);
+        }
+    }
+
+    #[test]
+    fn the_jails_tmp_is_its_directory_on_the_claims_tmpfs_never_a_tmpfs_of_its_own() {
+        // ADR-0079 decision 2 (amended 2026-12-04): a held VM keeps the claim's tmpfs, so the
+        // jail's /tmp is a directory on it, frozen with the rest, and as large as /work.
+        // nsjail's `--tmpfsmount` is a 4 MiB tmpfs in the jail's own mount namespace: gone
+        // with the jail, and too small for a clone.
+        for spec in [spec(), trapped_spec(&drawn())] {
+            let a = spec.to_args();
+            let first = a.iter().position(|x| x == "--").unwrap();
+            let rw: Vec<&str> = a[..first]
+                .windows(2)
+                .filter(|w| w[0] == "--bindmount")
+                .map(|w| w[1].as_str())
+                .collect();
+            assert!(rw.contains(&"/mnt/sandbox/tmp:/tmp"), "{rw:?}");
+            assert!(
+                !a[..first]
+                    .windows(2)
+                    .any(|w| w[0] == "--tmpfsmount" && w[1] == "/tmp"),
+                "no tmpfs at /tmp"
+            );
+            assert!(
+                a[first..]
+                    .windows(2)
+                    .any(|w| w[0] == "--writable" && w[1] == "/tmp"),
+                "Landlock still grants /tmp"
+            );
         }
     }
 
@@ -563,16 +631,21 @@ mod tests {
             let mut draw = drawn();
             draw.routes[0].env = name.to_owned();
             assert!(
-                JailTraps::new(&draw, "http://127.0.0.1:3128", "/mnt/sandbox/home".into()).is_err(),
+                JailTraps::new(&draw, "http://127.0.0.1:3128").is_err(),
                 "a variable the jail cannot be given was taken"
             );
         }
-        let printed = format!("{:?}", trapped_spec(&drawn()));
+        // The traps print counts alone: no drawn host or variable. (The home is the spec's now,
+        // the same path in every mode, so it says nothing of the draw.)
+        let draw = drawn();
+        let printed = format!("{:?}", trapped_spec(&draw).traps);
         assert!(printed.contains("JailTraps"));
-        assert!(
-            !printed.contains("/mnt/sandbox/home"),
-            "the traps print nothing of the draw"
-        );
+        for route in &draw.routes {
+            assert!(
+                !printed.contains(&route.host) && !printed.contains(&route.env),
+                "the traps print nothing of the draw"
+            );
+        }
     }
 
     #[test]
@@ -721,7 +794,7 @@ mod tests {
     }
 
     #[test]
-    fn the_agent_binary_is_mounted_read_only_and_nothing_else_is_writable_but_work() {
+    fn the_agent_binary_is_mounted_read_only_and_nothing_else_is_writable_but_work_tmp_and_home() {
         let s = JailSpec {
             agent_binary: "/opt/mediatore/bin/mediatore".into(),
             ..spec()
@@ -743,6 +816,14 @@ mod tests {
             .filter(|w| w[0] == "--bindmount")
             .map(|w| w[1].as_str())
             .collect();
-        assert_eq!(rw, ["/mnt/sandbox/work:/work"]);
+        assert_eq!(
+            rw,
+            [
+                "/mnt/sandbox/work:/work",
+                "/mnt/sandbox/tmp:/tmp",
+                "/mnt/sandbox/home:/home/sandbox"
+            ],
+            "the work dir, /tmp and the home, all directories on the claim's tmpfs"
+        );
     }
 }

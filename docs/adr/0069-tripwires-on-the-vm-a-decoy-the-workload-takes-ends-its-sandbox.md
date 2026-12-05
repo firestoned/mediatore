@@ -30,7 +30,8 @@ on the build host after `make kind-delete`, `kind-e2e-tpm` PASS (attested as `sp
 `crates/mediatore/tests/jail_exec_live.rs` in a throwaway namespace (containment 54 ms, a debug
 build). Not proven: anything on a booted VM, the real guest end to end, `POST /v1/me/trip` and
 the broker's own status write against a real API server, the homelab soaks (*What must be
-proven*). Threat-model pass 2026-11-27 (A-39 to A-43, R-78 to R-95) · **Date:** 2026-11-26
+proven*). Threat-model pass 2026-11-27 (A-39 to A-43, R-78 to R-95). Amended 2026-12-04 (decision 2:
+the home the same mount under `off` as armed) · **Date:** 2026-11-26
 
 Roadmap 17. Adds one route to the sandbox API's node surface beside
 [ADR-0033](0033-a-one-shot-workload-the-restart-policy-and-the-claim-released-when-it-is-done.md)'s
@@ -150,6 +151,24 @@ What already exists and shapes the answer:
    `chaff_used`, which the guest reads every 250 ms, and the event is `kind: port`,
    `trap: chaff`, the chaff port as the target, `source: drawn`. No handshake is needed and
    other uids are untouched.*
+
+   *Amended 2026-12-04: the home is the same mount in every mode. Until this date the jail's
+   home under `off` was `nsjail`'s own `--tmpfsmount`, a tmpfs of 4 MiB (nsjail's fixed
+   `size=4194304`), and under `shadow` and `enforce` a bind of `<sandbox root>/home` on the
+   claim's tmpfs, sized by `--sandbox-size`. A workload could tell the two apart with one
+   `statfs($HOME)` or a read of its own `/proc/self/mountinfo`, which is against this ADR's
+   premise that the jail cannot tell whether it is armed; and 4 MiB was too small for the
+   caches tools keep under `$HOME`. Now the guest makes `<sandbox root>/home` in every mode,
+   the sandbox user's, mode 0700 (`sandboxfs::plant_home`, with no file under `off`;
+   `Loaded::jail_home`, `crates/mediatore-guest/src/arm.rs`), and binds it at the home
+   (`JailSpec::home`, `JailSpec::to_args`, `crates/mediatore-guest/src/jail.rs`): the same
+   filesystem, size, flags and mount root, armed or not. What still differs is what decision 2
+   puts there: the bait files when armed, nothing under `off`. Under `off` the home now lasts
+   across restarts of the workload within the claim, as `/work` does, and is removed with the
+   claim's tmpfs. Proven by `the_jails_home_is_mounted_alike_armed_and_off` (`jail.rs`) and,
+   from the jail's own mountinfo, the ignored live
+   `the_jails_home_tmp_and_work_mount_alike_armed_and_off`
+   (`crates/mediatore/tests/jail_exec_live.rs`).*
 
 3. **The draw: random per claim, generated, and never off the VM.** At boot the guest draws, from
    the OS CSPRNG, how many traps of each kind (`port` two to five, `route` one to three,
@@ -822,6 +841,16 @@ What already exists and shapes the answer:
   home is a fresh tmpfs at every start, as before. Either mount hides the image's own home.
   Under `off` the ruleset, the jail's arguments and the proxy's arguments are byte for byte
   what they were before this ADR (pinned by tests).*
+
+  *Amended 2026-12-04: two changes to the jail's arguments since, both the same in every mode.
+  `/tmp` is the claim's `<sandbox root>/tmp` bound in place of `nsjail`'s 4 MiB tmpfs
+  ([the tripped VM hold](0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md)
+  decision 2, amended that day); and the home under `off` is no longer a fresh tmpfs at every
+  start but the claim's `<sandbox root>/home`, empty, bound as an armed jail's is (decision 2,
+  amended that day), so the home's mount no longer tells `off` from armed. Under `off` the
+  arguments differ from before this ADR by these two binds alone, and from an armed jail's by
+  the variables and the ports alone
+  (`with_no_tripwire_the_nsjail_argv_is_byte_identical_to_before`, `supervise.rs`).*
 
   *Amended 2026-11-27, after the fix round: "extra loopback listeners" is one, the trap
   listener (decision 2, amended).*

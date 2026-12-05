@@ -627,7 +627,8 @@ Mozilla roots, anonymously, into a tmpfs it mounts at `/mnt/sandbox` for that cl
 (`nosuid,nodev`, mode 0711). Two things follow for the deployment. The segment's
 firewall must let members reach the registries the images live on, beside the broker
 and the audiences' endpoints; and the members need memory for the unpacked image, its
-largest layer and `/work` on top of the workload: `MEDIATORE_SANDBOX_SIZE` in
+largest layer, `/work` and the jail's `/tmp` on top of the workload (both are directories
+on that tmpfs, so they share its bound): `MEDIATORE_SANDBOX_SIZE` in
 `/etc/mediatore-guest/env` bounds the tmpfs (`--sandbox-size`; `50%` of RAM, the kernel's
 default, when unset). A registry on the segment without TLS is named in
 `MEDIATORE_PLAIN_HTTP_REGISTRIES` (`--plain-http-registry`, `host:port`, comma-separated);

@@ -635,7 +635,7 @@ pub async fn teardown_held(sandbox_root: &Path, username: &str, tripped: bool, q
         Err(e) => tracing::warn!(error = %e, "could not read the mount table"),
     }
     if !sandboxfs::is_mounted(sandbox_root).unwrap_or(false) {
-        for name in ["work", "layers", "rootfs", "egress", "home"] {
+        for name in sandboxfs::WIPED_DIRS {
             let dir = sandbox_root.join(name);
             if let Err(e) = tokio::fs::remove_dir_all(&dir).await
                 && e.kind() != std::io::ErrorKind::NotFound
@@ -664,6 +664,8 @@ mod tests {
             user: "sb-abc".into(),
             rootfs: "/mnt/sandbox/rootfs".into(),
             work: "/mnt/sandbox/work".into(),
+            tmp: "/mnt/sandbox/tmp".into(),
+            home: "/mnt/sandbox/home".into(),
             agent_binary: "/usr/bin/mediatore".into(),
             argv: vec!["/bin/sh".into(), "-c".into(), "id".into()],
             rlimit_as_mib: 8192,
@@ -1096,6 +1098,8 @@ os._exit(0 if os.read(r, 1) == b"x" else 4)
             user: "sb-abc".into(),
             rootfs: "/mnt/sandbox/rootfs".into(),
             work: "/mnt/sandbox/work".into(),
+            tmp: "/mnt/sandbox/tmp".into(),
+            home: "/mnt/sandbox/home".into(),
             agent_binary: "/usr/bin/mediatore".into(),
             argv: vec!["/bin/sh".into(), "-c".into(), "id".into()],
             rlimit_as_mib: 8192,
@@ -1112,7 +1116,11 @@ os._exit(0 if os.read(r, 1) == b"x" else 4)
     fn with_no_tripwire_the_nsjail_argv_is_byte_identical_to_before() {
         // ADR-0069 decision 5: under `off` nothing of the workload's environment changes.
         // This is the argument list as it was before the ADR, whole: one `--connect-port`
-        // (the proxy's), the three variables, a tmpfs home.
+        // (the proxy's), the three variables. Two changes since, both on 2026-12-04 and the
+        // same in every mode: `/tmp` is the claim's `tmp/` bound in place of nsjail's 4 MiB
+        // tmpfs (ADR-0079 decision 2, amended), and the home is the claim's `home/`, empty,
+        // bound in place of the other (ADR-0069 decision 2, amended), so the home's mount no
+        // longer tells `off` from armed.
         let expected = [
             "--mode",
             "o",
@@ -1126,10 +1134,10 @@ os._exit(0 if os.read(r, 1) == b"x" else 4)
             "/usr/bin/mediatore:/usr/bin/mediatore",
             "--bindmount",
             "/mnt/sandbox/work:/work",
-            "--tmpfsmount",
-            "/tmp",
-            "--tmpfsmount",
-            "/home/sandbox",
+            "--bindmount",
+            "/mnt/sandbox/tmp:/tmp",
+            "--bindmount",
+            "/mnt/sandbox/home:/home/sandbox",
             "--bindmount_ro",
             "/dev/null:/dev/null",
             "--bindmount_ro",
