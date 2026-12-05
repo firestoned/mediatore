@@ -808,7 +808,7 @@ fi
 say "a node SVID: the proxy's handshake refused by Envoy's validator, no check made, 502 gateway_unreachable at the workload"
 probe probe-node node bare "$DESTINATION=502:gateway_unreachable"
 # TLS 1.3: the validator's refusal reaches the client as a fatal alert on its first read.
-wait_for "$LOG_WAIT" "the validator's alert in the proxy's log" proxy_has probe-node "gateway unreachable; trying the next" "fatal alert"
+wait_for "$LOG_WAIT" "the validator's alert in the proxy's log" proxy_has probe-node "gateway could not carry the tunnel; trying the next" "fatal alert"
 authz_logs | grep -F "peer=spiffe://$TD/banlieue/node/$EK_HASH" && fail "the node reached the authorizer"
 echo "handshake refused before any check; no gateway carried the tunnel"
 

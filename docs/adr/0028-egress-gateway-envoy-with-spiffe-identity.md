@@ -10,6 +10,8 @@ gateway, not directly; the data plane stands) · 2026-11-05 by
 [ADR-0030](0030-policy-egress-enforced-at-the-gateway.md) (decision 4: the broker's answer to the
 gateway is the verified bundle's `egress[]` too, behind the `policy.egress` switch) ·
 2026-11-09 (decision 7: a gateway's own `5xx` moves the forwarder on; a `4xx` stays the verdict) ·
+2026-12-04 (decision 7: the gateway that last carried a tunnel is asked first, and one that could
+not be reached is asked after the others for a backoff) ·
 2026-11-15 by [ADR-0040](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)
 (decision 9: the credential injection it reserved, on a third Envoy, `envoy-inject`, under
 decision 8's hardening) · 2026-11-19 by
@@ -145,6 +147,19 @@ that identity.
    the same one pass, and every gateway in trouble is `502 gateway_unreachable`. The live run
    of 2026-11-09 is the reason: one gateway answered `503 DNS resolution failure` for a name
    the other two resolved, and the request died with two healthy gateways beside it.
+   *Amended 2026-12-04:* the start of a connection's walk is no longer random every time.
+   The forwarder remembers, in the proxy's memory, the gateway that last carried a tunnel
+   and asks it first; while none has, it starts at a random position as before, so claims
+   still spread across the gateways. A gateway that could not be reached (no TCP connect
+   within 2 s, no handshake, no answer within the attempt's ten seconds) is moved after the
+   others for 30 s, doubled at each failure in a row up to 5 minutes, and is never skipped:
+   one pass still asks every gateway before it is `502 gateway_unreachable`. A `5xx` is the
+   gateway reached and keeps its place. The reason is a live run of 2026-12-04 on a
+   deployment with one sandbox segment per host: every member was handed all three
+   gateways, two of them on segments it cannot reach, and two connections in three paid
+   about 3 s for each (`EHOSTUNREACH` after the ARP timeout) before the member's own
+   gateway answered, adding up to 6 s to a request, on every connection. The list itself is
+   still the environment's (decision 6); scoping it per segment is not decided here.
 
 8. **The gateway VMs are hardened as ADR-0109 decision 4 and this ADR require.**
    - `net.ipv4.ip_forward` and `net.ipv6.conf.all.forwarding` are 0.
@@ -266,8 +281,10 @@ What roadmap 10 fixed within the decisions above, as it is built:
   sandbox leg's configuration (`mediatore-tls`, X25519MLKEM768 only) presenting the claim
   SVID from the shared Workload API source and verifying the gateway as exactly
   `spiffe://<td>/gateway`, `CONNECT host:port`, and the upstream's own TLS inside the
-  tunnel, end to end as decision 3 says. The list is walked in the broker's order from a
-  random position per connection; a connect, handshake or transport failure, no answer
+  tunnel, end to end as decision 3 says. The list is walked in the broker's order from the
+  gateway that last carried a tunnel, or from a random position while none has, with a
+  gateway in its backoff after the others (decision 7 as amended 2026-12-04, `Health` in
+  `forward.rs`); a connect (bounded at 2 s), handshake or transport failure, no answer
   within ten seconds, or a `5xx` from the gateway (its own condition, decision 7 as amended;
   `verdict` in `forward.rs`) moves to the next; a `4xx` is the environment's verdict and
   ends the attempt. The workload sees `502` with `gateway_refused` (the authorizer's code in
