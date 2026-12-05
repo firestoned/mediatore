@@ -753,7 +753,10 @@ metadata:
 spec:
   subject: { issuer: "$ISSUER", id: "octocat" }
   poolRef: { name: e2e }
-  ttlSeconds: 900
+  # 30 minutes: the tier reaches the broker outage (its last step on this claim) about 15
+  # minutes after the bind on a loaded host, and a claim past its deadline is dropped from the
+  # gateway's cache, so a 900 s claim turned the stale window into broker_unreachable.
+  ttlSeconds: 1800
   audiences: ["e2e-egress"]
   workload: { image: "registry.internal:5000/sandbox:e2e", args: ["sh"] }
 $( [ -n "$POLICY_STATE" ] && printf '  policyRef: { name: %s }\n' "$POLICY" )
