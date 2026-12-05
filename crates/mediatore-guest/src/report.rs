@@ -130,6 +130,43 @@ pub async fn send_trip(client: &SandboxClient, report: &TripReport) -> anyhow::R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::testing::{NEVER, Silence, SilentBroker, short};
+
+    #[tokio::test]
+    async fn the_report_the_exit_and_a_trip_to_a_broker_that_never_answers_end_in_the_bound() {
+        // Each is an error the caller already handles: the report and the exit said at
+        // `warn`, a trip retried with its backoff.
+        let silent = SilentBroker::start(Silence::AfterHandshake).await;
+        let client = silent.client(short());
+        let within = short().call + Duration::from_millis(500);
+        let report = GuestReport {
+            image_digest: format!("sha256:{}", "ab".repeat(32)),
+            sandbox_ruleset_sha256: "cd".repeat(32),
+            host_table: HostTable::NotLoaded,
+        };
+        let started = std::time::Instant::now();
+        let r = tokio::time::timeout(NEVER, send(&client, &report)).await;
+        assert!(r.expect("bounded").is_err());
+        assert!(started.elapsed() < within, "{:?}", started.elapsed());
+        let exit = GuestExit {
+            code: Some(0),
+            signal: None,
+            restarts: 0,
+            reason: None,
+        };
+        let started = std::time::Instant::now();
+        let r = tokio::time::timeout(NEVER, send_exit(&client, &exit)).await;
+        assert!(r.expect("bounded").is_err());
+        assert!(started.elapsed() < within, "{:?}", started.elapsed());
+        let trip = TripReport {
+            mode: mediatore_proto::trip::TripMode::Shadow,
+            events: Vec::new(),
+        };
+        let started = std::time::Instant::now();
+        let r = tokio::time::timeout(NEVER, send_trip(&client, &trip)).await;
+        assert!(r.expect("bounded").is_err(), "a transport error: retried");
+        assert!(started.elapsed() < within, "{:?}", started.elapsed());
+    }
 
     #[test]
     fn the_host_table_is_hashed_when_listed_and_its_absence_named_by_what_was_expected() {

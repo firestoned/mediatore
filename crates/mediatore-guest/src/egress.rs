@@ -93,6 +93,14 @@ pub const READY_LINE: &str = "ready";
 pub const GATEWAY_REFUSAL_HEADER: &str = "x-mediatore-refusal";
 /// A cached token is replaced this long before its `expires_at`.
 const REFRESH_MARGIN_SECS: i64 = 30;
+/// The longest one token fetch from the broker may take. The fetch holds its audience's slot
+/// ([`TokenCache`]), so without a bound a request that never answers (a connection through the
+/// control relay left half open by a broker restart) would hold every later request for that
+/// audience behind it for the rest of the claim, and none of them would reach the broker, a
+/// gateway or a log. Bounded, the request fails closed (`502 token_unavailable`) and the next
+/// one asks again. Well above a broker's answer (milliseconds) and the relay's own connect
+/// timeout (5 s, `image/gateway/envoy/relay.yaml.in`).
+const TOKEN_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 /// File names under the sandbox's `egress/` directory.
 const ROUTES_FILE: &str = "routes.json";
 const GATEWAYS_FILE: &str = "gateways.json";
@@ -651,13 +659,29 @@ type TokenSlot = Arc<tokio::sync::Mutex<Option<(Placement, Timestamp)>>>;
 /// both spend the claim's rate limit, and a request for an audience whose credential is fresh
 /// does not wait behind another audience's fetch. The audiences are the ones the claim's
 /// routes name ([`Proxy::handle`] takes the audience from the route, never from the request),
-/// so there are no more slots than routes.
-#[derive(Default)]
+/// so there are no more slots than routes. A fetch is bounded ([`TOKEN_FETCH_TIMEOUT`]): one
+/// that does not answer in time fails its request and frees the slot for the next.
 struct TokenCache {
     slots: std::sync::Mutex<HashMap<String, TokenSlot>>,
+    /// How long one fetch may hold its slot ([`TOKEN_FETCH_TIMEOUT`]).
+    fetch_timeout: std::time::Duration,
+}
+
+impl Default for TokenCache {
+    fn default() -> Self {
+        Self::with_fetch_timeout(TOKEN_FETCH_TIMEOUT)
+    }
 }
 
 impl TokenCache {
+    /// A cache whose fetches are bounded by `fetch_timeout`.
+    fn with_fetch_timeout(fetch_timeout: std::time::Duration) -> Self {
+        Self {
+            slots: std::sync::Mutex::default(),
+            fetch_timeout,
+        }
+    }
+
     /// The slot for `audience`, made on first use. The map's lock is held for the lookup and
     /// nothing else, never across an await.
     fn slot(&self, audience: &str) -> TokenSlot {
@@ -685,7 +709,13 @@ impl TokenCache {
         {
             return Ok(placed.clone());
         }
-        let fresh = source.token(audience).await?;
+        // Bounded: the slot is held across this await (single flight), so a fetch that never
+        // answers must not hold the audience for the rest of the claim (TOKEN_FETCH_TIMEOUT).
+        let fresh = tokio::time::timeout(self.fetch_timeout, source.token(audience))
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("the broker did not answer within {:?}", self.fetch_timeout)
+            })??;
         tracing::info!(audience, expires_at = %fresh.expires_at, header = fresh.header.as_deref().unwrap_or("authorization"), "token fetched for the proxy");
         let placed = Placement::from_response(&fresh)?;
         *held = Some((placed.clone(), fresh.expires_at));
@@ -3380,6 +3410,72 @@ mod tests {
         assert_eq!(src.fetched("github"), 2, "the failure was not cached");
         assert!(cache.placement(&src, "github").await.is_ok());
         assert_eq!(src.fetched("github"), 2);
+    }
+
+    /// A broker that never answers the first fetch, then answers: the request to it left
+    /// half open by a restart, then the broker back.
+    struct HangsOnce {
+        asked: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl TokenSource for HangsOnce {
+        async fn token(&self, audience: &str) -> anyhow::Result<TokenResponse> {
+            if self.asked.fetch_add(1, Ordering::SeqCst) == 0 {
+                std::future::pending::<()>().await;
+            }
+            Fetches::new().token(audience).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fetch_that_never_answers_fails_the_request_and_frees_the_audience() {
+        // The roll-stall finding: a token fetch hung across a broker restart held the
+        // audience's slot, so every later request for it waited forever, silently.
+        let cache = TokenCache::with_fetch_timeout(std::time::Duration::from_millis(50));
+        let src = HangsOnce {
+            asked: AtomicUsize::new(0),
+        };
+        let first = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            cache.placement(&src, "anthropic"),
+        )
+        .await
+        .expect("a fetch that never answers is given up, not waited on forever");
+        assert!(
+            first.is_err(),
+            "no token, no placement: the request fails closed"
+        );
+        let next = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            cache.placement(&src, "anthropic"),
+        )
+        .await
+        .expect("the audience is not held by the abandoned fetch");
+        assert!(
+            next.is_ok_and(|p| p.value.as_bytes() == b"Bearer token-for-anthropic"),
+            "the next request asks again and is served"
+        );
+        assert_eq!(src.asked.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_token_fetch_from_a_broker_that_never_answers_ends_in_the_call_bound() {
+        // The client's own bound, under the cache's: `BrokerTokens` alone, as the token role
+        // and any other caller would use it.
+        use crate::client::testing::{NEVER, Silence, SilentBroker, short};
+        let silent = SilentBroker::start(Silence::AfterHandshake).await;
+        let tokens = BrokerTokens {
+            client: silent.client(short()),
+        };
+        let started = std::time::Instant::now();
+        let r = tokio::time::timeout(NEVER, tokens.token("anthropic")).await;
+        assert!(r.expect("bounded").is_err(), "no token: fail closed");
+        assert!(
+            started.elapsed() < short().call + std::time::Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]
