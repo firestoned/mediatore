@@ -31,7 +31,9 @@ on the build host after `make kind-delete`, `kind-e2e-tpm` PASS (attested as `sp
 build). Not proven: anything on a booted VM, the real guest end to end, `POST /v1/me/trip` and
 the broker's own status write against a real API server, the homelab soaks (*What must be
 proven*). Threat-model pass 2026-11-27 (A-39 to A-43, R-78 to R-95). Amended 2026-12-04 (decision 2:
-the home the same mount under `off` as armed) · **Date:** 2026-11-26
+the home the same mount under `off` as armed; decision 13: the redirect to the trap listener never
+passed a pool VM's host table; the table now admits it (`image/host-table`), proven live beside both
+renders) · **Date:** 2026-11-26
 
 Roadmap 17. Adds one route to the sandbox API's node surface beside
 [ADR-0033](0033-a-one-shot-workload-the-restart-policy-and-the-claim-released-when-it-is-done.md)'s
@@ -47,7 +49,9 @@ what the egress proxy ([ADR-0025](0025-phantom-token-egress-proxy.md)) checks be
 Changes no token shape, no SPIFFE ID, and nothing on the gateway
 ([ADR-0028](0028-egress-gateway-envoy-with-spiffe-identity.md)). Leaves
 [ADR-0068](0068-the-cloud-platforms-host-addresses-root-alone-on-azure-the-metadata-service-for-nobody.md)'s
-host table as it is (decision 13).
+host table as it is (decision 13). (*Amended 2026-12-04: the host table gains one line, a loopback accept by destination
+for a redirected connection, without which the metadata decoy never trips on a pool VM;
+decision 13.*)
 
 ## Context
 
@@ -787,6 +791,48 @@ What already exists and shapes the answer:
     exists: with no route a connect fails before any hook. Proven live in a throwaway
     namespace: the redirect carried the jail's connect to the drawn listener and tripped as
     `metadata`. Not proven beside a pool VM's `mediatore_host` table, nor on Azure.*
+
+    *Amended 2026-12-04: as built, the redirect could be drawn and never trip on a pool VM. A
+    live run on the homelab (guest 0.5.2, the address routed out the VM's interface) drew the
+    decoy, and the jail's connect timed out with no trip: the `nat_out` rule's counter moved,
+    and the host table logged `mediatore-host drop: ... OUT=<the VM's interface> DST=127.0.0.1`.
+    The kernel reason: the output hook's devices are fixed once, when the packet enters
+    `NF_INET_LOCAL_OUT` (`__ip_local_out` passes the route the socket chose, the VM's
+    interface). The `nat` chain at priority -100 rewrites the destination and the kernel
+    routes the packet again, through `lo` (`nf_nat_ipv4_local_fn` calls `ip_route_me_harder`
+    when the destination changed), but every later chain on the same hook still reads the
+    first device: `meta oif` and the log's `OUT=` name the VM's interface while the route is
+    loopback. The host table's output chain (`type filter`, priority `filter`) admits loopback
+    by `oif "lo"`, so it dropped the redirected SYN. `route_localnet` plays no part (the route
+    is redone already), a `type route` chain or a mark would redo the same lookup, and a
+    loopback decoy never met this because its first route is already `lo`. The tests that
+    passed had the address routed through `lo` and no host table. Measured on the build host's
+    kernel (6.12) in a throwaway namespace: in the filter chain `oif` reads the dummy
+    interface and `rt ip nexthop` reads `127.0.0.1`; in `postrouting` `oif` reads `lo`.*
+
+    *The fix is in the host table, not in the sandbox uid's table: a chain of the claim's table
+    cannot overrule another table's drop on the same hook, and running the redirect after the
+    host table's chain would meet its drop of `169.254.169.254` first. `image/host-table`'s
+    output chain gains `ip daddr 127.0.0.1 ct status dnat accept` beside `oif "lo" accept`
+    (after the Azure IMDS drop, so [the cloud host addresses](0068-the-cloud-platforms-host-addresses-root-alone-on-azure-the-metadata-service-for-nobody.md) decision 3's order holds). It admits
+    nothing that leaves the VM: a packet to `127.0.0.1` is routed through `lo` whatever the
+    hook's device says, and only root writes a `nat` rule on the VM. Every other uid is not
+    redirected and still meets the host table's drop (on Azure the explicit IMDS drop). The
+    alternatives weighed: `tproxy` exists on the prerouting hook only, not for locally
+    generated packets; binding the trap listener to `169.254.169.254`, or putting the address
+    on `lo` with a rule to scope it, both add an address every uid sees and change the address
+    for root and the daemons, which is what this decision exists to avoid. So the decision's
+    wording stands; the opening's "Leaves ADR-0068's host table as it is" does not: the host
+    table gains one line, on every platform.*
+
+    *Proven live on the build host in a throwaway network and mount namespace
+    (`crates/mediatore/tests/jail_exec_live.rs`): the address routed out a dummy interface, the
+    pool VM's real host table rendered by `image/host-table` from a pool's files and loaded,
+    the jail's connect to `169.254.169.254:80` tripped as `metadata`
+    (`the_metadata_address_trips_from_the_jail_where_it_is_routed`, and
+    `the_metadata_address_trips_beside_the_azure_host_table` with the Azure render); another
+    uid's connect is dropped and trips nothing; no interface carries the address. Both tests
+    fail on the table without the line. Not proven: a booted pool VM, Azure itself.*
 
 ## Consequences
 

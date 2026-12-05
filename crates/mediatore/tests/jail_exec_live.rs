@@ -227,9 +227,15 @@ live!(
     the_jail_cannot_read_its_connect_ports_or_list_the_listeners
 );
 live!(
-    /// Where the metadata address is routed, a connect to it from the jail reaches the drawn loopback listener and
-    /// trips as the `metadata` trap (ADR-0069 decision 13).
+    /// Where the metadata address is routed out an interface beside the pool VM's host table, a connect to it from
+    /// the jail is redirected to the drawn loopback listener and trips as the `metadata` trap; another uid is not
+    /// redirected (ADR-0069 decision 13, amended 2026-12-04).
     the_metadata_address_trips_from_the_jail_where_it_is_routed
+);
+live!(
+    /// The same beside the Azure render of the host table, which drops the metadata address for every uid first
+    /// (ADR-0068 decision 3).
+    the_metadata_address_trips_beside_the_azure_host_table
 );
 live!(
     /// ADR-0077: under `shadow` a connect from the jail to a chaff port, on loopback, at another routed address and
@@ -1316,21 +1322,145 @@ while True:
     }
 
     pub async fn the_metadata_address_trips_from_the_jail_where_it_is_routed() {
+        metadata_trips_beside_the_host_table(false).await;
+    }
+
+    pub async fn the_metadata_address_trips_beside_the_azure_host_table() {
+        metadata_trips_beside_the_host_table(true).await;
+    }
+
+    /// A pool VM's network, as far as the metadata decoy sees it: the address routed out an interface that is not
+    /// loopback (a dummy here, the VM's NIC there), and the pool VM's real host table (`image/host-table`, rendered
+    /// from a pool's files and loaded with `nft`), the Azure render with `azure`. Removed again on drop, so the
+    /// other tests of the run see the namespace as they found it.
+    struct PoolNetwork;
+
+    /// The interface the metadata address is routed through in these tests.
+    const POOL_NIC: &str = "pool0";
+
+    impl PoolNetwork {
+        fn up(scratch: &Path, azure: bool) -> Self {
+            let dir = scratch.join("pool");
+            std::fs::create_dir_all(&dir).expect("the pool's files");
+            let files = [
+                ("gateways", "198.51.100.1:8443\n"),
+                ("env", "MEDIATORE_URL=https://198.51.100.1:3130\n"),
+                (
+                    "agent.conf",
+                    "agent {\n  server_address = \"198.51.100.1\"\n  server_port = \"3129\"\n}\n",
+                ),
+                (
+                    "asset-tag",
+                    if azure {
+                        "7783-7084-3265-9085-8269-3286-77\n"
+                    } else {
+                        "\n"
+                    },
+                ),
+            ];
+            for (name, text) in files {
+                std::fs::write(dir.join(name), text).expect("a pool file");
+            }
+            let render = std::process::Command::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../image/host-table"
+            ))
+            .arg("--render")
+            .args(["gateways", "registries", "env", "agent.conf"].map(|f| dir.join(f)))
+            .env("CHASSIS_ASSET_TAG_FILE", dir.join("asset-tag"))
+            .output()
+            .expect("image/host-table");
+            assert!(
+                render.status.success(),
+                "the host table did not render: {}",
+                String::from_utf8_lossy(&render.stderr)
+            );
+            let table = String::from_utf8(render.stdout).expect("text");
+            assert_eq!(
+                table.contains("169.254.169.254"),
+                azure,
+                "the render is not the one asked for"
+            );
+            let mut nft = std::process::Command::new("nft")
+                .args(["-f", "-"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .expect("nft");
+            std::io::Write::write_all(&mut nft.stdin.take().expect("stdin"), table.as_bytes())
+                .expect("the table to nft");
+            assert!(
+                nft.wait().expect("nft").success(),
+                "nft refused the host table"
+            );
+            let _ = sh("ip", &["link", "del", POOL_NIC]);
+            for args in [
+                &["link", "add", POOL_NIC, "type", "dummy"][..],
+                &["addr", "add", "192.0.2.33/24", "dev", POOL_NIC],
+                &["link", "set", POOL_NIC, "up"],
+                &["route", "replace", "169.254.169.254/32", "dev", POOL_NIC],
+            ] {
+                assert!(
+                    sh("ip", args).status.success(),
+                    "ip {args:?} failed in this namespace"
+                );
+            }
+            Self
+        }
+    }
+
+    impl Drop for PoolNetwork {
+        fn drop(&mut self) {
+            let _ = sh("nft", &["delete", "table", "inet", "mediatore_host"]);
+            let _ = sh("ip", &["link", "del", POOL_NIC]);
+        }
+    }
+
+    /// Whether a TCP connect to `address:port` as `uid` succeeds within a second.
+    fn connects_as(uid: u32, address: &str, port: u16) -> bool {
+        use std::os::unix::process::CommandExt as _;
+        std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                "import socket,sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), 1)",
+                address,
+                &port.to_string(),
+            ])
+            .uid(uid)
+            .gid(uid)
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("python3")
+            .success()
+    }
+
+    /// ADR-0069 decision 13, amended 2026-12-04: the sandbox uid's connect to the metadata address, routed out the
+    /// pool VM's interface, is redirected to the trap listener past the host table and trips as `metadata`; another
+    /// uid is not redirected (the host table drops it), and no address is added that any uid sees.
+    async fn metadata_trips_beside_the_host_table(azure: bool) {
         let live = Live::start().await;
-        // A route to the metadata address in this namespace: without one a connect fails before any hook.
-        let routed = sh("ip", &["route", "add", "169.254.169.254/32", "dev", "lo"]);
-        assert!(
-            routed.status.success(),
-            "the route could not be added in this namespace"
-        );
+        let scratch = live
+            .root
+            .parent()
+            .expect("the scratch directory")
+            .to_owned();
+        let _pool = PoolNetwork::up(&scratch, azure);
         assert!(
             arm::metadata_is_routed(),
             "the guest does not see the route"
         );
+        let route =
+            String::from_utf8_lossy(&sh("ip", &["-4", "route", "get", "169.254.169.254"]).stdout)
+                .into_owned();
+        assert!(
+            route.contains(&format!("dev {POOL_NIC}")),
+            "the metadata address is not routed out the pool's interface: {route}"
+        );
         let broker = Arc::new(Broker::default());
-        // The metadata decoy is drawn or not: arm until it is.
+        // The metadata decoy is drawn or not, in about one draw in eighteen with the built-in counts: arm until it
+        // is. Two hundred draws all without it is about one run in a hundred thousand (forty was one in ten).
         let mut armed = None;
-        for _ in 0..40 {
+        for _ in 0..200 {
             let (loaded, mut proxy) = live
                 .load(Some(TripMode::Enforce), DeniedSwitches::default(), &broker)
                 .await;
@@ -1344,17 +1474,34 @@ while True:
             let _ = std::fs::remove_dir_all(live.root.join("home"));
         }
         let (mut loaded, mut proxy) =
-            armed.expect("the metadata decoy was not drawn in forty draws");
+            armed.expect("the metadata decoy was not drawn in two hundred draws");
         assert!(
             table().contains("nat_out"),
             "the redirect is not in the loaded table"
         );
+        // Decision 13's reason: no address on any interface that other uids would reach.
+        let addresses = String::from_utf8_lossy(&sh("ip", &["-4", "addr"]).stdout).into_owned();
+        assert!(
+            !addresses.contains("169.254.169.254"),
+            "the metadata address is on an interface: {addresses}"
+        );
+        // Another uid is not redirected: the host table drops its SYN and nothing trips.
+        assert!(
+            !connects_as(65_534, "169.254.169.254", 80),
+            "another uid reached something at the metadata address"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            loaded.cause().is_none() && broker.events().is_empty(),
+            "another uid's connect tripped"
+        );
         let script = "exec 3<>/dev/tcp/169.254.169.254/80; printf 'GET /latest/meta-data/ HTTP/1.0\\r\\n\\r\\n' >&3; echo asked; while true; do /usr/bin/sleep 1; done";
+        let started = Instant::now();
         let (outcome, _lines) = live.jail(&mut loaded, &mut proxy, script).await;
         assert_eq!(
             outcome,
             Outcome::Tripped,
-            "the metadata address did not trip"
+            "the metadata address did not trip beside the host table (azure: {azure})"
         );
         let cause = loaded.cause().expect("a cause");
         assert_eq!(cause.kind, TripKind::Port);
@@ -1372,7 +1519,9 @@ while True:
             "a process of the sandbox uid survived the trip"
         );
         println!(
-            "LIVE the_metadata_address_trips_from_the_jail_where_it_is_routed: the redirect carried the jail's connect to the drawn listener; tripped as `metadata`"
+            "LIVE metadata beside the host table (azure: {azure}): routed {}; another uid dropped, no trip; the jail's connect redirected past the host table, tripped as `metadata` in {} ms",
+            route.lines().next().unwrap_or_default().trim(),
+            started.elapsed().as_millis()
         );
         supervise::teardown_after(&live.root, &live.user, true).await;
     }

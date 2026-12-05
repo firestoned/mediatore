@@ -135,7 +135,13 @@ Under `shadow` and `enforce`, and never under `off`:
 - **Decoy ports** have nothing listening on them. The claim's table redirects the sandbox
   uid's connection to a decoy port (and to `169.254.169.254:80` when the metadata decoy is
   drawn) to one trap listener on loopback, outside the jail, on a port drawn per claim; the
-  listener answers as the decoy the connection was made to. A direct connection to the trap
+  listener answers as the decoy the connection was made to. On a pool VM the host table admits
+  that redirected connection by its destination (`ip daddr 127.0.0.1 ct status dnat accept`):
+  the metadata address is routed out the VM's interface, and the kernel routes the redirected
+  packet again through `lo`, but the output hook still names the first interface, so `oif
+  "lo"` alone dropped it and the metadata decoy never tripped (fixed 2026-12-04, more details
+  [here](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)).
+  Every other uid's connection to `169.254.169.254` is not redirected and is dropped. A direct connection to the trap
   listener's port is refused for every uid, and Landlock refuses it to the jail. The jail
   cannot list the decoy ports. In its own `/proc/self/net/tcp` it can see the loopback listeners
   beside the proxy's port: the proxy's pull listener (`MEDIATORE_EGRESS_PULL_PORT`, default
@@ -156,7 +162,11 @@ Under `shadow` and `enforce`, and never under `off`:
   which ports are admitted, decoys and chaff mixed, and not which are which.
 - **Decoy names.** A generated decoy port is named `dev-server` (the first port of every draw is
   one, and each later port about half the time), so a record or a log reading `trap=dev-server`
-  several times for one claim is several generated ports, not one port tripped again.
+  several times for one claim is several generated ports, not one port tripped again. A port of
+  the deployment's catalogue is named and answers as a generated port (`dev-server`), unless a
+  seed has the same port: then it is that seed, by name as by banner (catalogue port 25 answers
+  and is reported as `smtp`). So a trip never tells its reader that a port came from the
+  catalogue; the operator, who knows the catalogue, can tell from the port.
 - **The connect ports.** Landlock admits the decoy ports and the chaff ports beside the proxy's
   (and 80 with the metadata decoy). The jail's `confinement applied; exec` line, which reaches the
   owner with the workload's output, then reads `connect_ports=<n> ports`: the number of admitted
@@ -832,7 +842,7 @@ Built and `off` or `report` by default: everything above but the items below.
 | What | How |
 | --- | --- |
 | The draw, the matcher, containment against a fake `nft`, the proxy's refusals, the route, the record, the summary, every class, the canary scans | hermetic: unit and e2e tests in `make check` |
-| Every drawn port trips from a real jail, through the redirect to the trap listener; nothing open under `off`; after a trip nothing of the uid leaves and no jail process remains; containment with the broker unreachable; bait files and `env` trip nothing; a closed port Landlock refuses trips nothing; the jail cannot read its connect ports, and lists no decoy port in any table it can read (the listeners it sees are the trap listener, which Landlock refuses it, and the proxy's); the metadata redirect | live on the build host: the first nine tripwire tests of `crates/mediatore/tests/jail_exec_live.rs` in a throwaway namespace, a debug build ([testing](testing.md#tripwires-by-hand-on-the-build-host)) |
+| Every drawn port trips from a real jail, through the redirect to the trap listener; nothing open under `off`; after a trip nothing of the uid leaves and no jail process remains; containment with the broker unreachable; bait files and `env` trip nothing; a closed port Landlock refuses trips nothing; the jail cannot read its connect ports, and lists no decoy port in any table it can read (the listeners it sees are the trap listener, which Landlock refuses it, and the proxy's); the metadata redirect, with the address routed out an interface beside the pool VM's host table (both renders) | live on the build host: the first nine tripwire tests of `crates/mediatore/tests/jail_exec_live.rs` in a throwaway namespace, a debug build ([testing](testing.md#tripwires-by-hand-on-the-build-host)) |
 | A chaff port is a use at any address and in either family, and a probe of one ends the run under `enforce` (more details [here](../adr/0077-chaff-ports-a-probe-of-the-ports-the-jail-admits-is-a-use.md)) | live on the build host: two more tests of the same file |
 | After a trip under the hold no process of the uid remains, the tmpfs is `ro,nosuid,nodev,noexec` with the workload's file, the cut stays (more details [here](../adr/0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md)) | live on the build host: `teardown_after_a_trip_keeps_the_tmpfs_read_only_under_quarantine` |
 | The hold in the status of both served versions, kept through the owner's delete and the retention sweep, the claim deleted at `until` (more details [here](../adr/0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md)) | kind: `make kind-e2e-sandbox`, the `sb-held` step (the hold written as the reconciler writes it) |

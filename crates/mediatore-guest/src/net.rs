@@ -701,6 +701,12 @@ fn render_denied_rules(out: &mut String) {
 /// connection's original destination. Every other uid is not redirected, and still meets
 /// ADR-0068's drop for the metadata address. The priority is the number: `nft` takes the name
 /// `dstnat` on the prerouting hook only.
+///
+/// The kernel routes a redirected packet again, through `lo`, but every chain on the output hook
+/// still reads the device of the route chosen before the redirect: for the metadata address the
+/// VM's interface. So a pool VM's host table admits the redirected connection by its destination
+/// (`ip daddr 127.0.0.1 ct status dnat accept`, `image/host-table`), not by `oif "lo"` (ADR-0069
+/// decision 13, amended 2026-12-04).
 fn render_redirect(out: &mut String, uid: u32, trap: u16, metadata: bool) {
     let _ = writeln!(out, "  chain nat_out {{");
     let _ = writeln!(

@@ -42,6 +42,7 @@ table inet mediatore_host {
   chain output {
     type filter hook output priority filter; policy drop;
     oif "lo" accept
+    ip daddr 127.0.0.1 ct status dnat accept
     ct state established,related accept
     ip daddr . tcp dport @allow4 accept
     meta l4proto tcp ct state new counter name "pool_output" update @output_ports { tcp dport } log prefix "mediatore-host drop: " drop
@@ -83,6 +84,7 @@ table inet mediatore_host {
   chain output {
     type filter hook output priority filter; policy drop;
     oif "lo" accept
+    ip daddr 127.0.0.1 ct status dnat accept
     ct state established,related accept
     ip daddr . tcp dport @allow4 accept
     log prefix "mediatore-host drop: " counter drop
@@ -96,7 +98,7 @@ if [ "$without" != "$before" ]; then
   echo "✗ without the counters of ADR-0070 the table is not the table it was:"; diff <(printf '%s\n' "$before") <(printf '%s\n' "$without") || true; exit 1
 fi
 printf '%s\n' "$added" | grep -q 'accept' && { echo "✗ an added line accepts"; exit 1; } || true
-[ "$(printf '%s\n' "$got" | grep -c 'accept$')" = 5 ] || { echo "✗ the table does not accept in exactly the five places it did"; exit 1; }
+[ "$(printf '%s\n' "$got" | grep -c 'accept$')" = 6 ] || { echo "✗ the table does not accept in exactly the six places it did"; exit 1; }
 bad=$(printf '%s\n' "$got" | grep 'counter name' | grep -v ' drop$' || true)
 [ -z "$bad" ] && [ "$(printf '%s\n' "$got" | grep -c 'counter name')" = 2 ] || { echo "✗ a named counter that is not on one of the two dropping rules: $bad"; exit 1; }
 # Each counted rule sits after every accept of its chain and directly in front of the chain's own last drop, its
@@ -111,7 +113,7 @@ for pair in 'input:pool_inbound:mediatore-host input: ' 'output:pool_output:medi
     && [ "$(printf '%s\n' "$c" | sed -n "$((n + 2))p")" = '  }' ] \
     || { echo "✗ the $name rule is not the last but one of the $chain chain, after its accepts, counter first"; exit 1; }
 done
-echo "✓ the two dropping rules are counted by name (pool_inbound, pool_output), each in front of its chain's last drop; without the six added lines the table is the one before, and it accepts in the same five places"
+echo "✓ the two dropping rules are counted by name (pool_inbound, pool_output), each in front of its chain's last drop; without the six added lines the table is the one before, and it accepts in the same six places"
 
 # no registries file: the same table
 cp "$d/registries" "$d/registries-comments"; rm "$d/registries"

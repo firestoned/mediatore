@@ -356,7 +356,9 @@ sudo unshare --net --mount sh -c '
 
 Each test makes a system user of its own (`sbt-` and eight random characters), loads only the guest's own table
 (`inet mediatore_sandbox`, never `flush ruleset`) keyed on that user, kills only that user's processes, and removes the
-user at the end; the metadata test adds a route inside the namespace only. Check afterwards that no `sbt-` user is left
+user at the end; the two metadata tests add a dummy interface (`pool0`, `192.0.2.33/24`), a route to `169.254.169.254`
+through it and the pool VM's host table (`inet mediatore_host`, rendered by `image/host-table` from a pool's files), all
+inside the namespace, and remove them at the end. Check afterwards that no `sbt-` user is left
 and that `nft list tables` on the host is unchanged.
 
 | Test | Proves |
@@ -369,7 +371,8 @@ and that `nft list tables` on the host is unchanged.
 | `a_closed_loopback_port_is_refused_by_landlock_and_trips_nothing` | a port Landlock does not admit fails in the syscall, so no `loopback_port` event, even with the class at `trip` |
 | `the_jail_cannot_read_its_connect_ports_or_list_the_listeners` | the jail sees no command line with the `--connect-port` list, no `/proc/net` and no `ss` listing |
 | `the_jail_cannot_list_the_decoys_through_its_own_proc_net` | no decoy port in any per-process table the jail can read (`/proc/self/net/tcp`, `/proc/1/net/tcp`, `/proc/thread-self/net/tcp` and their `tcp6`); the listeners listed are the trap listener and, when the image is pulled through the proxy, the proxy's pull listener, both of which Landlock refuses the jail; a direct connection to it is refused to the sandbox uid and to root; nothing is reported |
-| `the_metadata_address_trips_from_the_jail_where_it_is_routed` | the `nat` redirect carries the jail's connect to the trap listener, which trips as `metadata` |
+| `the_metadata_address_trips_from_the_jail_where_it_is_routed` | with the address routed out an interface that is not loopback and the pool VM's host table loaded, the `nat` redirect carries the jail's connect past the host table to the trap listener, which trips as `metadata`; another uid's connect is dropped and trips nothing; no interface carries the address (ADR-0069 decision 13, amended 2026-12-04) |
+| `the_metadata_address_trips_beside_the_azure_host_table` | the same beside the Azure render, which drops `169.254.169.254` for every uid first |
 | `a_connect_to_a_chaff_port_is_a_use_at_any_address` | under `shadow`, a connect from the jail to a chaff port (more details [here](../adr/0077-chaff-ports-a-probe-of-the-ports-the-jail-admits-is-a-use.md)) on loopback, at `192.0.2.10` (routed through loopback in the namespace) and at `::1` is each reported `port`/`chaff` with source `drawn`, none as a `denied` class; root reaches a listener of its own on a chaff port and nothing is reported |
 | `a_probe_of_a_chaff_port_ends_the_run_under_enforce` | under `enforce`, a probe of a chaff port at `192.0.2.10` is noted by the reader of the claim's table and ends the run: the cut, the kill and the report |
 | `teardown_after_a_trip_keeps_the_tmpfs_read_only_under_quarantine` | the hold: after a trip under the hold the teardown kills every process of the uid and keeps the cut, and the claim's tmpfs stays mounted `ro,nosuid,nodev,noexec` with the file the workload wrote |
@@ -388,6 +391,12 @@ way, the build host's noise); `python3` outside the jail named but with no `sha2
 500 ms by a debug build. Not shown live: a `denied` or chaff use attributed (the throwaway namespace has no route out to
 drop) and `anonymous`. That is a namespace, not a VM: the guest binary
 end to end as root, the real proxy over the socket, a pool VM beside its host table and Azure are not proven by it.
+
+The run of 2026-12-04 (kernel 6.12, a debug build) after a live run on the homelab found the metadata decoy drawn and
+never tripped: with the address routed through `lo`, as the test had it, the redirect worked, and routed out a real
+interface beside the host table it did not. The output hook's devices are fixed before the `nat` chain redirects, so
+the host table's `oif "lo"` missed the redirected SYN and dropped it. Both metadata tests failed on the table as it was
+and pass with the added line (`ip daddr 127.0.0.1 ct status dnat accept`).
 
 The host tables' counters (more details [here](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)) were proven the same way, by hand in fresh network namespaces on the build host:
 both tables load, each class's counter moves for its case and not for honest traffic, a full set fails closed, and the
