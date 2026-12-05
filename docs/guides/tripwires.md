@@ -69,6 +69,24 @@ Never switch the broker to `off` with claims running: their reports are then `50
 whose guest has cut and killed ends only at its deadline. A report made under one mode and
 received under the other ends its claim if either side says `enforce`.
 
+**Switching traps off with a hold set.** A broker with `tripwires.quarantine.hold_secs` above `0`
+refuses to start under `policy.traps: off` ([Quarantine](#quarantine-a-tripped-vm-held-for-its-operator)):
+no trip happens under `off`, so the hold would do nothing, and the refusal is deliberate (ADR-0079
+decision 1). Changing `policy.traps` alone to `off` therefore takes the broker down: the new pod
+exits at its start, crash-loops, and no claim is served until the config is fixed. **Set
+`hold_secs: 0` in the same change as `policy.traps: off`**, and set the hold again in the change
+that arms the traps. The refusal names the fix:
+`tripwires.quarantine.hold_secs is 600 but policy.traps is off: no trip ever happens, so the hold
+would do nothing; set it to 0 or arm the traps (ADR-0079 decision 1)`.
+
+```yaml
+policy:
+  traps: off
+tripwires:
+  quarantine:
+    hold_secs: 0          # in the same change: any other value under off refuses the start
+```
+
 Under `policy.audience_definitions.mode: bundles` the mark comes from the audience's signed bundle
 (`traps.body`, notaio v0.12.0 and later), never from this file. Before you move to `bundles`, mark
 the model API's `SandboxAudience` and check that the shadow comparison says `matches the file` for

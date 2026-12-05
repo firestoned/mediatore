@@ -300,6 +300,17 @@ pub(crate) mod test_logs {
         LOGS.with(|l| l.borrow_mut().clear());
     }
 
+    /// The lines this thread wrote since [`capture`] that contain `needle`.
+    pub(crate) fn lines_with(needle: &str) -> Vec<String> {
+        LOGS.with(|l| {
+            String::from_utf8_lossy(&l.borrow())
+                .lines()
+                .filter(|l| l.contains(needle))
+                .map(str::to_owned)
+                .collect()
+        })
+    }
+
     /// The lines this thread wrote since [`capture`] that are eligibility decisions.
     pub(crate) fn decisions() -> Vec<String> {
         LOGS.with(|l| {

@@ -16,10 +16,17 @@
 //! The text is the workload's, and the store and the broker stand between the guest (which
 //! neutralises control characters before it queues a line) and this terminal, so the reader
 //! escapes them again ([`escape_controls`]) unless `--raw` asks for the stored text as it is.
+//!
+//! A follower ([`follow`]) outlives the connection: a broker that restarts or is drained cuts
+//! the stream (`unexpected EOF during chunk size line`, found in the hour-long soak of
+//! 2026-12-04), and the reader connects again with backoff and resumes after the last record
+//! it printed (`since`, ADR-0045 decision 9), until the claim ends.
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
+use std::future::Future;
 use std::io::Write;
+use std::time::{Duration, Instant};
 
 use mediatore_proto::{LogEnd, LogLine, LogRecord, LogStream};
 
@@ -104,6 +111,11 @@ pub struct LogPrinter<'a, O: Write, E: Write> {
     lines: usize,
     /// The stream whose last record was `partial`: its line is open, with no newline yet.
     open: Option<LogStream>,
+    /// The `seq` of the last record printed: where a follower resumes ([`follow`]).
+    last_seq: Option<u64>,
+    /// Headers read so far: the truncation note is said for the first only, not again on
+    /// each reconnect.
+    headers: usize,
 }
 
 impl<'a, O: Write, E: Write> LogPrinter<'a, O, E> {
@@ -120,7 +132,22 @@ impl<'a, O: Write, E: Write> LogPrinter<'a, O, E> {
             buf: Vec::new(),
             lines: 0,
             open: None,
+            last_seq: None,
+            headers: 0,
         }
+    }
+
+    /// The `seq` of the last record printed, if any.
+    #[must_use]
+    pub fn last_seq(&self) -> Option<u64> {
+        self.last_seq
+    }
+
+    /// The connection was cut: a line that had not fully arrived is dropped (it is sent again
+    /// after the last record printed); a line a `partial` record left open stays open, for
+    /// its continuation.
+    fn cut(&mut self) {
+        self.buf.clear();
     }
 
     /// With `true`, print record text exactly as the broker stored it: for output piped to a
@@ -177,7 +204,8 @@ impl<'a, O: Write, E: Write> LogPrinter<'a, O, E> {
             .map_err(|e| anyhow::anyhow!("log line {}: not a log line ({e})", self.lines))?;
         match parsed {
             LogLine::Header(h) => {
-                if h.truncated_before > 0 {
+                self.headers += 1;
+                if h.truncated_before > 0 && self.headers == 1 {
                     self.close_open()?;
                     writeln!(
                         self.err,
@@ -217,6 +245,11 @@ impl<'a, O: Write, E: Write> LogPrinter<'a, O, E> {
     /// stream gets no prefix, so the pieces read as the one line they were. A record of the
     /// other stream ends the open line first.
     fn record(&mut self, r: &LogRecord) -> anyhow::Result<()> {
+        if self.last_seq.is_some_and(|last| r.seq <= last) {
+            // Already printed before a reconnect: never twice.
+            return Ok(());
+        }
+        self.last_seq = Some(r.seq);
         let continues = self.open == Some(r.stream);
         if !continues {
             self.close_open()?;
@@ -278,6 +311,159 @@ pub async fn print_response<O: Write, E: Write>(
         }
     }
     printer.finish()
+}
+
+/// One try at the follow route, as [`follow`] sees it.
+pub enum Attempt {
+    /// The broker answered `200`: read the stream.
+    Stream(reqwest::Response),
+    /// Worth trying again: the broker unreachable, a `5xx` or a `429` (a restart, a drain).
+    Transient(String),
+    /// Not worth it: `403`, `404`, `501` and the like, with the broker's answer.
+    Fatal(anyhow::Error),
+    /// `401`: the session's id token expired. Not retried: the CLI cannot refresh it, since
+    /// the refresh token went to the broker with the claim and was spent there.
+    Expired,
+}
+
+/// The error a follower ends with when the session expired mid-follow ([`Attempt::Expired`]):
+/// where to resume once logged in again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionExpired {
+    /// The `seq` of the last record printed, the `--since` that resumes after it.
+    pub last_seq: Option<u64>,
+}
+
+impl std::fmt::Display for SessionExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the session expired during the follow (401)")
+    }
+}
+
+impl std::error::Error for SessionExpired {}
+
+/// How a follower waits between reconnects: from `first`, doubling up to `max`, and giving
+/// up when no connection has delivered anything for `give_up_after`.
+#[derive(Debug, Clone, Copy)]
+pub struct Reconnect {
+    /// The first wait.
+    pub first: Duration,
+    /// The longest wait.
+    pub max: Duration,
+    /// How long the broker may stay unreachable before the reader stops.
+    pub give_up_after: Duration,
+}
+
+impl Default for Reconnect {
+    fn default() -> Self {
+        Self {
+            first: Duration::from_millis(500),
+            max: Duration::from_secs(30),
+            give_up_after: Duration::from_secs(600),
+        }
+    }
+}
+
+/// Follow a claim's output across connections (`sandbox logs -f`): `connect` is asked for a
+/// stream that starts after `since` (the last record printed, or the caller's own `--since`
+/// before any), each stream is printed through `printer`, and a stream that is cut, ends with
+/// no end line, or ends with `client` (a broker drained or restarted) is followed by another
+/// after a backoff. It ends with `claim_ended` or `ttl`, with a fatal answer, with an expired
+/// session ([`SessionExpired`]), or after `reconnect.give_up_after` without a stream.
+///
+/// # Errors
+/// A fatal answer, [`SessionExpired`], a malformed line, a writer failing, or the broker gone
+/// for too long.
+pub async fn follow<O, E, F, Fut>(
+    printer: &mut LogPrinter<'_, O, E>,
+    since: Option<u64>,
+    reconnect: Reconnect,
+    mut connect: F,
+) -> anyhow::Result<LogEnd>
+where
+    O: Write,
+    E: Write,
+    F: FnMut(Option<u64>) -> Fut,
+    Fut: Future<Output = Attempt>,
+{
+    let mut delay = reconnect.first;
+    let mut down_since: Option<Instant> = None;
+    loop {
+        let why = match connect(printer.last_seq().or(since)).await {
+            Attempt::Fatal(e) => {
+                printer.close_open()?;
+                return Err(e);
+            }
+            Attempt::Expired => {
+                printer.close_open()?;
+                return Err(SessionExpired {
+                    last_seq: printer.last_seq().or(since),
+                }
+                .into());
+            }
+            Attempt::Transient(why) => why,
+            Attempt::Stream(mut resp) => {
+                let before = printer.last_seq();
+                let mut cut = None;
+                let mut ended = None;
+                loop {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if let Some(end) = printer.feed(&chunk)? {
+                                ended = Some(end);
+                                break;
+                            }
+                        }
+                        Ok(None) => {
+                            cut = Some("the stream ended without an end line".to_owned());
+                            break;
+                        }
+                        Err(e) => {
+                            cut = Some(e.to_string());
+                            break;
+                        }
+                    }
+                }
+                match ended {
+                    Some(end @ (LogEnd::ClaimEnded | LogEnd::Ttl)) => {
+                        printer.close_open()?;
+                        return Ok(end);
+                    }
+                    Some(LogEnd::Client) => {
+                        "the broker ended the stream (drained or restarting)".to_owned()
+                    }
+                    None => {
+                        printer.cut();
+                        // A stream that printed something resets the wait.
+                        if printer.last_seq() != before {
+                            delay = reconnect.first;
+                            down_since = None;
+                        }
+                        cut.unwrap_or_default()
+                    }
+                }
+            }
+        };
+        let down = *down_since.get_or_insert_with(Instant::now);
+        if down.elapsed() >= reconnect.give_up_after {
+            printer.close_open()?;
+            anyhow::bail!(
+                "the log stream could not be resumed for {:?}: {why}",
+                reconnect.give_up_after
+            );
+        }
+        // Said on its own line: a stdout line left open by a `partial` record continues after
+        // it, on its own writer; an open stderr line is ended first.
+        if printer.open == Some(LogStream::Stderr) {
+            printer.close_open()?;
+        }
+        writeln!(
+            printer.err,
+            "[log stream cut: {why}; resuming in {delay:?}]"
+        )?;
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(reconnect.max);
+    }
 }
 
 #[cfg(test)]

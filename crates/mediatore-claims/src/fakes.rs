@@ -318,6 +318,14 @@ impl ClaimsApi for FakeClaims {
         Ok(())
     }
 
+    async fn get_sandbox(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> Result<Option<AgentSandbox>, WatchError> {
+        Ok(self.sandbox(namespace, name))
+    }
+
     async fn list_sandboxes(&self) -> Result<Vec<AgentSandbox>, WatchError> {
         if *self.fail_machines.lock().unwrap() {
             return Err(WatchError::Api("the API server is unreachable".into()));

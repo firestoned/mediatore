@@ -146,7 +146,13 @@ impl Reconciler {
             self.spire.delete_entry(entry).await?;
         }
         self.store.revoke_claim(claim_uid, Timestamp::now()).await?;
-        tracing::info!(%claim_uid, "claim released: entry retracted, tokens cut off");
+        // Every caller releases (the trip route, each pass of the sandbox reconciler, its
+        // finalizer, the claim watcher): said by the call that revoked the record, once.
+        if rec.revoked_at.is_none() {
+            tracing::info!(%claim_uid, "claim released: entry retracted, tokens cut off");
+        } else {
+            tracing::debug!(%claim_uid, "claim already released; entry and record checked again");
+        }
         Ok(())
     }
 
@@ -493,6 +499,25 @@ mod tests {
         assert!(store.get_claim(uid).await.unwrap().revoked_at.is_some());
         r.release(uid).await.unwrap(); // idempotent
         r.release(Uuid::new_v4()).await.unwrap(); // unknown claim is fine
+    }
+
+    /// Every release is idempotent and many callers make one (the trip route, the sandbox
+    /// reconciler on each pass, its finalizer, the claim watcher): only the call that revoked
+    /// the record says so (seen live: `claim released` seven times for one trip).
+    #[tokio::test]
+    async fn only_the_release_that_revokes_says_claim_released() {
+        crate::eligibility::test_logs::capture();
+        let (r, _entries, store) = reconciler();
+        let uid = Uuid::new_v4();
+        store.put_claim(record(uid)).await.unwrap();
+        r.bind(uid, &node()).await.unwrap();
+        for _ in 0..3 {
+            r.release(uid).await.unwrap();
+        }
+        assert_eq!(
+            crate::eligibility::test_logs::lines_with("claim released: entry retracted").len(),
+            1
+        );
     }
 
     #[tokio::test]

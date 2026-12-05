@@ -755,6 +755,30 @@ mod tripped {
             }
             Ok(())
         }
+        async fn get_sandbox(
+            &self,
+            namespace: &str,
+            name: &str,
+        ) -> Result<Option<AgentSandbox>, WatchError> {
+            let Some(mut sb) = self
+                .sandboxes
+                .get(namespace, name)
+                .await
+                .map_err(|e| WatchError::Api(e.to_string()))?
+            else {
+                return Ok(None);
+            };
+            if self
+                .finalized
+                .lock()
+                .unwrap()
+                .contains(&(namespace.to_owned(), name.to_owned()))
+            {
+                sb.metadata.finalizers = Some(vec![FINALIZER.into()]);
+            }
+            Ok(Some(sb))
+        }
+
         async fn list_sandboxes(&self) -> Result<Vec<AgentSandbox>, WatchError> {
             Ok(self.sandboxes.all())
         }
@@ -1147,5 +1171,7 @@ mod tripped {
         let seen: ClaimResponse = h.get(&token, &name).await.json().await.expect("body");
         assert_eq!(seen.quarantined_until, Some(q.until));
         assert!(!seen.ready && seen.tripped.is_some());
+        // And why it ended, as the sandbox's status says it (the trip's kind, nothing more).
+        assert_eq!(seen.reason.as_deref(), Some("tripped: port"));
     }
 }

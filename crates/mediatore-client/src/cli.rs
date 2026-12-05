@@ -266,7 +266,9 @@ pub struct CreateArgs {
     #[arg(long = "delegate", value_name = "AUDIENCE=SOURCE")]
     pub delegate: Vec<String>,
     /// Capture the workload's stdout and stderr, redacted in the VM, for `sandbox logs`
-    /// (ADR-0045); the broker must have logs enabled or the claim is refused
+    /// (ADR-0045); the broker must have logs enabled or the claim is refused. It does not
+    /// follow the output: `create` returns once the claim is made, with or without --json;
+    /// read it with `sandbox logs -f <name>`
     #[arg(long)]
     pub logs: bool,
     /// Print the response as JSON
@@ -352,9 +354,9 @@ pub async fn run(cmd: UserCmd) -> anyhow::Result<()> {
             let session = Session::load(&target.session.path()?)?;
             let claim = get_claim(&target.api()?, &session, &name, namespace.as_deref()).await?;
             println!("{}", serde_json::to_string_pretty(&claim)?);
-            // The document on stdout carries `tripped` and `tripwires` whole; what they say
-            // is also said in words, beside it, where a person looks.
-            for line in trip_lines(&claim) {
+            // The document on stdout carries `reason`, `tripped` and `tripwires` whole; what
+            // they say is also said in words, beside it, where a person looks.
+            for line in reason_lines(&claim).into_iter().chain(trip_lines(&claim)) {
                 eprintln!("{line}");
             }
             Ok(())
@@ -379,31 +381,17 @@ pub async fn run(cmd: UserCmd) -> anyhow::Result<()> {
             timestamps,
             raw,
         }) => {
-            let session = Session::load(&target.session.path()?)?;
-            let query = crate::logs::LogsQuery {
+            logs_cmd(
+                &target,
+                &name,
+                namespace.as_deref(),
                 follow,
-                since,
                 tail,
-            };
-            let resp = target
-                .api()?
-                .logs(&session, &name, namespace.as_deref(), &query)
-                .await?;
-            // With --follow, Ctrl-C ends this process and so the read; the claim is untouched,
-            // the broker just sees the reader go.
-            let (stdout, stderr) = (std::io::stdout(), std::io::stderr());
-            let (mut out, mut err) = (stdout.lock(), stderr.lock());
-            let reason =
-                crate::logs::print_response(resp, &mut out, &mut err, timestamps, raw).await?;
-            out.flush()?;
-            if reason != mediatore_proto::LogEnd::ClaimEnded {
-                writeln!(
-                    err,
-                    "[log stream ended: {}]",
-                    serde_json::to_value(reason)?.as_str().unwrap_or("?")
-                )?;
-            }
-            Ok(())
+                since,
+                timestamps,
+                raw,
+            )
+            .await
         }
         UserCmd::Session(file) => {
             let session = Session::load(&file.path()?)?;
@@ -625,14 +613,112 @@ async fn create(args: CreateArgs) -> anyhow::Result<()> {
         println!("{}\t{:?}\tready={}", claim.name, claim.phase, claim.ready);
         print_report(&claim);
     }
+    if args.logs {
+        eprintln!("{}", follow_hint(&claim.name, claim.namespace.as_deref()));
+    }
     Ok(())
+}
+
+/// What `sandbox create --logs` says on stderr, in both output modes: `--logs` is the
+/// capture's opt-in (ADR-0045), not a follow. `create` returns once the claim is made, while
+/// it is still `Pending`, so that a script reads the name (and `--json` the whole response)
+/// at once; the output is read with `sandbox logs -f`, which waits for the first line.
+fn follow_hint(name: &str, namespace: Option<&str>) -> String {
+    let ns = namespace.map_or_else(String::new, |ns| format!(" --namespace {ns}"));
+    format!(
+        "the workload's output is captured, not followed here; read it with: mediatore sandbox logs -f {name}{ns}"
+    )
+}
+
+/// `sandbox logs` (ADR-0045 decision 9): one read, or with `follow` a read that resumes
+/// across connections ([`crate::logs::follow`]).
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)] // the subcommand's flags, one each
+async fn logs_cmd(
+    target: &Target,
+    name: &str,
+    namespace: Option<&str>,
+    follow: bool,
+    tail: Option<u64>,
+    since: Option<u64>,
+    timestamps: bool,
+    raw: bool,
+) -> anyhow::Result<()> {
+    let session = Session::load(&target.session.path()?)?;
+    let api = target.api()?;
+    let (stdout, stderr) = (std::io::stdout(), std::io::stderr());
+    let (mut out, mut err) = (stdout.lock(), stderr.lock());
+    let reason = if follow {
+        // With --follow, Ctrl-C ends this process and so the read; the claim is
+        // untouched, the broker just sees the reader go. A cut stream (a broker
+        // restarted or drained) is resumed after the last record printed.
+        let mut printer = crate::logs::LogPrinter::new(&mut out, &mut err, timestamps).raw(raw);
+        crate::logs::follow(
+            &mut printer,
+            since,
+            crate::logs::Reconnect::default(),
+            |after| {
+                let query = resume_query(since, tail, after);
+                let (api, session) = (&api, &session);
+                async move { api.logs_attempt(session, name, namespace, &query).await }
+            },
+        )
+        .await
+        .map_err(|e| match e.downcast_ref::<crate::logs::SessionExpired>() {
+            Some(expired) => anyhow::anyhow!(expired_hint(name, namespace, expired.last_seq)),
+            None => e,
+        })?
+    } else {
+        let query = crate::logs::LogsQuery {
+            follow,
+            since,
+            tail,
+        };
+        let resp = api.logs(&session, name, namespace, &query).await?;
+        crate::logs::print_response(resp, &mut out, &mut err, timestamps, raw).await?
+    };
+    out.flush()?;
+    if reason != mediatore_proto::LogEnd::ClaimEnded {
+        writeln!(
+            err,
+            "[log stream ended: {}]",
+            serde_json::to_value(reason)?.as_str().unwrap_or("?")
+        )?;
+    }
+    Ok(())
+}
+
+/// What `sandbox logs -f` says when the session expired mid-follow: log in again, and the
+/// command that resumes after the last record printed. The CLI does not refresh the session
+/// itself: its refresh token went to the broker with the claim, one per claim.
+fn expired_hint(name: &str, namespace: Option<&str>, last_seq: Option<u64>) -> String {
+    let since = last_seq.map_or_else(String::new, |s| format!(" --since {s}"));
+    let ns = namespace.map_or_else(String::new, |ns| format!(" --namespace {ns}"));
+    format!(
+        "the session expired during the follow (401): run `mediatore login`, then resume with: mediatore sandbox logs -f{since} {name}{ns}"
+    )
+}
+
+/// The query of each connection of `sandbox logs -f`: the caller's own `--since` and `--tail`
+/// until a record was printed, then after the last one printed (`after`) and no tail, so a
+/// resumed stream never prints a record twice or skips one.
+fn resume_query(
+    since: Option<u64>,
+    tail: Option<u64>,
+    after: Option<u64>,
+) -> crate::logs::LogsQuery {
+    let resumed = after.is_some() && after != since;
+    crate::logs::LogsQuery {
+        follow: true,
+        since: after.or(since),
+        tail: if resumed { None } else { tail },
+    }
 }
 
 /// What `sandbox create` prints of a claim after its first line: the workload's exit and the
 /// guest's report (ADR-0029 decision 5: which image digest and which rules ran, as the broker
 /// recorded them), when the claim has them, then what tripwires recorded ([`trip_lines`]).
 fn report_lines(claim: &mediatore_proto::ClaimResponse) -> Vec<String> {
-    let mut lines = Vec::new();
+    let mut lines = reason_lines(claim);
     if let Some(x) = &claim.exit {
         let mut line = format!(
             "exited_at={}\tcode={}\tsignal={}\trestarts={}",
@@ -669,6 +755,17 @@ fn report_lines(claim: &mediatore_proto::ClaimResponse) -> Vec<String> {
     }
     lines.extend(trip_lines(claim));
     lines
+}
+
+/// Why the claim ended or was refused, when the broker says (`ClaimResponse.reason`): one
+/// `reason=<text>` line, its control characters escaped as the output's are.
+fn reason_lines(claim: &mediatore_proto::ClaimResponse) -> Vec<String> {
+    claim
+        .reason
+        .as_deref()
+        .map(|r| format!("reason={}", crate::logs::escape_controls(r)))
+        .into_iter()
+        .collect()
 }
 
 /// The trap's name or the class of a trip, whichever it carries: `trap=<name>` for a trap on
@@ -1065,6 +1162,20 @@ mod tests {
     }
 
     #[test]
+    fn create_with_logs_names_the_command_that_follows_the_output() {
+        assert_eq!(
+            follow_hint("sb-1", None),
+            "the workload's output is captured, not followed here; read it with: mediatore sandbox logs -f sb-1"
+        );
+        assert!(
+            follow_hint("sb-1", Some("team-a"))
+                .ends_with("sandbox logs -f sb-1 --namespace team-a"),
+            "{}",
+            follow_hint("sb-1", Some("team-a"))
+        );
+    }
+
+    #[test]
     fn sandbox_logs_parses_its_flags_and_create_takes_logs() {
         #[derive(Parser)]
         struct S {
@@ -1204,6 +1315,191 @@ mod tests {
             .to_string();
         assert!(e.contains("501"), "{e}");
         assert!(e.contains("not_implemented"), "{e}");
+    }
+
+    /// A server that answers one scripted reply per connection, in order, and hands back each
+    /// request's head. A reply is written as it is and the connection closed, so a chunked body
+    /// cut short reproduces a broker that went away mid-stream.
+    async fn scripted(replies: Vec<String>) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let h = tokio::spawn(async move {
+            let mut heads = Vec::new();
+            for reply in replies {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut got = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !String::from_utf8_lossy(&got).contains("\r\n\r\n") {
+                    let n = sock.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&buf[..n]);
+                }
+                heads.push(
+                    String::from_utf8_lossy(&got)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned(),
+                );
+                sock.write_all(reply.as_bytes()).await.unwrap();
+                sock.shutdown().await.ok();
+            }
+            heads
+        });
+        (url, h)
+    }
+
+    /// A `200` chunked NDJSON reply carrying `lines`, cut before its last chunk when `cut`.
+    fn ndjson(lines: &[&str], cut: bool) -> String {
+        let mut r = "HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\ntransfer-encoding: chunked\r\n\r\n".to_owned();
+        for l in lines {
+            let body = format!("{l}\n");
+            let _ =
+                std::fmt::Write::write_fmt(&mut r, format_args!("{:x}\r\n{body}\r\n", body.len()));
+        }
+        if !cut {
+            r.push_str("0\r\n\r\n");
+        }
+        r
+    }
+
+    fn rec(seq: u64, text: &str) -> String {
+        serde_json::json!({ "seq": seq, "stream": "stdout", "ts": "2026-12-04T13:56:00Z", "text": text })
+            .to_string()
+    }
+
+    fn quick() -> crate::logs::Reconnect {
+        crate::logs::Reconnect {
+            first: std::time::Duration::from_millis(10),
+            max: std::time::Duration::from_millis(40),
+            give_up_after: std::time::Duration::from_secs(5),
+        }
+    }
+
+    async fn follow_from(
+        url: &str,
+        since: Option<u64>,
+        tail: Option<u64>,
+        reconnect: crate::logs::Reconnect,
+    ) -> (anyhow::Result<mediatore_proto::LogEnd>, String, String) {
+        let api = Api::new(url).unwrap();
+        let s = session();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let end = {
+            let mut printer = crate::logs::LogPrinter::new(&mut out, &mut err, false);
+            crate::logs::follow(&mut printer, since, reconnect, |after| {
+                let query = resume_query(since, tail, after);
+                let (api, s) = (&api, &s);
+                async move { api.logs_attempt(s, "sb-1", None, &query).await }
+            })
+            .await
+        };
+        (
+            end,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    /// Found in the hour-long soak (2026-12-04): a broker restart cut `sandbox logs -f` with
+    /// `unexpected EOF during chunk size line`, and it never resumed. It reconnects, waits out
+    /// a `503` from a broker not ready yet, resumes after the last record it printed, and ends
+    /// with the claim.
+    #[tokio::test]
+    async fn logs_follow_resumes_after_a_broker_restart_from_the_last_record() {
+        let header = r#"{"truncated_before":40,"claim_phase":"Bound"}"#;
+        let end = r#"{"end":true,"reason":"claim_ended"}"#;
+        let replies = vec![
+            ndjson(&[header, &rec(1, "one"), &rec(2, "two")], true),
+            "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                .to_owned(),
+            // The broker serves `since` as "after": a record it sends again is not printed twice.
+            ndjson(&[header, &rec(2, "two"), &rec(3, "three"), end], false),
+        ];
+        let (url, h) = scripted(replies).await;
+        let (end, out, err) = follow_from(&url, None, Some(50), quick()).await;
+        assert_eq!(end.unwrap(), mediatore_proto::LogEnd::ClaimEnded);
+        assert_eq!(out, "one\ntwo\nthree\n");
+        assert_eq!(
+            err.matches("older output dropped").count(),
+            1,
+            "the truncation note once: {err}"
+        );
+        assert!(err.contains("[log stream cut:"), "{err}");
+        let heads = h.await.unwrap();
+        assert_eq!(heads.len(), 3);
+        assert!(heads[0].contains("follow=true&tail=50 "), "{}", heads[0]);
+        assert!(heads[1].contains("follow=true&since=2 "), "{}", heads[1]);
+        assert!(heads[2].contains("follow=true&since=2 "), "{}", heads[2]);
+    }
+
+    /// A broker drained mid-follow ends the stream with `client`: resumed too. A refusal that
+    /// is not transient (`404`, the claim gone) stops the follower with the broker's answer.
+    #[tokio::test]
+    async fn logs_follow_resumes_after_a_drain_and_stops_on_a_refusal() {
+        let header = r#"{"truncated_before":0,"claim_phase":"Bound"}"#;
+        let drained = r#"{"end":true,"reason":"client"}"#;
+        let replies = vec![
+            ndjson(&[header, &rec(5, "five"), drained], false),
+            "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: 21\r\nconnection: close\r\n\r\n{\"error\":\"not_found\"}".to_owned(),
+        ];
+        let (url, h) = scripted(replies).await;
+        let (end, out, _err) = follow_from(&url, Some(4), None, quick()).await;
+        let e = end.unwrap_err().to_string();
+        assert!(e.contains("404"), "{e}");
+        assert_eq!(out, "five\n");
+        let heads = h.await.unwrap();
+        assert!(heads[0].contains("follow=true&since=4 "), "{}", heads[0]);
+        assert!(heads[1].contains("follow=true&since=5 "), "{}", heads[1]);
+    }
+
+    /// The session's id token expires during a long follow (the broker answers `401`). The
+    /// CLI cannot refresh it: the Dex refresh token was handed to the broker with the claim
+    /// and spent there (one per claim). So the follower stops, says to log in again, and names
+    /// the command that resumes after the last record printed.
+    #[tokio::test]
+    async fn logs_follow_stops_on_an_expired_session_and_names_the_resume_command() {
+        let header = r#"{"truncated_before":0,"claim_phase":"Bound"}"#;
+        let replies = vec![
+            ndjson(&[header, &rec(1, "one"), &rec(2, "two")], true),
+            "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: 24\r\nconnection: close\r\n\r\n{\"error\":\"unauthorized\"}".to_owned(),
+        ];
+        let (url, _h) = scripted(replies).await;
+        let (end, out, _err) = follow_from(&url, None, None, quick()).await;
+        assert_eq!(out, "one\ntwo\n");
+        let e = end.unwrap_err();
+        let expired = e
+            .downcast_ref::<crate::logs::SessionExpired>()
+            .expect("a 401 is the session, not the claim");
+        assert_eq!(expired.last_seq, Some(2));
+        assert_eq!(
+            expired_hint("sb-1", Some("team-a"), expired.last_seq),
+            "the session expired during the follow (401): run `mediatore login`, then resume with: mediatore sandbox logs -f --since 2 sb-1 --namespace team-a"
+        );
+        assert_eq!(
+            expired_hint("sb-1", None, None),
+            "the session expired during the follow (401): run `mediatore login`, then resume with: mediatore sandbox logs -f sb-1"
+        );
+    }
+
+    /// A broker gone for longer than the reader waits: it stops, and says why.
+    #[tokio::test]
+    async fn logs_follow_gives_up_when_the_broker_stays_away() {
+        // A port nothing listens on.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let reconnect = crate::logs::Reconnect {
+            give_up_after: std::time::Duration::from_millis(60),
+            ..quick()
+        };
+        let (end, _, err) = follow_from(&url, None, None, reconnect).await;
+        let e = end.unwrap_err().to_string();
+        assert!(e.contains("could not be resumed"), "{e}");
+        assert!(err.contains("[log stream cut:"), "{err}");
     }
 
     #[tokio::test]
@@ -1465,6 +1761,32 @@ mod tests {
 
     fn claim_of(json: &serde_json::Value) -> mediatore_proto::ClaimResponse {
         serde_json::from_value(json.clone()).expect("a claim")
+    }
+
+    /// The sandbox's `status.reason` on the claim response (2026-12-04): said first, so a user
+    /// sees why a claim ended (`deadline_reached`, `tripped: <kind>`, a refusal) without
+    /// `kubectl`. Escaped as output is: a reason can quote the owner's own spec.
+    #[test]
+    fn a_claim_with_a_reason_says_it_first() {
+        let claim = claim_of(&serde_json::json!({
+            "name": "sb-1", "phase": "Failed",
+            "reason": "deadline_reached: the claim reached its deadline at 2026-12-04T14:14:05Z (ttlSeconds from the bind); banlieue destroys the VM",
+            "quarantined_until": "2026-12-04T14:20:00Z",
+        }));
+        let lines = report_lines(&claim);
+        assert_eq!(
+            lines[0],
+            "reason=deadline_reached: the claim reached its deadline at 2026-12-04T14:14:05Z (ttlSeconds from the bind); banlieue destroys the VM"
+        );
+        assert!(lines[1].starts_with("quarantined_until="), "{lines:?}");
+        assert_eq!(reason_lines(&claim), vec![lines[0].clone()]);
+        let hostile = claim_of(&serde_json::json!({
+            "name": "sb-1", "phase": "Failed", "reason": "workload image \"a\u{1b}[2J\": bad",
+        }));
+        assert!(!reason_lines(&hostile)[0].contains('\u{1b}'));
+        // An older broker sends none: nothing is said.
+        let bare = claim_of(&serde_json::json!({ "name": "sb-1", "phase": "Bound" }));
+        assert_eq!(reason_lines(&bare), Vec::<String>::new());
     }
 
     #[test]

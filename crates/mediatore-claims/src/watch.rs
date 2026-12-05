@@ -392,6 +392,15 @@ pub trait ClaimsApi: Send + Sync + 'static {
         sandbox: &AgentSandbox,
         present: bool,
     ) -> Result<(), WatchError>;
+    /// One `AgentSandbox` as the API server holds it now, not as the controller's cache last
+    /// saw it: the hold (ADR-0079) is decided and ended from this read, so that a pass handed
+    /// a copy from before the reconciler's own last write neither decides a second hold nor
+    /// says a hold ended twice.
+    async fn get_sandbox(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> Result<Option<AgentSandbox>, WatchError>;
     /// Every `AgentSandbox` in the cluster, for counting the ones held for the operator
     /// (ADR-0079 decision 6) when a trip asks for one more. A failed listing is an error,
     /// never an empty list: the trip is then not held.
@@ -498,6 +507,17 @@ impl ClaimsApi for KubeClaimsApi {
             )
             .await
             .map(|_| ())
+            .map_err(|e| WatchError::Api(e.to_string()))
+    }
+
+    async fn get_sandbox(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> Result<Option<AgentSandbox>, WatchError> {
+        Api::<AgentSandbox>::namespaced(self.client.clone(), namespace)
+            .get_opt(name)
+            .await
             .map_err(|e| WatchError::Api(e.to_string()))
     }
 

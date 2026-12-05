@@ -317,6 +317,10 @@ by default, one line per class set to `trip`, and, at a `store.retention_secs` o
 judged. The example overlay lists every key, commented out at its default. An upgrade to a build with tripwires applies
 the CRDs first (the record gains `tripped` and the status `tripwires`), then the broker, and the guest images before
 `policy.traps` leaves `off`: the order and the modes are in [the tripwires guide](tripwires.md#the-modes-and-the-order-to-roll-them-out).
+Switching `policy.traps` back to `off` on a broker that holds tripped VMs
+(`tripwires.quarantine.hold_secs` above `0`) needs `hold_secs: 0` in the same change: under `off`
+any other value refuses the start (ADR-0079 decision 1), the broker crash-loops and serves no claim
+until the config is fixed. The refusal names the key and the fix.
 
 ## 4. Prove the cluster side as the broker's ServiceAccount
 

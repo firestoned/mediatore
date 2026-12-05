@@ -184,6 +184,13 @@
             "description": "`Bound` and the claim's registration entry is set: the sandbox can fetch its SVID.",
             "type": "boolean"
           },
+          "reason": {
+            "description": "Why the sandbox ended or was refused, as its status says it (`status.reason`): a code\nfirst, then words, e.g. `deadline_reached: ...`, `tripped: <kind>`,\n`delegation_required: ...`, `claim gone`. Absent while nothing ended it, from a broker\nthat predates the field, and in `dev_mode`. Free text for people: match on the code\nbefore the first colon, never on the words.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "report": {
             "oneOf": [
               {

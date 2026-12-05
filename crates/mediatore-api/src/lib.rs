@@ -1430,6 +1430,7 @@ fn record_response(rec: &ClaimRecord) -> ClaimResponse {
         tripped: None,
         tripwires: None,
         quarantined_until: None,
+        reason: None,
         name: rec.name.clone(),
         uid: Some(rec.uid),
         phase: phase_of(rec),
@@ -1787,6 +1788,10 @@ fn response_of(sb: &AgentSandbox) -> ClaimResponse {
         tripwires: None,
         // ADR-0079 decision 10: the owner is told the operator holds the VM, and until when.
         quarantined_until: st.quarantine.as_ref().map(|q| q.until),
+        // Why it ended or was refused, as the reconciler wrote it: made of a code, the trip's
+        // kind, the deadline, or names from the owner's own spec and the broker's
+        // configuration; never a token, a bait value or a trap's target.
+        reason: st.reason.clone(),
         name: sb.metadata.name.clone().unwrap_or_default(),
         uid: st
             .claim_uid

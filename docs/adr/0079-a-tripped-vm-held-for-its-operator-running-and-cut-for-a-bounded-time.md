@@ -134,6 +134,22 @@ workload. A quarantine that kept such a VM would keep a live workload.
    A `status.quarantine` this build cannot read is read as absent and the claim is deleted:
    an unreadable hold fails towards destruction.
 
+   *Amended 2026-12-04: the hold is decided and ended from the `AgentSandbox` as the API server
+   holds it (`ClaimsApi::get_sandbox`, the broker's existing `get` verb; `Watcher::as_written`,
+   `crates/mediatore-claims/src/sandbox.rs`), read in `fail_tripped` and in the finalizer when the
+   hold is on or the copy names one, never from the controller's cache alone. The cache can be one
+   write behind the reconciler's own: a pass handed the copy from before the hold was written
+   decided a second one and rewrote `since` (seen on a live run, the two writes 100 to 360 ms apart), and
+   passes handed a copy still saying `Quarantined=True` logged `quarantine ended` two or three
+   times per hold. Now `since` and `until` are written once and never rewritten, `quarantine
+   started` is logged by the pass that wrote the hold, and `quarantine ended` by the pass whose
+   status write turned `Quarantined` from `True` to `False`. A hold ended before its `until`, by
+   the operator deleting the `VirtualMachineClaim` (decision 7), now says `Quarantined=False`
+   (`Released`) at once, where it said `True` until `until`, and it no longer counts against
+   `max_held` (decision 6): the count takes a hold whose `until` is ahead and whose
+   `Quarantined` is not `False`, so a hold ended early, which keeps its `until` as history,
+   frees its slot at once. On v0.5.4 it held the slot until its `until`.*
+
 6. **At most `max_held` at once; past it, destruction.** The count is the reconciler's own
    (it runs on the replica holding the Lease): sandboxes in its reflector with
    `status.quarantine.until` in the future. A trip that finds the count full is destroyed as

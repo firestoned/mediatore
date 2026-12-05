@@ -351,10 +351,13 @@ without it.
 
 ```sh
 # Ask for the output when you create the sandbox. Without --logs nothing is captured.
+# --logs only turns the capture on: create returns once the claim is made (Pending), with or
+# without --json, and prints on stderr the `sandbox logs -f` that follows the output.
 mediatore sandbox create --mediatore https://mediatore.sandbox.example --pool pool-a \
   --audience api://trading-data --image ghcr.io/example/agent:1 --arg /agent --arg run --logs
 
-# Stream it as it arrives; the stream ends when the claim does.
+# Stream it as it arrives; the stream ends when the claim does. A broker restart or drain
+# does not end it: it reconnects and resumes after the last record it printed.
 mediatore sandbox logs -f my-agent
 
 # After a one-shot workload has exited: the last 50 records, with the time the guest read each.

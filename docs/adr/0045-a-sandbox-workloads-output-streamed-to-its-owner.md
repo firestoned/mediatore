@@ -351,6 +351,21 @@ leaves the VM.
      records to stderr, so a shell can split them; a truncation or a gap is one line on stderr,
      and its exit status is `0` when the stream ends cleanly (the workload's exit code stays on
      `sandbox get`). With `-f` Ctrl-C ends the read, not the claim.
+
+     *Amended 2026-12-04:* `-f` outlives a connection. A stream cut before its end line (a
+     broker restarted: `unexpected EOF during chunk size line`, found in the hour-long soak),
+     one that ends `client` (a drain), a broker unreachable, a `5xx` or a `429` is followed by
+     another request after a backoff (500 ms doubling to 30 s), with `since` the `seq` of the
+     last record printed and no `tail`, so nothing is printed twice or skipped; each cut is one
+     line on stderr. It stops at `claim_ended` or `ttl`, on any other refusal (`403`, `404`,
+     `501`), or after ten minutes with no stream (`logs::follow`,
+     `crates/mediatore-client/src/logs.rs`). The route is unchanged: `since` was its cursor
+     already. A gap the broker stored between the last record printed and the next one is not
+     shown after a resume (`since` serves from the first record after it). A `401` (the
+     session's id token expired mid-follow) is not retried and not refreshed: the CLI holds no
+     refresh token to use, since it went to the broker with the claim and was spent there, one
+     per claim. The follower stops and says `run mediatore login, then resume with: mediatore
+     sandbox logs -f --since <last seq> <claim>` (`SessionExpired`, `expired_hint`).
    - The CLI help says redaction is best effort and the output is kept for a bounded time.
 
 10. **Audit: an entry for every read, never the content (`crates/mediatore-api`).** Each
