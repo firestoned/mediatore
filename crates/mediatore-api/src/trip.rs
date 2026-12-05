@@ -26,8 +26,21 @@ use mediatore_store::{ClaimRecord, Modified, NodeRecord, StoreError, modify_clai
 use mediatore_tls::PeerSpiffeId;
 use uuid::Uuid;
 
+use mediatore_telemetry::{Telemetry, TripRefusal, TripResult, TripSpan};
+
 use crate::tripwires::Who;
 use crate::{ApiError, AppState, Shared, node_of_peer, reconciler, store_error};
+
+impl Ended {
+    /// The trip span's result (ADR-0069 decision 11).
+    pub(crate) const fn result(self) -> TripResult {
+        match self {
+            Self::Tripped | Self::Unrecorded => TripResult::Released,
+            Self::AlreadyTripped => TripResult::AlreadyReleased,
+            Self::NotLive => TripResult::Recorded,
+        }
+    }
+}
 
 /// What [`end_claim`] found and did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +83,25 @@ pub(crate) async fn end_claim(
     claim_uid: Uuid,
     tripped: Tripped,
 ) -> Result<Ended, ApiError> {
+    end_claim_traced(
+        st,
+        claim_uid,
+        tripped,
+        &Telemetry::disabled().trip_report(None),
+    )
+    .await
+}
+
+/// [`end_claim`] under a trip report's span (ADR-0069 decision 11): the record write and the
+/// release as its children, and `mediatore.trip.release` from the one to the other.
+pub(crate) async fn end_claim_traced(
+    st: &AppState,
+    claim_uid: Uuid,
+    tripped: Tripped,
+    span: &TripSpan,
+) -> Result<Ended, ApiError> {
+    let started = std::time::Instant::now();
+    let record = span.child("mediatore.trip.record");
     let written = modify_claim(st.store.as_ref(), claim_uid, |mut fresh| {
         if fresh.tripped.is_some() {
             return None;
@@ -78,6 +110,10 @@ pub(crate) async fn end_claim(
         Some(fresh)
     })
     .await;
+    if !matches!(written, Ok(_) | Err(StoreError::NotFound(_))) {
+        record.failed();
+    }
+    drop(record);
     let ended = match written {
         Ok(Modified::Written) => Ended::Tripped,
         Ok(Modified::Unchanged) => Ended::AlreadyTripped,
@@ -90,10 +126,14 @@ pub(crate) async fn end_claim(
             Ended::Unrecorded
         }
     };
+    let release = span.child("mediatore.trip.release");
     if let Err(e) = reconciler(st).release(claim_uid).await {
+        release.failed();
         tracing::error!(%claim_uid, error = %e, "release after a trip failed; the claim is not released");
         return Err(ApiError::internal("the claim could not be released"));
     }
+    drop(release);
+    span.release_took(started, ended.result());
     tracing::warn!(
         %claim_uid,
         id = %tripped.id,
@@ -357,6 +397,59 @@ pub(crate) async fn trip(
     peer: Option<Extension<PeerSpiffeId>>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
+    // ADR-0069 decision 11: one root span per report, a fresh one (the report carries no trace
+    // context and no header is read for one). Disabled, every call on it returns at once.
+    let mut span = st.telemetry.trip_report(st.tripwires.mode.trip_mode());
+    let mut outcome = Outcome::default();
+    let answer = report(&st, &headers, peer, &body, &mut span, &mut outcome).await;
+    match &answer {
+        Ok(resp) if resp.status() == StatusCode::TOO_MANY_REQUESTS => {
+            span.refused(TripRefusal::TooMany);
+        }
+        Err(_) if outcome.accepted => span.finish(outcome.result, true),
+        Err(e) => span.refused(refusal_of(e)),
+        Ok(_) => span.finish(outcome.result, false),
+    }
+    answer
+}
+
+/// What an accepted report came to, for its span.
+struct Outcome {
+    /// Parsed and past the limiter: an error from here on is a failure, not a refusal.
+    accepted: bool,
+    result: TripResult,
+}
+
+impl Default for Outcome {
+    fn default() -> Self {
+        Self {
+            accepted: false,
+            result: TripResult::Recorded,
+        }
+    }
+}
+
+/// The closed code a refusal is counted under (`mediatore.trip.reports.refused`).
+fn refusal_of(e: &ApiError) -> TripRefusal {
+    match e.body.error.as_str() {
+        "not_implemented" => TripRefusal::NotImplemented,
+        error_code::INVALID_TRIP => TripRefusal::InvalidTrip,
+        _ if e.status == StatusCode::FORBIDDEN || e.status == StatusCode::NOT_FOUND => {
+            TripRefusal::NotANode
+        }
+        _ => TripRefusal::Other,
+    }
+}
+
+/// The body of [`trip`], under its span.
+async fn report(
+    st: &Shared,
+    headers: &HeaderMap,
+    peer: Option<Extension<PeerSpiffeId>>,
+    body: &Bytes,
+    span: &mut TripSpan,
+    outcome: &mut Outcome,
+) -> Result<Response, ApiError> {
     let configured = st.tripwires.mode.trip_mode();
     // Under off the body decides the answer before the peer is looked at: a report of segment
     // events alone goes on as under shadow, and anything else (an ADR-0069 event, a body that
@@ -364,7 +457,7 @@ pub(crate) async fn trip(
     // is unchanged.
     let segments_under_off = match configured {
         Some(_) => None,
-        None => match parse(&body) {
+        None => match parse(body) {
             Ok(report) if report.is_segment_only() => Some(report),
             _ => {
                 return Err(ApiError::not_implemented(
@@ -374,15 +467,15 @@ pub(crate) async fn trip(
         },
     };
     let peer = peer.as_ref().map(|e| &e.0);
-    let node = node_of_peer(&st, &headers, peer, crate::route::ME_TRIP).await?;
-    let report = match segments_under_off.map_or_else(|| parse(&body), Ok) {
+    let node = node_of_peer(st, headers, peer, crate::route::ME_TRIP).await?;
+    let report = match segments_under_off.map_or_else(|| parse(body), Ok) {
         Ok(report) => report,
         Err(refused) => {
             tracing::debug!(node = %node.node_id, fault = refused.body.detail.as_deref().unwrap_or_default(), "trip report refused: nothing of it is recorded");
             return Err(refused);
         }
     };
-    let claim = claim_of(&st, &node).await?;
+    let claim = claim_of(st, &node).await?;
     let key = claim
         .as_ref()
         .map_or_else(|| node_key(&node.ek_hash), |c| c.rec.uid);
@@ -390,13 +483,14 @@ pub(crate) async fn trip(
         tracing::info!(node = %node.node_id, events = report.events.len(), "trip report rate-limited (ADR-0069 decision 8)");
         return Ok(too_many());
     }
+    outcome.accepted = true;
     match (configured, claim) {
         (Some(configured), Some(claim)) => {
-            record(&st, configured, &node, &claim, &report).await?;
+            outcome.result = record(st, configured, &node, &claim, &report, span).await?;
         }
         // Under off the report is segment events alone (checked above): unattributed audit
         // lines, whether or not the node has a claim, exactly as `record` writes them.
-        (None, _) | (Some(_), None) => record_without_a_claim(&st, &node, &report),
+        (None, _) | (Some(_), None) => record_without_a_claim(st, &node, &report, span),
     }
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -413,7 +507,12 @@ fn segment_line(st: &AppState, node: &NodeRecord, mode: TripMode, event: &TripEv
 /// report under `policy.traps: off` (which is `segment` events alone by then): `segment`
 /// events are one audit line each at `warn` (ADR-0070 decision 8) and nothing else is kept;
 /// a report with any other kind in it is dropped whole.
-fn record_without_a_claim(st: &AppState, node: &NodeRecord, report: &TripReport) {
+fn record_without_a_claim(
+    st: &AppState,
+    node: &NodeRecord,
+    report: &TripReport,
+    span: &mut TripSpan,
+) {
     if !report.is_segment_only() {
         tracing::debug!(node = %node.node_id, events = report.events.len(), "a node reported a trip with no claim bound, now or before; dropped");
         return;
@@ -421,6 +520,7 @@ fn record_without_a_claim(st: &AppState, node: &NodeRecord, report: &TripReport)
     for event in &report.events {
         if st.tripwires.seen.first_sight(event.id) {
             segment_line(st, node, report.mode, event);
+            span.event(report.mode, event);
         }
     }
 }
@@ -440,8 +540,11 @@ async fn record(
     node: &NodeRecord,
     claim: &NodeClaim,
     report: &TripReport,
-) -> Result<(), ApiError> {
+    span: &mut TripSpan,
+) -> Result<TripResult, ApiError> {
     let rec = &claim.rec;
+    span.claim(rec.uid);
+    span.subject(&rec.subject.id);
     let enforcing = configured == TripMode::Enforce || report.mode == TripMode::Enforce;
     // A segment report always says shadow: it ends nothing, by design, so under enforce it is
     // no sign that policy.traps changed during the claim.
@@ -460,6 +563,7 @@ async fn record(
         if event.kind == TripKind::Segment {
             if st.tripwires.seen.first_sight(event.id) {
                 segment_line(st, node, report.mode, event);
+                span.event(report.mode, event);
             }
             continue;
         }
@@ -483,18 +587,25 @@ async fn record(
             &Who::default(),
             enforcing,
         );
+        span.event(report.mode, event);
         entries.push(TripEntry::of(event, effect));
     }
     // The end first, then the summary (ADR-0069 decision 9's order is `tripped`, then the
     // release): a release never waits on a status write. A failed release still lets the
     // summary be written, and is then the answer.
     let ended = match ending {
-        Some(event) if claim.live => end_claim(st, rec.uid, Tripped::of(event, Timestamp::now()))
-            .await
-            .map(|_| ()),
-        _ => Ok(()),
+        Some(event) if claim.live => {
+            span.decided_by(event);
+            end_claim_traced(st, rec.uid, Tripped::of(event, Timestamp::now()), span)
+                .await
+                .map(Ended::result)
+        }
+        _ => Ok(TripResult::Recorded),
     };
-    fold(st, rec.uid, &entries).await;
+    if !entries.is_empty() {
+        let _status = span.child("mediatore.trip.status");
+        fold(st, rec.uid, &entries).await;
+    }
     ended
 }
 
@@ -1151,6 +1262,128 @@ pub(crate) mod tests {
             "another node's report ends nothing here"
         );
         assert_eq!(r.store.calls().len(), 0, "and nothing is written");
+    }
+
+    #[tokio::test]
+    async fn a_trip_is_exported_as_adr_0069_decision_11_says_and_carries_no_secret_or_workload_target()
+     {
+        // ADR-0069 decisions 11 and 12, ADR-0086: the root span, its three children, one event
+        // per trip event, the instruments; a drawn target and trap exported, a workload's target
+        // never; the canaries planted in the request's headers, a workload target and a refused
+        // body found in nothing exported.
+        use mediatore_testkit::telemetry::{CANARIES, Capture};
+        let cap = Capture::new();
+        let telemetry = cap.telemetry.clone();
+        let r = rig_with(TrapsMode::Enforce, move |st| st.telemetry = telemetry).await;
+        let drawn = event(
+            Uuid::new_v4(),
+            &serde_json::json!({ "kind": "port", "trap": "docker", "target": { "port": 2375 }, "source": "drawn", "containment_ms": 12 }),
+        );
+        // A workload's target that is a bait value, as a host the grammar admits.
+        let workload = event(
+            Uuid::new_v4(),
+            &serde_json::json!({ "kind": "credential", "trap": "aws", "target": { "host": CANARIES[5] }, "source": "workload" }),
+        );
+        let body = report("enforce", &[drawn, workload]).to_string();
+        let bearer = format!("Bearer {}", CANARIES[0]);
+        let resp = raw(
+            &r.st,
+            &r.node,
+            &body,
+            &[
+                ("authorization", bearer.as_str()),
+                ("cookie", CANARIES[9]),
+                (
+                    "traceparent",
+                    "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+                ),
+                ("baggage", "k=hunter2-canary-password"),
+            ],
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        // A refused body that carries a bait value is counted by its code, and nothing of it is
+        // exported.
+        let refused = raw(
+            &r.st,
+            &r.node,
+            &format!("{{\"mode\":\"{}\"}}", CANARIES[3]),
+            &[],
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+
+        let spans = cap.spans();
+        let root = spans
+            .iter()
+            .find(|s| {
+                s.name == "mediatore.trip.report"
+                    && s.attr("mediatore.trip.result") == Some("released")
+            })
+            .expect("the report's span");
+        assert!(
+            root.is_root(),
+            "a fresh root: the caller's traceparent is never read"
+        );
+        assert_ne!(root.trace_id, "0af7651916cd43dd8448eb211c80319c");
+        assert_eq!(root.links, 0);
+        assert_eq!(
+            root.attr("mediatore.claim.uid"),
+            Some(r.rec.uid.to_string().as_str())
+        );
+        assert_eq!(root.attr("mediatore.trip.mode"), Some("enforce"));
+        assert_eq!(
+            root.attr("mediatore.trip.port"),
+            Some("2375"),
+            "the drawn port decided it"
+        );
+        assert_eq!(root.attr("enduser.id"), None, "I-13");
+        for child in [
+            "mediatore.trip.record",
+            "mediatore.trip.release",
+            "mediatore.trip.status",
+        ] {
+            let c = spans.iter().find(|s| s.name == child).expect(child);
+            assert_eq!(c.parent_span_id, root.span_id, "{child}");
+        }
+        assert_eq!(root.events.len(), 2, "one event per trip event");
+        let workload_event = &root.events[1].1;
+        assert!(
+            workload_event
+                .iter()
+                .all(|(k, _)| k != "mediatore.trip.target" && k != "mediatore.trip.trap"),
+            "a workload's target and trap are never exported"
+        );
+        let request = spans
+            .iter()
+            .find(|s| s.name == "request" && s.attr("http.route") == Some("/v1/me/trip"))
+            .expect("the request span");
+        assert!(request.is_root());
+        assert_eq!(request.attr("mediatore.api"), Some("sandbox"));
+        let refusals = cap.points_of("mediatore.trip.reports.refused");
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(
+            refusals[0].labels,
+            vec![(
+                "mediatore.trip.refusal".to_owned(),
+                "invalid_trip".to_owned()
+            )]
+        );
+        assert_eq!(cap.points_of("mediatore.trips").len(), 2);
+        assert_eq!(cap.points_of("mediatore.trip.containment").len(), 1);
+        assert_eq!(cap.points_of("mediatore.trip.release").len(), 1);
+        cap.scan(&CANARIES);
+    }
+
+    #[tokio::test]
+    async fn without_telemetry_the_routers_are_unchanged_and_nothing_is_recorded() {
+        // ADR-0086 decision 2: the trip route answers as before with the handle disabled.
+        let r = rig(TrapsMode::Enforce).await;
+        assert!(!r.st.telemetry.is_enabled());
+        let (status, _, _) = r
+            .post(report("enforce", &[credential_event(Uuid::new_v4())]))
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
     }
 
     #[tokio::test]

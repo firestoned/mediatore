@@ -60,11 +60,13 @@ mod audiences;
 mod classify;
 mod follow;
 pub mod openapi;
+mod telemetry;
 pub mod trapslice;
 mod trip;
 pub mod tripwires;
 pub use audiences::{AudienceCatalogSource, AudienceView, CatalogView};
 pub use classify::{flush as flush_classified, sandbox_authorizer_classified, spawn_flush};
+pub use mediatore_telemetry::Telemetry;
 pub use tripwires::Tripwires;
 
 /// The routes of the sandbox listener, each as its method and its template: what an audit
@@ -198,6 +200,10 @@ pub struct AppState {
     /// `POST /v1/me/trip` and the two bounded tables. [`Tripwires::default`] is `off` with
     /// every class at `report`: the trip route answers `501` and `GET /v1/me` carries no traps.
     pub tripwires: Tripwires,
+    /// Telemetry export (ADR-0086): the request spans and RED metrics of both routers and the
+    /// trip signals of ADR-0069 decision 11. [`Telemetry::disabled`] (no `telemetry` section)
+    /// exports nothing and adds no layer.
+    pub telemetry: Telemetry,
 }
 
 impl AppState {
@@ -1994,12 +2000,14 @@ async fn delete_claim(
 
 /// Router for humans and agents.
 pub fn user_router(state: Shared) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/healthz", get(healthz))
         .route("/.well-known/jwks.json", get(jwks))
         .route("/v1/claims", post(create_claim))
         .route("/v1/claims/{name}", get(get_claim).delete(delete_claim))
-        .route("/v1/claims/{name}/logs", get(read_logs))
+        .route("/v1/claims/{name}/logs", get(read_logs));
+    let telemetry = state.telemetry.clone();
+    telemetry::observed(router, &telemetry, mediatore_telemetry::Api::User)
         .layer(request_trace())
         .with_state(state)
 }
@@ -4125,7 +4133,7 @@ pub(crate) fn honest_role(route: &str) -> Option<classify::Role> {
 /// counts it as `unknown_route` (ADR-0070 decision 3). A known path under another method is
 /// still the router's `405`, and no class.
 pub fn sandbox_router(state: Shared) -> Router {
-    sandbox_routes()
+    let router = sandbox_routes()
         .into_iter()
         .fold(Router::new(), |router, served| {
             router.route(served.path(), served.handler)
@@ -4135,7 +4143,9 @@ pub fn sandbox_router(state: Shared) -> Router {
         .fallback_service(axum::handler::Handler::with_state(
             classify::unknown_route,
             state.clone(),
-        ))
+        ));
+    let telemetry = state.telemetry.clone();
+    telemetry::observed(router, &telemetry, mediatore_telemetry::Api::Sandbox)
         .layer(request_trace())
         .with_state(state)
 }
@@ -4314,6 +4324,7 @@ mod tests {
             limiter: Limiter::new(10),
             dev_mode: true,
             gateways: vec![],
+            telemetry: crate::Telemetry::disabled(),
             inject: BTreeMap::new(),
             inject_port: None,
             audience_catalog: None,

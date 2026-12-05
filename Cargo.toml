@@ -16,6 +16,7 @@ members = [
   "crates/mediatore-guest",
   "crates/mediatore-client",
   "crates/mediatore-testkit",
+  "crates/mediatore-telemetry",
 ]
 
 [workspace.package]
@@ -44,6 +45,7 @@ mediatore-gateway = { path = "crates/mediatore-gateway" }
 mediatore-guest  = { path = "crates/mediatore-guest" }
 mediatore-client = { path = "crates/mediatore-client" }
 mediatore-testkit = { path = "crates/mediatore-testkit" }
+mediatore-telemetry = { path = "crates/mediatore-telemetry" }
 
 # banlieue CRD types (ADR-0002, ADR-0011), pinned to a release tag (banlieue-api on kube's
 # derive feature only, so no `ring` enters this graph). v0.5.0 moved the crate to kube 5 and
@@ -157,6 +159,14 @@ anyhow             = "1"
 tracing            = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 clap               = { version = "4", features = ["derive", "env"] }
+# Telemetry export (ADR-0086, roadmap 15): OTLP over HTTP with protobuf bodies, never gRPC. The
+# exporter's own HTTP clients are off: `mediatore-telemetry` hands it one built on the workspace's
+# reqwest over the broker's SVID (mutual TLS, the collector's SPIFFE ID pinned), so no second
+# reqwest, no tonic and no `ring` enter the graph. Only traces and metrics: no logs signal.
+opentelemetry      = { version = "0.33", default-features = false, features = ["trace", "metrics"] }
+opentelemetry_sdk  = { version = "0.33", default-features = false, features = ["trace", "metrics"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "trace", "metrics"] }
+opentelemetry-http = { version = "0.33", default-features = false }
 
 # http types and body utilities: the egress proxy (ADR-0025) and the test servers
 http           = "1"

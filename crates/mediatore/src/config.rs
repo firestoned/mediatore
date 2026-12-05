@@ -1285,6 +1285,65 @@ pub struct Config {
     /// every class at `report`.
     #[serde(default)]
     pub tripwires: TripwiresSection,
+    /// Telemetry export (ADR-0086, roadmap 15). Absent, the default: nothing is exported, no
+    /// exporter, thread or task exists, and the broker behaves as it did without it (I-11).
+    #[serde(default)]
+    pub telemetry: Option<TelemetrySection>,
+}
+
+/// `telemetry` (ADR-0086 decision 6): OTLP over HTTP with protobuf bodies, to a collector the
+/// broker reaches over mutual TLS with its own SVID and accepts only under
+/// `collector_spiffe_id`. Every key but the first two has a default; any unknown key, a plaintext
+/// endpoint, a missing or refused collector ID and a value out of bounds stop the start.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetrySection {
+    /// `https://host:port` of the collector's OTLP/HTTP receiver; `/v1/traces` and
+    /// `/v1/metrics` are appended. `http://` is refused: there is no plaintext export.
+    pub endpoint: String,
+    /// The collector's SPIFFE ID, in this trust domain, and none of the identities the broker
+    /// trusts for anything else (`/mediatore`, `/gateway...`, `/banlieue/...`, `/spire/...`).
+    pub collector_spiffe_id: String,
+    /// Head sampling of the broker's root spans, 0 to 1 (default 1). Metrics are never sampled.
+    #[serde(default = "default_sampling_ratio")]
+    pub sampling_ratio: f64,
+    /// Finished spans held for export before one is dropped and counted (default 2048,
+    /// 64 to 65536).
+    #[serde(default = "default_telemetry_queue")]
+    pub queue_size: usize,
+    /// Spans in one export (default 512, 16 to 4096, at most `queue_size`).
+    #[serde(default = "default_telemetry_batch")]
+    pub batch_size: usize,
+    /// One export, its capped retries included (default 10, 1 to 30).
+    #[serde(default = "default_export_timeout_secs")]
+    pub export_timeout_secs: u64,
+    /// Seconds between two metric exports (default 60, 10 to 3600).
+    #[serde(default = "default_metrics_interval_secs")]
+    pub metrics_interval_secs: u64,
+    /// Export the subject behind a claim (`enduser.id`) where a signal knows it (default
+    /// `false`, roadmap 15 I-13): the telemetry backend is a lower-trust store than the audit log.
+    #[serde(default)]
+    pub include_subject: bool,
+}
+
+const fn default_sampling_ratio() -> f64 {
+    1.0
+}
+
+const fn default_telemetry_queue() -> usize {
+    2048
+}
+
+const fn default_telemetry_batch() -> usize {
+    512
+}
+
+const fn default_export_timeout_secs() -> u64 {
+    10
+}
+
+const fn default_metrics_interval_secs() -> u64 {
+    60
 }
 
 fn default_listen() -> ListenConfig {
@@ -1798,6 +1857,7 @@ impl Config {
             anyhow::bail!("token.rate_per_minute must be positive");
         }
         cfg.check_logs()?;
+        cfg.telemetry_settings()?;
         if let Some(i) = cfg
             .issuers
             .iter()
@@ -1877,6 +1937,34 @@ impl Config {
     /// `trip` on a class that may not trip: the table refuses it as [`Self::check_tripwires`]
     /// does, so a configuration that was not checked fills no state either. A catalogue or a
     /// slice key that cannot be read or is invalid (ADR-0080 decision 2).
+    /// The `telemetry` section as the exporter's settings, `None` without one (ADR-0086). Every
+    /// refusal of decision 6 is an error here, so `Config::parse` refuses it and the broker does
+    /// not start.
+    pub fn telemetry_settings(&self) -> anyhow::Result<Option<mediatore_telemetry::Settings>> {
+        let Some(t) = &self.telemetry else {
+            return Ok(None);
+        };
+        if self.dev_mode {
+            anyhow::bail!(
+                "telemetry is refused under dev_mode: the export is mutual TLS on the broker's SVID, which dev_mode has none of (ADR-0086 decision 6)"
+            );
+        }
+        let collector =
+            mediatore_telemetry::check_collector_id(&t.collector_spiffe_id, &self.trust_domain)?;
+        let settings = mediatore_telemetry::Settings {
+            endpoint: t.endpoint.clone(),
+            collector,
+            sampling_ratio: t.sampling_ratio,
+            queue_size: t.queue_size,
+            batch_size: t.batch_size,
+            export_timeout: std::time::Duration::from_secs(t.export_timeout_secs),
+            metrics_interval: std::time::Duration::from_secs(t.metrics_interval_secs),
+            include_subject: t.include_subject,
+        };
+        settings.check()?;
+        Ok(Some(settings))
+    }
+
     pub fn tripwires(&self) -> anyhow::Result<Tripwires> {
         let mut wired = Tripwires {
             mode: self.traps_mode(),
@@ -2569,6 +2657,74 @@ fn is_loopback(addr: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A broker outside `dev_mode`, which is where a `telemetry` section may be.
+    const PROD: &str = "trust_domain: sandbox.test\nissuers: []\naudiences: []\nlisten: { user: 0.0.0.0:8080, sandbox: 0.0.0.0:8443 }\nspire:\n  workload_api_socket: unix:///run/spire/sockets/spire-agent.sock\n  entries:\n    class_name: spire-server-spire\n";
+
+    #[test]
+    fn no_telemetry_section_is_off() {
+        // ADR-0086 decision 2: absent, nothing is exported.
+        let cfg = Config::parse(PROD).unwrap();
+        assert!(cfg.telemetry.is_none());
+        assert!(cfg.telemetry_settings().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_telemetry_section_with_its_two_keys_takes_the_defaults() {
+        let cfg = Config::parse(&format!(
+            "{PROD}telemetry:\n  endpoint: https://collector.home.example:4318\n  collector_spiffe_id: spiffe://sandbox.test/telemetry/collector\n"
+        ))
+        .unwrap();
+        let s = cfg.telemetry_settings().unwrap().expect("on");
+        assert_eq!(s.endpoint, "https://collector.home.example:4318");
+        assert_eq!(
+            s.collector.to_string(),
+            "spiffe://sandbox.test/telemetry/collector"
+        );
+        assert!((s.sampling_ratio - 1.0).abs() < f64::EPSILON);
+        assert_eq!((s.queue_size, s.batch_size), (2048, 512));
+        assert_eq!(s.export_timeout.as_secs(), 10);
+        assert_eq!(s.metrics_interval.as_secs(), 60);
+        assert!(!s.include_subject, "the subject is off by default (I-13)");
+    }
+
+    #[test]
+    fn each_refusal_of_adr_0086_decision_6_stops_the_start() {
+        let ok = "  endpoint: https://collector.home.example:4318\n  collector_spiffe_id: spiffe://sandbox.test/telemetry/collector\n";
+        let refused = [
+            // plaintext
+            "  endpoint: http://collector.home.example:4318\n  collector_spiffe_id: spiffe://sandbox.test/telemetry/collector\n".to_owned(),
+            // credentials, a path
+            "  endpoint: https://u:p@collector.home.example:4318\n  collector_spiffe_id: spiffe://sandbox.test/telemetry/collector\n".to_owned(),
+            "  endpoint: https://collector.home.example:4318/v1/traces\n  collector_spiffe_id: spiffe://sandbox.test/telemetry/collector\n".to_owned(),
+            // no collector identity
+            "  endpoint: https://collector.home.example:4318\n".to_owned(),
+            // another trust domain, an identity the broker trusts already
+            "  endpoint: https://collector.home.example:4318\n  collector_spiffe_id: spiffe://other.test/telemetry/collector\n".to_owned(),
+            "  endpoint: https://collector.home.example:4318\n  collector_spiffe_id: spiffe://sandbox.test/mediatore\n".to_owned(),
+            "  endpoint: https://collector.home.example:4318\n  collector_spiffe_id: spiffe://sandbox.test/gateway/authorizer\n".to_owned(),
+            // out of bounds
+            format!("{ok}  sampling_ratio: 2.0\n"),
+            format!("{ok}  queue_size: 10\n"),
+            format!("{ok}  export_timeout_secs: 0\n"),
+            format!("{ok}  metrics_interval_secs: 1\n"),
+            // an unknown key: no `insecure`, no `headers`
+            format!("{ok}  insecure: true\n"),
+            format!("{ok}  headers: {{ authorization: x }}\n"),
+        ];
+        for body in refused {
+            assert!(
+                Config::parse(&format!("{PROD}telemetry:\n{body}")).is_err(),
+                "accepted:\n{body}"
+            );
+        }
+        // dev_mode has no SVID to present.
+        assert!(
+            Config::parse(&format!("{BASE}dev_mode: true\ntelemetry:\n{ok}")).is_err(),
+            "dev_mode"
+        );
+        assert!(Config::parse(&format!("{PROD}telemetry:\n{ok}")).is_ok());
+    }
 
     const BASE: &str = "trust_domain: sandbox.test
 issuers: []

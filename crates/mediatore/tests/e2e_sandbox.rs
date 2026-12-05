@@ -33,6 +33,7 @@ struct Harness {
 fn app_state(idp: &FakeIdp, sandboxes: &Arc<MemorySandboxes>, front_door: bool) -> AppState {
     AppState {
         tripwires: mediatore_api::Tripwires::default(),
+        telemetry: mediatore_api::Telemetry::disabled(),
         inject: std::collections::BTreeMap::new(),
         inject_port: None,
         audience_catalog: None,

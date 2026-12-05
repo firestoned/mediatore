@@ -21,6 +21,8 @@ mediatore-spire.workspace = true
 mediatore-tls.workspace = true
 mediatore-claims.workspace = true
 mediatore-policy.workspace = true
+# ADR-0086: the request spans and the trip signals, through the one telemetry crate.
+mediatore-telemetry.workspace = true
 banlieue-api.workspace = true
 axum.workspace = true
 tower-http.workspace = true

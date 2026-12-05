@@ -195,6 +195,7 @@ fn state(
     let sts = test_sts();
     Arc::new(AppState {
         tripwires,
+        telemetry: mediatore_api::Telemetry::disabled(),
         inject: std::collections::BTreeMap::new(),
         inject_port: None,
         audience_catalog: None,
