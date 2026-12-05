@@ -113,6 +113,7 @@ flowchart LR
     service-mediatore-watcher -->|HTTPS| service-kubernetes-api
     system-notaio -->|HTTPS| service-kubernetes-api
     service-mediatore-watcher -->|HTTPS| service-kubernetes-api
+    service-mediatore-sandbox-api -->|HTTPS| service-kubernetes-api
     service-mediatore-watcher -->|HTTPS| service-kubernetes-api
     system-mediatore -->|HTTPS| service-kubernetes-api
     system-mediatore -->|HTTPS| service-kubernetes-api

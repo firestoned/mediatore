@@ -1,0 +1,10 @@
+# Copyright (c) 2026 Erick Bourgeois, mediatore
+# SPDX-License-Identifier: Apache-2.0
+#
+# The broker's Role in notaio's namespace for the signed trap catalogue (ADR-0080). Only with
+# `tripwires.catalogue.source: bundle`; the `file` source needs no RBAC.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: notaio-system
+resources:
+  - rbac.yaml

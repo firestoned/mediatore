@@ -3,11 +3,13 @@
 
 # ADR-0080: The deployment's trap catalogue read by the broker alone, each claim handed a slice
 
-**Status:** Accepted 2026-11-28; implemented in part 2026-11-28: the `file` source and the
-per-claim slice (`crates/mediatore-api/src/trapslice.rs`, `tripwires.catalogue` in
-`crates/mediatore/src/config.rs`), ADR-0069 decision 4 superseded. **Not built:** the `bundle`
-source signed by notaio (decisions 2 and 3: the kind, the payload type, the Role, the floor),
-which needs a notaio kind that does not exist yet; see *As built* · **Date:** 2026-11-28
+**Status:** Accepted 2026-11-28; implemented 2026-11-28 in part (the `file` source and the
+per-claim slice, `crates/mediatore-api/src/trapslice.rs`, `tripwires.catalogue` in
+`crates/mediatore/src/config.rs`, ADR-0069 decision 4 superseded) and 2026-12-04 in full: the
+`bundle` source signed by notaio (decisions 2 and 3: notaio's `SandboxTrapCatalogue` kind and
+payload type, notaio ADR-0033; the Role `deploy/trap-catalogue/rbac.yaml`; the floor
+`traps/<name>`), see *As built (2026-12-04)*. Amended 2026-12-04 (decision 3: the same version with
+another content is refused within a broker's lifetime only) · **Date:** 2026-11-28
 
 Answers [ADR-0069](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)'s
 open question 2 ("Whether a separate, narrower-read source for the deployment catalogue is worth
@@ -272,7 +274,7 @@ floor. Where the build says more than the text:
   SandboxTrapCatalogue kind signed by notaio"), failing closed rather than starting without the
   catalogue the operator asked for. Its `namespace` and `name` keys are not added until it is
   built; the Role `deploy/trap-catalogue/rbac.yaml` and the floor `traps/<name>` do not exist.
-  Revisit when a notaio release carries the kind.
+  Revisit when a notaio release carries the kind. (Built 2026-12-04: see the next section.)
 - **Never kept, never logged.** The slice is computed per request; the `Debug` of the catalogue
   shows its path and summary only. No deploy manifest changed: the Secrets are mounted by the
   operator's overlay (`docs/guides/deploying.md`).
@@ -299,3 +301,64 @@ which wait on the source; the red-team simulation with slices
 lives in the guest's `draw.rs` and was not run in this change; the kind tier (no manifest
 changed; the single-`resourceNames` Role belongs to the bundle source); the live run under
 `shadow`.
+
+## As built (2026-12-04): the `bundle` source and its floor
+
+Built against notaio ADR-0033, which adds the kind (`SandboxTrapCatalogue`), the payload type
+`application/vnd.firestoned.sandboxtrapcatalogue.bundle.v1+json`, the schema
+`sandbox.firestoned.io/trap-catalogue-bundle/v1`, the verifier `verify_trap_catalogue_bundle` and
+the floor helpers (`next_trap_catalogue_floor`, `trap_catalogue_floor_name`, `check_trap_catalogue`)
+to `sandboxpolicy-bundle`. Where the build says more than the text:
+
+- **Configuration.** `tripwires.catalogue: { source: bundle, namespace, name, slice_key_file }`.
+  `namespace` is notaio's namespace and `name` the `SandboxTrapCatalogue`'s; the broker reads the
+  Secret `<name>-traps`, key `traps.dsse.json`. `namespace` and `name` are refused under
+  `source: file`, `file` under `source: bundle`; the bundle source needs `policy.trusted_keys`
+  (the keys it verifies under) and a cluster client. Each refusal names the key.
+- **The read.** A `get` of that one Secret through the broker's ServiceAccount, at start and then
+  every minute (`RELOAD_EVERY`), from `main.rs`; the Role is `deploy/trap-catalogue/rbac.yaml`,
+  `get` on one `resourceNames` entry in notaio's namespace, bound to `mediatore-system:mediatore`.
+  An envelope larger than 256 KiB is refused unread.
+- **Verification and the floor** are `mediatore_policy::admit_trap_catalogue`: notaio's verifier
+  under the broker's `policy.trusted_keys` and `policy.signatures`, so `hybrid` refuses a catalogue
+  without both of notaio's signatures as it does a policy or audience bundle
+  ([the hybrid signatures](0085-notaios-hybrid-bundle-signatures-an-algorithm-per-key-and-a-signature-requirement.md))
+  (any other payload type refused, a policy or audience
+  bundle included, before the signature is checked; the consumer's bounds checked again), then the
+  subject check (the payload names `namespace`/`name` and was read from `<name>-traps` in that
+  namespace), then notaio's floor rule on the `PolicyFloor` named `traps/<name>` in that namespace,
+  persisted by compare and set before the payload is returned. Only then is the catalogue served.
+  The signed `traps` is notaio's `TrapCatalogue`, turned into mediatore-proto's by its JSON form,
+  whose unknown fields are refused, then validated again by `TrapCatalogue::validate`.
+- **Last good.** At start a refusal (no Secret, a forged or expired bundle, a version below the
+  floor, a catalogue past its bounds) refuses the broker, naming the reason and never an entry.
+  Read again later, any refusal keeps the version served and logs `warn` with the reason; a new
+  content digest is served and logged at `info` with notaio's version; a refresh of the same
+  content (a new `issuedAt`, the same version) changes nothing. An expired bundle is a refusal like
+  any other, so a notaio down for longer than a bundle's lifetime leaves the last good catalogue
+  served and a `warn` each minute.
+- **Decision 3, the same version with another content.** notaio's floor rule, and the
+  `PolicyFloor` that keeps it, hold a version and an incarnation, not a digest. The broker refuses
+  the same version with another content digest against the version it serves, so within one
+  broker's lifetime; across a restart it is not detected. notaio never signs two contents under one
+  version (the version moves with the digest, notaio ADR-0033 decision 4), so such a bundle means a
+  signer misused, which the floor was not going to catch either. Recorded as an accepted residue.
+- **The start line** says `source="bundle" signed=true version=<n> digest=<12 hex>` and the
+  per-list counts; never an entry.
+
+What was proven, hermetically (`make check`): in `crates/mediatore-policy/src/lib.rs`,
+`a_catalogue_bundle_signed_by_an_untrusted_key_or_under_another_payload_type_is_refused`,
+`a_policy_bundle_never_verifies_as_a_catalogue`, `an_older_catalogue_version_is_refused_after_a_restart`
+(a fresh admission over the same store, as a restarted broker does), and the subject and
+placement refusals; in `crates/mediatore-api/src/trapslice.rs`, the bundle source's start refusal,
+a reload keeping the last good catalogue on a forged, older or same-version bundle and serving a
+new one, and notaio's wire form read as mediatore's `TrapCatalogue` for every generator; in
+`crates/mediatore/src/config.rs`, the configuration refusals. On kind, `make kind-e2e-trap-catalogue`
+(`crates/mediatore/tests/live_trap_catalogue.rs`): the broker's own token reads the one Secret
+`deployment-traps` in `notaio-system` through `deploy/trap-catalogue/rbac.yaml` and admits it with
+`secret_key_reader` and `DeploymentCatalogue::from_bundle`; a new version is followed; a policy
+bundle in its place is refused; another Secret, a list and a write are refused; a tenant's
+ServiceAccount is refused the Secret. The Secret there is written by the test with a test key in
+notaio's wire form, so the tier needs no notaio release. Not proven: a Secret that notaio itself
+published, read by a running broker (notaio's `e2e_traps` proves the publishing half), and the
+live run, which need a notaio release carrying ADR-0033 on the cluster.

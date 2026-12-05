@@ -162,7 +162,7 @@ Under policy.traps enforce: the draw at boot, a request carrying bait refused on
 
 ```mermaid
 flowchart TD
-    t1["1. GET /v1/me answers with the claim and traps: the mode enforce and what each denied class does. No catalogue yet: the bundle's traps section waits on notaio, so the draw is made from the seeds, the generated and the derived entries."]
+    t1["1. GET /v1/me answers with the claim and traps: the mode enforce, what each denied class does and, with tripwires.catalogue set, this claim's slice of the deployment's trap catalogue (ADR-0080; from a file or from notaio's signed SandboxTrapCatalogue), never the whole. The draw is made from the seeds, the generated and the derived entries and the slice."]
     t2["2. The guest draws the claim's traps from the OS CSPRNG, redraws every collision, arms its trap listener and the sandbox uid's redirect of the decoy ports and the metadata address to it, and plants the bait in the jail's environment and the sandbox user's home. A guest that cannot arm starts no jail."]
     t3["3. The guest hands the proxy the drawn decoy routes and bait values; the jail starts."]
     t4["4. The hijacked workload sends a bait value in a request to one of its routes; the proxy's matcher finds it before the complete value is forwarded, resets the upstream stream and answers 403 trap."]

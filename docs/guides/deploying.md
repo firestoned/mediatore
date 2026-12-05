@@ -287,6 +287,33 @@ and the previous version is kept. A missing or invalid file or key at start refu
 Rotating the slice key is an edit of its Secret and a restart. Every replica must mount the same
 two Secrets, or one claim gets a different slice per replica.
 
+**Signed by notaio instead** (`source: bundle`): keep only the slice key's Secret and mount, drop
+the catalogue's, and let notaio publish the catalogue as the Secret `<name>-traps` in its own
+namespace (notaio's `SandboxTrapCatalogue`, `NOTAIO_TRAP_CATALOGUE=<name>`). Give the broker its
+one read there, with the `resourceNames` entry and namespace matched to yours:
+
+```sh
+kubectl apply -k deploy/trap-catalogue     # Role mediatore-trap-catalogue in notaio-system: get on deployment-traps
+```
+
+and point the broker's file at it, with notaio's key under `policy.trusted_keys`:
+
+```yaml
+tripwires:
+  catalogue:
+    source: bundle
+    namespace: notaio-system
+    name: deployment
+    slice_key_file: /etc/mediatore-traps-slice/key
+```
+
+The start log then says `source="bundle" signed=true` with notaio's `version`. Apply the Role and
+let notaio publish before the broker restarts with this: a missing Secret, a refused bundle or a
+denied `get` refuses the start, and with `Recreate` and one replica that is an outage. Later
+failures keep the last good catalogue and log at `warn`. The floor `traps/<name>` is kept in the
+store with the policy floors, so a catalogue older than one already served is refused after a
+restart too.
+
 ## 3. Apply, and read the start-up log
 
 ```sh

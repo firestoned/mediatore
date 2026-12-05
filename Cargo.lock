@@ -2060,6 +2060,7 @@ dependencies = [
  "mediatore-testkit",
  "mediatore-tls",
  "regex",
+ "sandboxpolicy-bundle",
  "serde",
  "serde_json",
  "tempfile",

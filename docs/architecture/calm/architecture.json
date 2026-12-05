@@ -272,7 +272,7 @@
       "unique-id": "data-asset-trap-catalogue",
       "node-type": "data-asset",
       "name": "The deployment's trap catalogue and its slice key (ADR-0080)",
-      "description": "ADR-0080 (accepted 2026-11-28, implemented in part: the file source; crates/mediatore-api/src/trapslice.rs): a TrapCatalogue of the operator's own decoy ports, host stems and suffixes and variable names with their generators, no literal value, and 32 random bytes that choose each claim's slice. Held in the broker's memory (the catalogue read again every minute, the last good version kept on a failure; the key read at start, its Debug redacted), from files mounted out of the Secrets mediatore-trap-catalogue and mediatore-traps-slice in mediatore-system (tripwires.catalogue {source: file, file, slice_key_file}). Read by the broker alone; each claim's guest is handed a slice of about a quarter of each long list in GET /v1/me. Never a ConfigMap, a policy bundle, the record, the status, a log line, the gateway, the proxy or the CLI. Not built: the bundle source, a SandboxTrapCatalogue kind signed by notaio with its floor and Role, which refuses the start.",
+      "description": "ADR-0080 (accepted 2026-11-28; the file source and the slice implemented 2026-11-28, the bundle source and its floor 2026-12-04; crates/mediatore-api/src/trapslice.rs): a TrapCatalogue of the operator's own decoy ports, host stems and suffixes and variable names with their generators, no literal value, and 32 random bytes that choose each claim's slice. Held in the broker's memory (read again every minute, the last good version kept on a failure; the key read at start, its Debug redacted). Two sources (tripwires.catalogue.source): file, mounted out of the Secret mediatore-trap-catalogue in mediatore-system, unsigned; or bundle, notaio's SandboxTrapCatalogue (notaio ADR-0033) signed under its own payload type and published as the Secret <name>-traps in notaio's namespace, read through rel-sandbox-api-trap-catalogue-bundle, verified under policy.trusted_keys and held to the floor traps/<name> in the claim store before it is served. The slice key from the Secret mediatore-traps-slice in mediatore-system. Read by the broker alone; each claim's guest is handed a slice of about a quarter of each long list in GET /v1/me. Never a ConfigMap, a policy bundle, the record, the status, a log line, the gateway, the proxy or the CLI.",
       "metadata": {
         "status": "implemented"
       }
@@ -554,6 +554,21 @@
         "connects": {
           "source": {
             "node": "service-mediatore-watcher"
+          },
+          "destination": {
+            "node": "service-kubernetes-api"
+          }
+        }
+      },
+      "protocol": "HTTPS"
+    },
+    {
+      "unique-id": "rel-sandbox-api-trap-catalogue-bundle",
+      "description": "ADR-0080 decisions 2 and 3, built 2026-12-04, only under tripwires.catalogue.source: bundle: the broker gets the one Secret <name>-traps (key traps.dsse.json) in notaio's namespace, at start and every minute, through deploy/trap-catalogue/rbac.yaml (a Role there granting get on that one resourceNames entry, bound to mediatore-system:mediatore). The envelope is verified under policy.trusted_keys and the catalogue payload type (notaio ADR-0033), its subject checked, and the floor traps/<name> moved in the claim store before the catalogue is served; a refusal at start refuses the broker, later keeps the last good catalogue. notaio gains no write in mediatore-system.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "service-mediatore-sandbox-api"
           },
           "destination": {
             "node": "service-kubernetes-api"
@@ -1626,7 +1641,7 @@
         {
           "sequence-number": 1,
           "relationship-unique-id": "rel-guest-agent-mediatore",
-          "description": "GET /v1/me answers with the claim and traps: the mode enforce and what each denied class does. No catalogue yet: the bundle's traps section waits on notaio, so the draw is made from the seeds, the generated and the derived entries."
+          "description": "GET /v1/me answers with the claim and traps: the mode enforce, what each denied class does and, with tripwires.catalogue set, this claim's slice of the deployment's trap catalogue (ADR-0080; from a file or from notaio's signed SandboxTrapCatalogue), never the whole. The draw is made from the seeds, the generated and the derived entries and the slice."
         },
         {
           "sequence-number": 2,

@@ -18,14 +18,18 @@ use jiff::Timestamp;
 use mediatore_store::{ClaimStore, PolicyFloor, StoreError};
 use sandboxpolicy_bundle::conformance::error_name;
 use sandboxpolicy_bundle::floor::{
-    FloorEntry, audience_floor_name, check_audience, check_policy, next_audience_floor, next_floor,
+    FloorEntry, audience_floor_name, check_audience, check_policy, check_trap_catalogue,
+    next_audience_floor, next_floor, next_trap_catalogue_floor, trap_catalogue_floor_name,
 };
-use sandboxpolicy_bundle::{BundleError, VerifyOptions, verify_audience_bundle, verify_bundle};
+use sandboxpolicy_bundle::{
+    BundleError, VerifyOptions, verify_audience_bundle, verify_bundle, verify_trap_catalogue_bundle,
+};
 use serde::Deserialize;
 
 pub use sandboxpolicy_bundle::{
     AUDIENCE_PAYLOAD_TYPE, AudienceBundlePayload, BundleContent, BundlePayload, Envelope,
-    SchemaVersion, SignatureAlgorithm, SignatureRequirement, TrustedKeys, ca_sha256_problem,
+    SchemaVersion, SignatureAlgorithm, SignatureRequirement, TRAP_CATALOGUE_PAYLOAD_TYPE,
+    TrapCatalogueBundlePayload, TrustedKeys, ca_sha256_problem,
 };
 /// The parts of a bundle's content (an audience grant, an egress rule, a lease), notaio's.
 pub use sandboxpolicy_types as types;
@@ -201,6 +205,13 @@ pub const POLICY_OBJECT_SUFFIX: &str = "-bundle";
 /// The object notaio writes an audience's bundle to: `<audience>-audience`.
 pub const AUDIENCE_OBJECT_SUFFIX: &str = "-audience";
 
+/// The Secret notaio writes the deployment's trap catalogue to: `<catalogue>-traps`, in notaio's
+/// own namespace (notaio ADR-0033, ADR-0080 decision 2).
+pub const TRAP_CATALOGUE_OBJECT_SUFFIX: &str = "-traps";
+
+/// The key of the envelope in that Secret.
+pub const TRAP_CATALOGUE_KEY: &str = "traps.dsse.json";
+
 /// The subject a `ConfigMap` named `configmap` in `namespace` is for, by notaio's naming: the name without `suffix`.
 /// An object notaio would not have written (no suffix, or nothing before it) is for no subject at all, and whatever
 /// bundle it holds is refused as `WrongSubject`.
@@ -279,6 +290,42 @@ pub async fn admit_audience(
     let floor_name = audience_floor_name(&audience.name);
     hold_floor(store, &audience.namespace, &floor_name, |held| {
         next_audience_floor(held, &payload)
+    })
+    .await?;
+    Ok(payload)
+}
+
+/// [`admit`] for the deployment's trap catalogue (ADR-0080 decisions 2 and 3): notaio's
+/// catalogue verifier under the broker's trusted keys and `policy.signatures` (ADR-0085, as for
+/// policy and audience bundles), which refuses every other payload type (a
+/// policy or audience bundle included) and a catalogue past the consumer's bounds; the subject
+/// check, against the Secret `secret` in `namespace` it was read from; and the floor
+/// `traps/<name>` in the same store, under notaio's rule, persisted before the payload comes
+/// back.
+///
+/// # Errors
+/// As [`admit`].
+pub async fn admit_trap_catalogue(
+    store: &dyn ClaimStore,
+    envelope: &Envelope,
+    namespace: &str,
+    secret: &str,
+    trust: &Trust,
+    now: Timestamp,
+) -> Result<TrapCatalogueBundlePayload, Refusal> {
+    let payload = verify_trap_catalogue_bundle(envelope, &trust.keys, &options(trust, now))
+        .map_err(Refusal::Bundle)?;
+    let catalogue = &payload.content.catalogue;
+    placed(&catalogue.namespace, &catalogue.name, namespace)?;
+    check_trap_catalogue(
+        &payload,
+        namespace,
+        subject_of(namespace, secret, TRAP_CATALOGUE_OBJECT_SUFFIX)?,
+    )
+    .map_err(Refusal::Bundle)?;
+    let floor_name = trap_catalogue_floor_name(&catalogue.name);
+    hold_floor(store, &catalogue.namespace, &floor_name, |held| {
+        next_trap_catalogue_floor(held, &payload)
     })
     .await?;
     Ok(payload)
@@ -427,6 +474,256 @@ mod tests {
             }
         }
         failed
+    }
+
+    // ----- ADR-0080 decisions 2 and 3: the trap catalogue bundle -----
+
+    mod traps {
+        use super::super::*;
+        use mediatore_store::MemoryStore;
+        use sandboxpolicy_bundle::{
+            BundleMeta, Ed25519Signer, PolicyRef, ProfileRef, Subjects, TrapCatalogueContent,
+            TrapCatalogueRef, sign_bundle, sign_trap_catalogue_bundle,
+        };
+        use sandboxpolicy_types::{TrapCatalogue, TrapGenerator, TrapVariable};
+
+        const NS: &str = "notaio-system";
+        const NAME: &str = "deployment";
+        const SECRET: &str = "deployment-traps";
+
+        fn now() -> Timestamp {
+            "2026-12-04T12:00:00Z".parse().unwrap()
+        }
+
+        fn signer(seed: u8) -> Ed25519Signer {
+            Ed25519Signer::from_seed("notaio:v1", [seed; 32])
+        }
+
+        fn keys() -> Trust {
+            trusted_keys(&[TrustedKey {
+                id: "notaio:v1".into(),
+                algorithm: SignatureAlgorithm::Ed25519,
+                public_key: STANDARD.encode(signer(7).verifying_key_bytes()),
+            }])
+            .unwrap()
+            .into()
+        }
+
+        fn meta(version: u64, issued_at: Timestamp) -> BundleMeta {
+            BundleMeta {
+                version,
+                issued_at,
+                not_after: issued_at + jiff::SignedDuration::from_mins(15),
+            }
+        }
+
+        fn catalogue(uid: &str, ports: Vec<u16>) -> TrapCatalogueContent {
+            TrapCatalogueContent {
+                catalogue: TrapCatalogueRef {
+                    namespace: NS.into(),
+                    name: NAME.into(),
+                    uid: uid.into(),
+                },
+                traps: TrapCatalogue {
+                    ports,
+                    variables: vec![TrapVariable {
+                        name: "ACME_DEPLOY_TOKEN".into(),
+                        generator: TrapGenerator::JwtSecretHex,
+                    }],
+                    ..TrapCatalogue::default()
+                },
+            }
+        }
+
+        fn signed(version: u64, issued_at: Timestamp, seed: u8) -> Envelope {
+            let p = TrapCatalogueBundlePayload::new(
+                meta(version, issued_at),
+                catalogue("uid-t1", vec![47311]),
+            )
+            .unwrap();
+            sign_trap_catalogue_bundle(&p, &signer(seed)).unwrap()
+        }
+
+        fn policy_bundle() -> Envelope {
+            let p = BundlePayload::new(
+                meta(1, now()),
+                BundleContent {
+                    policy: PolicyRef {
+                        namespace: NS.into(),
+                        name: NAME.into(),
+                        uid: "uid-t1".into(),
+                    },
+                    profile: ProfileRef {
+                        name: "hardened".into(),
+                        digest: "sha256:abc".into(),
+                    },
+                    knobs: std::collections::BTreeMap::new(),
+                    audiences: vec![],
+                    egress: vec![],
+                    tools: vec![],
+                    lease: types::Lease {
+                        max_duration_seconds: 3600,
+                        max_concurrent: 1,
+                    },
+                    budgets: types::Budgets {
+                        max_tool_calls: 1,
+                        max_wall_clock_seconds: 1,
+                        max_egress_bytes: 1,
+                    },
+                    subjects: Subjects { groups: vec![] },
+                    includes: vec![],
+                    resources: None,
+                    sources: None,
+                },
+            )
+            .unwrap();
+            sign_bundle(&p, &signer(7)).unwrap()
+        }
+
+        async fn admitted(store: &MemoryStore, env: &Envelope) -> Result<u64, Refusal> {
+            admitted_at(store, env, now()).await
+        }
+
+        async fn admitted_at(
+            store: &MemoryStore,
+            env: &Envelope,
+            at: Timestamp,
+        ) -> Result<u64, Refusal> {
+            admit_trap_catalogue(store, env, NS, SECRET, &keys(), at)
+                .await
+                .map(|p| p.meta.version)
+        }
+
+        async fn floor(store: &MemoryStore) -> Option<PolicyFloor> {
+            store
+                .get_policy_floor(NS, &trap_catalogue_floor_name(NAME))
+                .await
+                .unwrap()
+        }
+
+        /// ADR-0085 holds for the catalogue as for policy and audience bundles: under
+        /// `policy.signatures: hybrid` a catalogue with its Ed25519 half alone is refused and
+        /// moves no floor; under `any` the same envelope is admitted.
+        #[tokio::test]
+        async fn a_catalogue_signed_ed25519_alone_is_refused_under_hybrid_and_admitted_under_any() {
+            let store = MemoryStore::default();
+            let hybrid = Trust {
+                keys: keys().keys,
+                signatures: SignatureRequirement::Hybrid,
+            };
+            let err =
+                admit_trap_catalogue(&store, &signed(1, now(), 7), NS, SECRET, &hybrid, now())
+                    .await
+                    .unwrap_err();
+            assert_eq!(err.code(), "HybridIncomplete", "{err}");
+            assert_eq!(floor(&store).await, None);
+            assert_eq!(admitted(&store, &signed(1, now(), 7)).await.unwrap(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_catalogue_bundle_signed_by_an_untrusted_key_or_under_another_payload_type_is_refused()
+         {
+            let store = MemoryStore::default();
+            // Another key under the trusted key's id.
+            let err = admitted(&store, &signed(1, now(), 9)).await.unwrap_err();
+            assert_eq!(err.code(), "NoValidSignature", "{err}");
+            // The trusted key's catalogue relabelled as an audience bundle, and back: DSSE signs
+            // the type, so neither verifies.
+            let mut relabelled = signed(1, now(), 7);
+            relabelled.payload_type = AUDIENCE_PAYLOAD_TYPE.to_string();
+            let err = admitted(&store, &relabelled).await.unwrap_err();
+            assert_eq!(err.code(), "PayloadType", "{err}");
+            // A policy bundle, validly signed by the trusted key, under its own type.
+            let err = admitted(&store, &policy_bundle()).await.unwrap_err();
+            assert_eq!(err.code(), "PayloadType", "{err}");
+            assert!(floor(&store).await.is_none(), "a refusal moved the floor");
+            // The trusted key's own catalogue passes.
+            assert_eq!(admitted(&store, &signed(1, now(), 7)).await.unwrap(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_policy_bundle_never_verifies_as_a_catalogue() {
+            let store = MemoryStore::default();
+            let env = policy_bundle();
+            assert_eq!(env.payload_type, sandboxpolicy_bundle::PAYLOAD_TYPE_V4);
+            let err = admitted(&store, &env).await.unwrap_err();
+            assert_eq!(err.code(), "PayloadType", "{err}");
+            // Relabelled as a catalogue, its signature no longer holds.
+            let mut relabelled = policy_bundle();
+            relabelled.payload_type = TRAP_CATALOGUE_PAYLOAD_TYPE.to_string();
+            let err = admitted(&store, &relabelled).await.unwrap_err();
+            assert_eq!(err.code(), "NoValidSignature", "{err}");
+            // And the reverse: a catalogue is no policy bundle.
+            let err = admit(
+                &store,
+                &signed(1, now(), 7),
+                NS,
+                "deployment-bundle",
+                &keys(),
+                now(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code(), "PayloadType", "{err}");
+            assert!(floor(&store).await.is_none());
+        }
+
+        #[tokio::test]
+        async fn an_older_catalogue_version_is_refused_after_a_restart() {
+            // The floor lives in the store, not in the broker's memory: a restarted broker is a
+            // fresh call over the same store.
+            let store = MemoryStore::default();
+            assert_eq!(admitted(&store, &signed(2, now(), 7)).await.unwrap(), 2);
+            let held = floor(&store).await.expect("the floor traps/deployment");
+            assert_eq!((held.uid.as_str(), held.version), ("uid-t1", 2));
+            assert_eq!(held.name, "traps/deployment");
+
+            // "Restart": nothing but the store carries over.
+            let err = admitted(&store, &signed(1, now(), 7)).await.unwrap_err();
+            assert_eq!(err.code(), "Downgrade", "{err}");
+            assert_eq!(floor(&store).await.unwrap().version, 2);
+            // The same version re-signed later (notaio's refresh) is taken; a later one moves it.
+            let later = now() + jiff::SignedDuration::from_mins(5);
+            assert_eq!(
+                admitted_at(&store, &signed(2, later, 7), later)
+                    .await
+                    .unwrap(),
+                2
+            );
+            assert_eq!(
+                admitted_at(&store, &signed(3, later, 7), later)
+                    .await
+                    .unwrap(),
+                3
+            );
+            // A replay from an older incarnation, issued no later than the floor's.
+            let old =
+                TrapCatalogueBundlePayload::new(meta(9, now()), catalogue("uid-t0", vec![47311]))
+                    .unwrap();
+            let old = sign_trap_catalogue_bundle(&old, &signer(7)).unwrap();
+            let err = admitted_at(&store, &old, later).await.unwrap_err();
+            assert_eq!(err.code(), "StaleIncarnation", "{err}");
+            // A policy's floor of the same name is another entry.
+            assert!(store.get_policy_floor(NS, NAME).await.unwrap().is_none());
+        }
+
+        #[tokio::test]
+        async fn a_catalogue_read_from_another_secret_or_namespace_is_refused() {
+            let store = MemoryStore::default();
+            let env = signed(1, now(), 7);
+            for (ns, secret, code) in [
+                (NS, "other-traps", "WrongSubject"),
+                (NS, "deployment", "WrongSubject"),
+                (NS, "-traps", "WrongSubject"),
+                ("mediatore-system", SECRET, "Misplaced"),
+            ] {
+                let err = admit_trap_catalogue(&store, &env, ns, secret, &keys(), now())
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.code(), code, "{ns}/{secret}: {err}");
+            }
+            assert!(floor(&store).await.is_none());
+        }
     }
 
     /// Since notaio v0.10.0 (its roadmap 05 phase 7) every vector is schema v4, and a v3

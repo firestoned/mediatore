@@ -23,6 +23,12 @@ path = "tests/live_entra.rs"
 name = "jail_exec_live"
 path = "tests/jail_exec_live.rs"
 
+# ADR-0080: the broker's read of notaio's trap catalogue Secret, against kind
+# (`make kind-e2e-trap-catalogue`).
+[[test]]
+name = "live_trap_catalogue"
+path = "tests/live_trap_catalogue.rs"
+
 [[bin]]
 name = "mediatore"
 path = "src/main.rs"

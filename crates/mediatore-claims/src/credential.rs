@@ -227,6 +227,43 @@ impl CredentialReader for KubeSecrets {
     }
 }
 
+/// Reads one key of one Secret, for the deployment's trap catalogue under
+/// `tripwires.catalogue.source: bundle` (ADR-0080 decision 2): a `get` of `name` in `namespace`,
+/// which the Role `deploy/trap-catalogue/rbac.yaml` grants on that one name and nothing else.
+/// `Ok(None)` when the Secret or the key is absent. The error names the Secret and the reason,
+/// never its content.
+pub type SecretKeyReader = Arc<
+    dyn Fn() -> futures::future::BoxFuture<'static, Result<Option<Vec<u8>>, String>> + Send + Sync,
+>;
+
+/// A [`SecretKeyReader`] over `client`.
+#[must_use]
+pub fn secret_key_reader(
+    client: Client,
+    namespace: &str,
+    name: &str,
+    key: &str,
+) -> SecretKeyReader {
+    let api = Api::<KubeSecret>::namespaced(client, namespace);
+    let (namespace, name, key) = (namespace.to_string(), name.to_string(), key.to_string());
+    Arc::new(move || {
+        let (api, namespace, name, key) =
+            (api.clone(), namespace.clone(), name.clone(), key.clone());
+        Box::pin(async move {
+            match api.get_opt(&name).await {
+                Ok(secret) => Ok(secret
+                    .and_then(|s| s.data)
+                    .and_then(|mut d| d.remove(&key))
+                    .map(|b| b.0)),
+                Err(kube::Error::Api(e)) if e.code == 403 || e.code == 401 => Err(format!(
+                    "the broker may not get Secret {namespace}/{name}: apply deploy/trap-catalogue/rbac.yaml there"
+                )),
+                Err(e) => Err(format!("reading Secret {namespace}/{name}: {e}")),
+            }
+        })
+    })
+}
+
 /// KV v2 in the platform's `OpenBao`, read with the broker's own login (ADR-0015).
 pub struct OpenBaoKv {
     client: mediatore_openbao::Client,
