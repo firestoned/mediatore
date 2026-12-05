@@ -98,7 +98,7 @@ policy:
     - { id: "notaio:v1", public_key: "<base64 Ed25519 public key>" }
     # notaio signing hybrid (its ADR-0030): its ML-DSA-65 key too, named as such
     - { id: "notaio-mldsa:v1", algorithm: ml-dsa-65, public_key: "<base64 ML-DSA-65 public key>" }
-  signatures: any                # any (the default) | hybrid: both signatures required (ADR-0085)
+  signatures: hybrid             # hybrid (the default): both signatures required | any (ADR-0085)
   namespaces: [sandboxes]        # default: sandboxes.namespace (no default once sandboxes.namespaces is set)
   egress: shadow                 # a bundle's direct egress at the gateway: shadow | enforce
   audiences: shadow              # the bundle as the source of a claim's audiences: shadow | enforce
@@ -111,15 +111,21 @@ has been re-signed, then drop the old one. A key that is not a key of its `algor
 does not name, or an id listed twice, stops the start.
 
 **Hybrid signatures** ([ADR-0085](../adr/0085-notaios-hybrid-bundle-signatures-an-algorithm-per-key-and-a-signature-requirement.md)).
-Once notaio signs each bundle with Ed25519 and ML-DSA-65 (its ADR-0030), turn it on here in
-two restarts, in this order:
+`signatures: hybrid` is the default since the release that pins notaio v0.13.0, whose
+verifier requires both halves by default and whose controller signs every bundle with
+Ed25519 and ML-DSA-65 (its ADR-0030). A bundle with either half missing, forged or under an
+untrusted key is refused as `HybridIncomplete`, so a forger needs both an Ed25519 and an
+ML-DSA-65 forgery. `hybrid` without a trusted key of each algorithm stops the start.
 
-1. Add notaio's ML-DSA-65 key with `algorithm: ml-dsa-65` and leave `signatures: any`.
-   Nothing that was admitted is refused; the start logs both keys with their algorithms.
-2. When every bundle in the watched namespaces carries both signatures, set
-   `signatures: hybrid`. A bundle with either half missing, forged or under an untrusted
-   key is then refused as `HybridIncomplete`, so a forger needs both an Ed25519 and an
-   ML-DSA-65 forgery. `hybrid` without a trusted key of each algorithm stops the start.
+**Upgrading from a release that defaulted to `any`.** A `policy` section that lists
+notaio's Ed25519 key alone and leaves `signatures` out stops the start after the upgrade.
+Before upgrading, either add notaio's ML-DSA-65 key with `algorithm: ml-dsa-65` (once
+notaio signs hybrid, which notaio v0.13.0 requires), or write `signatures: any` to keep one
+signature enough for now. The safe order is two restarts: first, on the old release, add
+the ML-DSA-65 key and write `signatures: any`, so nothing that was admitted is refused and
+the start logs both keys with their algorithms; then upgrade, and once every bundle in the
+watched namespaces carries both signatures remove the `signatures: any` line, so the
+default applies.
 
 While any broker runs `hybrid`, do not take notaio back to Ed25519 alone: every bundle it
 signs would be refused, and policies stop resolving as their bundles expire. Return the

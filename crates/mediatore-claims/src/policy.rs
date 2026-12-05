@@ -787,7 +787,7 @@ mod tests {
             .iter()
             .map(|k| TrustedKey {
                 id: k.key_id.clone(),
-                algorithm: mediatore_policy::SignatureAlgorithm::Ed25519,
+                algorithm: k.algorithm,
                 public_key: k.public_key.clone(),
             })
             .collect();
@@ -827,9 +827,14 @@ mod tests {
     fn rig() -> Rig {
         let suite = suite();
         let store = Arc::new(MemoryStore::default());
+        // notaio's suite is signed hybrid since v0.13.0, its verdicts under the broker's
+        // default requirement (ADR-0085).
         let reflector = BundleReflector::new(
             store.clone(),
-            keys(&suite).into(),
+            mediatore_policy::Trust {
+                keys: keys(&suite),
+                signatures: mediatore_policy::SignatureRequirement::Hybrid,
+            },
             vec![suite.policy.namespace.clone()],
         );
         Rig {
@@ -1238,7 +1243,7 @@ mod tests {
         let before = r.floor().await.expect("a floor");
         for (name, code) in [
             ("refused-untrusted-key", "NoValidSignature"),
-            ("refused-forged-signature", "NoValidSignature"),
+            ("refused-forged-signature", "HybridIncomplete"),
             ("refused-digest-mismatch", "DigestMismatch"),
             ("refused-malformed", "Malformed"),
         ] {

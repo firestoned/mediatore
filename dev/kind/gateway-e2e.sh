@@ -64,7 +64,7 @@ TD=${3:?trust domain}
 EK_PEM=${4:?ek pem}
 EK_HASH=$(tr -d '\n' < "${5:?ek hash file}")
 DEST_CA_PEM=${6:?destination ca pem}
-# Set: the ADR-0030 stages, with notaio's key in <state dir>/notaio/public-key.txt.
+# Set: the ADR-0030 stages, with notaio's keys in <state dir>/notaio/public-key.txt and mldsa-public-key.txt.
 POLICY_STATE=${7:-}
 # `audiences`: the ADR-0055 stage after them (needs the state dir).
 AUDIENCES=${8:-}
@@ -97,6 +97,7 @@ FRESH_SECS=5
 STALE_SECS=120
 
 command -v jq >/dev/null || { echo "jq is required" >&2; exit 1; }
+[ -z "$POLICY_STATE" ] || [ -f "$POLICY_STATE/notaio/mldsa-public-key.txt" ] || { echo "no $POLICY_STATE/notaio/mldsa-public-key.txt: run make kind-notaio first" >&2; exit 1; }
 [ -z "$POLICY_STATE" ] || [ -f "$POLICY_STATE/notaio/public-key.txt" ] || { echo "no $POLICY_STATE/notaio/public-key.txt: run make kind-notaio first" >&2; exit 1; }
 
 say()  { printf '\n\033[1m== %s\033[0m\n' "$*"; }
@@ -300,8 +301,10 @@ YAML
 # ADR-0030: the broker's configuration with a `policy` section trusting notaio's key, the
 # bundles read from this namespace, the switch as given; applied and the broker restarted.
 broker_policy_config() { # <shadow|enforce> [watched namespaces] [further lines of the section]
-  local key_id public_key
+  local key_id public_key ml_key_id ml_public_key
   read -r key_id public_key < "$POLICY_STATE/notaio/public-key.txt"
+  # notaio signs hybrid; the broker requires both halves by default (ADR-0085).
+  read -r ml_key_id ml_public_key < "$POLICY_STATE/notaio/mldsa-public-key.txt"
   {
     if [ -n "${BUNDLES_MODE:-}" ]; then
       # ADR-0055 decision 8: under `bundles` the file lists no audience.
@@ -309,7 +312,7 @@ broker_policy_config() { # <shadow|enforce> [watched namespaces] [further lines 
     else
       cat dev/kind/broker/mediatore.yaml
     fi
-    printf 'policy:\n  trusted_keys:\n    - { id: "%s", public_key: "%s" }\n  namespaces: [%s]\n  egress: %s\n' "$key_id" "$public_key" "${2:-$NS}" "$1"
+    printf 'policy:\n  trusted_keys:\n    - { id: "%s", public_key: "%s" }\n    - { id: "%s", algorithm: ml-dsa-65, public_key: "%s" }\n  namespaces: [%s]\n  egress: %s\n' "$key_id" "$public_key" "$ml_key_id" "$ml_public_key" "${2:-$NS}" "$1"
     [ -n "${3:-}" ] && printf '%s\n' "$3"
   } > "$FILES/mediatore.yaml"
   "${K[@]}" -n "$BROKER_NS" create configmap mediatore-config --from-file=mediatore.yaml="$FILES/mediatore.yaml" \

@@ -751,11 +751,12 @@ pub struct PolicySection {
     /// cluster. List two versions of the key while notaio re-signs during a rotation.
     #[serde(default)]
     pub trusted_keys: Vec<mediatore_policy::TrustedKey>,
-    /// Which signatures a bundle must carry (ADR-0085 decision 2): `any` (the default), one
-    /// valid signature from a trusted key, or `hybrid`, a valid Ed25519 **and** a valid
-    /// ML-DSA-65 signature, each from a trusted key. `hybrid` needs a trusted key of each
-    /// algorithm, or the start is refused. Policy and audience bundles alike.
-    #[serde(default)]
+    /// Which signatures a bundle must carry (ADR-0085 decision 2): `hybrid` (the default since
+    /// notaio v0.13.0), a valid Ed25519 **and** a valid ML-DSA-65 signature, each from a
+    /// trusted key, or `any`, one valid signature from a trusted key. `hybrid` needs a trusted
+    /// key of each algorithm, or the start is refused. Policy and audience bundles alike. The
+    /// default is written here, not inherited from notaio's, so a notaio release never moves it.
+    #[serde(default = "hybrid_signatures")]
     pub signatures: mediatore_policy::SignatureRequirement,
     /// Namespaces whose bundle `ConfigMap`s are read (decision 3). Empty means
     /// `[sandboxes.namespace]`, filled in at load.
@@ -806,6 +807,11 @@ pub struct PolicySection {
     /// the guest with the mode. An unknown class or value does not start.
     #[serde(default)]
     pub traps_denied: DeniedSwitches,
+}
+
+/// `policy.signatures` when left out (ADR-0085): both halves of notaio's hybrid signature.
+fn hybrid_signatures() -> mediatore_policy::SignatureRequirement {
+    mediatore_policy::SignatureRequirement::Hybrid
 }
 
 /// The `tripwires` section (ADR-0070 decision 7): what each class decided past the jail does,
@@ -3700,6 +3706,15 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
             .clone()
     }
 
+    /// notaio's two keys as a `trusted_keys` flow list, Ed25519 then ML-DSA-65: what a
+    /// `policy` section needs under the default `signatures: hybrid` (ADR-0085).
+    fn trusted_keys() -> String {
+        let (ed, ml) = hybrid_conformance_keys();
+        format!(
+            "[{{ id: \"notaio:v1\", public_key: \"{ed}\" }}, {{ id: \"notaio-mldsa:v1\", algorithm: ml-dsa-65, public_key: \"{ml}\" }}]"
+        )
+    }
+
     fn with_policy(policy: &str) -> anyhow::Result<Config> {
         Config::parse(&format!("{BASE}dev_mode: true\n{policy}"))
     }
@@ -3711,17 +3726,22 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
 
     #[test]
     fn the_policy_section_takes_keys_and_defaults_to_the_sandbox_namespace() {
-        let k = conformance_key();
+        let (k, ml) = hybrid_conformance_keys();
         let cfg = with_policy(&format!(
-            "sandboxes: {{ namespace: team-a }}\npolicy:\n  trusted_keys:\n    - {{ id: \"notaio:v1\", public_key: \"{k}\" }}\n    - {{ id: \"notaio:v2\", public_key: \"{k}\" }}\n"
+            "sandboxes: {{ namespace: team-a }}\npolicy:\n  trusted_keys:\n    - {{ id: \"notaio:v1\", public_key: \"{k}\" }}\n    - {{ id: \"notaio:v2\", public_key: \"{k}\" }}\n    - {{ id: \"notaio-mldsa:v1\", algorithm: ml-dsa-65, public_key: \"{ml}\" }}\n"
         ))
         .unwrap();
         let p = cfg.policy.unwrap();
-        assert_eq!(p.trusted_keys.len(), 2, "two versions during a rotation");
+        assert_eq!(
+            p.trusted_keys.len(),
+            3,
+            "two Ed25519 versions during a rotation"
+        );
         assert_eq!(p.namespaces, ["team-a"]);
 
         let cfg = with_policy(&format!(
-            "policy:\n  trusted_keys: [{{ id: \"notaio:v1\", public_key: \"{k}\" }}]\n  namespaces: [sandboxes, team-b]\n"
+            "policy:\n  trusted_keys: {}\n  namespaces: [sandboxes, team-b]\n",
+            trusted_keys()
         ))
         .unwrap();
         assert_eq!(cfg.policy.unwrap().namespaces, ["sandboxes", "team-b"]);
@@ -3730,8 +3750,8 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
     #[test]
     fn the_policy_egress_switch_defaults_to_shadow_and_refuses_a_misspelling() {
         use mediatore_claims::policy::EgressMode;
-        let k = conformance_key();
-        let keys = format!("  trusted_keys: [{{ id: \"notaio:v1\", public_key: \"{k}\" }}]\n");
+        let k = trusted_keys();
+        let keys = format!("  trusted_keys: {k}\n");
         let default = with_policy(&format!("policy:\n{keys}")).unwrap();
         assert_eq!(default.policy.unwrap().egress, EgressMode::Shadow);
         let on = with_policy(&format!("policy:\n{keys}  egress: enforce\n")).unwrap();
@@ -3743,8 +3763,8 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
     #[test]
     fn the_policy_audiences_switch_defaults_to_shadow_and_is_independent_of_the_egress_switch() {
         use mediatore_claims::policy::EgressMode;
-        let k = conformance_key();
-        let keys = format!("  trusted_keys: [{{ id: \"notaio:v1\", public_key: \"{k}\" }}]\n");
+        let k = trusted_keys();
+        let keys = format!("  trusted_keys: {k}\n");
         let default = with_policy(&format!("policy:\n{keys}"))
             .unwrap()
             .policy
@@ -3765,8 +3785,8 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
     #[test]
     fn the_policy_follow_switch_defaults_to_shadow_and_refuses_an_unknown_value() {
         use mediatore_claims::policy::EgressMode;
-        let k = conformance_key();
-        let keys = format!("  trusted_keys: [{{ id: \"notaio:v1\", public_key: \"{k}\" }}]\n");
+        let k = trusted_keys();
+        let keys = format!("  trusted_keys: {k}\n");
         let default = with_policy(&format!("policy:\n{keys}"))
             .unwrap()
             .policy
@@ -3786,8 +3806,8 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
     #[test]
     fn the_policy_eligibility_switch_defaults_to_off_and_enforce_does_not_start() {
         use mediatore_claims::eligibility::EligibilityMode;
-        let k = conformance_key();
-        let keys = format!("  trusted_keys: [{{ id: \"notaio:v1\", public_key: \"{k}\" }}]\n");
+        let k = trusted_keys();
+        let keys = format!("  trusted_keys: {k}\n");
         let default = with_policy(&format!("policy:\n{keys}"))
             .unwrap()
             .policy
@@ -3820,8 +3840,10 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
 
     #[test]
     fn a_bad_policy_section_refuses_the_start() {
-        let k = conformance_key();
+        let (k, m) = hybrid_conformance_keys();
         let key = format!("{{ id: \"notaio:v1\", public_key: \"{k}\" }}");
+        let ml =
+            format!("{{ id: \"notaio-mldsa:v1\", algorithm: ml-dsa-65, public_key: \"{m}\" }}");
         for (policy, why) in [
             ("policy: { trusted_keys: [] }\n".to_string(), "must list"),
             (
@@ -3833,15 +3855,15 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
                 "is 32 bytes, not 3",
             ),
             (
-                format!("policy: {{ trusted_keys: [{key}, {key}] }}\n"),
+                format!("policy: {{ trusted_keys: [{key}, {key}, {ml}] }}\n"),
                 "twice",
             ),
             (
-                format!("policy: {{ trusted_keys: [{key}], namespaces: [Team_A] }}\n"),
+                format!("policy: {{ trusted_keys: [{key}, {ml}], namespaces: [Team_A] }}\n"),
                 "namespace name",
             ),
             (
-                format!("policy: {{ trusted_keys: [{key}], namespaces: [a, a] }}\n"),
+                format!("policy: {{ trusted_keys: [{key}, {ml}], namespaces: [a, a] }}\n"),
                 "listed twice",
             ),
         ] {
@@ -3868,7 +3890,8 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
         )
     }
 
-    /// ADR-0085: an algorithm per key (Ed25519 when left out) and `signatures`, `any` by default.
+    /// ADR-0085: an algorithm per key (Ed25519 when left out) and `signatures`, `hybrid` by
+    /// default since notaio v0.13.0 made `Hybrid` its own default.
     #[test]
     fn the_policy_section_reads_an_algorithm_per_key_and_a_signature_requirement() {
         use mediatore_policy::{SignatureAlgorithm, SignatureRequirement};
@@ -3877,26 +3900,44 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
         let ml_key =
             format!("{{ id: \"notaio-mldsa:v1\", algorithm: ml-dsa-65, public_key: \"{ml}\" }}");
 
-        let cfg = with_policy(&format!("policy: {{ trusted_keys: [{ed_key}] }}\n")).unwrap();
-        let p = cfg.policy.unwrap();
-        assert_eq!(p.signatures, SignatureRequirement::Any);
-        assert_eq!(p.trusted_keys[0].algorithm, SignatureAlgorithm::Ed25519);
-
-        // Step 1 of the rollout (decision 4): the ML-DSA-65 key trusted, one signature enough.
+        // The default: both halves required, so both keys are trusted.
         let cfg = with_policy(&format!(
             "policy: {{ trusted_keys: [{ed_key}, {ml_key}] }}\n"
         ))
         .unwrap();
         let p = cfg.policy.unwrap();
-        assert_eq!(p.signatures, SignatureRequirement::Any);
+        assert_eq!(p.signatures, SignatureRequirement::Hybrid);
+        assert_eq!(p.trusted_keys[0].algorithm, SignatureAlgorithm::Ed25519);
         assert_eq!(p.trusted_keys[1].algorithm, SignatureAlgorithm::MlDsa65);
 
-        // Step 2: both halves required.
+        // `any`, said out loud: one valid signature from a trusted key is enough.
         let cfg = with_policy(&format!(
-            "policy: {{ trusted_keys: [{ed_key}, {ml_key}], signatures: hybrid }}\n"
+            "policy: {{ trusted_keys: [{ed_key}, {ml_key}], signatures: any }}\n"
         ))
         .unwrap();
-        assert_eq!(cfg.policy.unwrap().signatures, SignatureRequirement::Hybrid);
+        assert_eq!(cfg.policy.unwrap().signatures, SignatureRequirement::Any);
+    }
+
+    /// ADR-0085, the default moved with notaio v0.13.0: notaio's Ed25519 key alone, with no
+    /// `signatures`, refuses the start; the same key under `signatures: any` still starts.
+    #[test]
+    fn an_ed25519_key_alone_refuses_the_start_unless_signatures_is_any() {
+        use mediatore_policy::SignatureRequirement;
+        let (ed, _) = hybrid_conformance_keys();
+        let ed_key = format!("{{ id: \"notaio:v1\", public_key: \"{ed}\" }}");
+        let err = format!(
+            "{:#}",
+            with_policy(&format!("policy: {{ trusted_keys: [{ed_key}] }}\n")).unwrap_err()
+        );
+        assert!(
+            err.contains("none is ml-dsa-65") && err.contains("ADR-0085"),
+            "{err}"
+        );
+        let cfg = with_policy(&format!(
+            "policy: {{ trusted_keys: [{ed_key}], signatures: any }}\n"
+        ))
+        .unwrap();
+        assert_eq!(cfg.policy.unwrap().signatures, SignatureRequirement::Any);
     }
 
     #[test]
@@ -4402,12 +4443,12 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
 
     #[test]
     fn the_policy_namespaces_have_no_default_once_the_map_is_set() {
-        let k = conformance_key();
+        let k = trusted_keys();
         let err = refused(&format!(
-            "sandboxes:\n  namespaces:\n    team-a: {{ groups: [G] }}\npolicy:\n  trusted_keys: [{{ id: \"notaio:v1\", public_key: \"{k}\" }}]\n"
+            "sandboxes:\n  namespaces:\n    team-a: {{ groups: [G] }}\npolicy:\n  trusted_keys: {k}\n"
         ));
         assert!(err.contains("policy.namespaces must list"), "{err}");
-        let cfg = with(&format!("sandboxes:\n  namespaces:\n    team-a: {{ groups: [G] }}\npolicy:\n  trusted_keys: [{{ id: \"notaio:v1\", public_key: \"{k}\" }}]\n  namespaces: [team-a]\n")).unwrap();
+        let cfg = with(&format!("sandboxes:\n  namespaces:\n    team-a: {{ groups: [G] }}\npolicy:\n  trusted_keys: {k}\n  namespaces: [team-a]\n")).unwrap();
         assert_eq!(cfg.policy.unwrap().namespaces, ["team-a"]);
     }
 
@@ -4641,8 +4682,8 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
     /// A `policy` section reading `watched`, with `rest` appended under it (two-space indent).
     fn policy_reading(watched: &str, rest: &str) -> String {
         format!(
-            "policy:\n  trusted_keys: [{{ id: \"notaio:v1\", public_key: \"{}\" }}]\n  namespaces: [{watched}]\n{rest}",
-            conformance_key()
+            "policy:\n  trusted_keys: {}\n  namespaces: [{watched}]\n{rest}",
+            trusted_keys()
         )
     }
 
@@ -4699,8 +4740,8 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
         );
         // The default watched namespace (filled in at load) counts as watched.
         let cfg = with(&format!(
-            "policy:\n  trusted_keys: [{{ id: \"notaio:v1\", public_key: \"{}\" }}]\n  sources:\n    pool-ns: {{ namespaces: [sandboxes] }}\n",
-            conformance_key()
+            "policy:\n  trusted_keys: {}\n  sources:\n    pool-ns: {{ namespaces: [sandboxes] }}\n",
+            trusted_keys()
         ))
         .unwrap();
         assert_eq!(cfg.policy_sources().sources_of("pool-ns"), ["sandboxes"]);

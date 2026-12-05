@@ -27,7 +27,7 @@ Every value in the example is a placeholder.
 | `store` | `retention_secs` (at 900 or less the `no_record` tripwire class is not judged), `node_grace_secs`, `sealing` (`key_file` or `transit`) | [The store and the sealing](store-and-sealing.md) |
 | `token` | `rate_per_minute`: the per-claim limit on `POST /v1/token` | [Broker API](broker-api.md) |
 | `logs` | `enabled` (default `false`), `max_bytes` (the newest output kept per claim, 64 KiB to 4 MiB, default 1 MiB), `retention_secs` (default `store.retention_secs`): the workload output ring, written only for a sandbox that opted in with `workload.logs` | [The store and the sealing](store-and-sealing.md), [the store guide](../guides/the-store.md#workload-output) |
-| `policy` | `trusted_keys[]` (each with an `algorithm`, `ed25519` by default or `ml-dsa-65`, ADR-0085), `signatures` (`any`, the default, or `hybrid`), `namespaces[]`, `egress` (`shadow` or `enforce`); `traps` (`off`, the default, `shadow` or `enforce`) and `traps_denied` (`loopback_port`, `private_range`, `unknown_host`, each `report`, the default, or `trip`): tripwires on the VM; `eligibility` (`off`, the default, or `shadow`): whether each claim's requester holds one of the groups of the policy's signed v4 bundle, recorded in one log line and acted on nowhere (built in shadow only) | [Policy](policy.md), [Tripwires](../guides/tripwires.md), [The policy bundle](../guides/the-policy-bundle.md) |
+| `policy` | `trusted_keys[]` (each with an `algorithm`, `ed25519` by default or `ml-dsa-65`, ADR-0085), `signatures` (`hybrid`, the default since notaio v0.13.0, or `any`), `namespaces[]`, `egress` (`shadow` or `enforce`); `traps` (`off`, the default, `shadow` or `enforce`) and `traps_denied` (`loopback_port`, `private_range`, `unknown_host`, each `report`, the default, or `trip`): tripwires on the VM; `eligibility` (`off`, the default, or `shadow`): whether each claim's requester holds one of the groups of the policy's signed v4 bundle, recorded in one log line and acted on nowhere (built in shadow only) | [Policy](policy.md), [Tripwires](../guides/tripwires.md), [The policy bundle](../guides/the-policy-bundle.md) |
 | `tripwires` | the twelve tripwire classes (`identity_shape`, `foreign_route`, `unknown_route`, `no_record`, `audience_outside_rendered`, `claim_never_issued`, `credential_outside_inject`, `deny_outside_rendered`, `gateway_port`, `gateway_output`, `pool_inbound`, `pool_output`), each `report` (the default) or `trip`; only `foreign_route`, `unknown_route` and `audience_outside_rendered` may be `trip` (`deny_outside_rendered` records only: the claim it names is the authorizer's word) | [Tripwires](../guides/tripwires.md#past-the-jail-the-twelve-classes) |
 | `dev_mode` | `true` for a local run only | everywhere a peer identity could be read from a header |
 
@@ -91,7 +91,7 @@ policy:
     - { id: "notaio:v1", public_key: "<base64 of a 32-byte Ed25519 public key>" }
     # ADR-0085: notaio's ML-DSA-65 key, beside the Ed25519 one; `algorithm` is ed25519 when left out
     - { id: "notaio-mldsa:v1", algorithm: ml-dsa-65, public_key: "<base64 of a 1952-byte ML-DSA-65 public key>" }
-  signatures: any                 # ADR-0085: any (the default) | hybrid, both of notaio's signatures required
+  signatures: hybrid              # ADR-0085: hybrid (the default), both of notaio's signatures required | any
   namespaces: [sandboxes]
   egress: shadow
 logs:                                     # off unless enabled

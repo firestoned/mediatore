@@ -113,8 +113,8 @@ pub struct Trust {
     pub signatures: SignatureRequirement,
 }
 
-/// Keys alone are trusted under `Any`, what the broker did before ADR-0085 and still the
-/// default of `policy.signatures`.
+/// Keys alone are trusted under `Any`, what the broker did before ADR-0085. Not the default of
+/// `policy.signatures`, which is `hybrid` since notaio v0.13.0: a downgrade written by hand.
 impl From<TrustedKeys> for Trust {
     fn from(keys: TrustedKeys) -> Self {
         Self {
@@ -345,7 +345,7 @@ mod tests {
             .iter()
             .map(|k| TrustedKey {
                 id: k.key_id.clone(),
-                algorithm: SignatureAlgorithm::Ed25519,
+                algorithm: k.algorithm,
                 public_key: k.public_key.clone(),
             })
             .collect()
@@ -434,9 +434,10 @@ mod tests {
     #[tokio::test]
     async fn the_broker_reaches_notaios_verdict_on_every_conformance_vector() {
         let suite = suite();
-        let keys: Trust = trusted_keys(&configured(&suite))
-            .expect("the suite's keys")
-            .into();
+        // Since notaio v0.13.0 the suite is signed hybrid and its verdicts are a consumer's
+        // defaults, so `Hybrid`: the broker's own default (ADR-0085).
+        let keys =
+            trust(&configured(&suite), SignatureRequirement::Hybrid).expect("the suite's keys");
         let names: Vec<&str> = suite.vectors.iter().map(|v| v.name.as_str()).collect();
         // v0.10.0 ships 23; a tag bump that ships fewer is worth a look before it passes.
         assert!(names.len() >= 23, "{names:?}");
@@ -561,13 +562,12 @@ mod tests {
             .iter()
             .map(|k| TrustedKey {
                 id: k.key_id.clone(),
-                algorithm: SignatureAlgorithm::Ed25519,
+                algorithm: k.algorithm,
                 public_key: k.public_key.clone(),
             })
             .collect();
-        trusted_keys(&configured)
-            .expect("the audience suite's keys")
-            .into()
+        // Signed hybrid since notaio v0.13.0, its verdicts under a consumer's defaults.
+        trust(&configured, SignatureRequirement::Hybrid).expect("the audience suite's keys")
     }
 
     fn audience_floor_of(suite: &AudienceSuite, e: &FloorEntry) -> PolicyFloor {

@@ -325,6 +325,12 @@ one step, old replicas at zero before the new ones start. A broker from before t
 cannot open an envelope the new one sealed, and if it rewrites the Secret it leaves it
 unopenable, so the two never run side by side.
 
+An upgrade to the release that pins notaio v0.13.0 moves `policy.signatures` to `hybrid` by
+default (ADR-0085): a `policy` section that trusts notaio's Ed25519 key alone and leaves
+`signatures` out stops the start. Before upgrading, trust notaio's ML-DSA-65 key beside it
+(`algorithm: ml-dsa-65`), or write `signatures: any`; the order is in
+[the policy bundle guide](the-policy-bundle.md).
+
 The start also says what the tripwires are (more details [here](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) and [here](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)): `tripwires on the VM are off`
 by default, one line per class set to `trip`, and, at a `store.retention_secs` of 900 or less, that `no_record` is not
 judged. The example overlay lists every key, commented out at its default. An upgrade to a build with tripwires applies

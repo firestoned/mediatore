@@ -6,11 +6,13 @@
 # install it (notaio's install guide): the CRDs and the controller with its image pinned
 # by digest, downloaded from the GitHub release and checked against the SHA-256 the
 # Makefile pins, signing with the kind OpenBao `make kind-openbao` runs (ADR-0026
-# decision 2 on notaio's side: a non-exportable Ed25519 transit key, a policy that
-# allows signing with it and nothing else, a Kubernetes auth role for notaio's
-# ServiceAccount). The public key consumers trust is written to <state dir>/notaio/
-# public-key.txt as `notaio:v<N> <base64>`, which is what the broker's `policy` section
-# takes. Idempotent: every step checks before it acts.
+# decision 2 on notaio's side: a non-exportable Ed25519 transit key and, for the hybrid
+# signature (notaio ADR-0030, mediatore ADR-0085), a non-exportable ML-DSA-65 one, a
+# policy that allows signing with them and nothing else, a Kubernetes auth role for
+# notaio's ServiceAccount). The public keys consumers trust are written to <state dir>/
+# notaio/public-key.txt as `notaio:v<N> <base64>` and mldsa-public-key.txt as
+# `notaio-mldsa:v<N> <base64>`, which is what the broker's `policy` section takes.
+# Idempotent: every step checks before it acts.
 #
 #   notaio-install.sh <kubeconfig> <state dir> <version> <crds sha256> <manifest sha256>
 set -euo pipefail
@@ -52,8 +54,14 @@ bao_root read transit/keys/notaio >/dev/null 2>&1 \
 bao_root read -format=json transit/keys/notaio \
   | jq -e '.data.type == "ed25519" and .data.exportable == false' >/dev/null \
   || { echo "notaio: transit key notaio is not a non-exportable ed25519 key" >&2; exit 1; }
+bao_root read transit/keys/notaio-mldsa >/dev/null 2>&1 \
+  || bao_root write -f transit/keys/notaio-mldsa type=mldsa-65 exportable=false >/dev/null
+bao_root read -format=json transit/keys/notaio-mldsa \
+  | jq -e '.data.type == "mldsa-65" and .data.exportable == false' >/dev/null \
+  || { echo "notaio: transit key notaio-mldsa is not a non-exportable mldsa-65 key" >&2; exit 1; }
 bao_root_stdin policy write notaio-sign - >/dev/null <<'HCL'
 path "transit/sign/notaio" { capabilities = ["update"] }
+path "transit/sign/notaio-mldsa" { capabilities = ["update"] }
 HCL
 bao_root write auth/kubernetes/role/notaio \
   bound_service_account_names=notaio \
@@ -64,7 +72,10 @@ bao_root write auth/kubernetes/role/notaio \
 bao_root read -format=json transit/keys/notaio \
   | jq -r '.data.keys | to_entries | max_by(.key | tonumber) | "notaio:v\(.key) \(.value.public_key)"' \
   > "$DIR/public-key.txt"
-echo "notaio: OpenBao transit key notaio (ed25519, not exportable), policy notaio-sign, auth role notaio; consumers trust $(cut -d' ' -f1 "$DIR/public-key.txt")"
+bao_root read -format=json transit/keys/notaio-mldsa \
+  | jq -r '.data.keys | to_entries | max_by(.key | tonumber) | "notaio-mldsa:v\(.key) \(.value.public_key)"' \
+  > "$DIR/mldsa-public-key.txt"
+echo "notaio: OpenBao transit keys notaio (ed25519) and notaio-mldsa (mldsa-65), neither exportable, policy notaio-sign, auth role notaio; consumers trust $(cut -d' ' -f1 "$DIR/public-key.txt") and $(cut -d' ' -f1 "$DIR/mldsa-public-key.txt")"
 
 # The namespace first, so the CA the controller trusts is there before its pod starts.
 "${K[@]}" apply -f - >/dev/null <<YAML
@@ -83,9 +94,11 @@ YAML
 "${K[@]}" wait --for=condition=Established --timeout=60s -f "$DIR/$CRDS" >/dev/null
 "${K[@]}" apply -f "$DIR/$MANIFEST" >/dev/null
 # The two site-specific edits the install guide names: where OpenBao is, for the
-# controller and for its NetworkPolicy's egress rule.
+# controller and for its NetworkPolicy's egress rule; and the hybrid signature's second
+# transit key, which the release manifest leaves commented out before notaio v0.13.0.
 "${K[@]}" -n "$NS" set env deployment/notaio \
-  NOTAIO_OPENBAO_ADDR="https://mediatore-openbao.$OPENBAO_NS.svc:8200" >/dev/null
+  NOTAIO_OPENBAO_ADDR="https://mediatore-openbao.$OPENBAO_NS.svc:8200" \
+  NOTAIO_OPENBAO_ML_DSA_KEY=notaio-mldsa >/dev/null
 "${K[@]}" -n "$NS" patch networkpolicy notaio --type=json -p "$(cat <<JSON
 [{"op": "replace", "path": "/spec/egress/2/to/0", "value": {
   "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "$OPENBAO_NS"}},

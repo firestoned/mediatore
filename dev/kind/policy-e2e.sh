@@ -71,7 +71,9 @@ fail() { printf '\033[31mFAIL: %s\033[0m\n' "$*"; dump; exit 1; }
 plain() { sed "s/$(printf '\033')\[[0-9;]*m//g"; }
 
 command -v jq >/dev/null || { echo "jq is required" >&2; exit 1; }
-[ -f "$DIR/public-key.txt" ] || { echo "no $DIR/public-key.txt: run make kind-notaio first" >&2; exit 1; }
+for f in public-key.txt mldsa-public-key.txt; do
+  [ -f "$DIR/$f" ] || { echo "no $DIR/$f: run make kind-notaio first" >&2; exit 1; }
+done
 
 broker_pod()  { "${K[@]}" -n "$BROKER_NS" get pods -l app.kubernetes.io/name=mediatore -o json 2>/dev/null | jq -r '[.items[] | select(.metadata.deletionTimestamp == null and .status.phase == "Running")] | sort_by(.metadata.creationTimestamp) | last | select(. != null) | "pod/" + .metadata.name'; }
 BROKER_POD=""
@@ -176,12 +178,14 @@ echo "roles in $NS: notaio writes bundles, the broker reads them"
 
 say "broker: the policy section trusting notaio's key, bundles read from $NS"
 read -r KEY_ID PUBLIC_KEY < "$DIR/public-key.txt"
+# notaio signs hybrid; the broker requires both halves by default (ADR-0085).
+read -r ML_KEY_ID ML_PUBLIC_KEY < "$DIR/mldsa-public-key.txt"
 # The overlay's configuration plus a policy section reading <namespaces>, with any further
 # lines of that section (egress, sources) as the second argument; applied and restarted.
 policy_config() {
   {
     cat dev/kind/broker/mediatore.yaml
-    printf 'policy:\n  trusted_keys:\n    - { id: "%s", public_key: "%s" }\n  namespaces: [%s]\n  eligibility: shadow\n' "$KEY_ID" "$PUBLIC_KEY" "$1"
+    printf 'policy:\n  trusted_keys:\n    - { id: "%s", public_key: "%s" }\n    - { id: "%s", algorithm: ml-dsa-65, public_key: "%s" }\n  namespaces: [%s]\n  eligibility: shadow\n' "$KEY_ID" "$PUBLIC_KEY" "$ML_KEY_ID" "$ML_PUBLIC_KEY" "$1"
     [ -n "${2:-}" ] && printf '%s\n' "$2"
   } > "$DIR/mediatore.yaml"
   "${K[@]}" -n "$BROKER_NS" create configmap mediatore-config --from-file=mediatore.yaml="$DIR/mediatore.yaml" \
@@ -189,7 +193,7 @@ policy_config() {
   restart_broker
 }
 policy_config "$NS"
-echo "reflector running on ${BROKER_POD#pod/} trusting $KEY_ID"
+echo "reflector running on ${BROKER_POD#pod/} trusting $KEY_ID and $ML_KEY_ID under signatures: hybrid"
 log_has "policy.eligibility" "mode=shadow" || fail "the broker did not log policy.eligibility mode=shadow"
 
 say "notaio: a policy and its ceiling publish a signed bundle"
@@ -338,7 +342,7 @@ echo "still refused on ${BROKER_POD#pod/}: the floor came back from the store"
 say "ADR-0053 phase 2: policy.audiences: enforce, the bundle decides what a sandbox may have"
 {
   cat dev/kind/broker/mediatore.yaml
-  printf 'policy:\n  trusted_keys:\n    - { id: "%s", public_key: "%s" }\n  namespaces: [%s]\n  audiences: enforce\n  eligibility: shadow\n' "$KEY_ID" "$PUBLIC_KEY" "$NS"
+  printf 'policy:\n  trusted_keys:\n    - { id: "%s", public_key: "%s" }\n    - { id: "%s", algorithm: ml-dsa-65, public_key: "%s" }\n  namespaces: [%s]\n  audiences: enforce\n  eligibility: shadow\n' "$KEY_ID" "$PUBLIC_KEY" "$ML_KEY_ID" "$ML_PUBLIC_KEY" "$NS"
 } > "$DIR/mediatore-enforce.yaml"
 "${K[@]}" -n "$BROKER_NS" create configmap mediatore-config --from-file=mediatore.yaml="$DIR/mediatore-enforce.yaml" \
   --dry-run=client -o yaml | "${K[@]}" apply -f - >/dev/null
