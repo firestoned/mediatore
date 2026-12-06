@@ -141,11 +141,12 @@ jobs:
       - name: Check formatting
         run: make fmt-check
 
-      # `make check` runs pqc-check; CI runs the gate's pieces separately, so it is here
-      # too (roadmap 19 phase 1): a classical identifier outside the allowlist, an entry
-      # with no register row, or a stale entry fails the build.
+      # `make check` runs pqc-check and spire-pq-check; CI runs the gate's pieces separately,
+      # so they are here too (roadmap 19): a classical identifier outside the allowlist, an
+      # entry with no register row, a stale entry, or SPIRE's require_pq_kem drifting between
+      # deploy/spire-pq, the kind SPIRE and the guest images (K-4) fails the build.
       - name: Check post-quantum allowlist
-        run: make pqc-check pqc-check-test
+        run: make pqc-check pqc-check-test spire-pq-check spire-pq-check-test
 
   clippy:
     name: 📎 Clippy

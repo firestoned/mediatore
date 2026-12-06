@@ -129,10 +129,16 @@ pub async fn send_trip(client: &SandboxClient, report: &TripReport) -> anyhow::R
 
 #[cfg(test)]
 mod tests {
+    //! Every test that meets the stand-in broker of `client::testing` (its `TestCa::new` is the trust
+    //! domain) runs twice (`mediatore_testkit::each_trust_domain!`): `<name>::p256` and
+    //! `<name>::ml_dsa_65`, the CA and every SVID on that algorithm (roadmap 19 phase 2).
+
     use super::*;
     use crate::client::testing::{NEVER, Silence, SilentBroker, short};
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(
+        the_report_the_exit_and_a_trip_to_a_broker_that_never_answers_end_in_the_bound
+    );
     async fn the_report_the_exit_and_a_trip_to_a_broker_that_never_answers_end_in_the_bound() {
         // Each is an error the caller already handles: the report and the exit said at
         // `warn`, a trip retried with its backoff.

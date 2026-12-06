@@ -20,6 +20,7 @@ What the stack is, and who owns each part:
 | banlieue (pools, claims, the subject policy) | banlieue's release | step 4, [requesting a sandbox](requesting-a-sandbox.md) |
 | mediatore (the broker, its entries and policies) | this repository | steps 5 to 7, [deploying](deploying.md) |
 | VMs attesting with a TPM | `deploy/spire-tpm`, the VM image | step 8, more details [here](../adr/0018-tpm-attestation-with-the-spiffe-plugin.md) |
+| SPIRE negotiating ML-KEM only | `deploy/spire-pq`, two fragments merged into the server's and the agents' configuration | [deploying](deploying.md#spire-negotiates-ml-kem-only-deployspire-pq), roadmap 19 row K-4 |
 
 ## 1. The cluster
 

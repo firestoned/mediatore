@@ -637,10 +637,12 @@ The key exchange of the legs that are not ours (roadmap 19, register row K-4) is
 `dev/kind/kx-probe.sh`: `kx_refuses_classical` (openssl offering classical groups only must
 fail), `kx_accepts_hybrid` (openssl offering X25519MLKEM768 alone must succeed) and
 `kx_broker_negotiated` (the broker's `tls.group` line for a server says X25519MLKEM768). This
-tier probes the SPIRE server and the API server accepting the hybrid; the agent itself runs
-`experimental { require_pq_kem = true }` (`dev/kind/spire/values.yaml`), so it attested only over
-an ML-KEM group. SPIRE 1.15.3 does not apply the setting to the server's API listener
-(spiffe/spire#7167), so no refusal is asserted there until the pin moves to 1.15.4.
+tier probes the SPIRE server refusing a classical-only client and accepting the hybrid, and the
+API server accepting the hybrid. The agent and the server both run
+`experimental { require_pq_kem = true }` (`dev/kind/spire/values.yaml`), so the agent attested
+only over an ML-KEM group, and the server's agent and server API listener (8081) takes ML-KEM
+groups alone: SPIRE 1.15.4 and later apply the setting there (spiffe/spire#7167; kind pins
+1.15.5), where 1.15.3 read it and never passed it on.
 `make kind-e2e-dex` asserts the broker negotiated X25519MLKEM768 with Dex and with OpenBao and
 that both, pinned to the hybrid in `dev/kind/dex/dex.yaml` and `dev/kind/openbao/openbao.yaml`,
 refuse a classical-only client. The hybrid-accept probe needs OpenSSL 3.5 or later: CI's runners

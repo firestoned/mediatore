@@ -5,6 +5,10 @@
 //! X25519MLKEM768 and nothing else, AES-256-GCM-SHA384, and the verifiers accepting
 //! ML-DSA SVIDs. An integration test rather than a unit test because the testkit depends
 //! on this crate, and a dev-dependency cycle gives the lib's own tests a second copy.
+//!
+//! The tests on the testkit CA run twice (`mediatore_testkit::each_trust_domain!`): `<name>::p256`
+//! and `<name>::ml_dsa_65`, the CA and every SVID on that algorithm (roadmap 19 phase 2).
+//! `ml_dsa_svids_pass_the_same_verifiers` names the ML-DSA-65 domain itself and runs once.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -53,7 +57,7 @@ async fn handshake(
         .await
 }
 
-#[tokio::test]
+mediatore_testkit::each_trust_domain!(the_handshake_is_tls13_mlkem_hybrid_aes256);
 async fn the_handshake_is_tls13_mlkem_hybrid_aes256() {
     let ca = TestCa::new(TD);
     let addr = listen(&ca).await;
@@ -73,7 +77,7 @@ async fn the_handshake_is_tls13_mlkem_hybrid_aes256() {
     );
 }
 
-#[tokio::test]
+mediatore_testkit::each_trust_domain!(a_client_without_mlkem_does_not_get_in);
 async fn a_client_without_mlkem_does_not_get_in() {
     let ca = TestCa::new(TD);
     let addr = listen(&ca).await;

@@ -387,6 +387,10 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
+    //! Every test that meets the stand-in broker of `testing` (its `TestCa::new` is the trust
+    //! domain) runs twice (`mediatore_testkit::each_trust_domain!`): `<name>::p256` and
+    //! `<name>::ml_dsa_65`, the CA and every SVID on that algorithm (roadmap 19 phase 2).
+
     use std::time::Instant;
 
     use super::testing::{NEVER, Silence, SilentBroker, short};
@@ -428,7 +432,9 @@ mod tests {
         .to_ascii_lowercase()
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(
+        every_get_v1_me_declares_the_route_fields_this_guest_enforces
+    );
     async fn every_get_v1_me_declares_the_route_fields_this_guest_enforces() {
         // ADR-0088 decision 1: without the header the broker withholds every hybrid-only route.
         let echo = SilentBroker::start(Silence::Echo).await;
@@ -464,7 +470,9 @@ mod tests {
         assert!(CONNECT_TIMEOUT < CALL_TIMEOUT, "a connect fits in a call");
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(
+        a_control_call_to_a_relay_that_takes_the_connection_and_never_answers_ends_in_its_bound
+    );
     async fn a_control_call_to_a_relay_that_takes_the_connection_and_never_answers_ends_in_its_bound()
      {
         // The relay's leg: TCP accepted, the handshake never answered.
@@ -482,7 +490,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(
+        a_stream_call_ends_when_the_answer_stops_and_not_while_it_moves
+    );
     async fn a_stream_call_ends_when_the_answer_stops_and_not_while_it_moves() {
         let b = short();
         let silent = SilentBroker::start(Silence::AfterHandshake).await;

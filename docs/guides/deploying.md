@@ -55,7 +55,9 @@ The SPIRE server must negotiate an ML-KEM group (built on Go 1.24 or later, and 
 (`image/spire/agent.conf`, `image/spire/agent-x509pop.conf`, and the examples
 `image/cloud-config-deployment*.example.yaml`), so it offers ML-KEM groups only: against a server
 without one no pool VM attests, and the agent's log shows a handshake failure (roadmap 19, register
-row K-4).
+row K-4). The in-cluster server and agents get the same setting from `deploy/spire-pq`
+([SPIRE negotiates ML-KEM only](#spire-negotiates-ml-kem-only-deployspire-pq), step 6): SPIRE
+1.15.3 or later for the agents, 1.15.4 or later for the server's listener to enforce it.
 
 None of those are this repository's to install. What follows is.
 
@@ -701,6 +703,64 @@ volumes:
   - name: registry
     secret: { secretName: mediatore-registry, defaultMode: 0440 }
 ```
+
+### SPIRE negotiates ML-KEM only (`deploy/spire-pq`)
+
+The guest's agent already offers nothing but ML-KEM groups to the server. The server
+itself, and the agents of the in-cluster DaemonSet, are your rendering of SPIRE, so the
+same setting reaches them as two fragments for you to merge (more details
+[here](../adr/0087-post-quantum-cryptography-the-hybrid-where-both-ends-are-ours-ml-dsa-signatures-one-register.md),
+roadmap 19, register row K-4): `deploy/spire-pq/server.conf.fragment.hcl` into the server's
+`server.conf` and `deploy/spire-pq/agent.conf.fragment.hcl` into the agents' `agent.conf`,
+each `experimental { require_pq_kem = true }` (the JSON form is in each file's header, for a
+chart-rendered configuration). The directory has no `kustomization.yaml`: both
+configurations are one key of one ConfigMap whose shape is your rendering's, so there is
+nothing a patch could apply to safely. If you render with SPIRE's chart, the values
+`experimental.enabled: true` and `experimental.requirePQKEM: true` under both
+`spire-server` and `spire-agent` write the same blocks (`dev/kind/spire/values.yaml` does
+this, and `make spire-pq-check` keeps the kind tiers, the guest images and these fragments in
+step).
+
+What each side needs:
+
+- **The agents**, SPIRE 1.15.3 or later: the agent dials the server with the ML-KEM groups
+  only (X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024), TLS 1.3, and fails the
+  handshake otherwise.
+- **The server**, SPIRE 1.15.4 or later (spiffe/spire#7167): the agent and server API
+  listener (8081) refuses a client offering only classical groups. 1.15.3 reads the key
+  and does not apply it to that listener, so there the server still accepts a classical
+  client; the block does no harm and takes effect with the upgrade. The setting does not
+  reach the server's own clients (OpenBao for the upstream authority, the datastore).
+
+Merge the agents' fragment first, or with the server's: every agent that dials a server
+running the fragment must offer an ML-KEM group, and a SPIRE agent built with Go 1.24 or
+later does unless its environment sets `GODEBUG=tlsmlkem=0`. Then:
+
+```sh
+kubectl apply -k ~/.config/mediatore/spire
+kubectl -n spire-server rollout status statefulset/spire-server
+kubectl -n spire-system rollout status daemonset/spire-agent
+# The agents attested again over ML-KEM (they log no group; an agent whose handshake
+# failed logs it and never reports healthy).
+kubectl -n spire-system get pods -l app.kubernetes.io/name=agent
+
+# From any host that reaches the server (a port-forward is enough): a client offering
+# only classical groups is refused with handshake_failure, before any certificate.
+kubectl -n spire-server port-forward svc/spire-server 18081:443 &
+openssl s_client -connect 127.0.0.1:18081 -tls1_3 -groups X25519:P-256:P-384 \
+  -servername spire-server.spire-server.svc </dev/null 2>&1 | grep -E 'alert|BEGIN CERTIFICATE'
+#   expect: ... alert handshake failure ... (and no BEGIN CERTIFICATE)
+# The hybrid alone completes the key exchange (needs OpenSSL 3.5 or later):
+openssl s_client -connect 127.0.0.1:18081 -tls1_3 -groups X25519MLKEM768 \
+  -servername spire-server.spire-server.svc </dev/null 2>&1 | grep -E 'Negotiated TLS1.3 group|BEGIN CERTIFICATE'
+#   expect: Negotiated TLS1.3 group: X25519MLKEM768, and the server's certificate
+kill %1
+```
+
+The two probes are `kx_refuses_classical` and `kx_accepts_hybrid` of `dev/kind/kx-probe.sh`,
+which the kind tiers run against the same listener. On a server older than 1.15.4 the
+first probe completes the handshake: the server is not enforcing yet, which is what the
+register's K-4 row records until you upgrade.
 
 ### Pools whose guests have no vTPM (x509pop)
 
