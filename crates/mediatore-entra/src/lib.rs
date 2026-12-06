@@ -153,6 +153,12 @@ pub struct IssuerConfig {
     /// The form and the set are checked by `mediatore_sts::SubjectPrefixes`.
     #[serde(default)]
     pub subject_prefix: Option<String>,
+    /// How discovery, JWKS and token requests to this issuer negotiate the TLS key exchange
+    /// (roadmap 19, register row K-2): `hybrid-first` (the default) offers X25519MLKEM768 first
+    /// and accepts a classical group; `hybrid-only` refuses an issuer that does not negotiate
+    /// the hybrid, so every call to it fails closed (`Validator::new`, `with_issuer_ca`).
+    #[serde(default)]
+    pub key_exchange: mediatore_proto::tls::KeyExchange,
 }
 
 fn default_subject_claim() -> String {
@@ -477,17 +483,50 @@ impl std::fmt::Debug for Validator {
     }
 }
 
-/// Signing algorithm implied by a JWK's parameters.
+/// The type of an upstream signing key, as its JWK says (`kty`, and `crv` for EC).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KeyType {
+    /// `kty: EC` on this curve.
+    Ec(EllipticCurve),
+    /// `kty: RSA`.
+    Rsa,
+}
+
+/// Every upstream signing key type a token is verified with, and the one algorithm a token
+/// signed by such a key must carry (ADR-0087 decision 5: from the key, by table, never a
+/// constant at the call site). A key type with no row is refused, and so is a JWK whose
+/// own `alg` names another algorithm than its row. The set is the one before ADR-0087; an
+/// upstream that signs anything else is refused until a row is added here, with its test.
+const VERIFYING_KEY_TYPES: &[(KeyType, Algorithm)] = &[
+    (KeyType::Ec(EllipticCurve::P256), Algorithm::ES256),
+    (KeyType::Ec(EllipticCurve::P384), Algorithm::ES384),
+    (KeyType::Rsa, Algorithm::RS256),
+];
+
+/// The algorithm a token signed by `jwk` must carry: its row in [`VERIFYING_KEY_TYPES`].
 fn algorithm_of(jwk: &Jwk) -> Result<Algorithm, IdpError> {
-    match &jwk.algorithm {
-        AlgorithmParameters::EllipticCurve(p) => match p.curve {
-            EllipticCurve::P256 => Ok(Algorithm::ES256),
-            EllipticCurve::P384 => Ok(Algorithm::ES384),
-            ref other => Err(IdpError::Invalid(format!("unsupported curve {other:?}"))),
-        },
-        AlgorithmParameters::RSA(_) => Ok(Algorithm::RS256),
-        other => Err(IdpError::Invalid(format!("unsupported key type {other:?}"))),
+    let key_type = match &jwk.algorithm {
+        AlgorithmParameters::EllipticCurve(p) => KeyType::Ec(p.curve.clone()),
+        AlgorithmParameters::RSA(_) => KeyType::Rsa,
+        other => {
+            return Err(IdpError::Invalid(format!("unsupported key type {other:?}")));
+        }
+    };
+    let alg = VERIFYING_KEY_TYPES
+        .iter()
+        .find(|(row, _)| *row == key_type)
+        .map(|(_, alg)| *alg)
+        .ok_or_else(|| IdpError::Invalid(format!("unsupported key type {key_type:?}")))?;
+    // A JWK that names its algorithm must name this one: a key published for another use
+    // (PSS, encryption, another hash) is not taken for this one.
+    if let Some(declared) = jwk.common.key_algorithm
+        && declared.to_string().parse::<Algorithm>().ok() != Some(alg)
+    {
+        return Err(IdpError::Invalid(format!(
+            "key published for {declared}, its type signs {alg:?}"
+        )));
     }
+    Ok(alg)
 }
 
 /// The refusal for a token signed by a key the issuer does not publish.
@@ -525,15 +564,30 @@ impl Validator {
             .iter()
             .map(|i| (i.url.clone(), tokio::sync::Mutex::default()))
             .collect();
-        Self {
-            issuers,
-            http: reqwest::Client::builder()
-                .tls_backend_preconfigured(mediatore_proto::tls::https_client_config())
+        let client = |tls| {
+            reqwest::Client::builder()
+                .tls_backend_preconfigured(tls)
                 .connect_timeout(connect)
                 .timeout(request)
                 .build()
-                .expect("reqwest client over the workspace TLS config"),
-            pinned: HashMap::new(),
+                .expect("reqwest client over the workspace TLS config")
+        };
+        // Roadmap 19, register row K-2: an issuer set `hybrid-only` gets a client of its own
+        // that offers X25519MLKEM768 alone (`with_issuer_ca` replaces it, keeping the setting).
+        let pinned = issuers
+            .iter()
+            .filter(|i| i.key_exchange == mediatore_proto::tls::KeyExchange::HybridOnly)
+            .map(|i| {
+                (
+                    i.url.clone(),
+                    client(mediatore_proto::tls::https_client_config_kx(i.key_exchange)),
+                )
+            })
+            .collect();
+        Self {
+            issuers,
+            http: client(mediatore_proto::tls::https_client_config()),
+            pinned,
             assertions: HashMap::new(),
             session_secrets: HashMap::new(),
             jwks: Arc::new(RwLock::new(HashMap::new())),
@@ -558,10 +612,12 @@ impl Validator {
     }
 
     /// Trust exactly the CA certificates in `pem` for the issuer at `url` (its
-    /// `ca_file`), instead of the public roots. Fails closed on a PEM with no certificate.
+    /// `ca_file`), instead of the public roots, with the issuer's `key_exchange`. Fails closed
+    /// on a PEM with no certificate.
     pub fn with_issuer_ca(mut self, url: &str, pem: &[u8]) -> Result<Self, IdpError> {
-        let cfg = mediatore_proto::tls::https_client_config_with_ca(pem)
-            .map_err(|e| IdpError::Upstream(format!("{url}: {e}")))?;
+        let cfg =
+            mediatore_proto::tls::https_client_config_with_ca_kx(pem, self.key_exchange_of(url))
+                .map_err(|e| IdpError::Upstream(format!("{url}: {e}")))?;
         let client = reqwest::Client::builder()
             .tls_backend_preconfigured(cfg)
             .connect_timeout(IDP_CONNECT_TIMEOUT)
@@ -572,9 +628,26 @@ impl Validator {
         Ok(self)
     }
 
-    /// The HTTP client for an issuer: the pinned one when it has a `ca_file`.
+    /// The HTTP client for an issuer: the pinned one when it has a `ca_file` or is set
+    /// `key_exchange: hybrid-only`.
     fn http_for(&self, issuer_url: &str) -> &reqwest::Client {
         self.pinned.get(issuer_url).unwrap_or(&self.http)
+    }
+
+    /// The issuer's `key_exchange` setting; `hybrid-first` for one not configured.
+    fn key_exchange_of(&self, issuer_url: &str) -> mediatore_proto::tls::KeyExchange {
+        self.issuer_named(issuer_url)
+            .map(|i| i.key_exchange)
+            .unwrap_or_default()
+    }
+
+    /// A call to the issuer at `issuer_url` that got no answer: every cause of `err`, and the
+    /// `key_exchange: hybrid-only` setting named when it is why (register row K-2).
+    fn unanswered(&self, issuer_url: &str, what: &str, err: &reqwest::Error) -> IdpError {
+        IdpError::Upstream(format!(
+            "{what}: {}",
+            mediatore_proto::tls::connect_failure(err, self.key_exchange_of(issuer_url))
+        ))
     }
 
     /// Find the issuer config for a token without trusting anything in it yet.
@@ -695,7 +768,7 @@ impl Validator {
             .get(&discovery_url)
             .send()
             .await
-            .map_err(|e| IdpError::Upstream(format!("discovery: {e}")))?
+            .map_err(|e| self.unanswered(issuer_url, "discovery", &e))?
             .error_for_status()
             .map_err(|e| IdpError::Upstream(format!("discovery: {e}")))?
             .json()
@@ -719,7 +792,7 @@ impl Validator {
             .get(jwks_uri)
             .send()
             .await
-            .map_err(|e| IdpError::Upstream(format!("jwks: {e}")))?
+            .map_err(|e| self.unanswered(issuer_url, "jwks", &e))?
             .error_for_status()
             .map_err(|e| IdpError::Upstream(format!("jwks: {e}")))?
             .json()
@@ -802,7 +875,7 @@ impl Validator {
             .form(&form)
             .send()
             .await
-            .map_err(|e| IdpError::Upstream(format!("refresh: {e}")))?;
+            .map_err(|e| self.unanswered(&issuer.url, "refresh", &e))?;
         let status = resp.status();
         let body: serde_json::Value = resp
             .json()
@@ -863,7 +936,7 @@ impl Validator {
             .form(form)
             .send()
             .await
-            .map_err(|e| IdpError::Upstream(format!("{what}: {e}")))?;
+            .map_err(|e| self.unanswered(&issuer.url, what, &e))?;
         let status = resp.status();
         let body: serde_json::Value = resp
             .json()
@@ -1086,6 +1159,7 @@ mod tests {
 
     fn issuer_config(idp: &FakeIdp) -> IssuerConfig {
         IssuerConfig {
+            key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
             url: idp.issuer.clone(),
             backend: Backend::Sts,
             client_id: "mediatore".into(),
@@ -1622,6 +1696,7 @@ mod tests {
             ..Default::default()
         };
         let issuer = IssuerConfig {
+            key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
             url: idp.issuer.clone(),
             backend: Backend::EntraObo,
             client_id: ENTRA_CLIENT.into(),
@@ -2135,5 +2210,80 @@ mod tests {
             1,
             "one fetch was tried for all of them"
         );
+    }
+
+    // ----- ADR-0087 decision 5: the verifying algorithm comes from the key, by table --------
+
+    fn jwk(v: serde_json::Value) -> Jwk {
+        serde_json::from_value(v).unwrap()
+    }
+
+    // Public parameters only; the values need not be a real key for choosing an algorithm.
+    const X: &str = "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU";
+    const Y: &str = "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0";
+
+    #[test]
+    fn each_accepted_key_type_gives_its_algorithm() {
+        for (key, alg) in [
+            (
+                serde_json::json!({ "kty": "EC", "crv": "P-256", "x": X, "y": Y }),
+                Algorithm::ES256,
+            ),
+            (
+                serde_json::json!({ "kty": "EC", "crv": "P-384", "x": X, "y": Y }),
+                Algorithm::ES384,
+            ),
+            (
+                serde_json::json!({ "kty": "RSA", "n": X, "e": "AQAB" }),
+                Algorithm::RS256,
+            ),
+            // A JWK that also names its algorithm, agreeing with the table, is the same.
+            (
+                serde_json::json!({ "kty": "EC", "crv": "P-256", "alg": "ES256", "x": X, "y": Y }),
+                Algorithm::ES256,
+            ),
+            (
+                serde_json::json!({ "kty": "RSA", "alg": "RS256", "n": X, "e": "AQAB" }),
+                Algorithm::RS256,
+            ),
+        ] {
+            assert_eq!(algorithm_of(&jwk(key.clone())).unwrap(), alg, "{key}");
+        }
+        assert_eq!(
+            VERIFYING_KEY_TYPES.len(),
+            3,
+            "ES256, ES384 and RS256, as before"
+        );
+    }
+
+    #[test]
+    fn a_key_type_outside_the_table_is_refused() {
+        for key in [
+            serde_json::json!({ "kty": "EC", "crv": "P-521", "x": X, "y": Y }),
+            serde_json::json!({ "kty": "OKP", "crv": "Ed25519", "x": X }),
+            serde_json::json!({ "kty": "oct", "k": X }),
+            serde_json::json!({ "kty": "AKP", "alg": "ML-DSA-65", "pub": X }),
+        ] {
+            let err = algorithm_of(&jwk(key.clone())).expect_err(&key.to_string());
+            assert!(
+                matches!(&err, IdpError::Invalid(m) if m.contains("unsupported")),
+                "{key}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_jwk_naming_an_algorithm_its_key_type_does_not_sign_is_refused() {
+        for key in [
+            // An RSA key published for PSS or encryption, an EC key for the other curve's hash.
+            serde_json::json!({ "kty": "RSA", "alg": "PS256", "n": X, "e": "AQAB" }),
+            serde_json::json!({ "kty": "RSA", "alg": "RSA-OAEP", "n": X, "e": "AQAB" }),
+            serde_json::json!({ "kty": "EC", "crv": "P-256", "alg": "ES384", "x": X, "y": Y }),
+            serde_json::json!({ "kty": "EC", "crv": "P-384", "alg": "HS256", "x": X, "y": Y }),
+            serde_json::json!({ "kty": "RSA", "alg": "none", "n": X, "e": "AQAB" }),
+        ] {
+            let err = algorithm_of(&jwk(key.clone())).expect_err(&key.to_string());
+            assert!(matches!(&err, IdpError::Invalid(_)), "{key}: {err}");
+        }
     }
 }

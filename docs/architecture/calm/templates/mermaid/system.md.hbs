@@ -66,4 +66,18 @@ flowchart LR
 {{/each}}
 ```
 
+## Key exchange and signatures per connection
+
+Each connection's `metadata.key-exchange` and `metadata.signature`, with the
+rows of roadmap 19's register of classical exceptions that apply to it
+(`metadata.pqc-register`), as ADR-0087 decides them.
+
+| Connection | Key exchange | Signature | Register |
+| --- | --- | --- | --- |
+{{#each relationships}}
+{{#if metadata.key-exchange}}
+| `{{unique-id}}` | {{{metadata.key-exchange}}} | {{{metadata.signature}}} | {{#each metadata.pqc-register}}{{this}} {{/each}} |
+{{/if}}
+{{/each}}
+
 <sub>Source: nodes and relationships in `architecture.json`.</sub>

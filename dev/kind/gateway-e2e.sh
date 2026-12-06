@@ -97,6 +97,7 @@ FRESH_SECS=5
 STALE_SECS=120
 
 command -v jq >/dev/null || { echo "jq is required" >&2; exit 1; }
+command -v openssl >/dev/null || { echo "openssl is required (the classical-client refusal, roadmap 19 K-1)" >&2; exit 1; }
 [ -z "$POLICY_STATE" ] || [ -f "$POLICY_STATE/notaio/mldsa-public-key.txt" ] || { echo "no $POLICY_STATE/notaio/mldsa-public-key.txt: run make kind-notaio first" >&2; exit 1; }
 [ -z "$POLICY_STATE" ] || [ -f "$POLICY_STATE/notaio/public-key.txt" ] || { echo "no $POLICY_STATE/notaio/public-key.txt: run make kind-notaio first" >&2; exit 1; }
 
@@ -147,7 +148,9 @@ dump() {
 }
 
 FILES=$(mktemp -d)
+PF_PID=
 cleanup() {
+  [ -z "$PF_PID" ] || kill "$PF_PID" 2>/dev/null || true
   rm -rf "$FILES"
   "${K[@]}" -n "$NS" delete agentsandbox --all --ignore-not-found --wait=false >/dev/null 2>&1 || true
   "${K[@]}" -n "$NSB" delete agentsandbox --all --ignore-not-found --wait=false >/dev/null 2>&1 || true
@@ -423,6 +426,35 @@ envoy_ready() { envoy_logs | grep -qE "all dependencies initialized|starting mai
 wait_for "$TIMEOUT" "Envoy's main dispatch loop" envoy_ready
 dest_logs | grep -F "destination listening" | grep -qF "tls=true" || fail "the destination is not serving TLS"
 echo "authorizer as spiffe://$TD/gateway/authorizer; Envoy on spiffe://$TD/gateway, up on its bootstrap; the destination on the fixture CA"
+
+say "the data port offers X25519MLKEM768 alone (roadmap 19, K-1): a client offering only classical groups is refused in the handshake"
+# Every client of the listener is built here and offers the hybrid alone, so a classical-only
+# ClientHello has no group in common with Envoy, which answers with a handshake_failure alert
+# (40) before any certificate. The alert is what is asserted: a port-forward that never reached
+# Envoy fails differently. openssl on the runner, with no client certificate: the group is
+# decided first, and a client that gets past it is refused for its missing certificate later
+# (alert 116), which the hybrid control below shows when this openssl knows the hybrid (3.5 and
+# later). Every tunnel further down is the forwarder negotiating it.
+"${K[@]}" -n "$NS" port-forward svc/gateway 0:8443 > "$FILES/port-forward.log" 2>&1 &
+PF_PID=$!
+pf_port() { sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9][0-9]*\) .*/\1/p' "$FILES/port-forward.log" | head -1; }
+pf_up() { [ -n "$(pf_port)" ]; }
+wait_for 30 "the port-forward to the gateway's data port" pf_up
+PF=$(pf_port)
+classical=$(openssl s_client -connect "127.0.0.1:$PF" -tls1_3 -groups X25519:P-256:P-384 -servername gateway </dev/null 2>&1 || true)
+printf '%s\n' "$classical" | grep -qE 'alert handshake failure|alert number 40' \
+  || fail "a classical-only client was not refused with handshake_failure: $(printf '%s\n' "$classical" | grep -E 'alert|error|Negotiated|CONNECTED' | head -3)"
+printf '%s\n' "$classical" | grep -q 'BEGIN CERTIFICATE' && fail "a classical-only client was shown the gateway's certificate"
+if openssl s_client -help 2>&1 | grep -q -- '-groups' && openssl list -kem-algorithms 2>/dev/null | grep -qi 'MLKEM768'; then
+  hybrid=$(openssl s_client -connect "127.0.0.1:$PF" -tls1_3 -groups X25519MLKEM768 -servername gateway </dev/null 2>&1 || true)
+  printf '%s\n' "$hybrid" | grep -q 'BEGIN CERTIFICATE' \
+    || fail "a client offering X25519MLKEM768 did not reach the gateway's certificate: $(printf '%s\n' "$hybrid" | grep -E 'alert|error|Negotiated' | head -3)"
+  echo "X25519MLKEM768 offered: the handshake reaches the gateway's certificate"
+else
+  echo "this openssl ($(openssl version)) has no X25519MLKEM768: the hybrid side is the forwarder's tunnels below"
+fi
+kill "$PF_PID" 2>/dev/null || true; wait "$PF_PID" 2>/dev/null || true; PF_PID=
+echo "classical-only (X25519, P-256, P-384): refused with handshake_failure, no certificate shown"
 
 say "the listeners' identity is no peer of the broker (ADR-0053 decision 3): a client holding spiffe://$TD/gateway is refused in the handshake"
 # The identity the Envoy container holds, issued by the same agent to a pod of its own, and

@@ -59,6 +59,9 @@ say()  { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 # On stderr: a failure inside a command substitution must still reach the log.
 fail() { printf '\033[31mFAIL: %s\033[0m\n' "$*" >&2; dump >&2; exit 1; }
 plain() { sed "s/$(printf '\033')\[[0-9;]*m//g"; }
+# The key exchange probes (roadmap 19, K-2 and K-4): kx_checks below.
+# shellcheck source=dev/kind/kx-probe.sh
+. dev/kind/kx-probe.sh
 
 command -v jq >/dev/null || { echo "jq is required" >&2; exit 1; }
 
@@ -103,6 +106,7 @@ set_directory() { # <otherGroups value>
 KEEP=""
 cleanup() {
   # The first half of the rehearsal hands its claim, pods and identities to the second.
+  kx_forward_stop
   [ -z "$KEEP" ] || return 0
   set_directory 5502 || true
   "${K[@]}" delete namespace "$NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
@@ -117,6 +121,31 @@ wait_for() { # <seconds> <description> <command...>
   fail "$what not seen within ${secs}s"
 }
 log_has() { broker_logs | grep -F "$1" | grep -qF "${2:-}"; }
+
+# Roadmap 19, register rows K-2 and K-4: the key exchange on the broker's two outbound legs
+# in this tier. By now the broker has fetched Dex's keys and refreshed at Dex (its pinned
+# issuer client) and sealed and opened refresh material at OpenBao, each client built by
+# mediatore-proto's tls.rs, which logs the group every TLS 1.3 handshake negotiated. Dex
+# and OpenBao are Go (go.mod 1.27 in the pinned v2.46.0 and 2.7.1, so Go's default
+# X25519MLKEM768 is on) and the kind manifests pin them to the hybrid alone
+# (web.tlsCurvePreferences, tls_key_exchange_preferences), so a classical-only client is
+# refused at either: any openssl makes that probe.
+kx_checks() {
+  say "key exchange (roadmap 19, K-2 and K-4): the broker to Dex and to OpenBao over X25519MLKEM768, both refusing a classical-only client"
+  local logs pf
+  logs=$(broker_logs)
+  kx_broker_negotiated "mediatore-dex.$FIXTURE_NS.svc" "broker to Dex" <<<"$logs"
+  kx_broker_negotiated "mediatore-openbao.$FIXTURE_NS.svc" "broker to OpenBao" <<<"$logs"
+  pf=$(mktemp)
+  kx_forward "$KUBECONFIG_PATH" "$FIXTURE_NS" mediatore-dex 5556 "$pf"
+  kx_refuses_classical 127.0.0.1 "$KX_PF_PORT" "mediatore-dex.$FIXTURE_NS.svc" "Dex"
+  kx_forward_stop
+  kx_forward "$KUBECONFIG_PATH" "$FIXTURE_NS" mediatore-openbao 8200 "$pf"
+  kx_refuses_classical 127.0.0.1 "$KX_PF_PORT" "mediatore-openbao.$FIXTURE_NS.svc" "OpenBao"
+  kx_forward_stop
+  rm -f "$pf"
+}
+
 pod_done() { [ "$(pod_phase "$1")" = "Succeeded" ] || [ "$(pod_phase "$1")" = "Failed" ]; }
 
 # The user's side, in a pod: the real CLI driven by dex-driver, claiming in [namespace]
@@ -354,6 +383,7 @@ AFTER=$(dex_tokens | jq -r '.[0].lastUsed')
 [ "$AFTER" != "$BEFORE" ] || fail "Dex's refresh token was not used before the issue (lastUsed $BEFORE)"
 log_has "upstream session refused" && fail "a refusal was logged on a good session"
 echo "token for octocat, aud $AUDIENCE, claim $CLAIM_UID; Dex refresh token used at $AFTER (was $BEFORE)"
+kx_checks
 
 if [ "$PHASE" = until-first-token ]; then
   printf '%s %s\n' "$NAME" "$CLAIM_UID" > "$STATE_FILE"
@@ -375,6 +405,7 @@ else
   AFTER=$(dex_tokens | jq -r '.[0].lastUsed')
   [ "$AFTER" != "$BEFORE" ] || fail "Dex's refresh token was not used before the issue after the move: the copied session did not open (lastUsed $BEFORE)"
   echo "token for octocat, claim $CLAIM_UID, issued by the broker in $BROKER_NS from the session copied there; Dex refresh token used at $AFTER (was $BEFORE)"
+  kx_checks
 fi
 
 say "revoked upstream, one way: octocat leaves the gated group in the directory"

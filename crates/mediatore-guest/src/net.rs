@@ -1816,6 +1816,7 @@ table inet mediatore_sandbox {
         // The guest's own sequence: resolve the list, then add the inject ports its routes name.
         use mediatore_proto::{Credential, Route};
         let route = |credential: Credential, inject_port: Option<u16>| Route {
+            key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
             traps_body: mediatore_proto::trip::TrapsBody::Match,
             audience: Some("anthropic".into()),
             endpoint: ep("api.anthropic.example:443"),

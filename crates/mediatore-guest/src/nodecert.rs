@@ -4,7 +4,7 @@
 //! The `node-cert` role (ADR-0049 Decisions 5 and 6, amended 2026-11-24): the certificate a
 //! guest with no vTPM attests with, through SPIRE's `x509pop` node attestor.
 //!
-//! The guest makes an EC P-256 key, sends only a CSR to its own host on vsock port 1025, and
+//! The guest makes a key ([`NodeKeyType`], EC P-256 by default), sends only a CSR to its own host on vsock port 1025, and
 //! writes what comes back (the leaf, then the host CA's chain, possibly empty) as one file
 //! beside the key
 //! for the agent to read. The host's signer (banlieue ADR-0146, `banlieue-attestation-ca`)
@@ -78,6 +78,83 @@ pub struct NodeCertArgs {
     /// The directory holding the key and the certificate.
     #[arg(long, env = "MEDIATORE_NODE_CERT_DIR", default_value = DEFAULT_DIR, global = true)]
     pub dir: PathBuf,
+    /// The key type of a new key, and the one a key on disk must have (roadmap 19, S-5).
+    /// The host's signer must accept it: banlieue's takes `ec-p256` alone today.
+    #[arg(
+        long,
+        env = "MEDIATORE_NODE_CERT_KEY_TYPE",
+        value_enum,
+        default_value_t = NodeKeyType::EcP256,
+        global = true
+    )]
+    pub key_type: NodeKeyType,
+}
+
+/// The node certificate's key type: one the stock SPIRE agent's `x509pop` plugin can answer
+/// the server's challenge with (RSA or ECDSA keys only, in SPIRE 1.15.3) that `aws-lc-rs`
+/// generates here and that is not RSA. ML-DSA is not one: `rcgen` here makes an ML-DSA key,
+/// but neither the plugin's challenge nor Go's `crypto/x509` in SPIRE 1.15.3 takes one, so
+/// it waits on SPIRE (roadmap 19, S-5). Anything else is refused, never guessed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum NodeKeyType {
+    /// EC P-256, ECDSA with SHA-256: the default, the type ADR-0049 decision 3 tested.
+    #[default]
+    #[value(name = "ec-p256")]
+    EcP256,
+    /// EC P-384, ECDSA with SHA-384.
+    #[value(name = "ec-p384")]
+    EcP384,
+}
+
+impl NodeKeyType {
+    /// Every accepted type.
+    pub const ALL: [Self; 2] = [Self::EcP256, Self::EcP384];
+
+    /// The configuration name: `ec-p256` or `ec-p384` (SPIRE's own spelling).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::EcP256 => "ec-p256",
+            Self::EcP384 => "ec-p384",
+        }
+    }
+
+    fn algorithm(self) -> &'static rcgen::SignatureAlgorithm {
+        match self {
+            Self::EcP256 => &rcgen::PKCS_ECDSA_P256_SHA256,
+            Self::EcP384 => &rcgen::PKCS_ECDSA_P384_SHA384,
+        }
+    }
+
+    /// The type of `key`, `None` for a key of any type not accepted.
+    #[must_use]
+    pub fn of(key: &KeyPair) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|t| key.algorithm() == t.algorithm())
+    }
+}
+
+impl std::fmt::Display for NodeKeyType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl std::str::FromStr for NodeKeyType {
+    type Err = NodeCertError;
+
+    /// Exactly one of the names, case and all: anything else is refused.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|t| t.name() == s)
+            .ok_or_else(|| {
+                NodeCertError::Key(format!(
+                    "unknown node certificate key type {s:?}; expected one of ec-p256, ec-p384"
+                ))
+            })
+    }
 }
 
 /// `fetch` or `renew`.
@@ -205,13 +282,13 @@ impl Issued {
     }
 }
 
-/// A new EC P-256 key (Decision 3: the one key type the signer accepts).
+/// A new key of `key_type` (EC P-256 by default: Decision 3, the one type banlieue's signer
+/// accepts today).
 ///
 /// # Errors
 /// The crypto provider failed to generate one.
-pub fn new_key() -> Result<KeyPair, NodeCertError> {
-    KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
-        .map_err(|e| NodeCertError::Key(e.to_string()))
+pub fn new_key(key_type: NodeKeyType) -> Result<KeyPair, NodeCertError> {
+    KeyPair::generate_for(key_type.algorithm()).map_err(|e| NodeCertError::Key(e.to_string()))
 }
 
 /// The CSR for `key`, PEM. Its subject is a placeholder the signer ignores.
@@ -344,22 +421,22 @@ fn connect() -> io::Result<std::os::unix::net::UnixStream> {
     ))
 }
 
-/// The key in `dir`, created `0600` (and the directory `0700`) when absent. A key file
-/// readable by group or others is refused, not repaired.
+/// The key in `dir`, created `0600` (and the directory `0700`) of `key_type` when absent. A
+/// key file readable by group or others, or of another type, is refused, not repaired.
 ///
 /// # Errors
 /// The directory or file could not be made or read, the mode is too open, or the file does
-/// not hold a key.
-pub fn load_or_create_key(dir: &Path) -> Result<KeyPair, NodeCertError> {
+/// not hold a key of `key_type`.
+pub fn load_or_create_key(dir: &Path, key_type: NodeKeyType) -> Result<KeyPair, NodeCertError> {
     DirBuilder::new()
         .recursive(true)
         .mode(DIR_MODE)
         .create(dir)?;
     let path = dir.join(KEY_FILE);
     match fs::metadata(&path) {
-        Ok(_) => load_key(&path),
+        Ok(_) => load_key(&path, key_type),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let key = new_key()?;
+            let key = new_key(key_type)?;
             write_atomic(&path, key.serialize_pem().as_bytes(), KEY_MODE)?;
             Ok(key)
         }
@@ -367,14 +444,25 @@ pub fn load_or_create_key(dir: &Path) -> Result<KeyPair, NodeCertError> {
     }
 }
 
-/// The key at `path`, refused when readable by more than its owner.
-fn load_key(path: &Path) -> Result<KeyPair, NodeCertError> {
+/// The key at `path`, refused when readable by more than its owner or not of `key_type`.
+fn load_key(path: &Path, key_type: NodeKeyType) -> Result<KeyPair, NodeCertError> {
     let mode = fs::metadata(path)?.permissions().mode();
     if mode & GROUP_WORLD_BITS != 0 {
         return Err(NodeCertError::KeyMode(path.to_path_buf()));
     }
     let pem = fs::read_to_string(path)?;
-    KeyPair::from_pem(&pem).map_err(|e| NodeCertError::Key(e.to_string()))
+    let key = KeyPair::from_pem(&pem).map_err(|e| NodeCertError::Key(e.to_string()))?;
+    match NodeKeyType::of(&key) {
+        Some(found) if found == key_type => Ok(key),
+        Some(found) => Err(NodeCertError::Key(format!(
+            "{} is {found}, the configured type is {key_type}; refusing it",
+            path.display()
+        ))),
+        None => Err(NodeCertError::Key(format!(
+            "{} is not a key of an accepted type; refusing it",
+            path.display()
+        ))),
+    }
 }
 
 /// Write the leaf and the chain into `dir` as one file ([`Issued::bundle_pem`]), by rename, so
@@ -481,13 +569,13 @@ fn leaf_not_after(dir: &Path) -> Result<Duration, NodeCertError> {
 pub async fn run(args: NodeCertArgs) -> Result<(), NodeCertError> {
     match args.mode {
         Mode::Fetch { attempts } => {
-            let key = load_or_create_key(&args.dir)?;
+            let key = load_or_create_key(&args.dir, args.key_type)?;
             request_with_backoff(&args.dir, &key, Some(attempts.max(1)))
                 .await
                 .map(|_| ())
         }
         Mode::Renew => {
-            let key = load_key(&args.dir.join(KEY_FILE))?;
+            let key = load_key(&args.dir.join(KEY_FILE), args.key_type)?;
             loop {
                 let wait = renew_after(leaf_not_after(&args.dir)?, now());
                 tracing::info!(
@@ -530,7 +618,12 @@ mod tests {
 
     /// A host CA, as the signer holds one.
     fn ca(cn: &str) -> (CertificateParams, KeyPair) {
-        let key = new_key().unwrap();
+        ca_of(cn, NodeKeyType::EcP256)
+    }
+
+    /// A host CA whose key is of `key_type` (ADR-0050 decision 7's profile).
+    fn ca_of(cn: &str, key_type: NodeKeyType) -> (CertificateParams, KeyPair) {
+        let key = new_key(key_type).unwrap();
         let mut p = CertificateParams::default();
         p.distinguished_name.push(DnType::CommonName, cn);
         p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -565,7 +658,7 @@ mod tests {
     #[test]
     fn the_csr_carries_the_guests_p256_key() {
         use x509_cert::der::DecodePem;
-        let key = new_key().unwrap();
+        let key = new_key(NodeKeyType::EcP256).unwrap();
         let csr = x509_cert::request::CertReq::from_pem(csr_pem(&key).unwrap()).unwrap();
         assert_eq!(
             csr.info.public_key.to_der().unwrap(),
@@ -587,9 +680,123 @@ mod tests {
         );
     }
 
+    /// The named-curve OID of a `SubjectPublicKeyInfo`, DER.
+    fn curve_of(spki_der: &[u8]) -> String {
+        use x509_cert::der::Decode;
+        let spki = x509_cert::spki::SubjectPublicKeyInfoOwned::from_der(spki_der).unwrap();
+        let curve: x509_cert::der::asn1::ObjectIdentifier = spki
+            .algorithm
+            .parameters
+            .as_ref()
+            .unwrap()
+            .decode_as()
+            .unwrap();
+        curve.to_string()
+    }
+
+    #[test]
+    fn the_default_key_type_is_p256() {
+        assert_eq!(NodeKeyType::default(), NodeKeyType::EcP256);
+        let args = <NodeCertArgsHarness as clap::Parser>::try_parse_from(["t", "renew"]).unwrap();
+        assert_eq!(args.inner.key_type, NodeKeyType::EcP256);
+    }
+
+    #[test]
+    fn each_key_type_is_generated_requested_issued_and_accepted() {
+        use x509_cert::der::DecodePem;
+        for (kt, name, oid) in [
+            (NodeKeyType::EcP256, "ec-p256", "1.2.840.10045.3.1.7"),
+            (NodeKeyType::EcP384, "ec-p384", "1.3.132.0.34"),
+        ] {
+            assert_eq!(name.parse::<NodeKeyType>().unwrap(), kt);
+            assert_eq!(kt.to_string(), name);
+            let key = new_key(kt).unwrap();
+            assert_eq!(NodeKeyType::of(&key), Some(kt));
+            assert_eq!(curve_of(&key.subject_public_key_info()), oid, "{name}");
+            // The CSR carries the key, and is signed by it.
+            let csr = x509_cert::request::CertReq::from_pem(csr_pem(&key).unwrap()).unwrap();
+            assert_eq!(
+                csr.info.public_key.to_der().unwrap(),
+                key.subject_public_key_info()
+            );
+            // A host CA of either type issues for it, and the guest accepts the reply.
+            for ca_type in [NodeKeyType::EcP256, NodeKeyType::EcP384] {
+                let n = unix_now();
+                let host = ca_of("host-a", ca_type);
+                let host_cert = host.0.self_signed(&host.1).unwrap().pem();
+                let reply = format!(
+                    "{}{host_cert}",
+                    leaf_for(&key, &host, before(n, HOUR), n + HOUR)
+                );
+                let issued = parse_reply(reply.as_bytes(), &key, n).unwrap();
+                assert_eq!(issued.chain_len(), 1);
+            }
+            // Created and reloaded with the configured type.
+            let dir = tempfile::tempdir().unwrap();
+            let first = load_or_create_key(dir.path(), kt).unwrap();
+            assert_eq!(NodeKeyType::of(&first), Some(kt));
+            let again = load_or_create_key(dir.path(), kt).unwrap();
+            assert_eq!(
+                first.subject_public_key_info(),
+                again.subject_public_key_info()
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_key_type_is_refused() {
+        for bad in [
+            "",
+            "p256",
+            "EC-P256",
+            "ec-p521",
+            "rsa-2048",
+            "ed25519",
+            "ml-dsa-65",
+        ] {
+            assert!(bad.parse::<NodeKeyType>().is_err(), "{bad:?} accepted");
+        }
+        assert!(
+            <NodeCertArgsHarness as clap::Parser>::try_parse_from([
+                "t",
+                "--key-type",
+                "rsa-2048",
+                "renew"
+            ])
+            .is_err()
+        );
+        // A key on disk that is not of a type the plugin and the signer handle is refused.
+        for alg in [&rcgen::PKCS_ED25519, &rcgen::PKCS_ML_DSA_65] {
+            assert_eq!(NodeKeyType::of(&KeyPair::generate_for(alg).unwrap()), None);
+        }
+    }
+
+    #[test]
+    fn a_key_on_disk_of_another_type_is_refused_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let p256 = load_or_create_key(dir.path(), NodeKeyType::EcP256).unwrap();
+        assert!(matches!(
+            load_or_create_key(dir.path(), NodeKeyType::EcP384).unwrap_err(),
+            NodeCertError::Key(_)
+        ));
+        let kept = load_or_create_key(dir.path(), NodeKeyType::EcP256).unwrap();
+        assert_eq!(
+            p256.subject_public_key_info(),
+            kept.subject_public_key_info(),
+            "left as found"
+        );
+    }
+
+    /// `NodeCertArgs` as a top-level parser, to test its flags.
+    #[derive(clap::Parser, Debug)]
+    struct NodeCertArgsHarness {
+        #[command(flatten)]
+        inner: NodeCertArgs,
+    }
+
     #[test]
     fn the_csr_holds_no_private_key() {
-        let key = new_key().unwrap();
+        let key = new_key(NodeKeyType::EcP256).unwrap();
         let csr = csr_pem(&key).unwrap();
         assert!(csr.starts_with("-----BEGIN CERTIFICATE REQUEST-----"));
         assert!(!csr.contains("PRIVATE KEY"));
@@ -597,7 +804,7 @@ mod tests {
 
     #[test]
     fn a_leaf_alone_is_accepted() {
-        let key = new_key().unwrap();
+        let key = new_key(NodeKeyType::EcP256).unwrap();
         let issued = parse_reply(valid_leaf(&key).as_bytes(), &key, unix_now()).unwrap();
         assert_eq!(issued.chain_len(), 0);
         assert_eq!(issued.chain_pem().unwrap(), "");
@@ -606,7 +813,7 @@ mod tests {
 
     #[test]
     fn a_leaf_and_the_host_cas_chain_are_split() {
-        let key = new_key().unwrap();
+        let key = new_key(NodeKeyType::EcP256).unwrap();
         let host = ca("host-a");
         let host_cert = host.0.self_signed(&host.1).unwrap().pem();
         let n = unix_now();
@@ -639,8 +846,8 @@ mod tests {
 
     #[test]
     fn a_certificate_for_another_key_is_refused() {
-        let ours = new_key().unwrap();
-        let theirs = new_key().unwrap();
+        let ours = new_key(NodeKeyType::EcP256).unwrap();
+        let theirs = new_key(NodeKeyType::EcP256).unwrap();
         assert_eq!(
             parse_reply(valid_leaf(&theirs).as_bytes(), &ours, unix_now()).unwrap_err(),
             ReplyError::NotOurKey
@@ -649,7 +856,7 @@ mod tests {
 
     #[test]
     fn an_expired_certificate_is_refused() {
-        let key = new_key().unwrap();
+        let key = new_key(NodeKeyType::EcP256).unwrap();
         let n = unix_now();
         let leaf = leaf_for(&key, &ca("host-a"), before(n, HOUR * 2), before(n, HOUR));
         assert_eq!(
@@ -660,7 +867,7 @@ mod tests {
 
     #[test]
     fn a_host_clock_ahead_within_the_skew_is_tolerated_and_beyond_it_refused() {
-        let key = new_key().unwrap();
+        let key = new_key(NodeKeyType::EcP256).unwrap();
         let n = unix_now();
         let host = ca("host-a");
         let near = leaf_for(&key, &host, n + CLOCK_SKEW / 2, n + HOUR);
@@ -674,7 +881,7 @@ mod tests {
 
     #[test]
     fn an_empty_reply_is_the_hosts_refusal() {
-        let key = new_key().unwrap();
+        let key = new_key(NodeKeyType::EcP256).unwrap();
         assert_eq!(
             parse_reply(b"", &key, unix_now()).unwrap_err(),
             ReplyError::Empty
@@ -683,7 +890,7 @@ mod tests {
 
     #[test]
     fn junk_and_a_private_key_are_not_certificates() {
-        let key = new_key().unwrap();
+        let key = new_key(NodeKeyType::EcP256).unwrap();
         for reply in [
             b"not pem at all".to_vec(),
             key.serialize_pem().into_bytes(),
@@ -698,7 +905,7 @@ mod tests {
 
     #[test]
     fn an_oversized_reply_is_refused_before_parsing() {
-        let key = new_key().unwrap();
+        let key = new_key(NodeKeyType::EcP256).unwrap();
         let reply = vec![b'A'; MAX_REPLY_BYTES + 1];
         assert_eq!(
             parse_reply(&reply, &key, unix_now()).unwrap_err(),
@@ -780,11 +987,11 @@ mod tests {
     fn the_key_is_created_once_owner_only_and_reloaded() {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path().join("x509pop");
-        let first = load_or_create_key(&d).unwrap();
+        let first = load_or_create_key(&d, NodeKeyType::EcP256).unwrap();
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&d), DIR_MODE);
         assert_eq!(mode(&d.join(KEY_FILE)), KEY_MODE);
-        let second = load_or_create_key(&d).unwrap();
+        let second = load_or_create_key(&d, NodeKeyType::EcP256).unwrap();
         assert_eq!(
             first.subject_public_key_info(),
             second.subject_public_key_info(),
@@ -795,11 +1002,11 @@ mod tests {
     #[test]
     fn a_key_readable_by_others_is_refused_not_repaired() {
         let dir = tempfile::tempdir().unwrap();
-        load_or_create_key(dir.path()).unwrap();
+        load_or_create_key(dir.path(), NodeKeyType::EcP256).unwrap();
         let key = dir.path().join(KEY_FILE);
         fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(matches!(
-            load_or_create_key(dir.path()).unwrap_err(),
+            load_or_create_key(dir.path(), NodeKeyType::EcP256).unwrap_err(),
             NodeCertError::KeyMode(_)
         ));
         assert_eq!(
@@ -812,7 +1019,7 @@ mod tests {
     #[test]
     fn store_writes_a_lone_leaf_and_no_empty_chain_file() {
         let dir = tempfile::tempdir().unwrap();
-        let key = load_or_create_key(dir.path()).unwrap();
+        let key = load_or_create_key(dir.path(), NodeKeyType::EcP256).unwrap();
         let issued = parse_reply(valid_leaf(&key).as_bytes(), &key, unix_now()).unwrap();
         store(dir.path(), &issued).unwrap();
         assert_eq!(

@@ -36,6 +36,9 @@ fail() { printf '\033[31mFAIL: %s\033[0m\n' "$*"; dump; exit 1; }
 
 # Logs with any ANSI colour stripped, so a field and its value stay adjacent.
 plain()       { sed "s/$(printf '\033')\[[0-9;]*m//g"; }
+# The key exchange probes (roadmap 19, K-4): the last section.
+# shellcheck source=dev/kind/kx-probe.sh
+. dev/kind/kx-probe.sh
 # The newest broker pod that is Running and not being deleted, resolved once: after a
 # rollout restart the old pod lingers in phase Running with a deletion timestamp, and its
 # log has none of this run's connections.
@@ -54,7 +57,7 @@ dump() {
 }
 
 # Before the run, wait for a previous run's namespace to be gone; on exit, do not.
-cleanup() { "${K[@]}" delete -f "$CLIENTS" --ignore-not-found --wait="${1:-false}" >/dev/null 2>&1 || true; }
+cleanup() { kx_forward_stop; "${K[@]}" delete -f "$CLIENTS" --ignore-not-found --wait="${1:-false}" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
 # Wait until a pod's log contains a line, or the pod has finished without it.
@@ -142,5 +145,34 @@ grep -F "peer authenticated but not authorized here" <<<"$LOGS" | grep -qF "spif
 echo "impersonator: authenticated, not authorized"
 n=$(grep -cF "mtls handshake refused" <<<"$LOGS" || true)
 [ "$n" -ge 2 ] || fail "expected at least two refused handshakes in the broker log, saw $n"
+
+say "key exchange (roadmap 19, K-4): the SPIRE server and the API server accept X25519MLKEM768"
+# Neither leg can be read from a log. The SPIRE agent and server are Go (1.15.3, Go 1.26.6)
+# and log no group. The agent runs with `experimental { require_pq_kem = true }`
+# (dev/kind/spire/values.yaml), which 1.15.3 applies to every client the agent dials: only
+# ML-KEM groups (X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024), TLS 1.3, so an
+# agent that attested at all negotiated one of them, and the hybrid probe below shows the
+# server takes X25519MLKEM768. The server carries the same setting, but 1.15.3 does not
+# hand it to its API listener (fixed in 1.15.4, spiffe/spire#7167), so a classical-only
+# client still gets a session there and no refusal is asserted yet: the bump adds
+# kx_refuses_classical against the server here. The broker's Kubernetes client is
+# kube-rs's own rustls config: it is built on the process provider tls.rs installs
+# (aws-lc-rs, X25519MLKEM768 offered first) but carries no group log, so what is proven
+# there is the far end: the API server (Kubernetes 1.36, Go 1.26) completes a handshake
+# offered the hybrid alone. Kubernetes has no setting to pin it (register row K-2).
+pf=$(mktemp)
+spire_proven=""
+kx_forward "$KUBECONFIG_PATH" spire-server spire-server 443 "$pf"
+kx_accepts_hybrid 127.0.0.1 "$KX_PF_PORT" "spire-server.spire-server.svc" "the SPIRE server" && spire_proven=1
+kx_forward_stop
+rm -f "$pf"
+api=$("${K[@]}" config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+api=${api#https://}
+api_host=${api%:*}
+api_port=${api##*:}
+[ -n "$api_host" ] && [ "$api_port" != "$api" ] || fail "no host:port in the kubeconfig's server: $api"
+api_proven=""
+kx_accepts_hybrid "$api_host" "$api_port" kubernetes "the API server" && api_proven=1
+[ -n "$spire_proven" ] && [ -n "$api_proven" ] || echo "NOT PROVEN on this runner: the hybrid at the SPIRE server and the API server (see above)"
 
 say "PASS: ADR-0007 holds against a real agent and the CSI driver"

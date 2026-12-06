@@ -996,6 +996,7 @@ mod tests {
             role: "mediatore".into(),
             auth_mount: "kubernetes".into(),
             token_file: jwt.path().to_path_buf(),
+            key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
         })
         .await
         .unwrap();

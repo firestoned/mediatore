@@ -169,4 +169,63 @@ flowchart LR
     system-mediatore -->|mTLS| ecosystem-otel-collector
 ```
 
+## Key exchange and signatures per connection
+
+Each connection's `metadata.key-exchange` and `metadata.signature`, with the
+rows of roadmap 19's register of classical exceptions that apply to it
+(`metadata.pqc-register`), as ADR-0087 decides them.
+
+| Connection | Key exchange | Signature | Register |
+| --- | --- | --- | --- |
+| `rel-spire-downstream-root` | SPIRE's own TLS stack, not observed (ADR-0087 decision 3) | SPIRE CA chain, classical | K-4 S-4  |
+| `rel-user-idp-login` | hybrid-first from mediatore login (the far end chooses); a browser's own choice otherwise | the IdP's web PKI certificate; the token the IdP signs (ES256, ES384 or RS256) | K-2 S-2 S-9  |
+| `rel-user-mediatore-claims` | hybrid-first from the CLI; terminated by the operator's ingress, which chooses | the ingress certificate (classical); the IdP token's signature | K-2 S-2 S-9  |
+| `rel-mediatore-idp` | hybrid-first (mediatore_proto::tls), classical fallback; key_exchange per issuer (ADR-0087 decision 4) | IdP tokens verified by key type: ES256, ES384 or RS256 (algorithm_of); the IdP's certificate | K-2 S-2 S-9  |
+| `rel-mediatore-kube-api` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | the API server's certificate from the cluster CA, classical | K-2 S-9  |
+| `rel-watcher-kube-api` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | the API server's certificate from the cluster CA, classical | K-2 S-9  |
+| `rel-watcher-agentsandboxes` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | the API server's certificate from the cluster CA, classical | K-2 S-9  |
+| `rel-watcher-node-gc` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | the API server's certificate from the cluster CA, classical | K-2 S-9  |
+| `rel-banlieue-kube-api` | banlieue's own TLS stack, not observed | the API server's certificate, classical | K-4 S-9  |
+| `rel-watcher-entries` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | the API server's certificate from the cluster CA, classical | K-2 S-9  |
+| `rel-notaio-kube-api` | notaio's own TLS stack, not observed | the API server's certificate, classical; the bundles notaio writes are Ed25519 and ML-DSA-65 (ADR-0085) | K-4 S-9  |
+| `rel-watcher-policy-bundles` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | bundles: Ed25519 and ML-DSA-65 both required under signatures: hybrid, the default (ADR-0085); the API server's certificate | K-2 S-7 S-9  |
+| `rel-sandbox-api-trap-catalogue-bundle` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | the catalogue bundle's notaio signatures (ADR-0080, ADR-0085); the API server's certificate | K-2 S-7 S-9  |
+| `rel-watcher-audience-bundles` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | bundles: Ed25519 and ML-DSA-65 both required under signatures: hybrid, the default (ADR-0085); the API server's certificate | K-2 S-7 S-9  |
+| `rel-mediatore-audience-secrets` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | the API server's certificate from the cluster CA, classical | K-2 S-9  |
+| `rel-mediatore-audience-ca` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | the API server's certificate from the cluster CA, classical | K-2 S-9  |
+| `rel-controller-manager-kube-api` | the controller manager's own TLS stack (Go), not observed | the API server's certificate, classical | K-4 S-9  |
+| `rel-k8s-agent-server` | SPIRE's own TLS stack (ADR-0087 decision 3); in kind the agent offers ML-KEM groups only (requirePQKEM, dev/kind/spire/values.yaml) and the server's API listener accepts classical clients until SPIRE 1.15.4, register row K-4 | SPIRE CA chain, classical; the projected token signed by the API server | K-4 S-4  |
+| `rel-spire-agent-server` | the agent's ML-KEM groups only (experimental require_pq_kem: image/spire/agent.conf, image/spire/agent-x509pop.conf); the server's API listener still accepts classical clients until SPIRE 1.15.4 (spiffe/spire#7167), register row K-4 | SPIRE CA chain; TPM attestation over an RSA endorsement key | K-4 S-4 S-6  |
+| `rel-guest-agent-mediatore` | X25519MLKEM768 only (sandbox_provider, TLS 1.3, ADR-0087 decision 3) | SPIRE X.509-SVIDs on both sides, classical from SPIRE (the verifiers accept ML-DSA) (the node SVID) | S-4  |
+| `rel-guest-agent-registry` | hybrid-first, classical fallback (the registry chooses); hybrid-only with MEDIATORE_REGISTRY_KEY_EXCHANGE (ADR-0087 decision 4) | the registry's certificate; layers checked by SHA-256 digest | K-2 S-9  |
+| `rel-workload-egress-proxy` | none: plaintext on loopback inside the VM | none: the phantom bearer, not a signature |  |
+| `rel-egress-proxy-mediatore` | X25519MLKEM768 only (sandbox_provider, TLS 1.3, ADR-0087 decision 3) | SPIRE X.509-SVIDs on both sides, classical from SPIRE (the verifiers accept ML-DSA) (the claim SVID); the STS token it receives is ES256 | S-1 S-4  |
+| `rel-gateway-mediatore-claim-egress` | X25519MLKEM768 only (sandbox_provider, TLS 1.3, ADR-0087 decision 3) | SPIRE X.509-SVIDs on both sides, classical from SPIRE (the verifiers accept ML-DSA) (the authorizer SVID) | S-4  |
+| `rel-gateway-mediatore-decisions` | X25519MLKEM768 only (sandbox_provider, TLS 1.3, ADR-0087 decision 3) | SPIRE X.509-SVIDs on both sides, classical from SPIRE (the verifiers accept ML-DSA) (the authorizer SVID) | S-4  |
+| `rel-egress-proxy-gateway` | X25519MLKEM768 only: the client offers it alone and the Envoy listener accepts nothing else (ecdh_curves, pinned by image/gateway/key-exchange-check.sh) | SPIRE X.509-SVIDs on both sides, classical from SPIRE (the verifiers accept ML-DSA) | S-4  |
+| `rel-gateway-downstream` | end to end: the inner session's, passed through unread (the workload's TLS with the downstream) | the downstream's certificate, checked by the workload | S-9  |
+| `rel-sandbox-vm-relay` | end to end: the inner session's, passed through unread | the inner sessions' (SVIDs, SPIRE attestation) | K-4 S-4  |
+| `rel-relay-spire-server` | end to end: the inner session's, passed through unread (the guest's SPIRE agent, ML-KEM groups only) | SPIRE CA chain, classical | K-4 S-4  |
+| `rel-relay-spire-bundle` | end to end: the inner session's, passed through unread (the bundle fetch's curl: TLS 1.3 the floor, X25519MLKEM768 offered first, classical fallback register row K-2) | the bundle endpoint's web PKI certificate | K-2 S-9  |
+| `rel-relay-mediatore` | end to end: the inner session's, passed through unread (X25519MLKEM768 only (sandbox_provider, TLS 1.3, ADR-0087 decision 3)) | SPIRE X.509-SVIDs on both sides, classical from SPIRE (the verifiers accept ML-DSA) | S-4  |
+| `rel-egress-proxy-downstream` | hybrid-first, classical fallback; hybrid-only per file audience (audiences[].key_exchange, carried as Route.key_exchange; not settable for bundle audiences or a policy's direct egress); TLS 1.3 unless MEDIATORE_EGRESS_MIN_TLS=1.2 (logged as classical) | the downstream's certificate (Mozilla roots or ca_file) | K-2 K-3 S-9  |
+| `rel-mediatore-openbao-transit` | hybrid-first, classical fallback (OpenBao chooses); key_exchange per endpoint (ADR-0087 decision 4) | OpenBao's certificate, classical; the sealed data is AES-256-GCM (transit aes256-gcm96) | K-2 S-9  |
+| `rel-mediatore-openbao-audience-kv` | hybrid-first, classical fallback (OpenBao chooses); key_exchange on policy.audience_definitions.openbao (ADR-0087 decision 4) | OpenBao's certificate, classical | K-2 S-9  |
+| `rel-spire-server-openbao-pki` | SPIRE's own TLS stack, not observed: require_pq_kem never reaches the vault upstream authority's client; kind's OpenBao accepts X25519MLKEM768 alone (dev/kind/openbao/openbao.yaml), register row K-4 | OpenBao's certificate; the intermediate it signs under the classical root (ADR-0031) | K-4 S-4  |
+| `rel-egress-proxy-envoy-inject` | X25519MLKEM768 only: the client offers it alone and the Envoy listener accepts nothing else (ecdh_curves, pinned by image/gateway/key-exchange-check.sh) | SPIRE X.509-SVIDs on both sides, classical from SPIRE (the verifiers accept ML-DSA) | S-4  |
+| `rel-envoy-inject-downstream` | TLS 1.3, Envoy offers the hybrid first, classical fallback (the far end chooses); hybrid-only cannot be set here and is refused at start for an inject: gateway audience | the audience's certificate | K-2 S-9  |
+| `rel-envoy-inject-authorizer` | none: a unix socket on the gateway VM | none: the socket's file permissions |  |
+| `rel-gateway-mediatore-credential` | X25519MLKEM768 only (sandbox_provider, TLS 1.3, ADR-0087 decision 3) | SPIRE X.509-SVIDs on both sides, classical from SPIRE (the verifiers accept ML-DSA) (the authorizer SVID) | S-4  |
+| `rel-guest-pull-egress-proxy` | none: plaintext on loopback inside the VM | none on this hop; layers checked by SHA-256 digest |  |
+| `rel-envoy-inject-registry` | TLS 1.3, Envoy offers the hybrid first, classical fallback (the far end chooses) | the registry's certificate | K-2 S-9  |
+| `rel-mediatore-workload-output` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | the API server's certificate from the cluster CA, classical | K-2 S-9  |
+| `rel-spire-agent-server-x509pop` | the agent's ML-KEM groups only (experimental require_pq_kem: image/spire/agent.conf, image/spire/agent-x509pop.conf); the server's API listener still accepts classical clients until SPIRE 1.15.4 (spiffe/spire#7167), register row K-4 | SPIRE CA chain; the x509pop node certificate EC P-256 by default, P-384 configurable (--key-type, MEDIATORE_NODE_CERT_KEY_TYPE), under the host intermediate (S-5) | K-4 S-4 S-5  |
+| `rel-watcher-entries-x509pop` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | the API server's certificate from the cluster CA, classical | K-2 S-9  |
+| `rel-gateway-registry` | end to end: the inner session's, passed through unread (the guest's pull through the tunnel) | the registry's certificate | K-2 S-9  |
+| `rel-workload-decoy-listeners` | none: plaintext on loopback inside the VM | none |  |
+| `rel-guest-agent-trip` | X25519MLKEM768 only (sandbox_provider, TLS 1.3, ADR-0087 decision 3) | SPIRE X.509-SVIDs on both sides, classical from SPIRE (the verifiers accept ML-DSA) (the node SVID) | S-4  |
+| `rel-mediatore-tripwire-record` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | the API server's certificate from the cluster CA, classical | K-2 S-9  |
+| `rel-sandbox-api-machine-cache` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | the API server's certificate from the cluster CA, classical | K-2 S-9  |
+| `rel-mediatore-otel-collector` | X25519MLKEM768 only (mediatore_tls::client_config): a collector without ML-KEM is refused | SPIRE X.509-SVIDs on both sides, classical from SPIRE (the verifiers accept ML-DSA) (the broker SVID and the collector's) | S-4  |
+
 <sub>Source: nodes and relationships in `architecture.json`.</sub>

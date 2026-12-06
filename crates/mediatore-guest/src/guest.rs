@@ -99,6 +99,16 @@ pub struct GuestArgs {
     /// registry mirror on the segment, on the operator's PKI (ADR-0029 decision 1)
     #[arg(long, env = "MEDIATORE_REGISTRY_CA", value_name = "PEM")]
     pub registry_ca: Option<PathBuf>,
+    /// How the direct pull negotiates the registry's TLS key exchange (roadmap 19, register row
+    /// K-2): `hybrid-first` (the default) offers X25519MLKEM768 first and accepts a classical
+    /// group, `hybrid-only` refuses a registry that does not negotiate the hybrid. A pull
+    /// through the claim's egress proxy follows the registry audience's `key_exchange` instead
+    #[arg(
+        long,
+        env = "MEDIATORE_REGISTRY_KEY_EXCHANGE",
+        default_value_t = mediatore_proto::tls::KeyExchange::HybridFirst
+    )]
+    pub registry_key_exchange: mediatore_proto::tls::KeyExchange,
     /// A PEM of CA certificates the egress proxy trusts beside the Mozilla roots for the hosts a
     /// policy bundle lists (direct egress): an operator's private CA bundle (the public image
     /// carries none). Without it only publicly trusted hosts verify
@@ -169,8 +179,9 @@ pub struct GuestArgs {
 fn puller(
     plain_http: &[String],
     registry_ca: Option<&std::path::Path>,
+    key_exchange: mediatore_proto::tls::KeyExchange,
 ) -> anyhow::Result<image::Puller> {
-    let mut client = image::Puller::new(plain_http)?;
+    let mut client = image::Puller::new(plain_http)?.with_key_exchange(key_exchange)?;
     if let Some(ca) = registry_ca {
         let pem =
             std::fs::read(ca).map_err(|e| anyhow::anyhow!("registry CA {}: {e}", ca.display()))?;
@@ -669,8 +680,12 @@ async fn serve_claim(
         me.expires_at,
         jiff::Timestamp::now(),
     )?;
-    let registry_client =
-        puller(&args.plain_http_registries, args.registry_ca.as_deref())?.with_bounds(bounds)?;
+    let registry_client = puller(
+        &args.plain_http_registries,
+        args.registry_ca.as_deref(),
+        args.registry_key_exchange,
+    )?
+    .with_bounds(bounds)?;
     // Every attempt at the pull shares its deadline (ADR-0076 decision 1).
     let plan = pull::Plan::new(bounds.deadline);
     // The claim's output, when it asked for it (ADR-0045 decision 1), is shipped from before the
@@ -1037,6 +1052,33 @@ mod tests {
     const EK: &str = "ec00000000000000000000000000000000000000000000000000000000000007";
 
     #[test]
+    fn the_registry_key_exchange_is_hybrid_first_unless_set_and_anything_else_is_refused() {
+        use mediatore_proto::tls::KeyExchange;
+        // Roadmap 19, register row K-2: the direct pull's setting.
+        assert_eq!(
+            guest_args(&[]).unwrap().registry_key_exchange,
+            KeyExchange::HybridFirst
+        );
+        assert_eq!(
+            guest_args(&["--registry-key-exchange", "hybrid-only"])
+                .unwrap()
+                .registry_key_exchange,
+            KeyExchange::HybridOnly
+        );
+        for bad in ["classical", "hybrid_only", ""] {
+            assert!(
+                guest_args(&["--registry-key-exchange", bad]).is_err(),
+                "{bad:?}"
+            );
+        }
+        // It reaches the puller: built with it, whatever else is set.
+        assert!(
+            super::puller(&[], None, KeyExchange::HybridOnly).is_ok(),
+            "a puller set hybrid-only"
+        );
+    }
+
+    #[test]
     fn the_node_attestation_is_tpm_by_default_and_any_other_word_is_refused_at_start() {
         use super::NodeAttestationArg;
         assert_eq!(
@@ -1231,6 +1273,7 @@ mod tests {
     fn with_gateways_every_pull_goes_through_the_proxy_and_one_with_no_route_is_refused() {
         // ADR-0063 decision 1: there is no path around the gateway, the pull included.
         let mirror = mediatore_proto::Route {
+            key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
             traps_body: mediatore_proto::trip::TrapsBody::Match,
             audience: Some("mirror".into()),
             endpoint: "mirror.home.example:443".parse().unwrap(),

@@ -5,6 +5,10 @@
 //! never is, the bound, the cardinality, the identifiers, and the export over mutual TLS to a
 //! collector pinned by SPIFFE ID. Over the test kit's in-memory exporters, and for the export,
 //! a collector served by `mediatore_tls` on the test CA.
+//!
+//! Every test that builds a trust domain runs twice (`mediatore_testkit::each_trust_domain!`):
+//! `<name>::p256` and `<name>::ml_dsa_65`, the CA and every SVID on that algorithm
+//! (roadmap 19 phase 2).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -508,7 +512,11 @@ async fn collector(
     (format!("https://{addr}"), seen, stop)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+mediatore_testkit::each_trust_domain!(
+    spans_and_metrics_reach_a_collector_pinned_by_spiffe_id_over_the_brokers_svid,
+    flavor = "multi_thread",
+    worker_threads = 2
+);
 async fn spans_and_metrics_reach_a_collector_pinned_by_spiffe_id_over_the_brokers_svid() {
     // I-9: mutual TLS with the broker's SVID, the collector pinned, protobuf, no other header.
     mediatore_proto::tls::ensure_provider();
@@ -556,7 +564,11 @@ async fn spans_and_metrics_reach_a_collector_pinned_by_spiffe_id_over_the_broker
         .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+mediatore_testkit::each_trust_domain!(
+    a_collector_under_another_spiffe_id_gets_nothing,
+    flavor = "multi_thread",
+    worker_threads = 2
+);
 async fn a_collector_under_another_spiffe_id_gets_nothing() {
     mediatore_proto::tls::ensure_provider();
     let ca = TestCa::new("sandbox.test");

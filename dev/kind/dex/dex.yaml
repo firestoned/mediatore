@@ -56,6 +56,12 @@ data:
       https: 0.0.0.0:5556
       tlsCert: /tls/server.pem
       tlsKey: /tls/server-key.pem
+      # Every client of this Dex in kind offers X25519MLKEM768 (the broker, the CLI and the
+      # testkit's dex-driver, all on mediatore-proto's tls.rs; the readiness probe is plain
+      # HTTP on the telemetry port), so the hybrid is the only group: a classical-only
+      # client is refused, which dex-e2e.sh asserts (roadmap 19, K-4).
+      tlsMinVersion: "1.3"
+      tlsCurvePreferences: [X25519MLKEM768]
     telemetry:
       http: 0.0.0.0:5558
     oauth2:

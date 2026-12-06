@@ -117,7 +117,7 @@ data:
         "audit_log_enabled": false,
         "bind_address": "0.0.0.0",
         "bind_port": "8081",
-        "ca_key_type": "rsa-2048",
+        "ca_key_type": "ec-p384",
         "ca_subject": [
           {
             "common_name": "sandbox.test",
@@ -134,6 +134,13 @@ data:
         "default_jwt_svid_ttl": "1h",
         "default_x509_svid_ttl": "4h",
         "disable_jwt_svids": false,
+        "experimental": {
+          "agent_spiffe_id_as_selector": false,
+          "cache_reload_interval": "5s",
+          "events_based_cache": false,
+          "prune_events_older_than": "12h",
+          "require_pq_kem": true
+        },
         "jwt_issuer": "https://oidc-discovery.sandbox.test",
         "log_format": "text",
         "log_level": "info",

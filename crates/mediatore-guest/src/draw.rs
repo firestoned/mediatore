@@ -1872,6 +1872,7 @@ mod tests {
 
     fn route(host: &str, port: u16) -> Route {
         Route {
+            key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
             audience: None,
             endpoint: Endpoint {
                 host: host.to_owned(),

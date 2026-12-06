@@ -413,7 +413,7 @@ policy:
     credential_refresh_secs: 60          # default 60
     # openbao:                           # only for platform audiences whose credential is in OpenBao KV
     #   url: https://openbao.home.example:8200
-    #   role: mediatore                  # the Kubernetes auth role (auth_mount, token_file, ca_file as for transit)
+    #   role: mediatore                  # the Kubernetes auth role (auth_mount, token_file, ca_file, key_exchange as for transit)
 ```
 
 - **`config`** (or no `audience_definitions`): `audiences[]` serves and no audience bundle is read.

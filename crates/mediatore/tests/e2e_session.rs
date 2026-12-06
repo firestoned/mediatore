@@ -85,6 +85,7 @@ impl Harness {
             role: "mediatore".into(),
             token_file,
             auth_mount: "kubernetes".into(),
+            key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
         })
         .await
         .expect("the probe round-trips");
@@ -113,6 +114,7 @@ impl Harness {
         let store = MemoryStore::shared();
         let entries = Arc::new(MemoryEntries::default());
         let state = Arc::new(AppState {
+            key_exchanges: std::collections::BTreeMap::new(),
             tripwires: mediatore_api::Tripwires::default(),
             telemetry: mediatore_api::Telemetry::disabled(),
             inject: std::collections::BTreeMap::new(),
@@ -129,6 +131,7 @@ impl Harness {
                 trust_domain: TRUST_DOMAIN.into(),
             },
             validator: Validator::new(vec![IssuerConfig {
+                key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
                 url: idp.issuer.clone(),
                 backend: Backend::Sts,
                 client_id: "mediatore".into(),

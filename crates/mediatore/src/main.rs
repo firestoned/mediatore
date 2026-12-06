@@ -216,6 +216,7 @@ async fn serve(path: &std::path::Path, slot: &LayerSlot) -> anyhow::Result<()> {
     let policy_egress = policy_egress(&cfg, reflector.as_deref());
 
     let state = Arc::new(AppState {
+        key_exchanges: cfg.audience_key_exchanges(),
         // Tripwires (ADR-0069, ADR-0070): `policy.traps`, the denied switches and the `tripwires` section.
         tripwires: tripwires(&cfg, &store, client.as_ref()).await?,
         // Telemetry export (ADR-0086): off without a `telemetry` section.

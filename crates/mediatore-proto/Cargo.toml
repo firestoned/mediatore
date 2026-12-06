@@ -22,6 +22,7 @@ thiserror.workspace = true
 x509-cert.workspace = true
 rustls.workspace = true   # the aws-lc-rs provider, installed by tls::ensure_provider (ADR-0007)
 webpki-roots.workspace = true
+tracing.workspace = true   # K-2 (roadmap 19): the negotiated key-exchange group, once per outbound connection
 # ADR-0083: the wire types of the user API derive `ToSchema` for the OpenAPI document; the guest and the
 # egress proxy do not enable it.
 utoipa = { workspace = true, optional = true }
@@ -33,6 +34,7 @@ openapi = ["dep:utoipa"]
 serde_json.workspace = true
 rcgen = { workspace = true, features = ["pem"] }   # PEM output for the x509pop leaf fixtures
 base64.workspace = true
+tracing-subscriber.workspace = true   # captures the `tls.group` line in the K-2 tests
 
 [lints]
 workspace = true

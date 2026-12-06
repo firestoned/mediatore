@@ -483,7 +483,7 @@ mod tests {
         use mediatore_store::MemoryStore;
         use sandboxpolicy_bundle::{
             BundleMeta, Ed25519Signer, PolicyRef, ProfileRef, Subjects, TrapCatalogueContent,
-            TrapCatalogueRef, sign_bundle, sign_trap_catalogue_bundle,
+            TrapCatalogueRef, sign_bundle_with, sign_trap_catalogue_bundle_with,
         };
         use sandboxpolicy_types::{TrapCatalogue, TrapGenerator, TrapVariable};
 
@@ -541,7 +541,7 @@ mod tests {
                 catalogue("uid-t1", vec![47311]),
             )
             .unwrap();
-            sign_trap_catalogue_bundle(&p, &signer(seed)).unwrap()
+            sign_trap_catalogue_bundle_with(&p, &[&signer(seed)]).unwrap()
         }
 
         fn policy_bundle() -> Envelope {
@@ -577,7 +577,7 @@ mod tests {
                 },
             )
             .unwrap();
-            sign_bundle(&p, &signer(7)).unwrap()
+            sign_bundle_with(&p, &[&signer(7)]).unwrap()
         }
 
         async fn admitted(store: &MemoryStore, env: &Envelope) -> Result<u64, Refusal> {
@@ -700,7 +700,7 @@ mod tests {
             let old =
                 TrapCatalogueBundlePayload::new(meta(9, now()), catalogue("uid-t0", vec![47311]))
                     .unwrap();
-            let old = sign_trap_catalogue_bundle(&old, &signer(7)).unwrap();
+            let old = sign_trap_catalogue_bundle_with(&old, &[&signer(7)]).unwrap();
             let err = admitted_at(&store, &old, later).await.unwrap_err();
             assert_eq!(err.code(), "StaleIncarnation", "{err}");
             // A policy's floor of the same name is another entry.

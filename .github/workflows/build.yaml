@@ -141,6 +141,12 @@ jobs:
       - name: Check formatting
         run: make fmt-check
 
+      # `make check` runs pqc-check; CI runs the gate's pieces separately, so it is here
+      # too (roadmap 19 phase 1): a classical identifier outside the allowlist, an entry
+      # with no register row, or a stale entry fails the build.
+      - name: Check post-quantum allowlist
+        run: make pqc-check pqc-check-test
+
   clippy:
     name: 📎 Clippy
     runs-on: ubuntu-latest

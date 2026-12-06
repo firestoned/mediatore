@@ -302,6 +302,7 @@ impl Harness {
             TRUST_DOMAIN,
         ));
         let state = Arc::new(AppState {
+            key_exchanges: std::collections::BTreeMap::new(),
             tripwires,
             telemetry,
             inject: std::collections::BTreeMap::new(),
@@ -318,6 +319,7 @@ impl Harness {
                 trust_domain: TRUST_DOMAIN.into(),
             },
             validator: Validator::new(vec![IssuerConfig {
+                key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
                 url: idp.issuer.clone(),
                 backend: Backend::Sts,
                 client_id: "mediatore".into(),
@@ -4871,4 +4873,167 @@ async fn the_dev_loop_with_telemetry_on_exports_roots_and_no_secret() {
     secrets.push(&user_token);
     secrets.push(issued.access_token.as_str());
     cap.scan(&secrets);
+}
+
+// ---- roadmap 19, register row K-2: an endpoint set `key_exchange: hybrid-only` -------------------
+
+/// A TLS 1.3 server on loopback whose only key exchange group is the classical X25519: a far
+/// end with no ML-KEM, built as `mediatore-tls`'s handshake test builds its classical peer.
+/// Each connection runs one handshake, failed or not, and is closed.
+fn classical_only_tls_server() -> std::net::SocketAddr {
+    classical_only_tls_server_and_cert().0
+}
+
+/// [`classical_only_tls_server`] and its self-signed certificate as PEM, for a client that
+/// pins it (an issuer's `ca_file`).
+fn classical_only_tls_server_and_cert() -> (std::net::SocketAddr, String) {
+    mediatore_proto::tls::ensure_provider();
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let pem = cert.pem();
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+    let cfg = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )
+            .unwrap(),
+    );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for sock in listener.incoming() {
+            let Ok(mut sock) = sock else { continue };
+            let mut conn = rustls::ServerConnection::new(cfg.clone()).unwrap();
+            while conn.is_handshaking() {
+                if conn.complete_io(&mut sock).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    (addr, pem)
+}
+
+/// The broker's start connects to `OpenBao` (`store.sealing.transit`) before it serves
+/// anything. Set `hybrid-only`, an `OpenBao` without ML-KEM stops the start with an error that
+/// names the refused handshake and the setting; the same server under the default
+/// `hybrid-first` gets past the key exchange (to a certificate this test does not trust).
+#[tokio::test]
+async fn an_endpoint_set_hybrid_only_refuses_a_classical_only_server_at_start() {
+    use mediatore_proto::tls::KeyExchange;
+    use mediatore_store::seal::{TransitConfig, TransitSealer};
+
+    let addr = classical_only_tls_server();
+    let dir = tempfile::tempdir().unwrap();
+    let token_file = dir.path().join("token");
+    std::fs::write(&token_file, "sa-jwt").unwrap();
+    let cfg = |key_exchange| TransitConfig {
+        url: format!("https://{addr}"),
+        ca_file: None,
+        mount: "transit".into(),
+        key: "mediatore".into(),
+        role: "mediatore".into(),
+        auth_mount: "kubernetes".into(),
+        token_file: token_file.clone(),
+        key_exchange,
+    };
+
+    let err = TransitSealer::connect(&cfg(KeyExchange::HybridOnly))
+        .await
+        .expect_err("a classical-only OpenBao is refused under hybrid-only")
+        .to_string();
+    assert!(err.contains("HandshakeFailure"), "{err}");
+    assert!(
+        err.contains("key_exchange: hybrid-only: the server did not negotiate X25519MLKEM768"),
+        "the error says the setting refused it: {err}"
+    );
+
+    let err = TransitSealer::connect(&cfg(KeyExchange::HybridFirst))
+        .await
+        .expect_err("the test's certificate is not trusted")
+        .to_string();
+    assert!(
+        !err.contains("HandshakeFailure") && !err.contains("hybrid-only"),
+        "hybrid-first falls back to X25519 (register row K-2): {err}"
+    );
+}
+
+/// An unsigned bearer naming `iss`: enough for the validator to go and fetch the issuer's
+/// keys, which is where the key exchange is decided. Never verified, never accepted.
+fn bearer_from(iss: &str) -> String {
+    use base64::Engine as _;
+    let b64 = |v: serde_json::Value| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&v).unwrap())
+    };
+    format!(
+        "{}.{}.c2ln",
+        b64(serde_json::json!({ "alg": "ES256", "kid": "k" })),
+        b64(serde_json::json!({ "iss": iss, "sub": "octocat", "aud": "mediatore" }))
+    )
+}
+
+/// An identity provider set `key_exchange: hybrid-only` (`issuers[].key_exchange`) that has no
+/// ML-KEM: discovery fails the handshake, so no token from it is ever validated (fail closed),
+/// whether the issuer is reached over the public roots or pinned to its `ca_file`; the error
+/// names the setting. Under the default the same server gets past the key exchange.
+#[tokio::test]
+async fn an_issuer_set_hybrid_only_refuses_a_classical_only_identity_provider() {
+    use mediatore_proto::tls::KeyExchange;
+
+    let (addr, pem) = classical_only_tls_server_and_cert();
+    let url = format!("https://localhost:{}", addr.port());
+    let issuer = |key_exchange| IssuerConfig {
+        url: url.clone(),
+        backend: Backend::Sts,
+        client_id: "mediatore".into(),
+        subject_claim: "sub".into(),
+        required_group: None,
+        required_groups: None,
+        allow_any_authenticated: true,
+        groups_claim: None,
+        session: None,
+        entra: None,
+        ca_file: None,
+        subject_prefix: None,
+        key_exchange,
+    };
+    let bearer = bearer_from(&url);
+    for pinned in [false, true] {
+        let validator = |kx| {
+            let v = Validator::new(vec![issuer(kx)]);
+            if pinned {
+                v.with_issuer_ca(&url, pem.as_bytes()).unwrap()
+            } else {
+                v
+            }
+        };
+        let err = validator(KeyExchange::HybridOnly)
+            .validate(&bearer)
+            .await
+            .expect_err("a classical-only issuer is refused under hybrid-only")
+            .to_string();
+        assert!(err.contains("HandshakeFailure"), "pinned {pinned}: {err}");
+        assert!(
+            err.contains("key_exchange: hybrid-only: the server did not negotiate X25519MLKEM768"),
+            "pinned {pinned}: the error names the setting: {err}"
+        );
+        let err = validator(KeyExchange::HybridFirst)
+            .validate(&bearer)
+            .await
+            .expect_err("the test server answers no discovery")
+            .to_string();
+        assert!(
+            !err.contains("HandshakeFailure") && !err.contains("hybrid-only"),
+            "pinned {pinned}: hybrid-first falls back to X25519 (register row K-2): {err}"
+        );
+    }
 }

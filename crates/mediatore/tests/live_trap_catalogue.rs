@@ -35,8 +35,8 @@ use mediatore_policy::{TRAP_CATALOGUE_KEY, TrustedKey, trusted_keys};
 use mediatore_store::MemoryStore;
 use sandboxpolicy_bundle::{
     BundleContent, BundleMeta, BundlePayload, Ed25519Signer, PolicyRef, ProfileRef, Subjects,
-    TrapCatalogueBundlePayload, TrapCatalogueContent, TrapCatalogueRef, sign_bundle,
-    sign_trap_catalogue_bundle,
+    TrapCatalogueBundlePayload, TrapCatalogueContent, TrapCatalogueRef, sign_bundle_with,
+    sign_trap_catalogue_bundle_with,
 };
 
 const NOTAIO_NS: &str = "notaio-system";
@@ -118,7 +118,8 @@ fn catalogue_envelope(version: u64, ports: &[u16]) -> Vec<u8> {
         },
     )
     .unwrap();
-    let env = sign_trap_catalogue_bundle(&p, &Ed25519Signer::from_seed(KEY_ID, SEED)).unwrap();
+    let env =
+        sign_trap_catalogue_bundle_with(&p, &[&Ed25519Signer::from_seed(KEY_ID, SEED)]).unwrap();
     serde_json::to_vec(&env).unwrap()
 }
 
@@ -153,7 +154,8 @@ fn policy_envelope() -> Vec<u8> {
         sources: None,
     };
     let p = BundlePayload::new(meta(1), content).unwrap();
-    serde_json::to_vec(&sign_bundle(&p, &Ed25519Signer::from_seed(KEY_ID, SEED)).unwrap()).unwrap()
+    serde_json::to_vec(&sign_bundle_with(&p, &[&Ed25519Signer::from_seed(KEY_ID, SEED)]).unwrap())
+        .unwrap()
 }
 
 /// Write `name` in notaio's namespace with `bytes` under the catalogue's key, as admin.

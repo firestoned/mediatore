@@ -173,7 +173,7 @@
       "unique-id": "service-node-cert",
       "node-type": "service",
       "name": "mediatore node-cert (in guest)",
-      "description": "ADR-0049 decision 5 (amended 2026-11-24), built (#168, released in v0.4.0): the node-cert role of the one mediatore binary (ADR-0014), on a guest with no vTPM only, in Rust with no subprocess (no openssl, no Python). Runs as the SPIRE agent's own user with no capability. `mediatore node-cert fetch` is a oneshot the agent's unit requires and is ordered after: it generates an EC P-256 key in process (0600 under /run/spire/x509pop/, tmpfs, new each boot, never sent), sends only a PEM CSR to its own host over vsock port 1025, and writes the reply's leaf followed by its chain as one file beside the key, by rename, so the agent never reads a half-written file or a leaf without its chain; no certificate, no agent (fail closed). `mediatore node-cert renew` runs beside the agent and fetches again with the same key at half the remaining life of the certificate on disk; a failed renewal keeps the current files and retries. The reply is size-capped, must parse as PEM certificates, and the leaf's public key must be the guest's own and the leaf valid now; the subject is the host's choice (the VM's UID) and is not checked here. The lifetime is the host's (bounded 5 min to 7 days by banlieue's installer); backoff stays under the host signer's per-guest rate limit. Never logs the key, the CSR or a certificate body: serial, issuer and notAfter only. crates/mediatore-guest/src/nodecert.rs; the units image/systemd/mediatore-node-cert.service and mediatore-node-cert-renew.service (no capability, AF_VSOCK and AF_UNIX only), pulled in only by the drop-in a pool without a vTPM installs. Proven against banlieue's real signer and a real SPIRE server and agent on the build host (#168); not yet on a guest booted on a Cloud Hypervisor or Firecracker host end to end through the broker.",
+      "description": "ADR-0049 decision 5 (amended 2026-11-24), built (#168, released in v0.4.0): the node-cert role of the one mediatore binary (ADR-0014), on a guest with no vTPM only, in Rust with no subprocess (no openssl, no Python). Runs as the SPIRE agent's own user with no capability. `mediatore node-cert fetch` is a oneshot the agent's unit requires and is ordered after: it generates an EC key in process (P-256 by default, P-384 with --key-type or MEDIATORE_NODE_CERT_KEY_TYPE, register row S-5) (0600 under /run/spire/x509pop/, tmpfs, new each boot, never sent), sends only a PEM CSR to its own host over vsock port 1025, and writes the reply's leaf followed by its chain as one file beside the key, by rename, so the agent never reads a half-written file or a leaf without its chain; no certificate, no agent (fail closed). `mediatore node-cert renew` runs beside the agent and fetches again with the same key at half the remaining life of the certificate on disk; a failed renewal keeps the current files and retries. The reply is size-capped, must parse as PEM certificates, and the leaf's public key must be the guest's own and the leaf valid now; the subject is the host's choice (the VM's UID) and is not checked here. The lifetime is the host's (bounded 5 min to 7 days by banlieue's installer); backoff stays under the host signer's per-guest rate limit. Never logs the key, the CSR or a certificate body: serial, issuer and notAfter only. crates/mediatore-guest/src/nodecert.rs; the units image/systemd/mediatore-node-cert.service and mediatore-node-cert-renew.service (no capability, AF_VSOCK and AF_UNIX only), pulled in only by the drop-in a pool without a vTPM installs. Proven against banlieue's real signer and a real SPIRE server and agent on the build host (#168); not yet on a guest booted on a Cloud Hypervisor or Firecracker host end to end through the broker.",
       "metadata": {
         "status": "implemented"
       }
@@ -383,7 +383,15 @@
           }
         }
       },
-      "protocol": "mTLS"
+      "protocol": "mTLS",
+      "metadata": {
+        "key-exchange": "SPIRE's own TLS stack, not observed (ADR-0087 decision 3)",
+        "signature": "SPIRE CA chain, classical",
+        "pqc-register": [
+          "K-4",
+          "S-4"
+        ]
+      }
     },
     {
       "unique-id": "rel-user-idp-login",
@@ -398,7 +406,16 @@
           }
         }
       },
-      "protocol": "HTTPS"
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "hybrid-first from mediatore login (the far end chooses); a browser's own choice otherwise",
+        "signature": "the IdP's web PKI certificate; the token the IdP signs (ES256, ES384 or RS256)",
+        "pqc-register": [
+          "K-2",
+          "S-2",
+          "S-9"
+        ]
+      }
     },
     {
       "unique-id": "rel-user-mediatore-claims",
@@ -413,7 +430,16 @@
           }
         }
       },
-      "protocol": "HTTPS"
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "hybrid-first from the CLI; terminated by the operator's ingress, which chooses",
+        "signature": "the ingress certificate (classical); the IdP token's signature",
+        "pqc-register": [
+          "K-2",
+          "S-2",
+          "S-9"
+        ]
+      }
     },
     {
       "unique-id": "rel-mediatore-idp",
@@ -428,7 +454,16 @@
           }
         }
       },
-      "protocol": "HTTPS"
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "hybrid-first (mediatore_proto::tls), classical fallback; key_exchange per issuer (ADR-0087 decision 4)",
+        "signature": "IdP tokens verified by key type: ES256, ES384 or RS256 (algorithm_of); the IdP's certificate",
+        "pqc-register": [
+          "K-2",
+          "S-2",
+          "S-9"
+        ]
+      }
     },
     {
       "unique-id": "rel-mediatore-kube-api",
@@ -443,7 +478,15 @@
           }
         }
       },
-      "protocol": "HTTPS"
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses)",
+        "signature": "the API server's certificate from the cluster CA, classical",
+        "pqc-register": [
+          "K-2",
+          "S-9"
+        ]
+      }
     },
     {
       "unique-id": "rel-watcher-kube-api",
@@ -458,7 +501,15 @@
           }
         }
       },
-      "protocol": "HTTPS"
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses)",
+        "signature": "the API server's certificate from the cluster CA, classical",
+        "pqc-register": [
+          "K-2",
+          "S-9"
+        ]
+      }
     },
     {
       "unique-id": "rel-watcher-agentsandboxes",
@@ -473,7 +524,15 @@
           }
         }
       },
-      "protocol": "HTTPS"
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses)",
+        "signature": "the API server's certificate from the cluster CA, classical",
+        "pqc-register": [
+          "K-2",
+          "S-9"
+        ]
+      }
     },
     {
       "unique-id": "rel-watcher-node-gc",
@@ -488,7 +547,15 @@
           }
         }
       },
-      "protocol": "HTTPS"
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses)",
+        "signature": "the API server's certificate from the cluster CA, classical",
+        "pqc-register": [
+          "K-2",
+          "S-9"
+        ]
+      }
     },
     {
       "unique-id": "rel-agentsandbox-data",
@@ -515,7 +582,15 @@
           }
         }
       },
-      "protocol": "HTTPS"
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "banlieue's own TLS stack, not observed",
+        "signature": "the API server's certificate, classical",
+        "pqc-register": [
+          "K-4",
+          "S-9"
+        ]
+      }
     },
     {
       "unique-id": "rel-watcher-entries",
@@ -530,7 +605,15 @@
           }
         }
       },
-      "protocol": "HTTPS"
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses)",
+        "signature": "the API server's certificate from the cluster CA, classical",
+        "pqc-register": [
+          "K-2",
+          "S-9"
+        ]
+      }
     },
     {
       "unique-id": "rel-notaio-kube-api",
@@ -545,7 +628,15 @@
           }
         }
       },
-      "protocol": "HTTPS"
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "notaio's own TLS stack, not observed",
+        "signature": "the API server's certificate, classical; the bundles notaio writes are Ed25519 and ML-DSA-65 (ADR-0085)",
+        "pqc-register": [
+          "K-4",
+          "S-9"
+        ]
+      }
     },
     {
       "unique-id": "rel-watcher-policy-bundles",
@@ -560,7 +651,16 @@
           }
         }
       },
-      "protocol": "HTTPS"
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses)",
+        "signature": "bundles: Ed25519 and ML-DSA-65 both required under signatures: hybrid, the default (ADR-0085); the API server's certificate",
+        "pqc-register": [
+          "K-2",
+          "S-7",
+          "S-9"
+        ]
+      }
     },
     {
       "unique-id": "rel-sandbox-api-trap-catalogue-bundle",
@@ -575,7 +675,16 @@
           }
         }
       },
-      "protocol": "HTTPS"
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses)",
+        "signature": "the catalogue bundle's notaio signatures (ADR-0080, ADR-0085); the API server's certificate",
+        "pqc-register": [
+          "K-2",
+          "S-7",
+          "S-9"
+        ]
+      }
     },
     {
       "unique-id": "rel-watcher-audience-bundles",
@@ -590,7 +699,16 @@
           }
         }
       },
-      "protocol": "HTTPS"
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses)",
+        "signature": "bundles: Ed25519 and ML-DSA-65 both required under signatures: hybrid, the default (ADR-0085); the API server's certificate",
+        "pqc-register": [
+          "K-2",
+          "S-7",
+          "S-9"
+        ]
+      }
     },
     {
       "unique-id": "rel-mediatore-audience-secrets",
@@ -605,7 +723,15 @@
           }
         }
       },
-      "protocol": "HTTPS"
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses)",
+        "signature": "the API server's certificate from the cluster CA, classical",
+        "pqc-register": [
+          "K-2",
+          "S-9"
+        ]
+      }
     },
     {
       "unique-id": "rel-mediatore-audience-ca",
@@ -620,7 +746,15 @@
           }
         }
       },
-      "protocol": "HTTPS"
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses)",
+        "signature": "the API server's certificate from the cluster CA, classical",
+        "pqc-register": [
+          "K-2",
+          "S-9"
+        ]
+      }
     },
     {
       "unique-id": "rel-notaio-composition",
@@ -648,7 +782,15 @@
           }
         }
       },
-      "protocol": "HTTPS"
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "the controller manager's own TLS stack (Go), not observed",
+        "signature": "the API server's certificate, classical",
+        "pqc-register": [
+          "K-4",
+          "S-9"
+        ]
+      }
     },
     {
       "unique-id": "rel-controller-manager-spire",
@@ -691,7 +833,15 @@
           }
         }
       },
-      "protocol": "TLS"
+      "protocol": "TLS",
+      "metadata": {
+        "key-exchange": "SPIRE's own TLS stack (ADR-0087 decision 3); in kind the agent offers ML-KEM groups only (requirePQKEM, dev/kind/spire/values.yaml) and the server's API listener accepts classical clients until SPIRE 1.15.4, register row K-4",
+        "signature": "SPIRE CA chain, classical; the projected token signed by the API server",
+        "pqc-register": [
+          "K-4",
+          "S-4"
+        ]
+      }
     },
     {
       "unique-id": "rel-spire-agent-server",
@@ -706,7 +856,16 @@
           }
         }
       },
-      "protocol": "TLS"
+      "protocol": "TLS",
+      "metadata": {
+        "key-exchange": "the agent's ML-KEM groups only (experimental require_pq_kem: image/spire/agent.conf, image/spire/agent-x509pop.conf); the server's API listener still accepts classical clients until SPIRE 1.15.4 (spiffe/spire#7167), register row K-4",
+        "signature": "SPIRE CA chain; TPM attestation over an RSA endorsement key",
+        "pqc-register": [
+          "K-4",
+          "S-4",
+          "S-6"
+        ]
+      }
     },
     {
       "unique-id": "rel-guest-agent-mediatore",
@@ -721,7 +880,14 @@
           }
         }
       },
-      "protocol": "mTLS"
+      "protocol": "mTLS",
+      "metadata": {
+        "key-exchange": "X25519MLKEM768 only (sandbox_provider, TLS 1.3, ADR-0087 decision 3)",
+        "signature": "SPIRE X.509-SVIDs on both sides, classical from SPIRE (the verifiers accept ML-DSA) (the node SVID)",
+        "pqc-register": [
+          "S-4"
+        ]
+      }
     },
     {
       "unique-id": "rel-guest-agent-guestready",
@@ -750,7 +916,15 @@
           }
         }
       },
-      "protocol": "HTTPS"
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "hybrid-first, classical fallback (the registry chooses); hybrid-only with MEDIATORE_REGISTRY_KEY_EXCHANGE (ADR-0087 decision 4)",
+        "signature": "the registry's certificate; layers checked by SHA-256 digest",
+        "pqc-register": [
+          "K-2",
+          "S-9"
+        ]
+      }
     },
     {
       "unique-id": "rel-workload-egress-proxy",
@@ -765,7 +939,12 @@
           }
         }
       },
-      "protocol": "HTTP"
+      "protocol": "HTTP",
+      "metadata": {
+        "key-exchange": "none: plaintext on loopback inside the VM",
+        "signature": "none: the phantom bearer, not a signature",
+        "pqc-register": []
+      }
     },
     {
       "unique-id": "rel-egress-proxy-mediatore",
@@ -780,7 +959,15 @@
           }
         }
       },
-      "protocol": "mTLS"
+      "protocol": "mTLS",
+      "metadata": {
+        "key-exchange": "X25519MLKEM768 only (sandbox_provider, TLS 1.3, ADR-0087 decision 3)",
+        "signature": "SPIRE X.509-SVIDs on both sides, classical from SPIRE (the verifiers accept ML-DSA) (the claim SVID); the STS token it receives is ES256",
+        "pqc-register": [
+          "S-1",
+          "S-4"
+        ]
+      }
     },
     {
       "unique-id": "rel-gateway-mediatore-claim-egress",
@@ -795,7 +982,14 @@
           }
         }
       },
-      "protocol": "mTLS"
+      "protocol": "mTLS",
+      "metadata": {
+        "key-exchange": "X25519MLKEM768 only (sandbox_provider, TLS 1.3, ADR-0087 decision 3)",
+        "signature": "SPIRE X.509-SVIDs on both sides, classical from SPIRE (the verifiers accept ML-DSA) (the authorizer SVID)",
+        "pqc-register": [
+          "S-4"
+        ]
+      }
     },
     {
       "unique-id": "rel-gateway-mediatore-decisions",
@@ -810,7 +1004,14 @@
           }
         }
       },
-      "protocol": "mTLS"
+      "protocol": "mTLS",
+      "metadata": {
+        "key-exchange": "X25519MLKEM768 only (sandbox_provider, TLS 1.3, ADR-0087 decision 3)",
+        "signature": "SPIRE X.509-SVIDs on both sides, classical from SPIRE (the verifiers accept ML-DSA) (the authorizer SVID)",
+        "pqc-register": [
+          "S-4"
+        ]
+      }
     },
     {
       "unique-id": "rel-egress-proxy-gateway",
@@ -825,7 +1026,14 @@
           }
         }
       },
-      "protocol": "mTLS"
+      "protocol": "mTLS",
+      "metadata": {
+        "key-exchange": "X25519MLKEM768 only: the client offers it alone and the Envoy listener accepts nothing else (ecdh_curves, pinned by image/gateway/key-exchange-check.sh)",
+        "signature": "SPIRE X.509-SVIDs on both sides, classical from SPIRE (the verifiers accept ML-DSA)",
+        "pqc-register": [
+          "S-4"
+        ]
+      }
     },
     {
       "unique-id": "rel-gateway-downstream",
@@ -840,7 +1048,14 @@
           }
         }
       },
-      "protocol": "TCP"
+      "protocol": "TCP",
+      "metadata": {
+        "key-exchange": "end to end: the inner session's, passed through unread (the workload's TLS with the downstream)",
+        "signature": "the downstream's certificate, checked by the workload",
+        "pqc-register": [
+          "S-9"
+        ]
+      }
     },
     {
       "unique-id": "rel-sandbox-vm-relay",
@@ -855,7 +1070,15 @@
           }
         }
       },
-      "protocol": "TCP"
+      "protocol": "TCP",
+      "metadata": {
+        "key-exchange": "end to end: the inner session's, passed through unread",
+        "signature": "the inner sessions' (SVIDs, SPIRE attestation)",
+        "pqc-register": [
+          "K-4",
+          "S-4"
+        ]
+      }
     },
     {
       "unique-id": "rel-relay-spire-server",
@@ -870,7 +1093,15 @@
           }
         }
       },
-      "protocol": "TCP"
+      "protocol": "TCP",
+      "metadata": {
+        "key-exchange": "end to end: the inner session's, passed through unread (the guest's SPIRE agent, ML-KEM groups only)",
+        "signature": "SPIRE CA chain, classical",
+        "pqc-register": [
+          "K-4",
+          "S-4"
+        ]
+      }
     },
     {
       "unique-id": "rel-relay-spire-bundle",
@@ -885,7 +1116,15 @@
           }
         }
       },
-      "protocol": "TCP"
+      "protocol": "TCP",
+      "metadata": {
+        "key-exchange": "end to end: the inner session's, passed through unread (the bundle fetch's curl: TLS 1.3 the floor, X25519MLKEM768 offered first, classical fallback register row K-2)",
+        "signature": "the bundle endpoint's web PKI certificate",
+        "pqc-register": [
+          "K-2",
+          "S-9"
+        ]
+      }
     },
     {
       "unique-id": "rel-relay-mediatore",
@@ -900,7 +1139,14 @@
           }
         }
       },
-      "protocol": "TCP"
+      "protocol": "TCP",
+      "metadata": {
+        "key-exchange": "end to end: the inner session's, passed through unread (X25519MLKEM768 only (sandbox_provider, TLS 1.3, ADR-0087 decision 3))",
+        "signature": "SPIRE X.509-SVIDs on both sides, classical from SPIRE (the verifiers accept ML-DSA)",
+        "pqc-register": [
+          "S-4"
+        ]
+      }
     },
     {
       "unique-id": "rel-egress-proxy-downstream",
@@ -915,7 +1161,16 @@
           }
         }
       },
-      "protocol": "HTTPS"
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "hybrid-first, classical fallback; hybrid-only per file audience (audiences[].key_exchange, carried as Route.key_exchange; not settable for bundle audiences or a policy's direct egress); TLS 1.3 unless MEDIATORE_EGRESS_MIN_TLS=1.2 (logged as classical)",
+        "signature": "the downstream's certificate (Mozilla roots or ca_file)",
+        "pqc-register": [
+          "K-2",
+          "K-3",
+          "S-9"
+        ]
+      }
     },
     {
       "unique-id": "rel-user-claim-data",
@@ -942,7 +1197,15 @@
           }
         }
       },
-      "protocol": "TLS"
+      "protocol": "TLS",
+      "metadata": {
+        "key-exchange": "hybrid-first, classical fallback (OpenBao chooses); key_exchange per endpoint (ADR-0087 decision 4)",
+        "signature": "OpenBao's certificate, classical; the sealed data is AES-256-GCM (transit aes256-gcm96)",
+        "pqc-register": [
+          "K-2",
+          "S-9"
+        ]
+      }
     },
     {
       "unique-id": "rel-mediatore-openbao-audience-kv",
@@ -957,7 +1220,15 @@
           }
         }
       },
-      "protocol": "HTTPS"
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "hybrid-first, classical fallback (OpenBao chooses); key_exchange on policy.audience_definitions.openbao (ADR-0087 decision 4)",
+        "signature": "OpenBao's certificate, classical",
+        "pqc-register": [
+          "K-2",
+          "S-9"
+        ]
+      }
     },
     {
       "unique-id": "rel-entries-data",
@@ -984,7 +1255,15 @@
           }
         }
       },
-      "protocol": "HTTPS"
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "SPIRE's own TLS stack, not observed: require_pq_kem never reaches the vault upstream authority's client; kind's OpenBao accepts X25519MLKEM768 alone (dev/kind/openbao/openbao.yaml), register row K-4",
+        "signature": "OpenBao's certificate; the intermediate it signs under the classical root (ADR-0031)",
+        "pqc-register": [
+          "K-4",
+          "S-4"
+        ]
+      }
     },
     {
       "unique-id": "rel-egress-proxy-envoy-inject",
@@ -999,7 +1278,14 @@
           }
         }
       },
-      "protocol": "mTLS"
+      "protocol": "mTLS",
+      "metadata": {
+        "key-exchange": "X25519MLKEM768 only: the client offers it alone and the Envoy listener accepts nothing else (ecdh_curves, pinned by image/gateway/key-exchange-check.sh)",
+        "signature": "SPIRE X.509-SVIDs on both sides, classical from SPIRE (the verifiers accept ML-DSA)",
+        "pqc-register": [
+          "S-4"
+        ]
+      }
     },
     {
       "unique-id": "rel-envoy-inject-downstream",
@@ -1014,7 +1300,15 @@
           }
         }
       },
-      "protocol": "HTTPS"
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "TLS 1.3, Envoy offers the hybrid first, classical fallback (the far end chooses); hybrid-only cannot be set here and is refused at start for an inject: gateway audience",
+        "signature": "the audience's certificate",
+        "pqc-register": [
+          "K-2",
+          "S-9"
+        ]
+      }
     },
     {
       "unique-id": "rel-envoy-inject-authorizer",
@@ -1029,7 +1323,12 @@
           }
         }
       },
-      "protocol": "TCP"
+      "protocol": "TCP",
+      "metadata": {
+        "key-exchange": "none: a unix socket on the gateway VM",
+        "signature": "none: the socket's file permissions",
+        "pqc-register": []
+      }
     },
     {
       "unique-id": "rel-gateway-mediatore-credential",
@@ -1044,7 +1343,14 @@
           }
         }
       },
-      "protocol": "mTLS"
+      "protocol": "mTLS",
+      "metadata": {
+        "key-exchange": "X25519MLKEM768 only (sandbox_provider, TLS 1.3, ADR-0087 decision 3)",
+        "signature": "SPIRE X.509-SVIDs on both sides, classical from SPIRE (the verifiers accept ML-DSA) (the authorizer SVID)",
+        "pqc-register": [
+          "S-4"
+        ]
+      }
     },
     {
       "unique-id": "rel-user-credential-store",
@@ -1073,7 +1379,10 @@
       },
       "protocol": "HTTP",
       "metadata": {
-        "status": "implemented"
+        "status": "implemented",
+        "key-exchange": "none: plaintext on loopback inside the VM",
+        "signature": "none on this hop; layers checked by SHA-256 digest",
+        "pqc-register": []
       }
     },
     {
@@ -1091,7 +1400,13 @@
       },
       "protocol": "HTTPS",
       "metadata": {
-        "status": "planned"
+        "status": "planned",
+        "key-exchange": "TLS 1.3, Envoy offers the hybrid first, classical fallback (the far end chooses)",
+        "signature": "the registry's certificate",
+        "pqc-register": [
+          "K-2",
+          "S-9"
+        ]
       }
     },
     {
@@ -1109,7 +1424,13 @@
       },
       "protocol": "HTTPS",
       "metadata": {
-        "status": "implemented"
+        "status": "implemented",
+        "key-exchange": "hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses)",
+        "signature": "the API server's certificate from the cluster CA, classical",
+        "pqc-register": [
+          "K-2",
+          "S-9"
+        ]
       }
     },
     {
@@ -1127,7 +1448,14 @@
       },
       "protocol": "TLS",
       "metadata": {
-        "status": "implemented"
+        "status": "implemented",
+        "key-exchange": "the agent's ML-KEM groups only (experimental require_pq_kem: image/spire/agent.conf, image/spire/agent-x509pop.conf); the server's API listener still accepts classical clients until SPIRE 1.15.4 (spiffe/spire#7167), register row K-4",
+        "signature": "SPIRE CA chain; the x509pop node certificate EC P-256 by default, P-384 configurable (--key-type, MEDIATORE_NODE_CERT_KEY_TYPE), under the host intermediate (S-5)",
+        "pqc-register": [
+          "K-4",
+          "S-4",
+          "S-5"
+        ]
       }
     },
     {
@@ -1160,7 +1488,13 @@
       },
       "protocol": "HTTPS",
       "metadata": {
-        "status": "implemented"
+        "status": "implemented",
+        "key-exchange": "hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses)",
+        "signature": "the API server's certificate from the cluster CA, classical",
+        "pqc-register": [
+          "K-2",
+          "S-9"
+        ]
       }
     },
     {
@@ -1210,7 +1544,13 @@
       },
       "protocol": "TCP",
       "metadata": {
-        "status": "implemented"
+        "status": "implemented",
+        "key-exchange": "end to end: the inner session's, passed through unread (the guest's pull through the tunnel)",
+        "signature": "the registry's certificate",
+        "pqc-register": [
+          "K-2",
+          "S-9"
+        ]
       }
     },
     {
@@ -1262,7 +1602,10 @@
       },
       "protocol": "TCP",
       "metadata": {
-        "status": "implemented"
+        "status": "implemented",
+        "key-exchange": "none: plaintext on loopback inside the VM",
+        "signature": "none",
+        "pqc-register": []
       }
     },
     {
@@ -1280,7 +1623,12 @@
       },
       "protocol": "mTLS",
       "metadata": {
-        "status": "implemented"
+        "status": "implemented",
+        "key-exchange": "X25519MLKEM768 only (sandbox_provider, TLS 1.3, ADR-0087 decision 3)",
+        "signature": "SPIRE X.509-SVIDs on both sides, classical from SPIRE (the verifiers accept ML-DSA) (the node SVID)",
+        "pqc-register": [
+          "S-4"
+        ]
       }
     },
     {
@@ -1298,7 +1646,13 @@
       },
       "protocol": "HTTPS",
       "metadata": {
-        "status": "implemented"
+        "status": "implemented",
+        "key-exchange": "hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses)",
+        "signature": "the API server's certificate from the cluster CA, classical",
+        "pqc-register": [
+          "K-2",
+          "S-9"
+        ]
       }
     },
     {
@@ -1331,7 +1685,13 @@
       },
       "protocol": "HTTPS",
       "metadata": {
-        "status": "implemented"
+        "status": "implemented",
+        "key-exchange": "hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses)",
+        "signature": "the API server's certificate from the cluster CA, classical",
+        "pqc-register": [
+          "K-2",
+          "S-9"
+        ]
       }
     },
     {
@@ -1349,7 +1709,12 @@
       },
       "protocol": "mTLS",
       "metadata": {
-        "status": "implemented"
+        "status": "implemented",
+        "key-exchange": "X25519MLKEM768 only (mediatore_tls::client_config): a collector without ML-KEM is refused",
+        "signature": "SPIRE X.509-SVIDs on both sides, classical from SPIRE (the verifiers accept ML-DSA) (the broker SVID and the collector's)",
+        "pqc-register": [
+          "S-4"
+        ]
       }
     }
   ],
@@ -1788,6 +2153,7 @@
     "docs/adr/0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md",
     "docs/adr/0080-the-deployments-trap-catalogue-read-by-the-broker-alone-each-claim-handed-a-slice.md",
     "docs/adr/0081-a-trip-names-the-executable-that-took-the-bait.md",
-    "docs/adr/0086-telemetry-exported-over-otlp-http-on-the-brokers-svid-a-closed-schema-off-by-default.md"
+    "docs/adr/0086-telemetry-exported-over-otlp-http-on-the-brokers-svid-a-closed-schema-off-by-default.md",
+    "docs/adr/0087-post-quantum-cryptography-the-hybrid-where-both-ends-are-ours-ml-dsa-signatures-one-register.md"
   ]
 }

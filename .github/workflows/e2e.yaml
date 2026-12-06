@@ -71,6 +71,10 @@ env:
   # A runner builds once: incremental state only slows the build and bloats the cache.
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: 1
+  # ubuntu-latest ships OpenSSL 3.0, which has no ML-KEM: the kind tiers' hybrid probes
+  # (dev/kind/kx-probe.sh, ADR-0087, roadmap 19 K-4) print NOT PROVEN here instead of
+  # passing. The build host runs them with OpenSSL 3.5 and proves them.
+  MEDIATORE_KIND_OPENSSL_NO_MLKEM: "1"
 
 jobs:
   # Dependabot's PRs get this workflow once, as dependabot-auto-merge's gate (a

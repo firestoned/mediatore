@@ -140,6 +140,13 @@ pub struct AudienceConfig {
     /// still matched. For the audiences of this file; a bundle-defined audience has no mark.
     #[serde(default)]
     pub traps_body: TrapsBody,
+    /// How the egress proxy negotiates the TLS key exchange with this audience's endpoints
+    /// (roadmap 19, register row K-2): `hybrid-first` (the default) or `hybrid-only`, which
+    /// refuses an upstream that does not negotiate X25519MLKEM768. Carried on the route. Refused
+    /// with `inject: gateway`, whose upstream TLS the gateway originates. For the audiences of
+    /// this file; a bundle-defined audience has no such field and is `hybrid-first`.
+    #[serde(default)]
+    pub key_exchange: mediatore_proto::tls::KeyExchange,
 }
 
 /// One namespace of an audience's `namespaces` (ADR-0053 decision 1). A typo in the field is a
@@ -1151,6 +1158,62 @@ pub struct StoreSection {
     pub sealing: Option<SealingSection>,
 }
 
+impl Config {
+    /// The audiences of this file set `key_exchange: hybrid-only` (roadmap 19, register row
+    /// K-2), for their routes; every other one is `hybrid-first`.
+    #[must_use]
+    pub fn audience_key_exchanges(
+        &self,
+    ) -> std::collections::BTreeMap<String, mediatore_proto::tls::KeyExchange> {
+        self.audiences
+            .iter()
+            .filter(|a| !a.key_exchange.is_hybrid_first())
+            .map(|a| (a.name.clone(), a.key_exchange))
+            .collect()
+    }
+
+    /// Where a `key_exchange: hybrid-only` (roadmap 19, register row K-2) can hold: an issuer
+    /// reached over `https`, and an audience whose endpoints the egress proxy reaches itself.
+    /// An `inject: gateway` audience's upstream TLS is the gateway's Envoy's, which offers the
+    /// hybrid first with a classical fallback whatever this says, so the setting is refused
+    /// there rather than promising what nothing enforces.
+    fn check_key_exchange(&self) -> anyhow::Result<()> {
+        use mediatore_proto::tls::KeyExchange;
+        for issuer in &self.issuers {
+            hybrid_only_needs_https(
+                &format!("issuer {}", issuer.url),
+                &issuer.url,
+                issuer.key_exchange,
+            )?;
+        }
+        for a in &self.audiences {
+            if a.key_exchange == KeyExchange::HybridOnly && a.inject == Inject::Gateway {
+                anyhow::bail!(
+                    "audience {:?}: key_exchange: hybrid-only with inject: gateway: the gateway, not the egress proxy, originates this audience's upstream TLS, and it keeps a classical fallback (roadmap 19, register row K-2)",
+                    a.name
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An endpoint set `key_exchange: hybrid-only` (roadmap 19, register row K-2) must be reached
+/// over TLS: over plain `http` there is no key exchange to require, and the setting would
+/// promise what nothing enforces. Refused at start, `dev_mode` or not.
+fn hybrid_only_needs_https(
+    what: &str,
+    url: &str,
+    kx: mediatore_proto::tls::KeyExchange,
+) -> anyhow::Result<()> {
+    if kx == mediatore_proto::tls::KeyExchange::HybridOnly && !url.starts_with("https://") {
+        anyhow::bail!(
+            "{what}.key_exchange is hybrid-only but {what}.url is not https: there is no TLS key exchange to require; got {url}"
+        );
+    }
+    Ok(())
+}
+
 fn default_retention_secs() -> u64 {
     3600
 }
@@ -1822,6 +1885,7 @@ impl Config {
         cfg.check_registry_audiences()?;
         cfg.check_routes()?;
         cfg.check_inject()?;
+        cfg.check_key_exchange()?;
         cfg.check_entra()?;
         cfg.check_gates()?;
         cfg.check_issuer_urls()?;
@@ -1896,6 +1960,9 @@ impl Config {
                         "store.sealing.transit.url must be https outside dev_mode (ADR-0015); got {}",
                         t.url
                     );
+                }
+                (None, Some(t)) => {
+                    hybrid_only_needs_https("store.sealing.transit", &t.url, t.key_exchange)?;
                 }
                 _ => {}
             }
@@ -2564,6 +2631,13 @@ impl Config {
                 o.url
             );
         }
+        if let Some(o) = &d.openbao {
+            hybrid_only_needs_https(
+                "policy.audience_definitions.openbao",
+                &o.url,
+                o.key_exchange,
+            )?;
+        }
         if d.credential_refresh_secs == 0 {
             anyhow::bail!(
                 "policy.audience_definitions.credential_refresh_secs must be positive (ADR-0055 decision 5)"
@@ -2733,6 +2807,13 @@ impl Config {
                     issuer.url,
                     t.url
                 );
+            }
+            if let Some(t) = &entra.transit {
+                hybrid_only_needs_https(
+                    &format!("issuer {}: entra.transit", issuer.url),
+                    &t.url,
+                    t.key_exchange,
+                )?;
             }
         }
         if self.audiences.iter().any(|a| a.via == Backend::EntraObo)
@@ -4916,6 +4997,123 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
         assert!(
             with(&audience_definitions("    mode: shadow\n")).is_err(),
             "no default namespace"
+        );
+    }
+
+    #[test]
+    fn an_issuer_takes_a_key_exchange_setting_and_hybrid_only_needs_https() {
+        use mediatore_proto::tls::KeyExchange;
+        // Roadmap 19, register row K-2: absent, hybrid-first.
+        let issuer = |url: &str, kx: &str| {
+            Config::parse(&format!(
+                "trust_domain: sandbox.test\naudiences: []\nlisten: {{ user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }}\ndev_mode: true\nissuers:\n  - {{ url: {url}, backend: sts, client_id: m, allow_any_authenticated: true{kx} }}\n"
+            ))
+        };
+        let cfg = issuer("https://idp.home.example", "").unwrap();
+        assert_eq!(cfg.issuers[0].key_exchange, KeyExchange::HybridFirst);
+        let cfg = issuer("https://idp.home.example", ", key_exchange: hybrid-only").unwrap();
+        assert_eq!(cfg.issuers[0].key_exchange, KeyExchange::HybridOnly);
+        let err = issuer("https://idp.home.example", ", key_exchange: classical")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("key_exchange") || err.contains("classical"),
+            "{err}"
+        );
+        // Over plain http (dev_mode allows an http issuer) there is no key exchange to require.
+        let err = issuer("http://127.0.0.1:5556", ", key_exchange: hybrid-only")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("issuer http://127.0.0.1:5556.key_exchange is hybrid-only"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_audience_takes_a_key_exchange_setting_for_its_routes_but_not_when_the_gateway_places_it()
+    {
+        use mediatore_proto::tls::KeyExchange;
+        let audiences = |a: &str| {
+            Config::parse(&format!(
+                "{}audiences:\n{a}",
+                DEV.replace("audiences: []\n", "")
+            ))
+        };
+        let cfg = audiences("  - { name: model, via: none, egress: [\"model.example:443\"], key_exchange: hybrid-only }\n  - { name: plain, via: none, egress: [\"plain.example:443\"] }\n").unwrap();
+        assert_eq!(cfg.audiences[0].key_exchange, KeyExchange::HybridOnly);
+        assert_eq!(cfg.audiences[1].key_exchange, KeyExchange::HybridFirst);
+        assert_eq!(
+            cfg.audience_key_exchanges(),
+            [("model".to_owned(), KeyExchange::HybridOnly)]
+                .into_iter()
+                .collect()
+        );
+        assert!(
+            audiences("  - { name: model, via: none, egress: [\"model.example:443\"], key_exchange: classical }\n")
+                .unwrap_err()
+                .to_string()
+                .contains("classical")
+        );
+        // The gateway's Envoy originates a placed audience's upstream TLS, not the proxy: the
+        // setting would promise what nothing enforces there, so it is refused (fail closed).
+        let err = inject_err(
+            INJECT_BASE,
+            &format!("{INJECT_OK}    key_exchange: hybrid-only\n"),
+        );
+        assert!(
+            err.contains("anthropic")
+                && err.contains("key_exchange: hybrid-only")
+                && err.contains("inject: gateway"),
+            "{err}"
+        );
+        assert!(
+            Config::parse(&inject_cfg(&format!(
+                "{INJECT_OK}    key_exchange: hybrid-first\n"
+            )))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn an_openbao_endpoint_takes_a_key_exchange_setting_and_hybrid_only_needs_https() {
+        use mediatore_proto::tls::KeyExchange;
+        // Absent: hybrid-first (roadmap 19, register row K-2).
+        let t = |yaml: &str| Config::parse(&format!("{BASE}dev_mode: true\n{yaml}"));
+        let cfg = t("store:\n  sealing:\n    transit: { url: https://openbao.home.example:8200, key: k, role: r }\n").unwrap();
+        assert_eq!(
+            cfg.store.sealing.unwrap().transit.unwrap().key_exchange,
+            KeyExchange::HybridFirst
+        );
+        let cfg = t("store:\n  sealing:\n    transit: { url: https://openbao.home.example:8200, key: k, role: r, key_exchange: hybrid-only }\n").unwrap();
+        assert_eq!(
+            cfg.store.sealing.unwrap().transit.unwrap().key_exchange,
+            KeyExchange::HybridOnly
+        );
+        let err = t("store:\n  sealing:\n    transit: { url: https://o, key: k, role: r, key_exchange: classical }\n").unwrap_err();
+        assert!(err.to_string().contains("key_exchange"), "{err:#}");
+        // Over plain http, even under dev_mode, there is no key exchange to require.
+        let err = t("store:\n  sealing:\n    transit: { url: http://127.0.0.1:8200, key: k, role: r, key_exchange: hybrid-only }\n").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("store.sealing.transit.key_exchange is hybrid-only"),
+            "{err}"
+        );
+        let body = "    mode: shadow\n    platform_namespace: p\n    openbao: { url: \"https://openbao.home.example:8200\", role: r, key_exchange: hybrid-only }\n";
+        let o = with(&audience_definitions(body))
+            .unwrap()
+            .policy
+            .unwrap()
+            .audience_definitions
+            .unwrap()
+            .openbao
+            .unwrap();
+        assert_eq!(o.key_exchange, KeyExchange::HybridOnly);
+        let body = "    mode: shadow\n    platform_namespace: p\n    openbao: { url: \"http://127.0.0.1:8200\", role: r, key_exchange: hybrid-only }\n";
+        let err = with(&audience_definitions(body)).unwrap_err().to_string();
+        assert!(
+            err.contains("policy.audience_definitions.openbao.key_exchange is hybrid-only"),
+            "{err}"
         );
     }
 

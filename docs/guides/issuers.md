@@ -249,6 +249,10 @@ Two more settings follow from a second issuer:
   `consent_required`) releases the claim; an issuer outage is `503` and releases nothing.
 - `ca_file` pins an issuer on a private PKI to exactly that CA, for the broker and the
   CLI (`--ca-file`) alike.
+- `key_exchange: hybrid-only` makes the broker reach the issuer with X25519MLKEM768 alone: an
+  issuer without ML-KEM then fails every discovery, JWKS and token request, so no token of it
+  is validated. The default, `hybrid-first`, offers the hybrid first and logs a classical
+  fallback (`tls.group`; [the configuration](../design/configuration.md#the-tls-key-exchange-of-an-outbound-endpoint)).
 
 The fake issuer the suite runs against plays each provider as a profile
 (`crates/mediatore-testkit`, `FakeIdp::start_as`), as strict as the provider where it

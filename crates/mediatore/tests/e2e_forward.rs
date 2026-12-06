@@ -16,6 +16,10 @@
 //! the wrong identity are skipped and the next carries it; a gateway's refusal is `502`
 //! with `gateway_refused` and nothing reaches the upstream; no gateway reachable is `502`
 //! with `gateway_unreachable`; a forwarder holding a node SVID gets no tunnel.
+//!
+//! Every test that builds a trust domain runs twice (`mediatore_testkit::each_trust_domain!`):
+//! `<name>::p256` and `<name>::ml_dsa_65`, the CA and every SVID on that algorithm
+//! (roadmap 19 phase 2).
 
 use std::future::IntoFuture;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -173,6 +177,7 @@ impl Harness {
         )
         .expect("sts");
         let state = Arc::new(AppState {
+            key_exchanges: std::collections::BTreeMap::new(),
             tripwires: mediatore_api::Tripwires::default(),
             telemetry: mediatore_api::Telemetry::disabled(),
             inject: std::collections::BTreeMap::new(),
@@ -189,6 +194,7 @@ impl Harness {
                 trust_domain: TRUST_DOMAIN.into(),
             },
             validator: Validator::new(vec![IssuerConfig {
+                key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
                 url: idp.issuer.clone(),
                 backend: Backend::Sts,
                 client_id: "mediatore".into(),
@@ -412,7 +418,9 @@ fn error_of(body: &str) -> String {
         .to_owned()
 }
 
-#[tokio::test]
+mediatore_testkit::each_trust_domain!(
+    the_workload_reaches_its_upstream_through_a_gateway_as_the_claim
+);
 async fn the_workload_reaches_its_upstream_through_a_gateway_as_the_claim() {
     let ca = TestCa::new(TRUST_DOMAIN);
     let upstream = Upstream::start().await;
@@ -485,10 +493,12 @@ async fn the_workload_reaches_its_upstream_through_a_gateway_as_the_claim() {
     );
 }
 
+mediatore_testkit::each_trust_domain!(
+    a_registry_route_is_pulled_through_a_gateway_tunnel_and_refused_to_the_workload
+);
 /// ADR-0063 decisions 1, 3 and 5: a registry audience's route is pulled through the claim's proxy and a gateway's
 /// tunnel, as the claim, decided by the gateway like any egress; the jail asking for the same route is refused before
 /// anything leaves.
-#[tokio::test]
 async fn a_registry_route_is_pulled_through_a_gateway_tunnel_and_refused_to_the_workload() {
     let ca = TestCa::new(TRUST_DOMAIN);
     let upstream = Upstream::start().await;
@@ -549,7 +559,9 @@ async fn a_registry_route_is_pulled_through_a_gateway_tunnel_and_refused_to_the_
     );
 }
 
-#[tokio::test]
+mediatore_testkit::each_trust_domain!(
+    a_gateway_that_refuses_the_tunnel_is_502_and_nothing_reaches_the_upstream
+);
 async fn a_gateway_that_refuses_the_tunnel_is_502_and_nothing_reaches_the_upstream() {
     let ca = TestCa::new(TRUST_DOMAIN);
     let upstream = Upstream::start().await;
@@ -579,7 +591,9 @@ async fn a_gateway_that_refuses_the_tunnel_is_502_and_nothing_reaches_the_upstre
     );
 }
 
-#[tokio::test]
+mediatore_testkit::each_trust_domain!(
+    no_gateway_reachable_is_502_and_a_node_identity_gets_no_tunnel
+);
 async fn no_gateway_reachable_is_502_and_a_node_identity_gets_no_tunnel() {
     let ca = TestCa::new(TRUST_DOMAIN);
     let upstream = Upstream::start().await;
@@ -624,11 +638,13 @@ async fn no_gateway_reachable_is_502_and_a_node_identity_gets_no_tunnel() {
     assert_eq!(gateway.tunnels().len(), 1);
 }
 
+mediatore_testkit::each_trust_domain!(
+    a_gateway_in_trouble_is_skipped_and_every_gateway_in_trouble_is_unreachable
+);
 /// ADR-0028 decision 7 as amended 2026-11-09: a gateway's own `5xx` (Envoy's resolver
 /// failing, no verdict given) moves the forwarder to the next gateway; every gateway in
 /// trouble is `502 gateway_unreachable` after one pass, each asked once. The authorizer's
 /// `403` stays final (the test above).
-#[tokio::test]
 async fn a_gateway_in_trouble_is_skipped_and_every_gateway_in_trouble_is_unreachable() {
     let ca = TestCa::new(TRUST_DOMAIN);
     let upstream = Upstream::start().await;
@@ -687,10 +703,12 @@ async fn a_gateway_in_trouble_is_skipped_and_every_gateway_in_trouble_is_unreach
     );
 }
 
+mediatore_testkit::each_trust_domain!(
+    a_claim_whose_registry_is_not_granted_is_refused_and_a_granted_one_is_not
+);
 /// ADR-0063 decision 2: in an environment with gateways the broker refuses a claim whose image is on a registry none
 /// of its audiences of `role: registry` serves, naming none of the registries that exist, and admits one its audience
 /// serves; without gateways nothing is refused by registry (every other suite).
-#[tokio::test]
 async fn a_claim_whose_registry_is_not_granted_is_refused_and_a_granted_one_is_not() {
     let ca = TestCa::new(TRUST_DOMAIN);
     let upstream = Upstream::start().await;

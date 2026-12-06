@@ -225,6 +225,9 @@ pub struct Puller {
     bounds: PullBounds,
     /// The extra roots a registry on the operator's PKI chains to (`MEDIATORE_REGISTRY_CA`).
     registry_ca: Option<Vec<u8>>,
+    /// How a direct pull negotiates the TLS key exchange (`MEDIATORE_REGISTRY_KEY_EXCHANGE`,
+    /// roadmap 19 register row K-2): `hybrid-first` unless the operator says `hybrid-only`.
+    key_exchange: mediatore_proto::tls::KeyExchange,
     plain_http: BTreeSet<String>,
     platform: Platform,
     /// Never set outside tests: the fake registry speaks plain HTTP.
@@ -263,11 +266,13 @@ impl Puller {
         // TLS 1.3 over the Mozilla roots on aws-lc-rs (ADR-0007 decision 6): the registry
         // is a system we do not operate, so the far end keeps a classical fallback.
         let bounds = PullBounds::default();
-        let http = build_client(None, bounds)?;
+        let key_exchange = mediatore_proto::tls::KeyExchange::HybridFirst;
+        let http = build_client(None, key_exchange, bounds)?;
         Ok(Self {
             http,
             bounds,
             registry_ca: None,
+            key_exchange,
             plain_http: plain_http.iter().cloned().collect(),
             platform: Platform::this(),
             plain_http_credentials: false,
@@ -306,7 +311,23 @@ impl Puller {
         // Parsed once here so an unusable PEM is an error now, whatever order the builders run in.
         mediatore_proto::tls::https_client_config_with_extra_roots(pem)?;
         self.registry_ca = Some(pem.to_vec());
-        self.http = build_client(self.registry_ca.as_deref(), self.bounds)?;
+        self.http = build_client(self.registry_ca.as_deref(), self.key_exchange, self.bounds)?;
+        Ok(self)
+    }
+
+    /// Negotiate a direct pull's TLS key exchange as `kx` says
+    /// (`MEDIATORE_REGISTRY_KEY_EXCHANGE`, roadmap 19 register row K-2): under `hybrid-only` a
+    /// registry that does not negotiate X25519MLKEM768 fails the handshake, and the pull with it.
+    /// A pull through the claim's egress proxy follows the registry route's own setting instead.
+    ///
+    /// # Errors
+    /// The client cannot be built.
+    pub fn with_key_exchange(
+        mut self,
+        kx: mediatore_proto::tls::KeyExchange,
+    ) -> anyhow::Result<Self> {
+        self.key_exchange = kx;
+        self.http = build_client(self.registry_ca.as_deref(), kx, self.bounds)?;
         Ok(self)
     }
 
@@ -321,7 +342,7 @@ impl Puller {
             "a pull bound of zero would refuse every pull: {bounds:?} (MEDIATORE_PULL_IDLE_SECS, MEDIATORE_PULL_DEADLINE_SECS)"
         );
         self.bounds = bounds;
-        self.http = build_client(self.registry_ca.as_deref(), bounds)?;
+        self.http = build_client(self.registry_ca.as_deref(), self.key_exchange, bounds)?;
         if let Some(p) = &mut self.placed {
             p.http = placed_client(bounds)?;
         }
@@ -351,7 +372,16 @@ impl Puller {
         url: &str,
         add: impl Fn(reqwest::RequestBuilder, bool) -> reqwest::RequestBuilder,
     ) -> anyhow::Result<(reqwest::Response, reqwest::Url)> {
-        let resp = add(self.http.get(url), true).send().await?;
+        let resp = match add(self.http.get(url), true).send().await {
+            Ok(resp) => resp,
+            // Under `hybrid-only` the cause is said, the setting named when it refused the
+            // handshake; the error itself stays in the chain (a timeout is told apart by it).
+            Err(e) if self.key_exchange == mediatore_proto::tls::KeyExchange::HybridOnly => {
+                let why = mediatore_proto::tls::connect_failure(&e, self.key_exchange);
+                return Err(anyhow::Error::new(e).context(why));
+            }
+            Err(e) => return Err(e.into()),
+        };
         let at = resp.url().clone();
         Ok((resp, at))
     }
@@ -821,10 +851,14 @@ struct BearerChallenge {
 
 /// The one client the puller uses for a direct pull: TLS 1.3 over the Mozilla roots (and the operator's CA when given,
 /// ADR-0029), with the pull's connect and idle bounds (ADR-0063 decision 9).
-fn build_client(pem: Option<&[u8]>, bounds: PullBounds) -> anyhow::Result<reqwest::Client> {
+fn build_client(
+    pem: Option<&[u8]>,
+    kx: mediatore_proto::tls::KeyExchange,
+    bounds: PullBounds,
+) -> anyhow::Result<reqwest::Client> {
     let tls = match pem {
-        Some(pem) => mediatore_proto::tls::https_client_config_with_extra_roots(pem)?,
-        None => mediatore_proto::tls::https_client_config(),
+        Some(pem) => mediatore_proto::tls::https_client_config_with_extra_roots_kx(pem, kx)?,
+        None => mediatore_proto::tls::https_client_config_kx(kx),
     };
     Ok(reqwest::Client::builder()
         .tls_backend_preconfigured(tls)

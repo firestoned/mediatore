@@ -131,6 +131,81 @@ fn refuse_unconfined_ca(cert: &Certificate, cn: &str) -> Result<(), SpireError> 
     }
 }
 
+/// A host CA's key type (ADR-0050 decision 7's profile; roadmap 19, S-5): one the stock
+/// SPIRE server verifies an `x509pop` chain with and `aws-lc-rs` verifies, ECDSA only.
+/// ML-DSA is not one: Go's `crypto/x509` in SPIRE 1.15.3 does not take an ML-DSA key, so a
+/// chain under one would never attest; RSA and Ed25519 are not offered. The type is read
+/// from the certificate's key, never assumed; any other is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostCaKeyType {
+    /// EC P-256: the default profile, the type ADR-0049 tested.
+    EcP256,
+    /// EC P-384.
+    EcP384,
+}
+
+/// `id-ecPublicKey` (RFC 5480).
+const ID_EC_PUBLIC_KEY: &str = "1.2.840.10045.2.1";
+
+/// Every accepted type, by the named-curve OID its key carries (RFC 5480).
+const HOST_CA_KEY_TYPES: [(&str, HostCaKeyType); 2] = [
+    ("1.2.840.10045.3.1.7", HostCaKeyType::EcP256),
+    ("1.3.132.0.34", HostCaKeyType::EcP384),
+];
+
+impl HostCaKeyType {
+    /// SPIRE's spelling: `ec-p256` or `ec-p384`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::EcP256 => "ec-p256",
+            Self::EcP384 => "ec-p384",
+        }
+    }
+
+    /// The type of `cert`'s key; `cn` is only for the message.
+    fn of(cert: &Certificate, cn: &str) -> Result<Self, SpireError> {
+        let refused = || {
+            SpireError::Invalid(format!(
+                "CA {cn:?}: its key type is not one accepted (ec-p256, ec-p384)"
+            ))
+        };
+        let alg = &cert.tbs_certificate().subject_public_key_info().algorithm;
+        if alg.oid.to_string() != ID_EC_PUBLIC_KEY {
+            return Err(refused());
+        }
+        let curve: x509_cert::der::asn1::ObjectIdentifier = alg
+            .parameters
+            .as_ref()
+            .and_then(|p| p.decode_as().ok())
+            .ok_or_else(refused)?;
+        let curve = curve.to_string();
+        HOST_CA_KEY_TYPES
+            .iter()
+            .find(|(oid, _)| *oid == curve)
+            .map(|(_, t)| *t)
+            .ok_or_else(refused)
+    }
+}
+
+impl std::fmt::Display for HostCaKeyType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// The key type of every CA in a PEM, in order; a CA of any other type is refused, named.
+///
+/// # Errors
+/// The PEM holds no certificate, one has no single common name, or one's key type is not
+/// accepted.
+pub fn host_ca_key_types(pem: &str) -> Result<Vec<HostCaKeyType>, SpireError> {
+    parse_certs(pem)?
+        .iter()
+        .map(|cert| HostCaKeyType::of(cert, &common_name_of(cert)?))
+        .collect()
+}
+
 fn parse_certs(pem: &str) -> Result<Vec<Certificate>, SpireError> {
     let certs = Certificate::load_pem_chain(pem.as_bytes())
         .map_err(|e| SpireError::Invalid(format!("CA bundle: {e}")))?;
@@ -147,7 +222,8 @@ pub fn ca_bundle_common_names(pem: &str) -> Result<Vec<String>, SpireError> {
 
 /// Refuse a bundle in which two CAs share a common name, any name that cannot be an
 /// agent-ID segment, or any member that is not a CA with a path length of zero
-/// ([`refuse_unconfined_ca`]). The agent ID is issuer-qualified, so a duplicate, or a CA
+/// ([`refuse_unconfined_ca`]), or whose key type is not accepted ([`HostCaKeyType`]). The
+/// agent ID is issuer-qualified, so a duplicate, or a CA
 /// that can make another CA under any name, removes the confinement (ADR-0049 decision 2).
 /// The error names the certificate.
 pub fn refuse_duplicate_common_names(pem: &str) -> Result<(), SpireError> {
@@ -156,6 +232,7 @@ pub fn refuse_duplicate_common_names(pem: &str) -> Result<(), SpireError> {
         let cn = common_name_of(&cert)?;
         validate_common_name(&cn)?;
         refuse_unconfined_ca(&cert, &cn)?;
+        HostCaKeyType::of(&cert, &cn)?;
         if !seen.insert(cn.clone()) {
             return Err(SpireError::Invalid(format!(
                 "two CAs in the bundle share the common name {cn:?}; every CA needs a unique one"
@@ -167,14 +244,16 @@ pub fn refuse_duplicate_common_names(pem: &str) -> Result<(), SpireError> {
 
 /// Common name of a host's signing CA: the PEM must hold exactly one certificate
 /// (`Provider.spec.attestation.hostCa` is a single certificate), and it must be a CA with
-/// a path length of zero ([`refuse_unconfined_ca`]): no node entry is rendered under the
-/// name of a CA that could hand that name's standing to another.
+/// a path length of zero ([`refuse_unconfined_ca`]) and a key of an accepted type
+/// ([`HostCaKeyType`]): no node entry is rendered under the name of a CA that could hand
+/// that name's standing to another, or whose chain SPIRE could not verify.
 pub fn host_ca_common_name(pem: &str) -> Result<String, SpireError> {
     let certs = parse_certs(pem)?;
     match <[Certificate; 1]>::try_from(certs) {
         Ok([cert]) => {
             let cn = common_name_of(&cert)?;
             refuse_unconfined_ca(&cert, &cn)?;
+            HostCaKeyType::of(&cert, &cn)?;
             Ok(cn)
         }
         Err(all) => Err(SpireError::Invalid(format!(
@@ -464,6 +543,71 @@ mod tests {
             );
         }
         assert_eq!(host_ca_common_name(&ca_pem("host-a")).unwrap(), "host-a");
+    }
+
+    /// A host CA as ADR-0049 decision 2 needs it, with a key made for `alg`.
+    fn ca_pem_with(cn: &str, alg: &'static rcgen::SignatureAlgorithm) -> String {
+        let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, cn);
+        p.distinguished_name = dn;
+        p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        let key = KeyPair::generate_for(alg).unwrap();
+        p.self_signed(&key).unwrap().pem()
+    }
+
+    #[test]
+    fn a_host_ca_of_each_accepted_key_type_is_taken_and_reported() {
+        for (alg, kt, name) in [
+            (
+                &rcgen::PKCS_ECDSA_P256_SHA256,
+                HostCaKeyType::EcP256,
+                "ec-p256",
+            ),
+            (
+                &rcgen::PKCS_ECDSA_P384_SHA384,
+                HostCaKeyType::EcP384,
+                "ec-p384",
+            ),
+        ] {
+            let pem = ca_pem_with("host-a", alg);
+            assert_eq!(host_ca_common_name(&pem).unwrap(), "host-a");
+            assert_eq!(host_ca_key_types(&pem).unwrap(), [kt]);
+            assert_eq!(kt.to_string(), name);
+            let input = X509popInput {
+                host_ca_pem: pem.clone(),
+                attestation_subject: "uid-1".into(),
+            };
+            assert_eq!(input.attestation().unwrap(), x509());
+            let mixed = format!(
+                "{}{}",
+                ca_pem_with("host-b", &rcgen::PKCS_ECDSA_P256_SHA256),
+                pem
+            );
+            refuse_duplicate_common_names(&mixed).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_host_ca_of_any_other_key_type_is_refused_and_named() {
+        // Ed25519 and ML-DSA: neither is a type the profile offers today (SPIRE 1.15.3's Go
+        // x509 does not take ML-DSA), so neither renders a node entry.
+        for alg in [&rcgen::PKCS_ED25519, &rcgen::PKCS_ML_DSA_65] {
+            let pem = ca_pem_with("host-b", alg);
+            let err = host_ca_common_name(&pem).unwrap_err().to_string();
+            assert!(err.contains("host-b") && err.contains("key type"), "{err}");
+            assert!(host_ca_key_types(&pem).is_err());
+            let input = X509popInput {
+                host_ca_pem: pem.clone(),
+                attestation_subject: "uid-1".into(),
+            };
+            assert!(input.attestation().is_err());
+            let bundle = format!("{}{pem}", ca_pem("host-a"));
+            let err = refuse_duplicate_common_names(&bundle)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("host-b"), "{err}");
+        }
     }
 
     fn bundle(cns: &[&str]) -> String {

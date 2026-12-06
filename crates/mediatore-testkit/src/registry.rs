@@ -509,8 +509,17 @@ impl FakeRegistry {
     /// # Panics
     /// When the listener cannot be bound or the certificates not minted.
     pub async fn start_tls() -> Self {
+        Self::start_tls_with_algorithm(crate::svid::P256).await
+    }
+
+    /// As [`Self::start_tls`], the registry's CA and certificate on `alg` (for example
+    /// [`crate::svid::ML_DSA_65`]).
+    ///
+    /// # Panics
+    /// As [`Self::start_tls`].
+    pub async fn start_tls_with_algorithm(alg: &'static rcgen::SignatureAlgorithm) -> Self {
         let inner = Arc::new(Inner::default());
-        let tls = crate::TlsUpstream::start(Self::router(&inner)).await;
+        let tls = crate::TlsUpstream::start_with_algorithm(Self::router(&inner), alg).await;
         let host = format!("127.0.0.1:{}", tls.addr.port());
         inner.host.lock().unwrap().clone_from(&host);
         Self {

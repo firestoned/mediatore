@@ -18,7 +18,7 @@ use sandboxpolicy_bundle::conformance;
 use sandboxpolicy_bundle::{
     AudienceBundleContent, AudienceBundlePayload, AudienceRef, BundleContent, BundleMeta,
     BundlePayload, Ed25519Signer, Envelope, Signature, Signer as _, Subjects, TrustedKeys,
-    VerifyOptions, sign_audience_bundle, sign_bundle, verify_bundle,
+    VerifyOptions, sign_audience_bundle_with, sign_bundle_with, verify_bundle,
 };
 use sandboxpolicy_types::{AudienceDefinition, AudienceTraps};
 
@@ -161,7 +161,7 @@ fn signed(payload: BundlePayload) -> FreshBundle {
     let mut keys = TrustedKeys::new();
     keys.insert(KEY_ID, signer.verifying_key_bytes())
         .expect("a 32-byte key");
-    let envelope = sign_bundle(&payload, &signer).expect("signs");
+    let envelope = sign_bundle_with(&payload, &[&signer]).expect("signs");
     FreshBundle {
         keys,
         envelope,
@@ -284,7 +284,7 @@ pub fn signed_audience_marked(
     let mut keys = TrustedKeys::new();
     keys.insert(KEY_ID, signer.verifying_key_bytes())
         .expect("a 32-byte key");
-    let envelope = sign_audience_bundle(&payload, &signer).expect("signs");
+    let envelope = sign_audience_bundle_with(&payload, &[&signer]).expect("signs");
     FreshAudience {
         keys,
         envelope,

@@ -435,6 +435,7 @@ mod tests {
             role: "mediatore".into(),
             token_file: token_file.clone(),
             auth_mount: "kubernetes".into(),
+            key_exchange: mediatore_proto::tls::KeyExchange::default(),
         };
         let assertion = ClientAssertion::build(&EntraConfig {
             certificate_file: Some(cert.clone()),

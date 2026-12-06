@@ -378,6 +378,17 @@ impl AudienceView<'_> {
         }
     }
 
+    /// How the egress proxy negotiates the TLS key exchange with its endpoints (roadmap 19,
+    /// register row K-2): the file's `key_exchange`. A bundle's audience definition (notaio's
+    /// schema) has no such field, so every catalog audience is `hybrid-first`.
+    #[must_use]
+    pub fn key_exchange(&self, audience: &str) -> mediatore_proto::tls::KeyExchange {
+        match &self.source {
+            Source::File(st) => st.key_exchanges.get(audience).copied().unwrap_or_default(),
+            Source::Catalog(_) => mediatore_proto::tls::KeyExchange::HybridFirst,
+        }
+    }
+
     /// Reached without a credential (`none`).
     #[must_use]
     pub fn no_credential(&self, audience: &str) -> bool {
