@@ -172,7 +172,7 @@ or a classical group), `tls.server` and `tls.post_quantum`. Each outbound endpoi
 | --- | --- | --- |
 | OpenBao | `store.sealing.transit.key_exchange`, `issuers[].entra.transit.key_exchange`, `policy.audience_definitions.openbao.key_exchange` | at start |
 | An identity provider | `issuers[].key_exchange`: discovery, JWKS and token requests to that issuer, with or without its `ca_file` | at the first login or refresh that fetches from it: no token of that issuer is validated |
-| An audience's upstreams | `audiences[].key_exchange`: carried on each of the audience's routes (`GET /v1/me`), the guest's egress proxy reaching those endpoints with the hybrid alone, through the route's own CA or the default trust, at TLS 1.3 whatever `MEDIATORE_EGRESS_MIN_TLS` says. A `role: registry` audience's pull through the proxy follows it too | at the request: the workload gets `502` |
+| An audience's upstreams | `audiences[].key_exchange`: carried on each of the audience's routes (`GET /v1/me`), the guest's egress proxy reaching those endpoints with the hybrid alone, through the route's own CA or the default trust, at TLS 1.3 whatever `MEDIATORE_EGRESS_MIN_TLS` says. A `role: registry` audience's pull through the proxy follows it too. Withheld from a guest that does not send `Mediatore-Route-Fields: key_exchange` (below) | at the request: the workload gets `502`; from an older guest, `404 no_route` |
 | The guest's direct pull (a pool without gateways) | `MEDIATORE_REGISTRY_KEY_EXCHANGE` (`--registry-key-exchange`) on the guest, beside `MEDIATORE_REGISTRY_CA` | at the pull: the claim ends `pull_failed` |
 
 `hybrid-only` needs an `https` URL for OpenBao and for an issuer. What does not take the setting,
@@ -186,8 +186,13 @@ and keeps the logged fallback:
   nothing there enforces.
 
 `Route.key_exchange` is left off the wire when `hybrid-first`. A guest image older than ADR-0087
-does not know the field and ignores it, so `hybrid-only` on an audience holds only once the pool
-runs a guest that reads it.
+does not know the field and would ignore it, so the broker hands a `hybrid-only` route only to a
+guest that says it enforces the field: the guest sends `Mediatore-Route-Fields: key_exchange` on
+`GET /v1/me` ([ADR-0088](../adr/0088-a-guest-declares-the-route-fields-it-enforces-and-a-hybrid-only-route-is-withheld-from-one-that-does-not.md)).
+From a guest that does not (an image built before ADR-0088), every `hybrid-only` route and its
+endpoint are withheld: the audience is unreachable from that sandbox (the proxy answers `404
+no_route`), its other audiences work, and the broker logs a warning naming the claim and the
+audience, at most once a minute per claim. Rolling the pool to a current image restores it.
 
 ## What is refused at start
 

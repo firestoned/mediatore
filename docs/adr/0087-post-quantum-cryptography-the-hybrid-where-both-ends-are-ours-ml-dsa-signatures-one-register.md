@@ -238,7 +238,10 @@ This ADR is the posture. After it, the state of each class is:
   the wire when `hybrid-first`, so a route from an older broker means `hybrid-first` and an older
   guest sees the same JSON it always did. `Route` does not deny unknown fields, so a guest image
   older than this ADR ignores a `hybrid-only` it is handed and stays hybrid-first: the setting
-  holds only once the pool runs a guest that reads it.
+  holds only once the pool runs a guest that reads it. Amended 2026-12-06 by
+  [ADR-0088](0088-a-guest-declares-the-route-fields-it-enforces-and-a-hybrid-only-route-is-withheld-from-one-that-does-not.md):
+  a guest declares the route fields it enforces, and one that does not list `key_exchange` is
+  handed no `hybrid-only` route, so the older guest fails closed for that audience instead.
 - ML-DSA signatures are large (3309 bytes for ML-DSA-65, 4627 for ML-DSA-87; keys of 1952 and 2592
   bytes). On the paths that will carry them (bundles today, SVID chains and tokens later) the size is
   accepted; a token that grows past a header limit is a finding for its phase, not a reason to keep
