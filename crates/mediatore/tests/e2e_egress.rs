@@ -191,10 +191,11 @@ fn state(
     upstream: &TlsUpstream,
     keyed_upstream: &TlsUpstream,
     tripwires: mediatore_api::Tripwires,
+    key_exchanges: std::collections::BTreeMap<String, mediatore_proto::tls::KeyExchange>,
 ) -> Arc<AppState> {
     let sts = test_sts();
     Arc::new(AppState {
-        key_exchanges: std::collections::BTreeMap::new(),
+        key_exchanges,
         tripwires,
         telemetry: mediatore_api::Telemetry::disabled(),
         inject: std::collections::BTreeMap::new(),
@@ -320,6 +321,28 @@ impl Harness {
 
     /// The harness with the broker's tripwires as given (ADR-0069): `off` by default.
     async fn start_with(tripwires: mediatore_api::Tripwires) -> Self {
+        Self::start_full(tripwires, std::collections::BTreeMap::new()).await
+    }
+
+    /// The harness with `audience` set `key_exchange: hybrid-only` in the broker's file
+    /// (ADR-0087 decision 4).
+    async fn start_hybrid_only(audience: &str) -> Self {
+        Self::start_full(
+            mediatore_api::Tripwires::default(),
+            [(
+                audience.to_owned(),
+                mediatore_proto::tls::KeyExchange::HybridOnly,
+            )]
+            .into_iter()
+            .collect(),
+        )
+        .await
+    }
+
+    async fn start_full(
+        tripwires: mediatore_api::Tripwires,
+        key_exchanges: std::collections::BTreeMap<String, mediatore_proto::tls::KeyExchange>,
+    ) -> Self {
         mediatore_proto::tls::ensure_provider();
         let seen = Recorder::default();
         let upstream = TlsUpstream::start(
@@ -337,7 +360,7 @@ impl Harness {
         )
         .await;
         let idp = FakeIdp::start().await;
-        let state = state(&idp, &upstream, &keyed_upstream, tripwires);
+        let state = state(&idp, &upstream, &keyed_upstream, tripwires, key_exchanges);
         let user = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind user");
@@ -423,18 +446,20 @@ impl Harness {
     }
 
     async fn me(&self) -> Me {
-        self.http
-            .get(format!("{}/v1/me", self.sandbox_url))
-            .header(
-                PEER_HEADER,
-                format!("spiffe://{TRUST_DOMAIN}/banlieue/node/{EK_HASH}"),
-            )
-            .send()
-            .await
-            .expect("me")
-            .json()
-            .await
-            .expect("me body")
+        self.me_declaring(None).await
+    }
+
+    /// `GET /v1/me` as a guest sends it, with `route_fields` as `Mediatore-Route-Fields` when
+    /// given (ADR-0088); [`Self::me`] sends none, as a guest built before it did.
+    async fn me_declaring(&self, route_fields: Option<&str>) -> Me {
+        let mut req = self.http.get(format!("{}/v1/me", self.sandbox_url)).header(
+            PEER_HEADER,
+            format!("spiffe://{TRUST_DOMAIN}/banlieue/node/{EK_HASH}"),
+        );
+        if let Some(fields) = route_fields {
+            req = req.header(mediatore_proto::ROUTE_FIELDS_HEADER, fields);
+        }
+        req.send().await.expect("me").json().await.expect("me body")
     }
 
     /// The proxy as the guest would run it, through the production constructor (the
@@ -600,6 +625,72 @@ async fn the_phantom_is_swapped_for_a_real_token_the_workload_never_sees() {
         "nothing injected without the phantom"
     );
     assert_eq!(tokens.calls.load(Ordering::SeqCst), 1);
+}
+
+/// ADR-0088: a guest built before ADR-0087 ignores `Route.key_exchange` and would dial a
+/// `hybrid-only` audience hybrid-first. Its `GET /v1/me` lists no route fields, so the broker
+/// hands it no route to that audience and the proxy refuses the workload's request there; the
+/// same claim's hybrid-first routes are unchanged. A guest that lists `key_exchange` is handed
+/// the route and reaches the upstream, which negotiates X25519MLKEM768.
+#[tokio::test]
+async fn a_guest_that_does_not_declare_key_exchange_gets_no_route_to_a_hybrid_only_audience() {
+    use mediatore_proto::tls::KeyExchange;
+    let h = Harness::start_hybrid_only(AUDIENCE).await;
+    h.register_node().await;
+    let claim = h.claim_with(&[AUDIENCE, PUBLIC]).await;
+    let uid = claim.uid.expect("uid");
+    let host = h.upstream.endpoint().to_string();
+    let route_of = |me: &Me, audience: &str| {
+        me.routes
+            .iter()
+            .find(|r| r.audience.as_deref() == Some(audience))
+            .cloned()
+    };
+
+    for undeclared in [None, Some("some_later_field")] {
+        let me = h.me_declaring(undeclared).await;
+        assert!(
+            route_of(&me, AUDIENCE).is_none(),
+            "withheld ({undeclared:?})"
+        );
+        assert!(
+            !me.egress.contains(&h.upstream.endpoint()),
+            "nor its endpoint for the jail ({undeclared:?})"
+        );
+        let kept = route_of(&me, PUBLIC).expect("a hybrid-first route is kept");
+        assert_eq!(kept.key_exchange, KeyExchange::HybridFirst);
+        // The workload's request to the withheld audience: no route, nothing upstream, no token.
+        let (proxy, phantom, tokens) = h.start_proxy(me.routes.clone(), &uid).await;
+        let resp = h
+            .http
+            .get(format!("{proxy}/{host}/api/things"))
+            .bearer_auth(phantom.expose())
+            .send()
+            .await
+            .expect("through the proxy");
+        assert_eq!(resp.status(), 404, "{undeclared:?}");
+        assert!(resp.text().await.unwrap().contains("no_route"));
+        assert!(h.seen().is_empty(), "nothing reached the upstream");
+        assert_eq!(tokens.calls.load(Ordering::SeqCst), 0);
+    }
+
+    // The current guest declares the field: handed the route, hybrid-only, and reaches it.
+    let me = h
+        .me_declaring(Some(mediatore_proto::ROUTE_FIELDS_ENFORCED))
+        .await;
+    let route = route_of(&me, AUDIENCE).expect("handed");
+    assert_eq!(route.key_exchange, KeyExchange::HybridOnly);
+    assert!(me.egress.contains(&h.upstream.endpoint()));
+    let (proxy, phantom, _) = h.start_proxy(me.routes.clone(), &uid).await;
+    let resp = h
+        .http
+        .get(format!("{proxy}/{host}/api/things"))
+        .bearer_auth(phantom.expose())
+        .send()
+        .await
+        .expect("through the proxy");
+    assert_eq!(resp.status(), 200, "the upstream negotiates the hybrid");
+    assert_eq!(h.seen().len(), 1);
 }
 
 #[tokio::test]

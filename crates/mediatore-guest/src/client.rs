@@ -207,6 +207,7 @@ impl SandboxClient {
         body: Option<&impl Serialize>,
     ) -> anyhow::Result<reqwest::Response> {
         let url = format!("{}{path}", self.base);
+        let asks_routes = method == Method::GET && path == "/v1/me";
         let req = match &self.transport {
             Transport::Mtls { source, server } => {
                 let cfg = mediatore_tls::client_config(source.current()?.as_ref(), server)?;
@@ -225,6 +226,16 @@ impl SandboxClient {
                 .build()?
                 .request(method, url)
                 .header(DEV_PEER_HEADER, id),
+        };
+        // ADR-0088 decision 1: the route fields this build enforces, on every `GET /v1/me`, so
+        // the broker hands it the routes that depend on them (a `hybrid-only` one).
+        let req = if asks_routes {
+            req.header(
+                mediatore_proto::ROUTE_FIELDS_HEADER,
+                mediatore_proto::ROUTE_FIELDS_ENFORCED,
+            )
+        } else {
+            req
         };
         let req = match body {
             Some(b) => req.json(b),
@@ -257,6 +268,8 @@ pub(crate) mod testing {
         AfterHandshake,
         /// A slow but moving answer: `200` with a body of `chunks` bytes, one every `every`.
         Trickle { chunks: usize, every: Duration },
+        /// `200` at once, the request's head as the body: what the client sent.
+        Echo,
     }
 
     /// The stand-in broker: `spiffe://sandbox.test/mediatore` from the test kit's CA, every
@@ -328,6 +341,17 @@ pub(crate) mod testing {
                                 }
                                 let _ = tls.shutdown().await;
                             }
+                            Silence::Echo => {
+                                let answer = format!(
+                                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                                    buf.len()
+                                );
+                                if tls.write_all(answer.as_bytes()).await.is_ok()
+                                    && tls.write_all(&buf).await.is_ok()
+                                {
+                                    let _ = tls.shutdown().await;
+                                }
+                            }
                             _ => std::future::pending::<()>().await,
                         }
                     });
@@ -381,6 +405,50 @@ mod tests {
         .await
         .expect("the call ends within its bound, not never");
         (r, started.elapsed())
+    }
+
+    /// The head of the request `client` sent, as the echoing stand-in returns it, lowercase.
+    async fn head_sent(
+        client: &SandboxClient,
+        class: CallClass,
+        method: Method,
+        path: &str,
+    ) -> String {
+        tokio::time::timeout(NEVER, async {
+            client
+                .send_as(class, method, path, None::<&()>)
+                .await
+                .expect("an answer")
+                .text()
+                .await
+                .expect("the head")
+        })
+        .await
+        .expect("bounded")
+        .to_ascii_lowercase()
+    }
+
+    #[tokio::test]
+    async fn every_get_v1_me_declares_the_route_fields_this_guest_enforces() {
+        // ADR-0088 decision 1: without the header the broker withholds every hybrid-only route.
+        let echo = SilentBroker::start(Silence::Echo).await;
+        let client = echo.client(Bounds::default());
+        let declared = format!(
+            "{}: {}\r\n",
+            mediatore_proto::ROUTE_FIELDS_HEADER,
+            mediatore_proto::ROUTE_FIELDS_ENFORCED
+        );
+        assert_eq!(declared, "mediatore-route-fields: key_exchange\r\n");
+        for class in [CallClass::Control, CallClass::Stream] {
+            let head = head_sent(&client, class, Method::GET, "/v1/me").await;
+            assert!(head.starts_with("get /v1/me "), "{head}");
+            assert!(head.contains(&declared), "{class:?}: {head}");
+        }
+        // Only the route that hands routes.
+        for (method, path) in [(Method::POST, "/v1/me/report"), (Method::GET, "/v1/nodes")] {
+            let head = head_sent(&client, CallClass::Control, method, path).await;
+            assert!(!head.contains("mediatore-route-fields"), "{path}: {head}");
+        }
     }
 
     #[test]

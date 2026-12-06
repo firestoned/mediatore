@@ -2959,6 +2959,55 @@ fn handed(st: &AppState, rec: &ClaimRecord) -> (Vec<Endpoint>, Vec<Route>) {
     (egress, routes)
 }
 
+/// One warning a minute per claim at most for a withheld route (ADR-0088 decision 2): the
+/// per-claim bucket of `POST /v1/token` (ADR-0013 decision 5), an instance of its own.
+static WITHHELD_WARNINGS: std::sync::LazyLock<Limiter> =
+    std::sync::LazyLock::new(|| Limiter::new(1));
+
+/// ADR-0088 decision 2: a guest that does not list `key_exchange` in `Mediatore-Route-Fields`
+/// would ignore the field and dial hybrid-first, so it is handed no `hybrid-only` route, and
+/// the jail none of those routes' endpoints (one another kept route reaches stays). Every other
+/// route is unchanged. Logs the withheld audiences, never a token.
+fn withhold_undeclared(
+    rec: &ClaimRecord,
+    headers: &HeaderMap,
+    egress: Vec<Endpoint>,
+    routes: Vec<Route>,
+) -> (Vec<Endpoint>, Vec<Route>) {
+    use mediatore_proto::tls::KeyExchange;
+    let declared = mediatore_proto::route_fields_declare(
+        headers
+            .get_all(mediatore_proto::ROUTE_FIELDS_HEADER)
+            .iter()
+            .filter_map(|v| v.to_str().ok()),
+        mediatore_proto::ROUTE_FIELD_KEY_EXCHANGE,
+    );
+    if declared
+        || routes
+            .iter()
+            .all(|r| r.key_exchange != KeyExchange::HybridOnly)
+    {
+        return (egress, routes);
+    }
+    let (withheld, kept): (Vec<Route>, Vec<Route>) = routes
+        .into_iter()
+        .partition(|r| r.key_exchange == KeyExchange::HybridOnly);
+    if WITHHELD_WARNINGS.allow(rec.uid) {
+        let audiences: std::collections::BTreeSet<&str> =
+            withheld.iter().map(Route::audience_label).collect();
+        for audience in audiences {
+            tracing::warn!(claim_uid = %rec.uid, %audience, "a hybrid-only route is withheld from a guest that does not declare key_exchange (Mediatore-Route-Fields; ADR-0088, roadmap 19, register row K-2)");
+        }
+    }
+    let egress = egress
+        .into_iter()
+        .filter(|e| {
+            !withheld.iter().any(|r| &r.endpoint == e) || kept.iter().any(|r| &r.endpoint == e)
+        })
+        .collect();
+    (egress, kept)
+}
+
 async fn me(
     State(st): State<Shared>,
     headers: HeaderMap,
@@ -2972,7 +3021,11 @@ async fn me(
         .ok_or_else(|| ApiError::internal("bound claim has no deadline".to_owned()))?;
     let rendering = rec.rendered.is_none();
     follow::gate(&st, &rec, rendering).await?;
-    let (egress, routes) = handed(&st, &rec);
+    let (egress, every_route) = handed(&st, &rec);
+    // ADR-0088 decision 2: the slice is drawn from every route, so a decoy never lands on a
+    // withheld upstream and one claim gets one slice whichever guest asks.
+    let traps = st.tripwires.policy_for(rec.uid, &every_route);
+    let (egress, routes) = withhold_undeclared(&rec, &headers, egress, every_route);
     if rendering {
         follow::record_rendered(&st, &rec, &egress, &routes).await;
     }
@@ -2987,7 +3040,7 @@ async fn me(
         tracing::debug!(claim_uid = %rec.uid, registry = %c.host, "registry credential attached");
     }
     Ok(Json(Me {
-        traps: st.tripwires.policy_for(rec.uid, &routes),
+        traps,
         claim_uid: rec.uid,
         subject: rec.subject,
         expires_at,
@@ -4502,12 +4555,27 @@ mod tests {
         peer: Option<&str>,
         body: serde_json::Value,
     ) -> (StatusCode, serde_json::Value, String) {
+        call_with(st, method, uri, peer, &[], body).await
+    }
+
+    /// [`call`] with `headers` added to the request.
+    pub(super) async fn call_with(
+        st: &Shared,
+        method: &str,
+        uri: &str,
+        peer: Option<&str>,
+        headers: &[(&str, &str)],
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value, String) {
         let mut req = Request::builder()
             .method(method)
             .uri(uri)
             .header("content-type", "application/json");
         if let Some(p) = peer {
             req = req.header("x-mediatore-peer-spiffe-id", p);
+        }
+        for (name, value) in headers {
+            req = req.header(*name, *value);
         }
         let resp = sandbox_router(st.clone())
             .oneshot(req.body(Body::from(body.to_string())).unwrap())
@@ -5743,8 +5811,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn me_routes_carry_the_key_exchange_of_their_audience() {
+    /// A broker with `grafana` set `key_exchange: hybrid-only` and `grafana-sts` left
+    /// `hybrid-first`, and a claim of both bound to the node `ek1`.
+    async fn hybrid_only_claim() -> (Shared, ClaimRecord) {
         use mediatore_proto::tls::KeyExchange;
         let mut st = placed_state();
         st.key_exchanges
@@ -5763,7 +5832,7 @@ mod tests {
             .await
             .unwrap();
         let st: Shared = st;
-        stored(
+        let rec = stored(
             &st,
             claim_in(
                 "sandboxes",
@@ -5772,25 +5841,150 @@ mod tests {
             ),
         )
         .await;
-        let (status, body, _) = call(
-            &st,
+        (st, rec)
+    }
+
+    /// `GET /v1/me` from the node `ek1`, with `route_fields` as `Mediatore-Route-Fields` when
+    /// given (ADR-0088).
+    async fn me_declaring(st: &Shared, route_fields: Option<&str>) -> Me {
+        let headers: Vec<(&str, &str)> = route_fields
+            .map(|v| (mediatore_proto::ROUTE_FIELDS_HEADER, v))
+            .into_iter()
+            .collect();
+        let (status, body, _) = call_with(
+            st,
             "GET",
             "/v1/me",
             Some(&st.naming.node_id("ek1")),
+            &headers,
             serde_json::Value::Null,
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        let me: Me = serde_json::from_value(body).unwrap();
+        serde_json::from_value(body).unwrap()
+    }
+
+    fn route_of<'m>(me: &'m Me, audience: &str) -> Option<&'m Route> {
+        me.routes
+            .iter()
+            .find(|r| r.audience.as_deref() == Some(audience))
+    }
+
+    #[tokio::test]
+    async fn me_routes_carry_the_key_exchange_of_their_audience() {
+        use mediatore_proto::tls::KeyExchange;
+        let (st, _) = hybrid_only_claim().await;
+        let me = me_declaring(&st, Some(mediatore_proto::ROUTE_FIELDS_ENFORCED)).await;
         let of = |name: &str| {
-            me.routes
-                .iter()
-                .find(|r| r.audience.as_deref() == Some(name))
+            route_of(&me, name)
                 .unwrap_or_else(|| panic!("the {name} route"))
                 .key_exchange
         };
         assert_eq!(of("grafana"), KeyExchange::HybridOnly);
         assert_eq!(of("grafana-sts"), KeyExchange::HybridFirst);
+    }
+
+    #[tokio::test]
+    async fn me_withholds_a_hybrid_only_route_from_a_guest_that_does_not_declare_key_exchange() {
+        // ADR-0088 decision 2: a guest that does not list `key_exchange` would ignore it and dial
+        // hybrid-first, so it is not handed the route, nor the route's endpoint for the jail.
+        let grafana: Endpoint = "grafana.example:443".parse().unwrap();
+        let grafana_sts: Endpoint = "grafana-sts.example:443".parse().unwrap();
+        for undeclared in [
+            None,
+            Some(""),
+            Some("future_field"),
+            Some("key_exchange_v2"),
+        ] {
+            let (st, _) = hybrid_only_claim().await;
+            let me = me_declaring(&st, undeclared).await;
+            assert!(
+                route_of(&me, "grafana").is_none(),
+                "withheld ({undeclared:?})"
+            );
+            assert!(!me.egress.contains(&grafana), "{undeclared:?}");
+            let kept = route_of(&me, "grafana-sts").expect("a hybrid-first route is kept");
+            assert_eq!(
+                kept.key_exchange,
+                mediatore_proto::tls::KeyExchange::HybridFirst
+            );
+            assert!(me.egress.contains(&grafana_sts), "{undeclared:?}");
+        }
+        // Declared, alone or among other tokens: handed.
+        for declared in ["key_exchange", "future_field, key_exchange"] {
+            let (st, _) = hybrid_only_claim().await;
+            let me = me_declaring(&st, Some(declared)).await;
+            assert!(route_of(&me, "grafana").is_some(), "handed ({declared})");
+            assert!(me.egress.contains(&grafana), "{declared}");
+            assert!(route_of(&me, "grafana-sts").is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_withheld_route_is_one_warning_per_claim_naming_the_audience_and_k_2() {
+        capture_logs();
+        let (st, rec) = hybrid_only_claim().await;
+        me_declaring(&st, None).await;
+        me_declaring(&st, None).await;
+        let logs = captured();
+        let warned: Vec<&str> = logs
+            .lines()
+            .filter(|l| l.contains("WARN") && l.contains("withheld"))
+            .collect();
+        assert_eq!(warned.len(), 1, "one line for the claim: {logs}");
+        let uid = rec.uid.to_string();
+        for needle in [
+            uid.as_str(),
+            "audience=grafana",
+            "register row K-2",
+            "Mediatore-Route-Fields",
+        ] {
+            assert!(warned[0].contains(needle), "{needle} in {}", warned[0]);
+        }
+        assert!(
+            !warned[0].contains("grafana-sts"),
+            "only the withheld audience"
+        );
+        // A declaring guest is not warned about.
+        capture_logs();
+        let (st, _) = hybrid_only_claim().await;
+        me_declaring(&st, Some("key_exchange")).await;
+        assert!(!captured().contains("withheld"), "{}", captured());
+    }
+
+    #[tokio::test]
+    async fn the_trap_slice_is_drawn_from_every_route_whether_or_not_one_is_withheld() {
+        // ADR-0088 decision 2: a decoy never lands on the withheld upstream, and one claim gets
+        // one slice whichever guest asks. Two stems is below the slice's floor, so every stem
+        // that does not name a route is handed.
+        let (st, _) = hybrid_only_claim().await;
+        let mut inner = Arc::try_unwrap(st).ok().expect("one owner");
+        let catalogue = mediatore_proto::trip::TrapCatalogue {
+            host_stems: vec!["grafana".into(), "decoy".into()],
+            ..mediatore_proto::trip::TrapCatalogue::default()
+        };
+        let key = trapslice::SliceKey::from_bytes(&[7; trapslice::SLICE_KEY_LEN]).unwrap();
+        inner.tripwires = Tripwires {
+            mode: mediatore_proto::trip::TrapsMode::Shadow,
+            catalogue: Some(Arc::new(
+                trapslice::DeploymentCatalogue::from_catalogue(catalogue, key).unwrap(),
+            )),
+            ..Tripwires::default()
+        };
+        let st: Shared = Arc::new(inner);
+        let stems = |me: &Me| {
+            me.traps
+                .as_ref()
+                .and_then(|t| t.catalogue.as_ref())
+                .expect("a slice")
+                .host_stems
+                .clone()
+        };
+        let undeclared = me_declaring(&st, None).await;
+        assert!(route_of(&undeclared, "grafana").is_none(), "withheld");
+        assert_eq!(stems(&undeclared), vec!["decoy".to_owned()]);
+        let declared = me_declaring(&st, Some("key_exchange")).await;
+        assert_eq!(stems(&declared), stems(&undeclared));
     }
 
     #[tokio::test]

@@ -26,7 +26,9 @@ down: there is no partial-trust mode.
 3. **Announce `GuestReady`** (`ready.rs`) on whatever channel the hypervisor reads (a marker under `/run`, guestinfo or
    vsock), only after the VM is attested and registered, so the pool never hands out a member that is not.
 4. **Wait for a claim.** Poll `GET /v1/me` (a `404` means none yet) until one is bound to this node. The answer carries
-   the subject, the deadline, the workload, the routes, the gateways and any registry credential.
+   the subject, the deadline, the workload, the routes, the gateways and any registry credential. Every request carries
+   `Mediatore-Route-Fields: key_exchange` (`client.rs`), the route fields this guest enforces; without it the broker
+   withholds a `hybrid-only` route ([ADR-0088](../adr/0088-a-guest-declares-the-route-fields-it-enforces-and-a-hybrid-only-route-is-withheld-from-one-that-does-not.md)).
 5. **Check what was asked, before building anything.** The workload has a command; the image reference parses; the
    pinned binary exists at its path.
 6. **Create the sandbox user** (`user.rs`): a Linux user derived from the subject (`sb-` and twelve hex characters), the

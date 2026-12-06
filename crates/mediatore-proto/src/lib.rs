@@ -1056,6 +1056,29 @@ impl Route {
     }
 }
 
+/// The request header on `GET /v1/me` in which a guest lists the [`Route`] fields it enforces
+/// (ADR-0088 decision 1), written `Mediatore-Route-Fields`: a comma-separated list of field
+/// names. The broker withholds a route that depends on a field the guest does not list, since a
+/// guest that does not know the field ignores it (`Route` admits unknown fields).
+pub const ROUTE_FIELDS_HEADER: &str = "mediatore-route-fields";
+
+/// The token for [`Route::key_exchange`] in [`ROUTE_FIELDS_HEADER`]: without it, a `hybrid-only`
+/// route is withheld (ADR-0088 decision 2, roadmap 19 register row K-2).
+pub const ROUTE_FIELD_KEY_EXCHANGE: &str = "key_exchange";
+
+/// What this build's guest sends in [`ROUTE_FIELDS_HEADER`]: every route field it enforces that
+/// an older build would ignore. A later field is appended here, comma-separated.
+pub const ROUTE_FIELDS_ENFORCED: &str = ROUTE_FIELD_KEY_EXCHANGE;
+
+/// Whether the values of [`ROUTE_FIELDS_HEADER`] (one per header line) list `field`. Each token
+/// is trimmed and compared exactly; an unknown token is ignored, and no value lists nothing.
+pub fn route_fields_declare<'a>(values: impl IntoIterator<Item = &'a str>, field: &str) -> bool {
+    values
+        .into_iter()
+        .flat_map(|v| v.split(','))
+        .any(|token| token.trim() == field)
+}
+
 /// A credential in a request body: serialises as the plain string, never prints.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -1843,6 +1866,26 @@ fn word_ok(s: &str, max: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_route_fields_header_lists_a_field_only_by_its_exact_token() {
+        let kx = ROUTE_FIELD_KEY_EXCHANGE;
+        assert!(route_fields_declare([ROUTE_FIELDS_ENFORCED], kx));
+        assert!(route_fields_declare(["future_field, key_exchange"], kx));
+        assert!(route_fields_declare(["future_field", " key_exchange "], kx));
+        for undeclared in [
+            vec![],
+            vec![""],
+            vec!["future_field"],
+            vec!["key_exchange_v2, keyexchange"],
+            vec!["KEY_EXCHANGE"],
+        ] {
+            assert!(
+                !route_fields_declare(undeclared.clone(), kx),
+                "{undeclared:?}"
+            );
+        }
+    }
 
     fn decision() -> GatewayDecision {
         GatewayDecision {
