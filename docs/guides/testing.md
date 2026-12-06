@@ -525,7 +525,7 @@ audience, `e2e-registry` in the first namespace with `role: registry`, is assert
 `audience-bundle/v2` (the API ones under `v1`) and admitted with `role=registry`;
 no policy in the tier grants it, so its pull-only routes are proven over real listeners
 (`a_signed_registry_audience_is_granted_pulled_from_and_kept_from_the_workload`,
-`crates/mediatore/tests/e2e_dev.rs`), not in kind. The kind notaio is v0.13.0 (v0.12.0 until 2026-12-05, v0.10.0 until 2026-12-04), which signs every bundle Ed25519 and ML-DSA-65 with the `notaio-mldsa` transit key `dev/kind/notaio-install.sh` creates, and
+`crates/mediatore/tests/e2e_dev.rs`), not in kind. The kind notaio is v0.14.0 (v0.13.0 until 2026-12-06, v0.12.0 until 2026-12-05, v0.10.0 until 2026-12-04), which signs every bundle Ed25519 and ML-DSA-65 with the `notaio-mldsa` transit key `dev/kind/notaio-install.sh` creates, and
 signs and reads bundle schema v4 only and refuses to start with `NOTAIO_BUNDLE_SCHEMA` set to
 anything else, so the tier sets nothing (v0.9.2: the tier once per schema, then `kind-e2e-policy`
 for v3 and `kind-e2e-policy-v4`, green on 2026-11-30; v0.9.1: both green on 2026-11-28, as on v0.9.0 the same day;
