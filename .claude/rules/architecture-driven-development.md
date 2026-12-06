@@ -20,7 +20,7 @@
    implementation starts.
 3. **TDD** — failing test first, then the minimum implementation (`rules/testing.md`).
 4. **Docs** — README status table, ADR cross-links, examples.
-5. **Threat model** — full pass over `docs/security/threat-model.md`, stamp bumped
+5. **Threat model**: full pass over `docs/security/threat-model.md`, header updated and a revision-log row added
    (`rules/threat-modeling.md`). **An ADR is not implemented until this pass is done.**
 
 ## When ADD applies
@@ -36,4 +36,4 @@ mechanical refactors. When unsure, write the ADR.
 - [ ] CALM updated; `make calm-validate` passes; diagrams render
 - [ ] Tests written first; quality gate green (`make check`)
 - [ ] README / docs updated
-- [ ] Threat-model full pass done; header stamp bumped (date + ADR range)
+- [ ] Threat-model full pass done; header `Last updated` and ADR range bumped, §10 revision-log row added

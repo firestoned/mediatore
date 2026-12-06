@@ -16,10 +16,13 @@
    write a control that does not exist yet as though it does.
 2. Classify with STRIDE, per trust boundary, in the existing table format.
 3. Update the Mermaid trust-boundary diagram when components or boundaries change.
-4. **Bump the header stamp** — date *and* ADR range
-   (`Last full pass YYYY-MM-DD, against ADR-0001 … ADR-NNNN`). An unchanged stamp
-   means the pass did not happen. "No change" is a valid conclusion, but it is still
-   a pass: bump the stamp and say so.
+4. **Update the header and add a revision-log row.** The header is short metadata
+   only: `Status`, `Created`, `Last updated` (date), `Last updated by` (name),
+   `Last full pass` (the ADR range, `against ADR-0001 to ADR-NNNN`), `Scope`,
+   `History`. Never write what a pass changed into the header. That goes in a new
+   row of §10 Revision log (date, pass, ADRs covered, outcome). An unchanged
+   `Last updated` means the pass did not happen. "No change" is a valid conclusion,
+   but it is still a pass: bump the header and add the row saying so.
 5. Never record a specific unremediated vulnerability here — this file is public.
    Findings go through GitHub private vulnerability reporting (see `SECURITY.md`).
 6. No real infrastructure identifiers (`rules/no-real-infrastructure.md`).
