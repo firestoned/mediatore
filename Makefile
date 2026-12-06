@@ -66,9 +66,9 @@ testkit             = $(if $(KIND_PREBUILT),./dist/$(1)$(if $(2), $(2)),cargo ru
 # the version, and the SHA-256 of each manifest from the release's checksums.sha256
 # (itself sigstore-signed; `cosign verify-blob` by hand after a bump, notaio's install
 # guide has the identity). A bump is these three lines.
-NOTAIO_VERSION         ?= 0.13.0
-NOTAIO_CRDS_SHA256     := f6098c888cd780dea50d265c8726bc7b838c8e929c5f023559a9c84f4ca5bbda
-NOTAIO_MANIFEST_SHA256 := 793a03408252a4a183f54271ed9930d2fd1de0258d1816c3fdee7a6646d66bcc
+NOTAIO_VERSION         ?= 0.14.0
+NOTAIO_CRDS_SHA256     := dbbef29a97659e450381152053319498d4e1b3c21fed06809a19e901d00eae54
+NOTAIO_MANIFEST_SHA256 := aab562c112f7c2eb624ee87f9db395499c484a8d1cf692871176b9383ac4ca7d
 
 # cargo-cyclonedx, what `make sbom` installs when the host has none: an exact version,
 # built with its own lockfile, in the job that uploads the release binary.

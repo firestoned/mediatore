@@ -1148,6 +1148,7 @@ mod tests {
         let o = &p["content"][match v.kind {
             conformance::BundleKind::Policy => "policy",
             conformance::BundleKind::Audience => "audience",
+            conformance::BundleKind::TrapCatalogue => "catalogue",
         }];
         (
             o["namespace"].as_str().unwrap().to_string(),
@@ -1156,9 +1157,9 @@ mod tests {
     }
 
     /// One hybrid vector through the broker: the configured keys under the vector's
-    /// requirement ([`trust`]), then [`admit`] or [`admit_audience`]. A configuration [`trust`]
-    /// refuses never starts, which is stricter than refusing the bundle, so it counts as the
-    /// vector's refusal only when the vector is one.
+    /// requirement ([`trust`]), then [`admit`], [`admit_audience`] or [`admit_trap_catalogue`].
+    /// A configuration [`trust`] refuses never starts, which is stricter than refusing the
+    /// bundle, so it counts as the vector's refusal only when the vector is one.
     async fn check_hybrid(
         suite: &conformance::HybridSuite,
         v: &conformance::HybridVector,
@@ -1195,6 +1196,16 @@ mod tests {
             )
             .await
             .map(|p| p.meta.version),
+            conformance::BundleKind::TrapCatalogue => admit_trap_catalogue(
+                &store,
+                &v.envelope,
+                &ns,
+                &format!("{name}{TRAP_CATALOGUE_OBJECT_SUFFIX}"),
+                &trust,
+                v.now,
+            )
+            .await
+            .map(|p| p.meta.version),
         };
         match (&v.expect, outcome) {
             (conformance::Verdict::Accepted { version }, Ok(got)) if *version == got => Ok(()),
@@ -1210,8 +1221,9 @@ mod tests {
     async fn the_broker_reaches_notaios_verdict_on_every_hybrid_vector() {
         let suite = hybrid_suite();
         let names: Vec<&str> = suite.vectors.iter().map(|v| v.name.as_str()).collect();
-        // notaio v0.12.0 ships 12; a tag bump that ships fewer is worth a look before it passes.
-        assert!(names.len() >= 12, "{names:?}");
+        // notaio v0.14.0 ships 20, five of them trap catalogues (ADR-0080); a tag bump that
+        // ships fewer is worth a look before it passes.
+        assert!(names.len() >= 20, "{names:?}");
         for name in [
             "accepted-hybrid-required",
             "refused-ed25519-alone-hybrid",
@@ -1221,6 +1233,11 @@ mod tests {
             "refused-ml-dsa-under-ed25519-key-id",
             "accepted-audience-hybrid-required",
             "refused-audience-ed25519-alone-hybrid",
+            "accepted-trap-catalogue-hybrid-required",
+            "refused-trap-catalogue-ed25519-alone-hybrid",
+            "refused-trap-catalogue-ml-dsa-stripped-hybrid",
+            "refused-trap-catalogue-ml-dsa-forged-hybrid",
+            "refused-trap-catalogue-ed25519-forged-hybrid",
         ] {
             assert!(names.contains(&name), "no vector {name}");
         }
