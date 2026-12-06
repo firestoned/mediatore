@@ -5,7 +5,7 @@
 > gone: a fixed upstream, a bumped base image or a dependency that left the tree turns a
 > waiver into a statement nobody checks, and a stale one hides the next real finding.
 
-## VEX statements and advisory waivers are re-reviewed every release
+## VEX statements and `deny.toml` exceptions are re-reviewed every release
 
 What counts as a waiver:
 
@@ -14,12 +14,20 @@ What counts as a waiver:
   not ported (`.github/workflows/build.yaml` header). Once it is, this rule covers it.
 - **Advisory waivers**: `deny.toml` `[advisories] ignore`, and its mirror
   `.cargo/audit.toml`, which must say the same thing with the same justification.
+- **Every other allowance in `deny.toml`**: `[licenses] allow` and any `exceptions`,
+  `[sources] allow-git` and `allow-registry`, and `[bans] skip`, `skip-tree` and
+  `allow-wrappers` when there are any. An entry nothing in `Cargo.lock` needs any more
+  widens what the next dependency may bring in without a review, so it goes. `[bans]
+  deny` (`ring`, `openssl-sys`) is policy, not an allowance, and is never pruned here.
 
 For each one, before the tag:
 
-1. **Is it still reported?** Scan what is being released *without* the waiver: the
+1. **Is it still needed?** Scan what is being released *without* the waiver: the
    release images with grype and no `--vex`, and `cargo deny check advisories` with the
-   ID taken out of `ignore`. If the finding is gone (fixed upstream, the base image or
+   ID taken out of `ignore`. For the other `deny.toml` allowances, `cargo deny check`
+   names the unused ones itself: `license-not-encountered`, and the unmatched-source,
+   unmatched-skip and unused-wrapper warnings; a git source is also checked against
+   `Cargo.lock` (`grep 'source = "git+' Cargo.lock`). If the finding is gone (fixed upstream, the base image or
    crate bumped, the dependency removed), **delete the statement or the ignore entry**
    in the release-prep change, and say which and why in the commit body.
 2. **Still reported: does the justification still hold?** Re-read the
@@ -43,5 +51,6 @@ entry with a justification that names what would end it.
 ```sh
 ls .vex/ 2>/dev/null                                   # every file reviewed
 rg -n '^ignore' -A10 deny.toml; cat .cargo/audit.toml   # entries match, each justified
-cargo deny check advisories                             # green with what remains
+cargo deny check 2>&1 | rg 'not-encountered|unmatched|unused'   # prints nothing
+cargo deny check                                        # green with what remains
 ```

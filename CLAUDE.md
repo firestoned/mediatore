@@ -21,8 +21,8 @@ Full rules, adapted from banlieue, live in `.claude/rules/`:
 - `rules/threat-modeling.md`: full pass over `docs/security/threat-model.md` after every implemented ADR; the deliverable is the bumped header (`Last updated`, ADR range) plus a §10 revision-log row, never prose in the header.
 - `rules/github-workflows.md` — Makefile-driven workflows, firestoned/github-actions composites, SHA pinning, `workflow_call`.
 - `rules/no-real-infrastructure.md` — public repo; placeholders only, sweep the diff before finishing.
-- `rules/release-prep.md`: when prepping a release, re-review every VEX statement (`.vex/`) and advisory
-  waiver (`deny.toml`, `.cargo/audit.toml`); remove the ones a fix has made stale.
+- `rules/release-prep.md`: when prepping a release, re-review every VEX statement (`.vex/`) and `deny.toml`
+  allowance (advisory ignores, licenses, git sources, skips) and `.cargo/audit.toml`; remove the stale ones.
 - `rules/post-quantum-cryptography.md`: what post-quantum requires of new work (key exchange, symmetric,
   signatures, one provider, a test), and how an exception is recorded in roadmap 19.
 - Roadmaps: status board in `ROADMAPS.md`, detail docs in `.github/community/NN-name.md`
