@@ -2842,6 +2842,10 @@ impl Proxy {
 
 #[cfg(test)]
 mod tests {
+    //! Every test that builds a trust domain (`TestCa::new`, or the stand-in broker of
+    //! `client::testing`) runs twice (`mediatore_testkit::each_trust_domain!`): `<name>::p256`
+    //! and `<name>::ml_dsa_65`, the CA and every SVID on that algorithm (roadmap 19 phase 2).
+
     use super::*;
     use mediatore_proto::{Credential, EndpointRule};
 
@@ -3631,7 +3635,9 @@ mod tests {
         assert_eq!(src.asked.load(Ordering::SeqCst), 2);
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(
+        a_token_fetch_from_a_broker_that_never_answers_ends_in_the_call_bound
+    );
     async fn a_token_fetch_from_a_broker_that_never_answers_ends_in_the_call_bound() {
         // The client's own bound, under the cache's: `BrokerTokens` alone, as the token role
         // and any other caller would use it.
@@ -4263,7 +4269,9 @@ mod tests {
         reqwest::Client::builder().no_proxy().build().unwrap()
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(
+        a_gateway_placed_route_goes_to_the_inject_port_in_origin_form_with_no_credential
+    );
     async fn a_gateway_placed_route_goes_to_the_inject_port_in_origin_form_with_no_credential() {
         let ca = TestCa::new(TD);
         let fake = FakeGateway::start(&ca, Script::Echo).await;
@@ -4322,7 +4330,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(
+        the_pull_listener_serves_its_registry_host_only_and_only_as_a_placed_route
+    );
     async fn the_pull_listener_serves_its_registry_host_only_and_only_as_a_placed_route() {
         // ADR-0043 decision 3: root's puller reaches the registry through this proxy on a port the jail never lists. It
         // sends no credential; the request goes to the gateway as a placed route; any other host is refused there.
@@ -4376,7 +4386,9 @@ mod tests {
         assert_eq!(h.tokens.0.load(Ordering::SeqCst), 0, "no token was asked");
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(
+        the_pull_listener_refuses_a_route_that_is_neither_a_registrys_nor_placed
+    );
     async fn the_pull_listener_refuses_a_route_that_is_neither_a_registrys_nor_placed() {
         // An API route (a misconfiguration, or the image named on an API's host) must not be served from here: the pull
         // listener serves a registry audience's route or a placed one (ADR-0063 decision 3), and asks for no token else.
@@ -4415,7 +4427,9 @@ mod tests {
         .await
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(
+        the_pull_listener_asks_the_next_gateway_when_one_refuses_or_is_down
+    );
     async fn the_pull_listener_asks_the_next_gateway_when_one_refuses_or_is_down() {
         // ADR-0076 decision 5: one gateway that refuses the pull (its authorizer cannot reach the
         // broker) or cannot be reached does not fail the pull while another carries it. The two
@@ -4467,7 +4481,9 @@ mod tests {
         assert_eq!(resp.status(), 200);
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(
+        the_pull_listener_answers_the_last_refusal_when_every_gateway_refuses
+    );
     async fn the_pull_listener_answers_the_last_refusal_when_every_gateway_refuses() {
         let ca = TestCa::new(TD);
         let first = refusing_gateway(&ca, "127.0.0.1:0").await;
@@ -4512,7 +4528,9 @@ mod tests {
         assert_eq!((first.seen().len(), second.seen().len()), (1, 1));
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(
+        the_workload_is_refused_a_pull_only_route_and_the_puller_is_served_it
+    );
     async fn the_workload_is_refused_a_pull_only_route_and_the_puller_is_served_it() {
         // ADR-0063 decision 5: the registry audience's route is the puller's. The jail asking for it, with the phantom,
         // is 404 pull_only and nothing leaves; the pull listener serves the same route.
@@ -4620,7 +4638,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(
+        an_upstream_on_another_port_keeps_it_in_host_because_a_rule_names_that_authority
+    );
     async fn an_upstream_on_another_port_keeps_it_in_host_because_a_rule_names_that_authority() {
         let ca = TestCa::new(TD);
         let fake = FakeGateway::start(&ca, Script::Echo).await;
@@ -4648,7 +4668,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(
+        a_request_outside_the_rules_or_with_a_foreign_credential_never_leaves_the_guest
+    );
     async fn a_request_outside_the_rules_or_with_a_foreign_credential_never_leaves_the_guest() {
         let ca = TestCa::new(TD);
         let fake = FakeGateway::start(&ca, Script::Echo).await;
@@ -4696,7 +4718,9 @@ mod tests {
         assert_eq!(h.tokens.0.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(
+        an_api_key_header_is_never_sent_to_the_gateway_even_where_no_route_owns_it
+    );
     async fn an_api_key_header_is_never_sent_to_the_gateway_even_where_no_route_owns_it() {
         // The authorizer strips client credential headers too; the guest does not rely on that.
         // Since `CREDENTIAL_HEADERS` the request is refused here, not sent without the header.
@@ -4734,7 +4758,9 @@ mod tests {
         assert_eq!(h.tokens.0.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(
+        a_header_the_workload_names_in_connection_is_not_sent_to_the_gateway
+    );
     async fn a_header_the_workload_names_in_connection_is_not_sent_to_the_gateway() {
         let ca = TestCa::new(TD);
         let fake = FakeGateway::start(&ca, Script::Echo).await;
@@ -5036,7 +5062,7 @@ mod tests {
         assert_eq!(kept(&odd), ["accept"]);
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(a_streamed_response_is_relayed_as_it_arrives);
     async fn a_streamed_response_is_relayed_as_it_arrives() {
         let ca = TestCa::new(TD);
         let (tx, rx) = mpsc::channel::<Bytes>(4);
@@ -5082,7 +5108,9 @@ mod tests {
         assert_eq!(tail, b"event: two\n\n");
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(
+        a_gateway_that_is_down_is_skipped_and_the_next_carries_the_request
+    );
     async fn a_gateway_that_is_down_is_skipped_and_the_next_carries_the_request() {
         // Same inject port on every gateway, as in production; the hosts differ. Nothing listens on
         // [::1] at that port (the fake is on 127.0.0.1), so that dial is refused at once on any
@@ -5112,7 +5140,7 @@ mod tests {
         assert_eq!(fake.seen().len(), 8);
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(no_gateway_reachable_is_502_gateway_unreachable);
     async fn no_gateway_reachable_is_502_gateway_unreachable() {
         let ca = TestCa::new(TD);
         let closed = mediatore_testkit::dead_endpoint().await.port;
@@ -5141,7 +5169,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(
+        the_gateways_own_refusal_is_502_gateway_refused_and_an_upstreams_answer_is_passed_on
+    );
     async fn the_gateways_own_refusal_is_502_gateway_refused_and_an_upstreams_answer_is_passed_on()
     {
         let ca = TestCa::new(TD);
@@ -5624,7 +5654,7 @@ mod tests {
         assert!(!printed.contains(DECOY_HOST) && !printed.contains(BAIT));
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(a_request_naming_a_decoy_route_is_403_trap_under_enforce_and_404_under_shadow_and_nothing_is_dialled);
     async fn a_request_naming_a_decoy_route_is_403_trap_under_enforce_and_404_under_shadow_and_nothing_is_dialled()
      {
         for mode in [TripMode::Enforce, TripMode::Shadow] {
@@ -5677,7 +5707,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(
+        bait_in_a_header_is_refused_before_any_upstream_is_opened
+    );
     async fn bait_in_a_header_is_refused_before_any_upstream_is_opened() {
         use base64::Engine as _;
         let basic = base64::engine::general_purpose::STANDARD.encode(format!("user:{BAIT}"));
@@ -5734,7 +5766,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(
+        bait_in_a_body_is_never_forwarded_under_enforce_and_passes_untouched_under_shadow
+    );
     async fn bait_in_a_body_is_never_forwarded_under_enforce_and_passes_untouched_under_shadow() {
         let filler = "x".repeat(4096);
         let body = format!("{filler}{{\"token\":\"{BAIT}\"}}{filler}");
@@ -5792,7 +5826,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(
+        on_a_traps_body_skip_route_bait_in_the_body_passes_and_in_authorization_trips
+    );
     async fn on_a_traps_body_skip_route_bait_in_the_body_passes_and_in_authorization_trips() {
         let ca = TestCa::new(TD);
         let fake = FakeGateway::start(&ca, Script::Echo).await;
@@ -5836,7 +5872,7 @@ mod tests {
         assert_eq!(fake.seen().len(), 1, "the second request went nowhere");
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(after_a_trip_every_request_is_403_trap);
     async fn after_a_trip_every_request_is_403_trap() {
         let ca = TestCa::new(TD);
         let fake = FakeGateway::start(&ca, Script::Echo).await;
@@ -5911,7 +5947,9 @@ mod tests {
         assert_eq!(resp.status(), 200);
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(
+        an_undecodable_body_is_415_under_enforce_on_a_matched_route
+    );
     async fn an_undecodable_body_is_415_under_enforce_on_a_matched_route() {
         for (mode, skip) in [
             (TripMode::Enforce, false),
@@ -5964,7 +6002,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(a_body_past_the_expansion_bound_is_413_and_one_that_does_not_decode_is_400_and_neither_ends_anything);
     async fn a_body_past_the_expansion_bound_is_413_and_one_that_does_not_decode_is_400_and_neither_ends_anything()
      {
         // The maintainer's decision 4 of 2026-11-27: the request is refused, nothing unscanned is forwarded, and it
@@ -6022,7 +6060,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(an_unknown_host_is_reported_as_denied_unknown_host);
     async fn an_unknown_host_is_reported_as_denied_unknown_host() {
         for (mode, action) in [
             (TripMode::Shadow, ClassAction::Report),
@@ -6100,7 +6138,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(
+        the_query_is_in_no_log_line_and_a_trapped_request_logs_no_path
+    );
     async fn the_query_is_in_no_log_line_and_a_trapped_request_logs_no_path() {
         captured::start();
         let ca = TestCa::new(TD);
@@ -6250,7 +6290,9 @@ mod tests {
         assert!(lines.contains("kind=\"credential\"") && lines.contains("trap=aws"));
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(
+        a_proxy_whose_guest_is_gone_answers_403_trap_to_everything
+    );
     async fn a_proxy_whose_guest_is_gone_answers_403_trap_to_everything() {
         // The plan's D32, in process: the receiver is the guest's end. With it gone a use under enforce cannot be
         // told, so the proxy treats itself as tripped and whoever waits on `closed` ends it.
@@ -6295,7 +6337,9 @@ mod tests {
         assert!(fake.seen().is_empty());
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(
+        bait_as_the_method_or_a_header_name_is_matched_like_any_other_position
+    );
     async fn bait_as_the_method_or_a_header_name_is_matched_like_any_other_position() {
         // S3 of the review: hyper forwards an extension method as it came and a header name
         // lower-cased, so a bait value can leave as either unless both are matched.
@@ -6337,7 +6381,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(
+        bait_that_names_no_route_is_never_a_target_nor_a_logged_segment
+    );
     async fn bait_that_names_no_route_is_never_a_target_nor_a_logged_segment() {
         // S4 of the review: with no route the first path segment is the workload's, and when
         // it is the bait it must reach no event, no log line and no report.

@@ -873,10 +873,16 @@ async fn deliver(
 
 #[cfg(test)]
 mod tests {
+    //! Every test that meets the stand-in broker of `client::testing` (its `TestCa::new` is the trust
+    //! domain) runs twice (`mediatore_testkit::each_trust_domain!`): `<name>::p256` and
+    //! `<name>::ml_dsa_65`, the CA and every SVID on that algorithm (roadmap 19 phase 2).
+
     use super::*;
     use crate::client::testing::{NEVER, Silence, SilentBroker, short};
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(
+        a_log_post_to_a_broker_that_never_answers_ends_in_the_idle_bound
+    );
     async fn a_log_post_to_a_broker_that_never_answers_ends_in_the_idle_bound() {
         // A transport error, which the batcher retries with its backoff (`deliver`).
         let silent = SilentBroker::start(Silence::AfterHandshake).await;
