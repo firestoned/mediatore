@@ -34,6 +34,11 @@ gw=${SPIRE_BUNDLE_GATEWAY:-}
 ca=${SPIRE_BUNDLE_CA:-}
 out=${SPIRE_BUNDLE_OUT:-/run/spire/bundle.json}
 curl=${CURL:-curl}
+# TLS 1.3 and X25519MLKEM768 offered first (roadmap 19, K-3): the far end is the SPIRE servers'
+# bundle endpoint, not a binary built here, so the classical groups follow it (register row
+# K-2). The VM base's curl (Debian 13, OpenSSL 3.5) knows the hybrid; a base whose curl does
+# not fails here at boot, loudly, rather than fetching the trust anchor on a classical group alone.
+curves=X25519MLKEM768:X25519:P-256
 
 printf '%s' "$host" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$' \
   || die "SPIRE_BUNDLE_HOST $host is not a bare hostname (no scheme, port or path)"
@@ -48,11 +53,11 @@ tmp="$out.tmp.$$"
 trap 'rm -f "$tmp"' EXIT
 
 if [ -n "$ca" ]; then
-  "$curl" --fail --silent --show-error --proto =https --tlsv1.2 --connect-timeout 5 --max-time 20 \
+  "$curl" --fail --silent --show-error --proto =https --tlsv1.3 --curves "$curves" --connect-timeout 5 --max-time 20 \
     --retry 10 --retry-delay 3 --retry-all-errors --resolve "$host:$port:$gw" --cacert "$ca" \
     --output "$tmp" "https://$host:$port/" || die "fetching the bundle from https://$host:$port/ through $gw failed"
 else
-  "$curl" --fail --silent --show-error --proto =https --tlsv1.2 --connect-timeout 5 --max-time 20 \
+  "$curl" --fail --silent --show-error --proto =https --tlsv1.3 --curves "$curves" --connect-timeout 5 --max-time 20 \
     --retry 10 --retry-delay 3 --retry-all-errors --resolve "$host:$port:$gw" \
     --output "$tmp" "https://$host:$port/" || die "fetching the bundle from https://$host:$port/ through $gw failed"
 fi

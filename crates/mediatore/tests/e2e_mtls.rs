@@ -10,6 +10,10 @@
 //! ignored there, another that a plain listener outside `dev_mode` refuses it. What stays
 //! faked: the entries (`MemoryEntries`) and the claim lifecycle, which still needs
 //! `dev_mode` for its in-memory create and bind until the claim watcher (roadmap 03).
+//!
+//! Every test that builds a trust domain runs twice (`mediatore_testkit::each_trust_domain!`):
+//! `<name>::p256` and `<name>::ml_dsa_65`, the CA and every SVID on that algorithm
+//! (roadmap 19 phase 2).
 
 use std::future::IntoFuture;
 use std::sync::Arc;
@@ -63,6 +67,7 @@ fn state(idp: &FakeIdp, dev_mode: bool) -> Arc<AppState> {
     )
     .expect("sts");
     Arc::new(AppState {
+        key_exchanges: std::collections::BTreeMap::new(),
         tripwires: mediatore_api::Tripwires::default(),
         telemetry: mediatore_api::Telemetry::disabled(),
         inject: std::collections::BTreeMap::new(),
@@ -79,6 +84,7 @@ fn state(idp: &FakeIdp, dev_mode: bool) -> Arc<AppState> {
             trust_domain: TRUST_DOMAIN.into(),
         },
         validator: Validator::new(vec![IssuerConfig {
+            key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
             url: idp.issuer.clone(),
             backend: Backend::Sts,
             client_id: "mediatore".into(),
@@ -300,7 +306,7 @@ fn with_roots(m: Material, roots: Arc<rustls::RootCertStore>) -> Material {
     }
 }
 
-#[tokio::test]
+mediatore_testkit::each_trust_domain!(full_loop_over_mtls);
 async fn full_loop_over_mtls() {
     let h = Harness::start().await;
 
@@ -357,14 +363,14 @@ async fn full_loop_over_mtls() {
     assert_eq!(h.token(&workload).await.status(), 403);
 }
 
-#[tokio::test]
+mediatore_testkit::each_trust_domain!(no_client_certificate_fails_the_handshake);
 async fn no_client_certificate_fails_the_handshake() {
     let h = Harness::start().await;
     assert_eq!(h.healthz(&h.mtls_as(&node_svid())).await.unwrap(), 200);
     assert!(h.healthz(&h.anonymous()).await.is_err());
 }
 
-#[tokio::test]
+mediatore_testkit::each_trust_domain!(a_foreign_trust_domain_fails_the_handshake);
 async fn a_foreign_trust_domain_fails_the_handshake() {
     let h = Harness::start().await;
     let other = TestCa::new("other.test");
@@ -375,7 +381,7 @@ async fn a_foreign_trust_domain_fails_the_handshake() {
     assert!(h.healthz(&Harness::mtls(&foreign)).await.is_err());
 }
 
-#[tokio::test]
+mediatore_testkit::each_trust_domain!(the_broker_identity_is_not_a_sandbox_peer);
 async fn the_broker_identity_is_not_a_sandbox_peer() {
     let h = Harness::start().await;
     assert!(
@@ -385,14 +391,14 @@ async fn the_broker_identity_is_not_a_sandbox_peer() {
     );
 }
 
-#[tokio::test]
+mediatore_testkit::each_trust_domain!(an_expired_svid_fails_the_handshake);
 async fn an_expired_svid_fails_the_handshake() {
     let h = Harness::start().await;
     let expired = h.ca.expired_svid(&node_svid());
     assert!(h.healthz(&Harness::mtls(&expired)).await.is_err());
 }
 
-#[tokio::test]
+mediatore_testkit::each_trust_domain!(a_ca_shaped_certificate_is_not_a_peer);
 async fn a_ca_shaped_certificate_is_not_a_peer() {
     let h = Harness::start().await;
     // Chains to the bundle and carries a node SPIFFE ID, but is flagged as a CA with
@@ -430,10 +436,12 @@ async fn ask_credential(h: &Harness, client: &reqwest::Client, uid: uuid::Uuid) 
     )
 }
 
+mediatore_testkit::each_trust_domain!(
+    the_authorizer_identity_is_a_peer_for_the_gateway_routes_only
+);
 /// The authorizer's identity completes the handshake (ADR-0053 decision 3, amending
 /// ADR-0028 decision 4 and ADR-0007 decision 2) and reaches the two gateway routes and
 /// nothing else; nothing under its path is a peer.
-#[tokio::test]
 async fn the_authorizer_identity_is_a_peer_for_the_gateway_routes_only() {
     let h = Harness::start().await;
     let authorizer = Harness::mtls(&h.ca.gateway_authorizer_svid());
@@ -490,9 +498,11 @@ async fn the_authorizer_identity_is_a_peer_for_the_gateway_routes_only() {
     assert_eq!(h.token(&authorizer).await.status(), 403);
 }
 
+mediatore_testkit::each_trust_domain!(
+    the_plain_gateway_identity_does_not_complete_a_handshake_with_the_broker
+);
 /// The gateways' listener identity is a name the sandboxes verify and no peer of the broker
 /// (ADR-0053 decision 3): it fails the handshake like any stranger, on every route.
-#[tokio::test]
 async fn the_plain_gateway_identity_does_not_complete_a_handshake_with_the_broker() {
     let h = Harness::start().await;
     // The listener is up and the CA is the right one: a node gets through.
@@ -519,9 +529,11 @@ async fn the_plain_gateway_identity_does_not_complete_a_handshake_with_the_broke
     );
 }
 
+mediatore_testkit::each_trust_domain!(
+    the_transition_switch_admits_the_plain_gateway_identity_to_the_gateway_routes_only
+);
 /// The transition switch (ADR-0053 decision 7): with it on, the listeners' identity is a
 /// peer of the two gateway routes again, as before the split, and of nothing else.
-#[tokio::test]
 async fn the_transition_switch_admits_the_plain_gateway_identity_to_the_gateway_routes_only() {
     let h = Harness::start_accepting_the_plain_gateway_identity().await;
     let listener = Harness::mtls(&h.ca.gateway_listener_svid());
@@ -563,10 +575,12 @@ async fn the_transition_switch_admits_the_plain_gateway_identity_to_the_gateway_
     );
 }
 
+mediatore_testkit::each_trust_domain!(
+    a_connection_does_not_outlive_the_peer_certificates_not_after
+);
 /// A connection is closed at the peer certificate's `notAfter` at the latest: the listener
 /// verified that certificate once, at the handshake, and an identity must not outlive it by
 /// keeping a connection open.
-#[tokio::test]
 async fn a_connection_does_not_outlive_the_peer_certificates_not_after() {
     let h = Harness::start().await;
     let lifetime = Duration::from_secs(3);
@@ -589,14 +603,14 @@ async fn a_connection_does_not_outlive_the_peer_certificates_not_after() {
     assert_eq!(h.healthz(&h.mtls_as(&node_svid())).await.unwrap(), 200);
 }
 
-#[tokio::test]
+mediatore_testkit::each_trust_domain!(a_node_svid_gets_no_token);
 async fn a_node_svid_gets_no_token() {
     let h = Harness::start().await;
     let resp = h.token(&h.mtls_as(&node_svid())).await;
     assert_eq!(resp.status(), 403);
 }
 
-#[tokio::test]
+mediatore_testkit::each_trust_domain!(the_dev_header_is_ignored_on_an_mtls_connection);
 async fn the_dev_header_is_ignored_on_an_mtls_connection() {
     let h = Harness::start().await;
     let node = h.mtls_as(&node_svid());
@@ -634,7 +648,7 @@ async fn the_dev_header_is_refused_outside_dev_mode() {
     assert_eq!(resp.status(), 401);
 }
 
-#[tokio::test]
+mediatore_testkit::each_trust_domain!(a_server_with_another_identity_is_refused_by_the_client);
 async fn a_server_with_another_identity_is_refused_by_the_client() {
     let ca = TestCa::new(TRUST_DOMAIN);
     let impostor = ca.svid(&format!("spiffe://{TRUST_DOMAIN}/not-mediatore"));
@@ -642,7 +656,7 @@ async fn a_server_with_another_identity_is_refused_by_the_client() {
     assert!(h.healthz(&h.mtls_as(&node_svid())).await.is_err());
 }
 
-#[tokio::test]
+mediatore_testkit::each_trust_domain!(rotated_material_is_used_by_new_handshakes);
 async fn rotated_material_is_used_by_new_handshakes() {
     let h = Harness::start().await;
     let old_client = h.mtls_as(&node_svid());
@@ -671,9 +685,11 @@ async fn rotated_material_is_used_by_new_handshakes() {
     drop(old_client);
 }
 
+mediatore_testkit::each_trust_domain!(
+    an_x509pop_node_registers_over_mtls_under_the_key_its_svid_names_and_no_other
+);
 /// ADR-0049 decision 8 over the real transport: the peer identity is the certificate, and an
 /// x509pop node registers only the names whose key its SVID carries.
-#[tokio::test]
 async fn an_x509pop_node_registers_over_mtls_under_the_key_its_svid_names_and_no_other() {
     let h = Harness::start().await;
     let identity = |issuer: &str, subject: &str| {

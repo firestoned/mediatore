@@ -4,7 +4,7 @@
 # All CI logic lives here (rules/github-workflows.md): workflows install tools
 # and call these targets, and every target runs identically locally.
 
-.PHONY: all help fmt fmt-check lint test deny audit openapi adr-numbers adr-numbers-test check ci-preempt sbom dist dist-e2e dist-chmod image base-image guest-image guest-image-check crds e2e live-admission-test release-assets release-assets-test dist-darwin set-version set-version-test \
+.PHONY: all help fmt fmt-check lint test deny audit openapi adr-numbers adr-numbers-test pqc-check pqc-check-test check ci-preempt sbom dist dist-e2e dist-chmod image base-image guest-image guest-image-check crds e2e live-admission-test release-assets release-assets-test dist-darwin set-version set-version-test \
         kind-install kind-create kind-delete kind-down kind-spire kind-deploy kind-up \
         kind-images kind-dex kind-openbao kind-broker kind-banlieue-crds kind-e2e-entries kind-e2e-mtls kind-e2e-watcher kind-e2e-sandbox \
         kind-e2e-dex kind-e2e kind-e2e-ci kind-e2e-logs \
@@ -111,7 +111,7 @@ audit: ## cargo-audit advisory scan (CI uses the security-scan composite action)
 openapi: ## Regenerate docs/api/openapi.json from the code (the test fails when the file is stale)
 	UPDATE_OPENAPI=1 cargo test -p mediatore-api --lib openapi::tests::the_committed_file_is_the_generated_document
 
-check: fmt lint test deny adr-numbers ## The pre-commit gate: fmt + clippy + test + deny + one file per ADR number
+check: fmt lint test deny adr-numbers pqc-check ## The pre-commit gate: fmt + clippy + test + deny + one file per ADR number + no unregistered classical crypto
 
 adr-numbers: ## Refuse an ADR number used by two files in docs/adr (two pairs grandfathered by name)
 	./scripts/check-adr-numbers.sh docs/adr
@@ -125,6 +125,12 @@ adr-numbers-test: ## Prove adr-numbers passes the tree and refuses a new duplica
 	  rm -f "$$tmp/0001-a-second-first-decision.md"; touch "$$tmp/0049-a-third.md"; \
 	  if ./scripts/check-adr-numbers.sh "$$tmp" >/dev/null; then echo "adr-numbers-test: a third 0049 passed"; exit 1; fi; \
 	  echo "adr-numbers-test: ok"
+
+pqc-check: ## Refuse a classical crypto identifier outside scripts/pqc-allowlist.txt, whose every entry names its roadmap 19 register row
+	./scripts/pqc-check.sh
+
+pqc-check-test: ## Prove pqc-check passes the tree and refuses a new classical identifier, an entry with no register row, and a stale entry
+	./scripts/pqc-check-test.sh
 
 ci-preempt: ## Cancel the CI runs CI_PREEMPT_EVENT supersedes (push: the runs of the PR that GITHUB_SHA merged; release: main's runs); needs gh and GH_REPO
 	./scripts/ci-preempt.sh $(CI_PREEMPT_EVENT)
@@ -323,6 +329,8 @@ gateway-render-check: ## Fail when dev/kind/gateway/envoy.yaml drifted from the 
 	@# ADR-0070 decision 4: the named counters on the table's dropping rules and the reader's unit. Without the counters the table is
 	@# byte for byte the one before them: no verdict changed, nothing new accepted.
 	@./image/gateway/table-test.sh
+	@# ADR-0087, roadmap 19 K-1: every listener whose clients are all ours offers X25519MLKEM768 alone.
+	@./image/gateway/key-exchange-check.sh
 
 crds: ## Render mediatore's CRDs from their Rust types into deploy/base/crds/ (ADR-0008; never hand-edited, a unit test fails on a stale file)
 	cargo run -q -p mediatore-claims --bin crdgen -- --out-dir deploy/base/crds

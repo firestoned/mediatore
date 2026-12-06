@@ -31,6 +31,25 @@ global:
     recommendations:
       enabled: true
 spire-server:
+  # The strongest key type SPIRE 1.15.3 offers for its CA (and, with no jwt_key_type set,
+  # its JWT signing key): the chart's default is rsa-2048. A stand-in until SPIRE issues
+  # ML-DSA SVIDs (roadmap 19, row S-4).
+  caKeyType: ec-p384
+  # Roadmap 19, row K-4: `experimental { require_pq_kem = true }` (pkg/common/tlspolicy)
+  # narrows a TLS config's groups to X25519MLKEM768, SecP256r1MLKEM768 and
+  # SecP384r1MLKEM1024, TLS 1.3 only. In SPIRE 1.15.3 the server reads the setting but does
+  # not hand it to its endpoints (pkg/server/server.go builds endpoints.Config without
+  # TLSPolicy), so the agent and server API listener still accepts a classical-only client:
+  # here it reaches only a Prometheus TLS listener, which kind has none of. SPIRE 1.15.4
+  # passes it on (spiffe/spire#7167, backported as 83c4ad508): set here so that the bump
+  # makes the listener refuse classical clients, at which point dev/kind/mtls-e2e.sh gains
+  # kx_refuses_classical. The agent side is in force now (spire-agent below). It never
+  # reaches the vault upstream authority's client (OpenBao) or the datastore. Turning
+  # `experimental` on also writes the chart's other experimental keys, at SPIRE's own
+  # defaults (cache reload 5s, events pruned after 12h, no events cache).
+  experimental:
+    enabled: true
+    requirePQKEM: true
   controllerManager:
     enabled: true
   # sqlite on the kind default StorageClass
@@ -42,5 +61,11 @@ spire-agent:
   # there is nothing to escalate to; saying so keeps the no-new-privileges bit set.
   securityContext:
     allowPrivilegeEscalation: false
+  # Roadmap 19, row K-4: the agent's connections to the server negotiate an ML-KEM group or
+  # fail (`experimental { require_pq_kem = true }`, applied by 1.15.3's
+  # pkg/agent/client/dial.go to every client it dials); sync_interval stays SPIRE's 5s.
+  experimental:
+    enabled: true
+    requirePQKEM: true
 spiffe-oidc-discovery-provider:
   enabled: false

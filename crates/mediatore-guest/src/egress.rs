@@ -736,7 +736,9 @@ pub struct Proxy {
     tls: Arc<rustls::ClientConfig>,
     /// Per endpoint, the trust for a route that carries a CA (`Route::ca_pem`): exactly that
     /// CA and nothing else (decision 7); keyed by the endpoint since a route without a
-    /// credential may carry one too and names no audience (decision 8).
+    /// credential may carry one too and names no audience (decision 8). Also every route set
+    /// `key_exchange: hybrid-only` (roadmap 19, register row K-2): its CA or the default
+    /// trust, offering X25519MLKEM768 alone.
     tls_by_endpoint: HashMap<Endpoint, Arc<rustls::ClientConfig>>,
     /// The claim's traps (ADR-0069), when the guest armed the proxy; `None` under `off`.
     traps: Option<Arc<Traps>>,
@@ -1235,6 +1237,22 @@ impl Proxy {
         tls: rustls::ClientConfig,
         dialer: Dialer,
     ) -> anyhow::Result<Self> {
+        Self::build(routes, phantom, tokens, tls, None, dialer)
+    }
+
+    /// [`Self::new`], with `hybrid_only`: the default trust offering X25519MLKEM768 alone, for
+    /// the routes set `key_exchange: hybrid-only` that carry no CA. Without it such a route
+    /// refuses the proxy: the trust handed in cannot be narrowed to the hybrid here, and the
+    /// route is never reached with a classical fallback in its place (fail closed).
+    fn build(
+        routes: Routes,
+        phantom: Phantom,
+        tokens: Arc<dyn TokenSource>,
+        tls: rustls::ClientConfig,
+        hybrid_only: Option<&rustls::ClientConfig>,
+        dialer: Dialer,
+    ) -> anyhow::Result<Self> {
+        use mediatore_proto::tls::KeyExchange;
         if dialer.is_direct()
             && let Some(r) = routes.first_gateway_placed()
         {
@@ -1246,17 +1264,30 @@ impl Proxy {
         }
         let mut tls_by_endpoint = HashMap::new();
         for r in routes.by_endpoint.values() {
-            if let Some(pem) = &r.ca_pem {
-                let cfg = mediatore_proto::tls::https_client_config_with_ca(pem.as_bytes())
-                    .map_err(|e| {
-                        anyhow::anyhow!(
-                            "route {} (audience {}): {e}",
-                            r.endpoint,
-                            r.audience_label()
-                        )
-                    })?;
-                tls_by_endpoint.insert(r.endpoint.clone(), http1_only(cfg));
+            let cfg = match (&r.ca_pem, r.key_exchange) {
+                (Some(pem), kx) => {
+                    mediatore_proto::tls::https_client_config_with_ca_kx(pem.as_bytes(), kx)
+                        .map_err(|e| {
+                            anyhow::anyhow!(
+                                "route {} (audience {}): {e}",
+                                r.endpoint,
+                                r.audience_label()
+                            )
+                        })?
+                }
+                (None, KeyExchange::HybridOnly) => hybrid_only.cloned().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "route {} (audience {}) is set key_exchange: hybrid-only and this proxy's default trust cannot be narrowed to X25519MLKEM768 (roadmap 19, register row K-2)",
+                        r.endpoint,
+                        r.audience_label()
+                    )
+                })?,
+                (None, KeyExchange::HybridFirst) => continue,
+            };
+            if r.key_exchange == KeyExchange::HybridOnly {
+                tracing::info!(audience = r.audience_label(), host = %r.endpoint, key_exchange = %r.key_exchange, "route reached with X25519MLKEM768 alone (roadmap 19, register row K-2)");
             }
+            tls_by_endpoint.insert(r.endpoint.clone(), http1_only(cfg));
         }
         Ok(Self {
             routes,
@@ -1291,11 +1322,14 @@ impl Proxy {
         tokens: Arc<dyn TokenSource>,
         dialer: Dialer,
     ) -> anyhow::Result<Self> {
-        Self::new(
+        Self::build(
             routes,
             phantom,
             tokens,
             mediatore_proto::tls::https_client_config(),
+            Some(&mediatore_proto::tls::https_client_config_kx(
+                mediatore_proto::tls::KeyExchange::HybridOnly,
+            )),
             dialer,
         )
     }
@@ -1317,7 +1351,23 @@ impl Proxy {
     ) -> anyhow::Result<Self> {
         let tls = mediatore_proto::tls::egress_upstream_config(extra_roots_pem, min)
             .map_err(|e| anyhow::anyhow!("the egress proxy's upstream trust: {e}"))?;
-        Self::new(routes, phantom, tokens, tls, dialer)
+        // The same trust offering the hybrid alone, at TLS 1.3 whatever `min` says, for the
+        // routes set `key_exchange: hybrid-only` (roadmap 19, register row K-2).
+        let hybrid_only = mediatore_proto::tls::egress_upstream_config_kx(
+            extra_roots_pem,
+            min,
+            mediatore_proto::tls::KeyExchange::HybridOnly,
+        )
+        .map_err(|e| anyhow::anyhow!("the egress proxy's upstream trust: {e}"))?;
+        // Once, at start: TLS 1.2 has no ML-KEM group, so a session an upstream falls back
+        // to is classical. The recorded operator opt-in, register row K-3 of roadmap 19.
+        if min == UpstreamTls::Tls12 {
+            tracing::warn!(
+                min_tls = %min,
+                "MEDIATORE_EGRESS_MIN_TLS=1.2: an upstream a policy lists that has no TLS 1.3 is reached over TLS 1.2, whose key exchange is classical (roadmap 19 register row K-3); TLS 1.3 is still offered first"
+            );
+        }
+        Self::build(routes, phantom, tokens, tls, Some(&hybrid_only), dialer)
     }
 
     /// How upstreams are reached.
@@ -1326,12 +1376,13 @@ impl Proxy {
         &self.dialer
     }
 
-    /// The trust for `route`: the CA it carries when it does, the default otherwise.
+    /// The trust for `route`: the CA it carries when it does, the hybrid alone when it is set
+    /// `hybrid-only`, the default otherwise.
     fn tls_for(&self, route: &Route) -> Arc<rustls::ClientConfig> {
-        route
-            .ca_pem
-            .as_ref()
-            .and_then(|_| self.tls_by_endpoint.get(&route.endpoint))
+        (route.ca_pem.is_some()
+            || route.key_exchange == mediatore_proto::tls::KeyExchange::HybridOnly)
+            .then(|| self.tls_by_endpoint.get(&route.endpoint))
+            .flatten()
             .unwrap_or(&self.tls)
             .clone()
     }
@@ -2796,6 +2847,7 @@ mod tests {
 
     fn route(audience: &str, endpoint: &str, rules: &[(&str, &str)]) -> Route {
         Route {
+            key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
             traps_body: mediatore_proto::trip::TrapsBody::Match,
             audience: Some(audience.into()),
             endpoint: endpoint.parse().unwrap(),
@@ -2821,6 +2873,60 @@ mod tests {
         async fn token(&self, _: &str) -> anyhow::Result<TokenResponse> {
             anyhow::bail!("no tokens in this test")
         }
+    }
+
+    /// Everything logged at INFO and above while `f` runs, as plain text.
+    fn captured(f: impl FnOnce()) -> String {
+        use std::sync::Mutex;
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let sink = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
+    }
+
+    #[test]
+    fn the_tls_1_2_opt_in_warns_once_at_start_that_the_route_is_classical() {
+        let build = |min| {
+            Proxy::with_upstream_trust(
+                Routes::new(vec![route("public", "api.example.com:443", &[])]).unwrap(),
+                phantom(),
+                Arc::new(NoTokens),
+                Dialer::Direct,
+                None,
+                min,
+            )
+            .unwrap();
+        };
+        let out = captured(|| build(UpstreamTls::Tls12));
+        let warnings: Vec<&str> = out.lines().filter(|l| l.contains("WARN")).collect();
+        assert_eq!(warnings.len(), 1, "once, at start: {out}");
+        assert!(warnings[0].contains("K-3"), "{}", warnings[0]);
+        assert!(warnings[0].contains("classical"), "{}", warnings[0]);
+        assert!(
+            warnings[0].contains("MEDIATORE_EGRESS_MIN_TLS"),
+            "{}",
+            warnings[0]
+        );
+        assert!(
+            !captured(|| build(UpstreamTls::Tls13)).contains("K-3"),
+            "the default says nothing"
+        );
     }
 
     #[test]
@@ -2877,6 +2983,72 @@ mod tests {
             )
             .is_err(),
             "an empty ca_pem is not the Mozilla roots; it is a refusal"
+        );
+    }
+
+    #[test]
+    fn a_hybrid_only_route_gets_the_hybrid_alone_and_a_trust_that_cannot_be_narrowed_refuses_it() {
+        use mediatore_proto::tls::KeyExchange;
+        let groups = |cfg: &rustls::ClientConfig| -> Vec<rustls::NamedGroup> {
+            cfg.crypto_provider()
+                .kx_groups
+                .iter()
+                .map(|g| g.name())
+                .collect()
+        };
+        let only = Route {
+            key_exchange: KeyExchange::HybridOnly,
+            ..route("model", "api.example.com:443", &[])
+        };
+        let only_ca = Route {
+            key_exchange: KeyExchange::HybridOnly,
+            ca_pem: Some(mediatore_testkit::fixture_ca_pem()),
+            ..route("internal-git", "git.home.example:443", &[])
+        };
+        let first = route("public", "pypi.example.com:443", &[]);
+        let proxy = Proxy::with_webpki_roots(
+            Routes::new(vec![only.clone(), only_ca.clone(), first.clone()]).unwrap(),
+            phantom(),
+            Arc::new(NoTokens),
+            Dialer::Direct,
+        )
+        .unwrap();
+        for r in [&only, &only_ca] {
+            let cfg = proxy.tls_for(r);
+            assert_eq!(groups(&cfg), vec![rustls::NamedGroup::X25519MLKEM768]);
+            assert_eq!(cfg.alpn_protocols, vec![b"http/1.1".to_vec()]);
+        }
+        assert!(Arc::ptr_eq(&proxy.tls_for(&first), &proxy.tls));
+        assert!(
+            groups(&proxy.tls).len() > 1,
+            "hybrid-first keeps the fallback"
+        );
+        // A proxy over a trust handed in whole cannot narrow it: the route is refused, never
+        // reached with the classical fallback in its place.
+        let err = Proxy::new(
+            Routes::new(vec![only]).unwrap(),
+            phantom(),
+            Arc::new(NoTokens),
+            mediatore_proto::tls::https_client_config(),
+            Dialer::Direct,
+        )
+        .err()
+        .expect("fail closed")
+        .to_string();
+        assert!(
+            err.contains("api.example.com:443") && err.contains("hybrid-only"),
+            "{err}"
+        );
+        // With its own CA it needs nothing from the trust handed in.
+        assert!(
+            Proxy::new(
+                Routes::new(vec![only_ca]).unwrap(),
+                phantom(),
+                Arc::new(NoTokens),
+                mediatore_proto::tls::https_client_config(),
+                Dialer::Direct,
+            )
+            .is_ok()
         );
     }
 

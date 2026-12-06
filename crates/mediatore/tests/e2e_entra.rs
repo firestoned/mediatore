@@ -139,6 +139,7 @@ impl Harness {
         let dir = tempdir();
         let (entra_cfg, cluster) = credential(&idp, &dir, which).await;
         let entra_issuer = IssuerConfig {
+            key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
             url: idp.issuer.clone(),
             backend: Backend::EntraObo,
             client_id: CLIENT_ID.into(),
@@ -153,6 +154,7 @@ impl Harness {
             subject_prefix: Some("entra:".into()),
         };
         let dex_issuer = IssuerConfig {
+            key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
             url: dex.issuer.clone(),
             backend: Backend::Sts,
             client_id: "mediatore".into(),
@@ -175,6 +177,7 @@ impl Harness {
         let store = MemoryStore::shared();
         let entries = Arc::new(MemoryEntries::default());
         let state = Arc::new(AppState {
+            key_exchanges: std::collections::BTreeMap::new(),
             tripwires: mediatore_api::Tripwires::default(),
             telemetry: mediatore_api::Telemetry::disabled(),
             inject: std::collections::BTreeMap::new(),

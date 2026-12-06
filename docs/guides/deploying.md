@@ -50,6 +50,13 @@ gh attestation verify mediatore-<version>.yaml --repo firestoned/mediatore \
 | An issuer with a public client for mediatore | Dex, Google, Auth0 or Entra ([issuers](issuers.md)) | `mediatore login` and the refresh before every issue |
 | An ingress for the user API, a LoadBalancer for the sandbox listener | the Tailscale operator's ingress class and MetalLB in the example | `:8080` to people; `:443` on the LoadBalancer (the pod's 8443) to pool VMs, so `MEDIATORE_URL` in the members' env file names the address alone |
 
+The SPIRE server must negotiate an ML-KEM group (built on Go 1.24 or later, and not run with
+`GODEBUG=tlsmlkem=0`). The guest image's SPIRE agent runs `experimental { require_pq_kem = true }`
+(`image/spire/agent.conf`, `image/spire/agent-x509pop.conf`, and the examples
+`image/cloud-config-deployment*.example.yaml`), so it offers ML-KEM groups only: against a server
+without one no pool VM attests, and the agent's log shows a handshake failure (roadmap 19, register
+row K-4).
+
 None of those are this repository's to install. What follows is.
 
 ## 1. Copy the example overlay and put your values in
@@ -207,7 +214,9 @@ The overlay generates no secret. Two Secrets in `mediatore-system`, each a file 
 broker reads at startup (the store needs none: it is the cluster's API, [the store](the-store.md)):
 
 ```sh
-# The STS signing key (ES256), whose public half becomes the broker's JWKS.
+# The STS signing key, whose public half becomes the broker's JWKS. Its type sets the token's
+# algorithm: EC P-256 signs ES256 (this one), EC P-384 ES384, Ed25519 EdDSA, RSA of 2048 bits
+# or more PS256; any other key stops the broker at start (roadmap 19, register row S-1).
 openssl ecparam -name prime256v1 -genkey -noout | openssl pkcs8 -topk8 -nocrypt -out sts.pem
 kubectl -n mediatore-system create secret generic mediatore-sts --from-file=sts.pem
 

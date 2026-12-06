@@ -1021,6 +1021,11 @@ pub struct Route {
     /// the headers, the path and the query count. `match` when absent, and from an older broker.
     #[serde(default, skip_serializing_if = "trip::TrapsBody::is_match")]
     pub traps_body: trip::TrapsBody,
+    /// How the proxy negotiates this route's TLS key exchange (roadmap 19, register row K-2):
+    /// `hybrid-first` when absent, and from an older broker; `hybrid-only` refuses an upstream
+    /// that does not negotiate X25519MLKEM768. The file's `audiences[].key_exchange`.
+    #[serde(default, skip_serializing_if = "tls::KeyExchange::is_hybrid_first")]
+    pub key_exchange: tls::KeyExchange,
 }
 
 impl Route {
@@ -2228,6 +2233,7 @@ mod tests {
     #[test]
     fn a_route_without_rules_admits_everything_and_one_with_rules_only_what_they_say() {
         let open = Route {
+            key_exchange: tls::KeyExchange::default(),
             traps_body: trip::TrapsBody::Match,
             audience: Some("internal-git".into()),
             endpoint: "git.home.example:443".parse().unwrap(),
@@ -2288,6 +2294,35 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .starts_with("-----BEGIN CERTIFICATE-----")
+        );
+    }
+
+    #[test]
+    fn a_route_carries_its_key_exchange_and_leaves_the_default_off_the_wire() {
+        // Roadmap 19, register row K-2: an older broker's route, without the field, is
+        // `hybrid-first`, and a `hybrid-first` route is written as an older guest reads it.
+        let r: Route = serde_json::from_value(serde_json::json!({
+            "audience": "api.example.com",
+            "endpoint": { "host": "api.example.com", "port": 443 }
+        }))
+        .unwrap();
+        assert_eq!(r.key_exchange, tls::KeyExchange::HybridFirst);
+        let json = serde_json::to_value(&r).unwrap();
+        assert!(json.get("key_exchange").is_none(), "absent: {json}");
+        let only = Route {
+            key_exchange: tls::KeyExchange::HybridOnly,
+            ..r
+        };
+        let json = serde_json::to_value(&only).unwrap();
+        assert_eq!(json["key_exchange"], "hybrid-only");
+        assert_eq!(serde_json::from_value::<Route>(json).unwrap(), only);
+        assert!(
+            serde_json::from_value::<Route>(serde_json::json!({
+                "endpoint": { "host": "api.example.com", "port": 443 },
+                "key_exchange": "classical"
+            }))
+            .is_err(),
+            "an unknown setting is refused, never read as the default"
         );
     }
 
@@ -2605,6 +2640,7 @@ mod tests {
     fn a_gateway_route_says_gateway_on_the_wire_carries_the_inject_port_and_the_proxy_never_swaps_there()
      {
         let route = Route {
+            key_exchange: tls::KeyExchange::default(),
             traps_body: trip::TrapsBody::Match,
             audience: Some("anthropic".into()),
             endpoint: "api.anthropic.example:443".parse().unwrap(),

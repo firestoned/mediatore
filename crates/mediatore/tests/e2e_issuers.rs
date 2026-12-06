@@ -66,6 +66,7 @@ impl Harness {
         let secret_file = dir.join("google-secret");
         std::fs::write(&secret_file, format!("{GOOGLE_SECRET}\n")).unwrap();
         let google_issuer = IssuerConfig {
+            key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
             url: google.issuer.clone(),
             backend: Backend::Sts,
             client_id: CLIENT_ID.into(),
@@ -83,6 +84,7 @@ impl Harness {
             subject_prefix: which.prefix(GOOGLE_PREFIX),
         };
         let auth0_issuer = IssuerConfig {
+            key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
             url: auth0.issuer.clone(),
             backend: Backend::Sts,
             client_id: CLIENT_ID.into(),
@@ -124,6 +126,7 @@ impl Harness {
         .with_subject_prefixes(prefixes);
         let store = MemoryStore::shared();
         let state = Arc::new(AppState {
+            key_exchanges: std::collections::BTreeMap::new(),
             tripwires: mediatore_api::Tripwires::default(),
             telemetry: mediatore_api::Telemetry::disabled(),
             inject: std::collections::BTreeMap::new(),
@@ -438,6 +441,7 @@ async fn claim_through_gate(gate: IssuerGate, groups: &[&str]) -> (u16, String) 
         IssuerGate::List(l) => (None, Some(l.iter().map(|g| (*g).to_owned()).collect())),
     };
     let validator = Validator::new(vec![IssuerConfig {
+        key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
         url: idp.issuer.clone(),
         backend: Backend::Sts,
         client_id: CLIENT_ID.into(),
@@ -452,6 +456,7 @@ async fn claim_through_gate(gate: IssuerGate, groups: &[&str]) -> (u16, String) 
         subject_prefix: None,
     }]);
     let state = Arc::new(AppState {
+        key_exchanges: std::collections::BTreeMap::new(),
         tripwires: mediatore_api::Tripwires::default(),
         telemetry: mediatore_api::Telemetry::disabled(),
         inject: std::collections::BTreeMap::new(),
@@ -630,6 +635,7 @@ impl TwoDirectories {
         let first = FakeIdp::start().await;
         let second = FakeIdp::start().await;
         let issuer = |url: &str, prefix: &str| IssuerConfig {
+            key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
             url: url.to_owned(),
             backend: Backend::Sts,
             client_id: CLIENT_ID.into(),
@@ -682,6 +688,7 @@ impl TwoDirectories {
         .expect("sts")
         .with_subject_prefixes(prefixes);
         let state = Arc::new(AppState {
+            key_exchanges: std::collections::BTreeMap::new(),
             tripwires: mediatore_api::Tripwires::default(),
             telemetry: mediatore_api::Telemetry::disabled(),
             inject: std::collections::BTreeMap::new(),

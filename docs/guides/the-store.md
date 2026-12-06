@@ -175,6 +175,7 @@ store:
       auth_mount: kubernetes                   # default; where the Kubernetes auth method is mounted, the login is
                                                # `POST /v1/auth/<auth_mount>/login` (a platform that mounts it per cluster names it)
       token_file: /var/run/secrets/openbao/token   # default: the projected token
+      key_exchange: hybrid-first               # default; hybrid-only refuses an OpenBao without ML-KEM
 ```
 
 Sealing is `transit/encrypt/<key>` and unsealing `transit/decrypt/<key>`, with the
@@ -189,7 +190,16 @@ token the base Deployment mounts (audience `openbao`), keeps the OpenBao token i
 until its lease nears its end, and exchanges it again at once on a 403. At start it seals
 and unseals a probe, so a wrong URL, CA, role, policy, mount or key, a key created
 without `derived`, or a key that does not keep one slot's envelope from opening as another's,
-stops the process. The URL must be `https` outside `dev_mode`. OpenBao being away is
+stops the process. The URL must be `https` outside `dev_mode`.
+
+`key_exchange` is the TLS key exchange the client asks for (roadmap 19, register row K-2).
+`hybrid-first`, the default, offers X25519MLKEM768 first and accepts a classical group from an
+OpenBao that has no ML-KEM. `hybrid-only` offers X25519MLKEM768 alone, so an OpenBao that does not
+negotiate it fails the handshake and the start stops with
+`openbao unavailable: login: ... HandshakeFailure (key_exchange: hybrid-only: the server did not
+negotiate X25519MLKEM768, so the connection is refused)`. `hybrid-only` needs an `https` URL, even
+under `dev_mode`. Either way every connection logs the group it negotiated, once, as `tls.group`
+(`X25519MLKEM768`, or the classical group with `tls.post_quantum=false`). OpenBao being away is
 `503 sealer_unavailable` on the request that needed it and revokes nothing. On the
 OpenBao side the broker's policy needs `update` on the two paths and nothing else; the
 kind fixture (`dev/kind/openbao-setup.sh`) is the reference for the role and the key.

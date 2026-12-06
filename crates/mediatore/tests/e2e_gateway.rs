@@ -9,6 +9,10 @@
 //! check with no principal is refused; a released claim is cut off once its answer is
 //! stale; a broker that is down is a deny once nothing stands in; a gateway the broker does
 //! not recognise is a deny. The stand-in for Envoy speaks Envoy's own Check call over gRPC.
+//!
+//! Every test that builds a trust domain runs twice (`mediatore_testkit::each_trust_domain!`):
+//! `<name>::p256` and `<name>::ml_dsa_65`, the CA and every SVID on that algorithm
+//! (roadmap 19 phase 2).
 
 use std::future::IntoFuture;
 use std::sync::Arc;
@@ -89,6 +93,7 @@ fn state_in(
     )
     .expect("sts");
     Arc::new(AppState {
+        key_exchanges: std::collections::BTreeMap::new(),
         tripwires: mediatore_api::Tripwires::default(),
         telemetry: mediatore_api::Telemetry::disabled(),
         inject: std::collections::BTreeMap::new(),
@@ -105,6 +110,7 @@ fn state_in(
             trust_domain: TRUST_DOMAIN.into(),
         },
         validator: Validator::new(vec![IssuerConfig {
+            key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
             url: idp.issuer.clone(),
             backend: Backend::Sts,
             client_id: "mediatore".into(),
@@ -361,7 +367,9 @@ impl Harness {
     }
 }
 
-#[tokio::test]
+mediatore_testkit::each_trust_domain!(
+    a_claim_reaches_its_allowlist_and_nothing_else_and_a_released_claim_is_cut_off
+);
 async fn a_claim_reaches_its_allowlist_and_nothing_else_and_a_released_claim_is_cut_off() {
     let h = Harness::start(&authorizer_svid(), CacheConfig::default(), None).await;
     let (token, claim) = h.bound_claim().await;
@@ -448,7 +456,9 @@ async fn a_claim_reaches_its_allowlist_and_nothing_else_and_a_released_claim_is_
     );
 }
 
-#[tokio::test]
+mediatore_testkit::each_trust_domain!(
+    a_broker_that_is_down_is_a_deny_and_so_is_a_gateway_the_broker_does_not_know
+);
 async fn a_broker_that_is_down_is_a_deny_and_so_is_a_gateway_the_broker_does_not_know() {
     // Nothing listens there: every ask is an outage, and nothing was ever cached.
     let h = Harness::start(
@@ -490,6 +500,9 @@ async fn a_broker_that_is_down_is_a_deny_and_so_is_a_gateway_the_broker_does_not
     }
 }
 
+mediatore_testkit::each_trust_domain!(
+    an_authorizer_holding_the_listeners_identity_is_refused_and_denies_every_tunnel
+);
 /// ADR-0053 decisions 2 and 3: an authorizer that holds the listeners' identity (two
 /// entries for its user, a mistaken entry, an image from before the split) gets nothing
 /// from the broker, so no tunnel opens through it. `mediatore gateway` itself does not
@@ -497,7 +510,6 @@ async fn a_broker_that_is_down_is_a_deny_and_so_is_a_gateway_the_broker_does_not
 /// refusal, with a client built past that check. Over mutual TLS the refusal is the
 /// handshake's, which the authorizer cannot tell from an outage: nothing was cached, so it
 /// denies.
-#[tokio::test]
 async fn an_authorizer_holding_the_listeners_identity_is_refused_and_denies_every_tunnel() {
     let h = Harness::start(&gateway_svid(), CacheConfig::default(), None).await;
     let (_, claim) = h.bound_claim().await;
@@ -526,11 +538,13 @@ async fn an_authorizer_holding_the_listeners_identity_is_refused_and_denies_ever
     );
 }
 
+mediatore_testkit::each_trust_domain!(
+    decisions_are_taken_from_the_authorizer_alone_and_a_bad_batch_is_refused_whole
+);
 /// ADR-0062 over the real listener: the authorizer's batch of decisions is taken (`204`),
 /// the same batch from a claim or a node is `403`, the listeners' identity does not complete
 /// a handshake, and a batch whose shape is off is refused whole (`400`), a line break in an
 /// authority included.
-#[tokio::test]
 async fn decisions_are_taken_from_the_authorizer_alone_and_a_bad_batch_is_refused_whole() {
     let h = Harness::start(&authorizer_svid(), CacheConfig::default(), None).await;
     let (_, claim) = h.bound_claim().await;
@@ -701,12 +715,12 @@ fn denied(uid: uuid::Uuid) -> mediatore_proto::GatewayDecision {
     }
 }
 
+mediatore_testkit::each_trust_domain!(a_gateways_probes_reach_the_broker_in_its_batch);
 /// ADR-0070 decisions 4 and 8, the gateway's half over the real listener: the summary the
 /// probes reader leaves is carried by the authorizer's next batch of decisions, once, under
 /// the authorizer's own SVID, and the broker takes it (`204`). A batch of probes alone is
 /// taken too. What the broker then does with a probe (one `warn` line each) is its own test,
 /// in `mediatore-api`.
-#[tokio::test]
 async fn a_gateways_probes_reach_the_broker_in_its_batch() {
     use mediatore_proto::trip::{GatewayProbe, TripClass};
 
@@ -778,10 +792,12 @@ async fn a_gateways_probes_reach_the_broker_in_its_batch() {
     assert!(alone.decisions.is_empty() && alone.probes.len() == 1 && *took);
 }
 
+mediatore_testkit::each_trust_domain!(
+    a_summary_the_broker_would_refuse_costs_the_decisions_nothing
+);
 /// The broker refuses a batch whole when one probe in it is off (`400`), so the authorizer
 /// drops a summary that would fail that check before it can cost the decisions beside it: the
 /// decision is still reported and taken, and nothing of the summary is.
-#[tokio::test]
 async fn a_summary_the_broker_would_refuse_costs_the_decisions_nothing() {
     use mediatore_proto::trip::{MAX_GATEWAY_PROBES, TripClass};
 
@@ -998,7 +1014,9 @@ async fn name_policy(h: &Harness, uid: &uuid::Uuid, policy_uid: &str) {
 
 const DIRECT: &str = "repo.home.example:443";
 
-#[tokio::test]
+mediatore_testkit::each_trust_domain!(
+    enforcing_serves_a_policys_direct_egress_and_shadow_serves_none_of_it
+);
 async fn enforcing_serves_a_policys_direct_egress_and_shadow_serves_none_of_it() {
     for (mode, reaches) in [
         (mediatore_claims::policy::EgressMode::Enforce, true),
@@ -1111,7 +1129,9 @@ async fn enforcing_serves_a_policys_direct_egress_and_shadow_serves_none_of_it()
     }
 }
 
-#[tokio::test]
+mediatore_testkit::each_trust_domain!(
+    a_claim_with_no_policy_or_a_bundle_the_cache_does_not_hold_gets_the_audience_endpoints_only
+);
 async fn a_claim_with_no_policy_or_a_bundle_the_cache_does_not_hold_gets_the_audience_endpoints_only()
  {
     // Each case is its own broker and gateway: the authorizer's cache would otherwise
@@ -1188,7 +1208,7 @@ async fn team_a_under_a_policy_of_team_b(
     (h, uid)
 }
 
-#[tokio::test]
+mediatore_testkit::each_trust_domain!(a_claim_in_team_a_gets_nothing_from_a_policy_of_team_b);
 async fn a_claim_in_team_a_gets_nothing_from_a_policy_of_team_b() {
     let (h, uid) =
         team_a_under_a_policy_of_team_b(mediatore_claims::policy::PolicySources::default()).await;
@@ -1222,7 +1242,9 @@ async fn a_claim_in_team_a_gets_nothing_from_a_policy_of_team_b() {
     );
 }
 
-#[tokio::test]
+mediatore_testkit::each_trust_domain!(
+    a_mapped_policy_namespace_serves_its_direct_egress_under_enforce
+);
 async fn a_mapped_policy_namespace_serves_its_direct_egress_under_enforce() {
     let (h, uid) = team_a_under_a_policy_of_team_b(drawing("team-a", "team-b")).await;
     let peer = claim_svid(&uid);
@@ -1247,7 +1269,9 @@ async fn a_mapped_policy_namespace_serves_its_direct_egress_under_enforce() {
     );
 }
 
-#[tokio::test]
+mediatore_testkit::each_trust_domain!(
+    under_enforce_a_claim_naming_a_policy_outside_its_sources_is_400_and_parks_nothing
+);
 async fn under_enforce_a_claim_naming_a_policy_outside_its_sources_is_400_and_parks_nothing() {
     // Over real HTTP: the conformance policy is verified and read, in a namespace the
     // claim's own (`sandboxes`) does not draw from.
@@ -1311,10 +1335,12 @@ async fn under_enforce_a_claim_naming_a_policy_outside_its_sources_is_400_and_pa
 
 // ---------- ADR-0070 at the broker: what it does with a probe, and with a handshake ----------
 
+mediatore_testkit::each_trust_domain!(
+    the_broker_writes_one_line_a_probe_naming_only_what_a_probe_is
+);
 /// ADR-0070 decisions 5, 8 and 9, the broker's half over the real listener: each probe of a
 /// batch the authorizer's reporter sent is one `warn` line with the class, the gateway, the
 /// count, the port, and the source or the user, and with nothing else; no claim is touched.
-#[tokio::test]
 async fn the_broker_writes_one_line_a_probe_naming_only_what_a_probe_is() {
     use crate::e2e_dev::logs;
     use mediatore_proto::trip::{GatewayProbe, TripClass};
@@ -1417,9 +1443,11 @@ async fn the_broker_writes_one_line_a_probe_naming_only_what_a_probe_is() {
     assert_eq!(held.phase, mediatore_proto::ClaimPhase::Bound);
 }
 
+mediatore_testkit::each_trust_domain!(
+    a_probes_source_is_named_from_the_machine_cache_and_its_claim_is_untouched
+);
 /// ADR-0078 over the real listener: a probe whose source address one live member holds names
 /// that member, its node and its bound claim on its line; the claim is not touched.
-#[tokio::test]
 async fn a_probes_source_is_named_from_the_machine_cache_and_its_claim_is_untouched() {
     use crate::e2e_dev::{bound_vm_claim, logs, member_vm};
     use mediatore_proto::trip::{GatewayProbe, TripClass};
@@ -1489,9 +1517,11 @@ async fn a_probes_source_is_named_from_the_machine_cache_and_its_claim_is_untouc
     assert_eq!(held.phase, mediatore_proto::ClaimPhase::Bound);
 }
 
+mediatore_testkit::each_trust_domain!(
+    a_probe_that_is_off_is_refused_with_its_batch_and_none_of_it_is_logged
+);
 /// ADR-0070 decision 9 for the probes: a probe with a field of its own, or a value outside its
 /// grammar, is refused with the whole batch, and none of it reaches a line of the broker.
-#[tokio::test]
 async fn a_probe_that_is_off_is_refused_with_its_batch_and_none_of_it_is_logged() {
     use crate::e2e_dev::logs;
     use mediatore_proto::trip::{GatewayProbe, TripClass};
@@ -1556,10 +1586,12 @@ async fn a_probe_that_is_off_is_refused_with_its_batch_and_none_of_it_is_logged(
     assert!(logs::captured().contains("gateway probe"));
 }
 
+mediatore_testkit::each_trust_domain!(
+    a_handshake_under_an_identity_of_no_admitted_shape_is_refused_and_counted
+);
 /// ADR-0070 decision 3, `identity_shape`, over a real handshake: a valid SVID of the trust
 /// domain that is none of the admitted shapes is refused as before and counted; one a
 /// foreign authority signed never reaches the count; an admitted identity is not counted.
-#[tokio::test]
 async fn a_handshake_under_an_identity_of_no_admitted_shape_is_refused_and_counted() {
     use crate::e2e_dev::logs;
     use mediatore_proto::trip::TripClass;

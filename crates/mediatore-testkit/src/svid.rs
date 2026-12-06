@@ -7,7 +7,14 @@
 //! The SVIDs have the shape SPIRE issues: not a CA, `digitalSignature` and `keyAgreement`,
 //! `serverAuth` and `clientAuth`, one URI SAN. Everything is generated per process and
 //! never written anywhere.
+//!
+//! Every certificate helper here takes its signature algorithm (roadmap 19 phase 2). A suite
+//! runs under each trust-domain algorithm with [`each_trust_domain!`](crate::each_trust_domain):
+//! inside [`under`], [`TestCa::new`] mints with the scope's algorithm, so a test written
+//! against `TestCa::new` runs once with P-256 and once with ML-DSA-65 unchanged.
 
+use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use futures::future::BoxFuture;
@@ -21,6 +28,75 @@ use rustls::RootCertStore;
 use rustls::pki_types::PrivateKeyDer;
 use time::{Duration, OffsetDateTime};
 
+/// ECDSA P-256 with SHA-256: SPIRE's default, and [`TestCa::new`]'s outside [`under`].
+pub static P256: &SignatureAlgorithm = &rcgen::PKCS_ECDSA_P256_SHA256;
+
+/// ML-DSA-65 (FIPS 204): the post-quantum trust domain each suite also runs under.
+pub static ML_DSA_65: &SignatureAlgorithm = &rcgen::PKCS_ML_DSA_65;
+
+/// The algorithm a scope set with [`under`] gives [`TestCa::new`], and how many CAs it minted.
+struct Ambient {
+    alg: &'static SignatureAlgorithm,
+    minted: Arc<AtomicUsize>,
+}
+
+tokio::task_local! {
+    static AMBIENT: Ambient;
+}
+
+/// Run `test` with `alg` as the algorithm of every [`TestCa::new`] it calls (the CA's key and
+/// every SVID it signs). What [`each_trust_domain!`](crate::each_trust_domain) wraps each run in.
+///
+/// The scope is the test's own task: a CA built in a task it spawns is P-256 as before.
+///
+/// # Panics
+/// When `test` built no [`TestCa::new`] under the scope: a run that never met the algorithm
+/// would report a success it did not earn (`rules/testing.md` rule 3).
+pub async fn under<F: Future>(alg: &'static SignatureAlgorithm, test: F) -> F::Output {
+    let minted = Arc::new(AtomicUsize::new(0));
+    let out = AMBIENT
+        .scope(
+            Ambient {
+                alg,
+                minted: minted.clone(),
+            },
+            test,
+        )
+        .await;
+    assert!(
+        minted.load(Ordering::SeqCst) > 0,
+        "the test built no TestCa::new under its trust-domain algorithm, so this run proves nothing"
+    );
+    out
+}
+
+/// Twin a test across the trust-domain algorithms: `each_trust_domain!(name);` above a plain
+/// `async fn name()` gives `name::p256` and `name::ml_dsa_65`, each running the body under
+/// [`svid::under`](crate::svid::under). Arguments after the name go to `#[tokio::test(...)]`.
+///
+/// ```ignore
+/// mediatore_testkit::each_trust_domain!(full_loop_over_mtls);
+/// async fn full_loop_over_mtls() {
+///     let ca = TestCa::new("sandbox.test"); // P-256, then ML-DSA-65
+/// }
+/// ```
+#[macro_export]
+macro_rules! each_trust_domain {
+    ($name:ident $(, $($runtime:tt)*)?) => {
+        mod $name {
+            #[::tokio::test $( ( $($runtime)* ) )?]
+            async fn p256() {
+                $crate::svid::under($crate::svid::P256, super::$name()).await;
+            }
+
+            #[::tokio::test $( ( $($runtime)* ) )?]
+            async fn ml_dsa_65() {
+                $crate::svid::under($crate::svid::ML_DSA_65, super::$name()).await;
+            }
+        }
+    };
+}
+
 /// A trust domain's root CA for tests.
 pub struct TestCa {
     trust_domain: String,
@@ -30,9 +106,16 @@ pub struct TestCa {
 }
 
 impl TestCa {
-    /// A fresh self-signed root for `trust_domain`, ECDSA P-256 like SPIRE's default.
+    /// A fresh self-signed root for `trust_domain`: ECDSA P-256 like SPIRE's default, or the
+    /// algorithm of the [`under`] scope the test runs in.
     pub fn new(trust_domain: &str) -> Self {
-        Self::with_algorithm(trust_domain, &rcgen::PKCS_ECDSA_P256_SHA256)
+        let alg = AMBIENT
+            .try_with(|a| {
+                a.minted.fetch_add(1, Ordering::SeqCst);
+                a.alg
+            })
+            .unwrap_or(P256);
+        Self::with_algorithm(trust_domain, alg)
     }
 
     /// A fresh self-signed root for `trust_domain` whose key, and every SVID key, uses
@@ -66,6 +149,11 @@ impl TestCa {
             roots: Arc::new(roots),
             alg,
         }
+    }
+
+    /// The algorithm of this CA's key and of every SVID it signs.
+    pub fn algorithm(&self) -> &'static SignatureAlgorithm {
+        self.alg
     }
 
     /// The trust domain this CA signs for.
@@ -249,5 +337,54 @@ impl MaterialSource for MemoryMaterial {
             self.notify.notified().await;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `id-ml-dsa-65` (2.16.840.1.101.3.4.3.18), DER-encoded.
+    const ML_DSA_65_OID: &[u8] = &[
+        0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12,
+    ];
+    /// `id-ecPublicKey` (1.2.840.10045.2.1), DER-encoded.
+    const EC_PUBLIC_KEY_OID: &[u8] = &[0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+
+    /// The SVID's certificate and its private key both name `oid`.
+    fn leaf_is(m: &Material, oid: &[u8]) -> bool {
+        let has = |der: &[u8]| der.windows(oid.len()).any(|w| w == oid);
+        has(&m.chain[0]) && has(m.key.secret_der())
+    }
+
+    #[test]
+    fn new_outside_a_scope_is_p256() {
+        let ca = TestCa::new("sandbox.test");
+        assert_eq!(ca.algorithm(), P256);
+        assert!(leaf_is(
+            &ca.svid("spiffe://sandbox.test/a"),
+            EC_PUBLIC_KEY_OID
+        ));
+    }
+
+    #[tokio::test]
+    async fn new_under_a_scope_takes_its_algorithm_for_the_ca_and_every_svid() {
+        under(ML_DSA_65, async {
+            let ca = TestCa::new("sandbox.test");
+            assert_eq!(ca.algorithm(), ML_DSA_65);
+            assert!(leaf_is(&ca.svid("spiffe://sandbox.test/a"), ML_DSA_65_OID));
+            let shaped = ca.ca_shaped_svid("spiffe://sandbox.test/b");
+            assert!(leaf_is(&shaped, ML_DSA_65_OID));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "proves nothing")]
+    async fn a_scope_that_built_no_ca_fails() {
+        under(ML_DSA_65, async {
+            let _explicit = TestCa::with_algorithm("sandbox.test", P256);
+        })
+        .await;
     }
 }

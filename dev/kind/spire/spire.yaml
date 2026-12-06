@@ -49,6 +49,10 @@ data:
     {
       "agent": {
         "data_dir": "/var/lib/spire",
+        "experimental": {
+          "require_pq_kem": true,
+          "sync_interval": "5s"
+        },
         "log_format": "text",
         "log_level": "info",
         "rebootstrap_delay": "10m",
@@ -193,7 +197,7 @@ data:
         "audit_log_enabled": false,
         "bind_address": "0.0.0.0",
         "bind_port": "8081",
-        "ca_key_type": "rsa-2048",
+        "ca_key_type": "ec-p384",
         "ca_subject": [
           {
             "common_name": "sandbox.test",
@@ -210,6 +214,13 @@ data:
         "default_jwt_svid_ttl": "1h",
         "default_x509_svid_ttl": "4h",
         "disable_jwt_svids": false,
+        "experimental": {
+          "agent_spiffe_id_as_selector": false,
+          "cache_reload_interval": "5s",
+          "events_based_cache": false,
+          "prune_events_older_than": "12h",
+          "require_pq_kem": true
+        },
         "jwt_issuer": "https://oidc-discovery.sandbox.test",
         "log_format": "text",
         "log_level": "info",
@@ -674,7 +685,7 @@ spec:
     metadata:
       annotations:
         kubectl.kubernetes.io/default-container: spire-agent
-        checksum/config: "1b7e06fb5d805fce40d3ef6b6f674a3d3a99836bb492c48734ea859c50fd4837"
+        checksum/config: "2906b90de0d9c160e30d457f13b3e029b3ca8f0bbfbb2dc87c09bc5b76824dce"
       labels:
         app.kubernetes.io/name: "agent"
         app.kubernetes.io/instance: "spire"
@@ -831,7 +842,7 @@ spec:
     metadata:
       annotations:
         kubectl.kubernetes.io/default-container: spire-server
-        checksum/config: a35c9158bb59d67aeb9ac16ab0db70ca80c223a275b5ae53848657571459db5d
+        checksum/config: a855d8d2a89c79d038bc7a6cf9e2454a7302e7f848c5ff9fb5bdaa48f0e66b47
         checksum/config2: 01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b
         checksum/config3: c543c2440e4f144bf94d35c78c135dfa08cdc650b638dd5cd7f518d89344d987
         checksum/configTornjak: 01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b

@@ -32,6 +32,11 @@ pub struct KvConfig {
     /// The projected `ServiceAccount` token presented at login.
     #[serde(default = "default_token_file")]
     pub token_file: PathBuf,
+    /// The TLS key exchange (roadmap 19, register row K-2): `hybrid-first` (the default)
+    /// offers X25519MLKEM768 first and accepts a classical group, `hybrid-only` refuses an
+    /// `OpenBao` that does not negotiate the hybrid.
+    #[serde(default)]
+    pub key_exchange: mediatore_proto::tls::KeyExchange,
 }
 
 impl From<&KvConfig> for TransitConfig {
@@ -44,6 +49,7 @@ impl From<&KvConfig> for TransitConfig {
             role: kv.role.clone(),
             auth_mount: kv.auth_mount.clone(),
             token_file: kv.token_file.clone(),
+            key_exchange: kv.key_exchange,
         }
     }
 }
@@ -74,6 +80,11 @@ pub struct TransitConfig {
     /// (default `/var/run/secrets/openbao/token`). Read at every login, since it rotates.
     #[serde(default = "default_token_file")]
     pub token_file: PathBuf,
+    /// The TLS key exchange (roadmap 19, register row K-2): `hybrid-first` (the default)
+    /// offers X25519MLKEM768 first and accepts a classical group, `hybrid-only` refuses an
+    /// `OpenBao` that does not negotiate the hybrid (fail closed).
+    #[serde(default)]
+    pub key_exchange: mediatore_proto::tls::KeyExchange,
 }
 
 fn default_mount() -> String {
@@ -130,6 +141,7 @@ pub struct Client {
     role: String,
     auth_mount: String,
     token_file: PathBuf,
+    key_exchange: mediatore_proto::tls::KeyExchange,
     token: tokio::sync::Mutex<Option<Token>>,
 }
 
@@ -176,10 +188,10 @@ impl Client {
             Some(path) => {
                 let pem = std::fs::read(path)
                     .map_err(|e| Error::Config(format!("ca_file {}: {e}", path.display())))?;
-                mediatore_proto::tls::https_client_config_with_ca(&pem)
+                mediatore_proto::tls::https_client_config_with_ca_kx(&pem, cfg.key_exchange)
                     .map_err(|e| Error::Config(format!("ca_file: {e}")))?
             }
-            None => mediatore_proto::tls::https_client_config(),
+            None => mediatore_proto::tls::https_client_config_kx(cfg.key_exchange),
         };
         let http = reqwest::Client::builder()
             .tls_backend_preconfigured(tls)
@@ -194,6 +206,7 @@ impl Client {
             role: cfg.role.clone(),
             auth_mount: cfg.auth_mount.trim_matches('/').to_owned(),
             token_file: cfg.token_file.clone(),
+            key_exchange: cfg.key_exchange,
             token: tokio::sync::Mutex::new(None),
         };
         client.token(true).await?;
@@ -216,7 +229,12 @@ impl Client {
             .json(&serde_json::json!({ "role": self.role, "jwt": jwt.trim() }))
             .send()
             .await
-            .map_err(|e| Error::Unavailable(format!("login: {e}")))?;
+            .map_err(|e| {
+                Error::Unavailable(format!(
+                    "login: {}",
+                    mediatore_proto::tls::connect_failure(&e, self.key_exchange)
+                ))
+            })?;
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         if status.is_server_error() {

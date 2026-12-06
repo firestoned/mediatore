@@ -656,6 +656,7 @@ mod tests {
 
     fn route(host: &str, port: u16) -> Route {
         Route {
+            key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
             traps_body: TrapsBody::Match,
             audience: Some("a".into()),
             endpoint: Endpoint {
@@ -904,7 +905,7 @@ mod tests {
         use mediatore_store::MemoryStore;
         use sandboxpolicy_bundle::{
             BundleMeta, Ed25519Signer, TrapCatalogueBundlePayload, TrapCatalogueContent,
-            TrapCatalogueRef, sign_trap_catalogue_bundle,
+            TrapCatalogueRef, sign_trap_catalogue_bundle_with,
         };
         use std::sync::Mutex;
 
@@ -942,8 +943,11 @@ mod tests {
             )
             .unwrap();
             let env =
-                sign_trap_catalogue_bundle(&p, &Ed25519Signer::from_seed("notaio:v1", [seed; 32]))
-                    .unwrap();
+                sign_trap_catalogue_bundle_with(
+                    &p,
+                    &[&Ed25519Signer::from_seed("notaio:v1", [seed; 32])],
+                )
+                .unwrap();
             serde_json::to_vec(&env).unwrap()
         }
 

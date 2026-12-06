@@ -633,6 +633,20 @@ volume and run the shipped binary's `guest` and `token` roles against `mediatore
 The script also reads the broker's log: the claim connection negotiated X25519MLKEM768
 and AES-256-GCM-SHA384, the node connected, both refusals were logged by the authorizer.
 
+The key exchange of the legs that are not ours (roadmap 19, register row K-4) is probed with
+`dev/kind/kx-probe.sh`: `kx_refuses_classical` (openssl offering classical groups only must
+fail), `kx_accepts_hybrid` (openssl offering X25519MLKEM768 alone must succeed) and
+`kx_broker_negotiated` (the broker's `tls.group` line for a server says X25519MLKEM768). This
+tier probes the SPIRE server and the API server accepting the hybrid; the agent itself runs
+`experimental { require_pq_kem = true }` (`dev/kind/spire/values.yaml`), so it attested only over
+an ML-KEM group. SPIRE 1.15.3 does not apply the setting to the server's API listener
+(spiffe/spire#7167), so no refusal is asserted there until the pin moves to 1.15.4.
+`make kind-e2e-dex` asserts the broker negotiated X25519MLKEM768 with Dex and with OpenBao and
+that both, pinned to the hybrid in `dev/kind/dex/dex.yaml` and `dev/kind/openbao/openbao.yaml`,
+refuse a classical-only client. The hybrid-accept probe needs OpenSSL 3.5 or later: CI's runners
+have 3.0 and set `MEDIATORE_KIND_OPENSSL_NO_MLKEM=1` (`.github/workflows/e2e.yaml`), which prints
+`NOT PROVEN` for those probes instead of failing; the build host proves them.
+
 ### Claim watcher against banlieue's CRDs
 
 `make kind-banlieue-crds` renders `VirtualMachine` and `VirtualMachineClaim` from the

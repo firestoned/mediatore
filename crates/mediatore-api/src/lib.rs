@@ -119,6 +119,11 @@ pub struct AppState {
     /// (`audiences[].ca_file`, ADR-0025 amended); absent, the Mozilla roots. Public material,
     /// validated at start, carried on the route.
     pub cas: BTreeMap<String, String>,
+    /// The audiences set `key_exchange: hybrid-only` (`audiences[].key_exchange`, roadmap 19
+    /// register row K-2): their routes carry it, so the egress proxy offers X25519MLKEM768 alone
+    /// to their endpoints. Every other audience of the file, and every bundle-defined one, is
+    /// `hybrid-first`.
+    pub key_exchanges: BTreeMap<String, mediatore_proto::tls::KeyExchange>,
     /// The audiences declared `via: none` (ADR-0025 decision 8): their routes carry
     /// `credential: none` and `POST /v1/token` refuses them.
     pub no_credential: std::collections::BTreeSet<String>,
@@ -2926,8 +2931,14 @@ fn handed(st: &AppState, rec: &ClaimRecord) -> (Vec<Endpoint>, Vec<Route>) {
             // there; every other route is placed by the proxy.
             inject_port: view.inject(a).is_some().then_some(st.inject_port).flatten(),
             pull_only: view.is_registry(a),
+            // Roadmap 19, register row K-2: the file's `key_exchange`; `hybrid-first` from a
+            // bundle, whose audience definition has no such field.
+            key_exchange: view.key_exchange(a),
         })
         .chain(direct.into_iter().map(|e| Route {
+            // A policy bundle's direct egress: notaio's schema has no key exchange field, so
+            // `hybrid-first` (roadmap 19, register row K-2).
+            key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
             traps_body: mediatore_proto::trip::TrapsBody::Match,
             audience: None,
             endpoint: e,
@@ -4300,6 +4311,7 @@ mod tests {
     /// A state with nothing configured; `dev_mode` so the tests name the peer in a header.
     pub(super) fn base_state() -> AppState {
         AppState {
+            key_exchanges: std::collections::BTreeMap::new(),
             tripwires: crate::Tripwires::default(),
             store: mediatore_store::MemoryStore::shared(),
             spire: Arc::new(mediatore_spire::MemoryEntries::default()),
@@ -4432,6 +4444,7 @@ mod tests {
     /// issue asks nothing upstream.
     fn subject_issuer() -> IssuerConfig {
         IssuerConfig {
+            key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
             url: subject().issuer,
             backend: Backend::Sts,
             client_id: "mediatore".into(),
@@ -5731,6 +5744,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn me_routes_carry_the_key_exchange_of_their_audience() {
+        use mediatore_proto::tls::KeyExchange;
+        let mut st = placed_state();
+        st.key_exchanges
+            .insert("grafana".into(), KeyExchange::HybridOnly);
+        let st = Arc::new(st);
+        st.store
+            .put_node(NodeRecord {
+                ek_hash: "ek1".into(),
+                node_id: st.naming.agent_id("ek1"),
+                dmi_uuid: Uuid::new_v4(),
+                hostname: "pool-1".into(),
+                provider: None,
+                banned: false,
+                registered_at: Timestamp::now(),
+            })
+            .await
+            .unwrap();
+        let st: Shared = st;
+        stored(
+            &st,
+            claim_in(
+                "sandboxes",
+                &["grafana", "grafana-sts"],
+                Some(st.naming.agent_id("ek1")),
+            ),
+        )
+        .await;
+        let (status, body, _) = call(
+            &st,
+            "GET",
+            "/v1/me",
+            Some(&st.naming.node_id("ek1")),
+            serde_json::Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let me: Me = serde_json::from_value(body).unwrap();
+        let of = |name: &str| {
+            me.routes
+                .iter()
+                .find(|r| r.audience.as_deref() == Some(name))
+                .unwrap_or_else(|| panic!("the {name} route"))
+                .key_exchange
+        };
+        assert_eq!(of("grafana"), KeyExchange::HybridOnly);
+        assert_eq!(of("grafana-sts"), KeyExchange::HybridFirst);
+    }
+
+    #[tokio::test]
     async fn me_routes_carry_the_rules_of_the_claims_namespace() {
         let st = Arc::new(scoped_state());
         st.store
@@ -6427,6 +6490,7 @@ mod tests {
         let second = FakeIdp::start().await;
         let st = Arc::get_mut(&mut b.st).expect("the state is not shared yet");
         let issuer = |url: &str| IssuerConfig {
+            key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
             url: url.to_owned(),
             backend: Backend::Sts,
             client_id: "mediatore".into(),
@@ -6490,6 +6554,7 @@ mod tests {
         });
         let mut st = base_state();
         st.validator = Validator::new(vec![IssuerConfig {
+            key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
             url: idp.issuer.clone(),
             backend: Backend::Sts,
             client_id: "mediatore".into(),
@@ -6988,6 +7053,7 @@ mod tests {
             )));
             // A session issuer, so the create has a refresh token to park were it to get that far.
             st.validator = Validator::new(vec![IssuerConfig {
+                key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
                 url: b.idp.issuer.clone(),
                 backend: Backend::Sts,
                 client_id: "mediatore".into(),
@@ -7092,6 +7158,7 @@ mod tests {
             )));
             // A session issuer, so the create has a refresh token to park were it to get that far.
             st.validator = Validator::new(vec![IssuerConfig {
+                key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
                 url: b.idp.issuer.clone(),
                 backend: Backend::Sts,
                 client_id: "mediatore".into(),
@@ -8533,6 +8600,7 @@ mod tests {
             {
                 let st = Arc::get_mut(&mut b.st).expect("the state is not shared yet");
                 let issuer = |url: &str, prefix: &str| IssuerConfig {
+                    key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
                     url: url.to_owned(),
                     backend: Backend::Sts,
                     client_id: "mediatore".into(),

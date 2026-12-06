@@ -17,14 +17,14 @@ Every value in the example is a placeholder.
 | `trust_domain` | the SPIFFE trust domain of the deployment | the identity scheme, the mTLS verifiers ([Identity and mTLS](identity-and-mtls.md)) |
 | `listen` | `user`, `sandbox`: the two listener addresses | [Broker API](broker-api.md) |
 | `spire` | `workload_api_socket`; `entries.class_name` (the SPIRE Controller Manager's class) | [Identity and mTLS](identity-and-mtls.md) |
-| `issuers[]` | `url`, `backend`, `client_id`, `subject_claim`, `required_group`, `required_groups`, `allow_any_authenticated`, `groups_claim`, `session`, `entra`, `ca_file`, `subject_prefix` | [Issuers and audiences](issuers-and-audiences.md) |
-| `audiences[]` | `name`, `via`, `max_ttl`, `egress`, `rules`, `ca_file`, `secret_file`, `secret_header`, `secret_extra_headers`, `header`, `extra_headers`, `refresh`, `inject`, `credential`, `traps_body` (`match`, the default, or `skip`:) | [Issuers and audiences](issuers-and-audiences.md) |
+| `issuers[]` | `url`, `backend`, `client_id`, `subject_claim`, `required_group`, `required_groups`, `allow_any_authenticated`, `groups_claim`, `session`, `entra`, `ca_file`, `subject_prefix`, `key_exchange` (as below) | [Issuers and audiences](issuers-and-audiences.md) |
+| `audiences[]` | `name`, `via`, `max_ttl`, `egress`, `rules`, `ca_file`, `secret_file`, `secret_header`, `secret_extra_headers`, `header`, `extra_headers`, `refresh`, `inject`, `credential`, `traps_body` (`match`, the default, or `skip`:), `key_exchange` (as below) | [Issuers and audiences](issuers-and-audiences.md) |
 | `sts` | `issuer`, `kid`, `signing_key_file` | the token service |
 | `registries[]` | `host`, `username`, `password_file`, `reach` (`segment` or `relay`) | the pull ([The guest](guest.md)) |
 | `gateways`, `gateway_inject_port` | each gateway's sandbox address and data-plane port; the inject listener's own port | [The gateway](gateway.md), [Broker API](broker-api.md) |
 | `sandboxes` | `namespace`: where `POST /v1/claims` creates `AgentSandbox` resources; or `namespaces`: a map from a namespace to the groups whose members may claim there, and the issuers those groups are read from (the two are exclusive); `max_ttl_seconds`: the longest lifetime a claim may ask for (default `86400`, one day; positive); `declarative_issuers`: the issuers an `AgentSandbox` created through the Kubernetes API may name (default the one issuer, or none with two or more) | [Claims and reconcilers](claims-and-reconcilers.md) |
 | `watcher` | `resync_secs`, `resolve_timeout_secs`, `lease_duration_secs`; `x509pop_pools`: the pools, each as `<namespace>/<pool>`, whose machines attest with `x509pop` and never with a TPM (empty by default, every machine is `tpm`; an entry of another shape, or one listed twice, is a start error); `provider_namespace`: where a machine's `Provider` is read when the machine's own namespace holds none (decision 10; unset by default, read only for the machines of `x509pop_pools`). With `x509pop_pools` set, the Providers of every namespace are listed once per pass, two of them asserting different host CAs under one common name give neither's machines an entry, and every `Bound` claim is resolved through the machine its `status.virtualMachineRef` names; with it empty no machine and no Provider is read for a claim. The files of the SPIRE server's host CA bundle are checked with `mediatore x509pop-bundle check <file>...`, a subcommand of the same binary that needs no configuration | [Claims and reconcilers](claims-and-reconcilers.md), [the deploying guide](../guides/deploying.md#pools-whose-guests-have-no-vtpm-x509pop) |
-| `store` | `retention_secs` (at 900 or less the `no_record` tripwire class is not judged), `node_grace_secs`, `sealing` (`key_file` or `transit`) | [The store and the sealing](store-and-sealing.md) |
+| `store` | `retention_secs` (at 900 or less the `no_record` tripwire class is not judged), `node_grace_secs`, `sealing` (`key_file` or `transit`; `transit.key_exchange`, as below) | [The store and the sealing](store-and-sealing.md) |
 | `token` | `rate_per_minute`: the per-claim limit on `POST /v1/token` | [Broker API](broker-api.md) |
 | `logs` | `enabled` (default `false`), `max_bytes` (the newest output kept per claim, 64 KiB to 4 MiB, default 1 MiB), `retention_secs` (default `store.retention_secs`): the workload output ring, written only for a sandbox that opted in with `workload.logs` | [The store and the sealing](store-and-sealing.md), [the store guide](../guides/the-store.md#workload-output) |
 | `policy` | `trusted_keys[]` (each with an `algorithm`, `ed25519` by default or `ml-dsa-65`, ADR-0085), `signatures` (`hybrid`, the default since notaio v0.13.0, or `any`), `namespaces[]`, `egress` (`shadow` or `enforce`); `traps` (`off`, the default, `shadow` or `enforce`) and `traps_denied` (`loopback_port`, `private_range`, `unknown_host`, each `report`, the default, or `trip`): tripwires on the VM; `eligibility` (`off`, the default, or `shadow`): whether each claim's requester holds one of the groups of the policy's signed v4 bundle, recorded in one log line and acted on nowhere (built in shadow only) | [Policy](policy.md), [Tripwires](../guides/tripwires.md), [The policy bundle](../guides/the-policy-bundle.md) |
@@ -49,6 +49,7 @@ issuers:
     required_group: org:sandbox-users
     ca_file: /etc/mediatore-ca/root.pem
     session: { client_id: mediatore }       # claims from this issuer delegate a refresh token
+    key_exchange: hybrid-first              # default | hybrid-only (roadmap 19, register row K-2)
 
 # The pool and the gateways. With `gateways` set, `registries[]` is refused: a registry is an
 # audience of `role: registry` the claim names, pulled through its proxy and a gateway.
@@ -86,6 +87,7 @@ store:
       key: mediatore-seal
       role: mediatore
       auth_mount: kubernetes
+      key_exchange: hybrid-first          # default | hybrid-only (roadmap 19, register row K-2)
 policy:
   trusted_keys:
     - { id: "notaio:v1", public_key: "<base64 of a 32-byte Ed25519 public key>" }
@@ -154,6 +156,39 @@ sandboxes:
   together. It is read when a claim is created: lowering it leaves the claims already bound to run to their TTL
   (more details [here](../adr/0008-agentsandbox-crd-owned-by-mediatore.md)).
 
+## The TLS key exchange of an outbound endpoint
+
+The clients built here to systems we do not operate offer X25519MLKEM768 first and, when the far
+end has no ML-KEM, accept a classical group (roadmap 19, register row K-2). Every TLS 1.3 connection
+one of them opens logs, once, the group it negotiated: `tls.group` (the rustls name, `X25519MLKEM768`
+or a classical group), `tls.server` and `tls.post_quantum`. Each outbound endpoint below takes a
+`key_exchange` setting:
+
+- `hybrid-first` (the default): the hybrid first, a classical fallback;
+- `hybrid-only`: the hybrid alone, so a server that does not negotiate it fails the handshake and
+  the call fails closed, with an error that names the setting.
+
+| Endpoint | Setting | Where `hybrid-only` fails |
+| --- | --- | --- |
+| OpenBao | `store.sealing.transit.key_exchange`, `issuers[].entra.transit.key_exchange`, `policy.audience_definitions.openbao.key_exchange` | at start |
+| An identity provider | `issuers[].key_exchange`: discovery, JWKS and token requests to that issuer, with or without its `ca_file` | at the first login or refresh that fetches from it: no token of that issuer is validated |
+| An audience's upstreams | `audiences[].key_exchange`: carried on each of the audience's routes (`GET /v1/me`), the guest's egress proxy reaching those endpoints with the hybrid alone, through the route's own CA or the default trust, at TLS 1.3 whatever `MEDIATORE_EGRESS_MIN_TLS` says. A `role: registry` audience's pull through the proxy follows it too | at the request: the workload gets `502` |
+| The guest's direct pull (a pool without gateways) | `MEDIATORE_REGISTRY_KEY_EXCHANGE` (`--registry-key-exchange`) on the guest, beside `MEDIATORE_REGISTRY_CA` | at the pull: the claim ends `pull_failed` |
+
+`hybrid-only` needs an `https` URL for OpenBao and for an issuer. What does not take the setting,
+and keeps the logged fallback:
+
+- an audience defined by a signed bundle (`policy.audience_definitions.mode: bundles`) and a
+  policy bundle's direct egress: notaio's bundle schema has no such field, so their routes are
+  `hybrid-first`;
+- an `inject: gateway` audience: its upstream TLS is originated by the gateway's Envoy, not by the
+  egress proxy, so `key_exchange: hybrid-only` on it is refused at start rather than promising what
+  nothing there enforces.
+
+`Route.key_exchange` is left off the wire when `hybrid-first`. A guest image older than ADR-0087
+does not know the field and ignores it, so `hybrid-only` on an audience holds only once the pool
+runs a guest that reads it.
+
 ## What is refused at start
 
 These rules live in `Config::parse` and the section types, so a bad file never reaches a listener:
@@ -161,6 +196,9 @@ These rules live in `Config::parse` and the section types, so a bad file never r
 - an audience that uses the `sts` backend with no `sts` section;
 - an issuer that requires a session (`session`) with no sealing configured (`store.sealing.key_file` **or**
   `store.sealing.transit`, not both, and a transit `url` must be `https` outside `dev_mode`);
+- an OpenBao endpoint or an issuer set `key_exchange: hybrid-only` whose `url` is not `https`, `dev_mode` or not;
+  an `inject: gateway` audience set `key_exchange: hybrid-only`; and any `key_exchange` other than `hybrid-first`
+  and `hybrid-only`;
 - `inject: gateway` on an audience with no `gateways` and `gateway_inject_port`, no `egress` or `rules`, an IP-literal
   host, a `max_ttl` above 300, a gateway whose data-plane port is the inject port, or no credential to place;
 - `credential: basic` on an audience that is not `via: delegated`, `inject: gateway`, header `authorization` and without a

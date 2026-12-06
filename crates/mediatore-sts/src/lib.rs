@@ -16,22 +16,23 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jiff::{SignedDuration, Timestamp};
+use jsonwebtoken::jwk::{Jwk, PublicKeyUse};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use mediatore_proto::Subject;
-use p256::elliptic_curve::sec1::ToSec1Point;
-use p256::pkcs8::DecodePrivateKey;
 use serde::Serialize;
 use uuid::Uuid;
 
 /// Errors from minting.
 #[derive(Debug, thiserror::Error)]
 pub enum StsError {
-    /// The signing key could not be parsed.
-    #[error("signing key: {0}")]
-    Key(jsonwebtoken::errors::Error),
+    /// The signing key is not one of [`SIGNING_KEY_TYPES`], or does not parse as one: the STS
+    /// refuses it at load rather than sign under an algorithm the key does not name
+    /// (ADR-0087 decision 5).
+    #[error(
+        "signing key: not a PKCS#8 PEM key of a supported type (EC P-256, EC P-384, Ed25519, RSA of 2048 bits or more); refused (ADR-0087)"
+    )]
+    UnsupportedKey,
     /// The public JWK could not be derived from the signing key.
     #[error("jwk derivation: {0}")]
     Jwk(String),
@@ -297,11 +298,79 @@ pub struct Minted {
     pub expires_at: Timestamp,
 }
 
-/// ES256 token issuer.
+/// One type of signing key the STS accepts, and the JWS algorithm it signs under.
+#[derive(Debug, Clone, Copy)]
+pub struct SigningKeyType {
+    /// What the key is, as an operator would name it.
+    pub name: &'static str,
+    /// Parses a PKCS#8 (or, for RSA, PKCS#1) PEM key of this family; fails on any other.
+    parse: fn(&[u8]) -> jsonwebtoken::errors::Result<EncodingKey>,
+    /// The algorithm. For an EC key it also names the curve: deriving the public JWK under
+    /// ES256 fails on a P-384 key, and the other way round.
+    pub alg: Algorithm,
+}
+
+/// Every key type the STS signs with, in the order a key is tried against them (ADR-0087
+/// decision 5: the algorithm comes from the key, never from a constant at the call site).
+/// A key that matches no row is refused at load ([`StsError::UnsupportedKey`]). RSA signs
+/// PSS, never PKCS#1 v1.5. No row is ML-DSA: jsonwebtoken 12.0.0 has no ML-DSA algorithm,
+/// so the STS is a classical signer until it does (roadmap 19, row S-1).
+pub const SIGNING_KEY_TYPES: &[SigningKeyType] = &[
+    SigningKeyType {
+        name: "EC P-256",
+        parse: EncodingKey::from_ec_pem,
+        alg: Algorithm::ES256,
+    },
+    SigningKeyType {
+        name: "EC P-384",
+        parse: EncodingKey::from_ec_pem,
+        alg: Algorithm::ES384,
+    },
+    SigningKeyType {
+        name: "Ed25519",
+        parse: EncodingKey::from_ed_pem,
+        alg: Algorithm::EdDSA,
+    },
+    SigningKeyType {
+        name: "RSA",
+        parse: EncodingKey::from_rsa_pem,
+        alg: Algorithm::PS256,
+    },
+];
+
+/// The signing key, its algorithm and its public JWK, from a PEM private key: the first row
+/// of [`SIGNING_KEY_TYPES`] whose parser accepts the key, whose public JWK can be derived
+/// under its algorithm, and under which the key signs a probe. The public JWK is derived
+/// from the key itself, so the JWKS cannot drift from what is signed.
+fn load_signing_key(
+    private_key_pem: &[u8],
+    kid: &str,
+) -> Result<(EncodingKey, Algorithm, Jwk), StsError> {
+    for row in SIGNING_KEY_TYPES {
+        let Ok(key) = (row.parse)(private_key_pem) else {
+            continue;
+        };
+        let Ok(mut jwk) = Jwk::from_encoding_key(&key, row.alg) else {
+            continue;
+        };
+        // The signer is built here, not at the first mint: a key the provider refuses
+        // (an RSA modulus below 2048 bits) fails the start.
+        if jsonwebtoken::crypto::sign(b"mediatore-sts key probe", &key, row.alg).is_err() {
+            continue;
+        }
+        jwk.common.key_id = Some(kid.to_owned());
+        jwk.common.public_key_use = Some(PublicKeyUse::Signature);
+        return Ok((key, row.alg, jwk));
+    }
+    Err(StsError::UnsupportedKey)
+}
+
+/// Token issuer, signing under the algorithm its key names ([`SIGNING_KEY_TYPES`]).
 pub struct Sts {
     issuer: String,
     kid: String,
     key: EncodingKey,
+    alg: Algorithm,
     max_ttl: SignedDuration,
     /// Per audience, a maximum of its own below `max_ttl` ([`Sts::with_audience_max_ttl`]).
     audience_max_ttl: BTreeMap<String, SignedDuration>,
@@ -316,59 +385,50 @@ impl std::fmt::Debug for Sts {
         f.debug_struct("Sts")
             .field("issuer", &self.issuer)
             .field("kid", &self.kid)
+            .field("alg", &self.alg)
             .finish_non_exhaustive()
     }
 }
 
-/// Derive the public JWK for a P-256 private key in PKCS#8 or SEC1 PEM form.
-fn public_jwk(private_key_pem: &[u8], kid: &str) -> Result<serde_json::Value, StsError> {
-    let pem = std::str::from_utf8(private_key_pem).map_err(|e| StsError::Jwk(e.to_string()))?;
-    let secret = p256::SecretKey::from_pkcs8_pem(pem)
-        .or_else(|_| p256::SecretKey::from_sec1_pem(pem))
-        .map_err(|e| StsError::Jwk(e.to_string()))?;
-    let public = secret.public_key();
-    let point = public.to_sec1_point(false);
-    let x = point
-        .x()
-        .ok_or_else(|| StsError::Jwk("point has no x coordinate".into()))?;
-    let y = point
-        .y()
-        .ok_or_else(|| StsError::Jwk("point has no y coordinate".into()))?;
-    Ok(serde_json::json!({
-        "kty": "EC",
-        "crv": "P-256",
-        "use": "sig",
-        "alg": "ES256",
-        "kid": kid,
-        "x": URL_SAFE_NO_PAD.encode(x),
-        "y": URL_SAFE_NO_PAD.encode(y),
-    }))
-}
-
 impl Sts {
-    /// Build an issuer from an EC P-256 private key in PKCS#8 or SEC1 PEM form.
+    /// Build an issuer from a private key in PKCS#8 PEM form (RSA may also be PKCS#1): EC
+    /// P-256 signs ES256, EC P-384 ES384, Ed25519 `EdDSA`, RSA of 2048 bits or more PS256
+    /// ([`SIGNING_KEY_TYPES`]).
     ///
     /// The public JWKS served at `/.well-known/jwks.json` is derived from the key, so the
-    /// two can never drift. A signer whose key lives outside the process (`OpenBao` transit)
-    /// will be a separate constructor.
+    /// two can never drift, and it names what the key is (`kty`, `crv`, `alg`). A signer
+    /// whose key lives outside the process (`OpenBao` transit) will be a separate
+    /// constructor.
+    ///
+    /// # Errors
+    /// [`StsError::UnsupportedKey`] for any other key, or one that does not parse: fail
+    /// closed, nothing is signed under a guessed algorithm.
     pub fn new(
         issuer: impl Into<String>,
         kid: impl Into<String>,
         private_key_pem: &[u8],
         max_ttl: SignedDuration,
     ) -> Result<Self, StsError> {
-        let key = EncodingKey::from_ec_pem(private_key_pem).map_err(StsError::Key)?;
         let kid: String = kid.into();
-        let jwks = serde_json::json!({ "keys": [public_jwk(private_key_pem, &kid)?] });
+        let (key, alg, jwk) = load_signing_key(private_key_pem, &kid)?;
+        let jwk = serde_json::to_value(jwk).map_err(|e| StsError::Jwk(e.to_string()))?;
+        let jwks = serde_json::json!({ "keys": [jwk] });
         Ok(Self {
             issuer: issuer.into(),
             kid,
             key,
+            alg,
             max_ttl,
             audience_max_ttl: BTreeMap::new(),
             subject_prefixes: SubjectPrefixes::default(),
             jwks,
         })
+    }
+
+    /// The JWS algorithm every token is signed under: the one the signing key names.
+    #[must_use]
+    pub fn algorithm(&self) -> Algorithm {
+        self.alg
     }
 
     /// Bound tokens for `audience` to `max_ttl` (the audience's own `max_ttl` from the
@@ -463,7 +523,7 @@ impl Sts {
             groups,
         };
         let header = Header {
-            alg: Algorithm::ES256,
+            alg: self.alg,
             kid: Some(self.kid.clone()),
             ..Default::default()
         };
@@ -982,6 +1042,200 @@ MUX5AKaxsGDNBXbbUOvRmJfjaSyiqtitNnd5Zd7UoxcUu0EiVY9OuHW2
             matches!(&err, StsError::NoSubjectPrefix { issuer } if issuer == OTHER),
             "{err}"
         );
+    }
+
+    // ----- ADR-0087 decision 5: the algorithm comes from the signing key ---------------------
+
+    // Throwaway keys for tests only, one per accepted type (PKCS#8 PEM, from `openssl genpkey`).
+    const P384_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDAcxgnYlVY/nyd9zMSA
+zYO1rD1DGH9DRw/n1CydcPIZ9//O8T8++QJxSbwrsqsAdYahZANiAATN1fFTTstp
+Myvy/DjPWHOzA7/3yniuwRLPbQLr7Uw5yPB5St/xEAvApaa10a4aV4KtBupoUrym
+pXD8Y62V+Fbey98wvL9QShbl2dz/4CBj8UP2BaE+jEs8SAqHDBVqlsY=
+-----END PRIVATE KEY-----
+";
+    const ED25519_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEIHB/mHXo0XbbcuuwmU4eiYcIR4SZH40LOgdU5BH94f9G
+-----END PRIVATE KEY-----
+";
+    const RSA_2048_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIIEugIBADANBgkqhkiG9w0BAQEFAASCBKQwggSgAgEAAoIBAQCt/dVihhYRWOKG
+89QbYXAV3KfKQ1q1PEnL75fUDblFKX0nq2rzESpx7UOyXU/bDRxISY2XoGuQHagZ
+8DjdD3LRRzWl926aadAQmUgTjvDPfIGZWTH2/XilCnozfNPC/GboxF6rI6CoPzpY
+vTz1RndwMiWsxClnbIyjxIwE5nlgtxFsXGbT40I2BOjETHkZFegGpJwmxJIN1SmT
+ZrWDiNxTA8vBR8/VpCrQLQq8YNur+pc9X0XSYHdJOSWq75Xe27MFC0WCzJaLz+TD
+5O3s7O7ACInJ5/grw/80CB54BT05L8bYl4M90tfAhs2hQeWhWe+QMHP361vuTomg
+9I5+4mQbAgMBAAECgf91GoXUo2AT3KaTRncus+e5Dj3nO/pIXAVBNisWHdJVW7NJ
+4Ea8lK4KrwwAwVJHkEVAth2E5XA2KXKRb1xKBwM5L1ymLYeGLf6nQmBLAb/Ilb3f
+9oOqfXQ3i4UPFEx9C+lsGFV8HKimHU3XPnU1a3OuR+8Tf1ykvbQbzvHiRWbR2ksQ
+Z4R2dwQuDjlzrHJIs4zSIo5209ED4wWAV8SVxEvs8zMFR+4U15On8WrBL7GvAirb
+VMxSNLXA8oVBiscIp6IRBT6UNq0B4LTUUVRxxKNzWwxb9RGj/urKBUEYGIJrmRkH
+ry2roA2X1kIWzbNOHPCawZq4aTR23T2A0U6AHDECgYEA6NgREedjMmXF4UOnuf0s
+VxRs/sCDktdZb1IIHgtxFJaCPA8Jl6s0jWL+HHIxrntRmt5Qwf1qJd8Z6Z7alVuT
+Gvq35Cjpj0q27l4W7o2r+06aPBkB6JjP0XTFpUwb6g5CgapMTwkm2sJ1y1RClSjc
+Ig5N5HL5P9ZpZS9nnf11YE8CgYEAv0tz0zVEoa6Tyf6y3B0ttdf7ZknxPnWm8Ywy
+AVnOlWRwTLJ3OFb2ATruz+d4rRkv8amPk8al5dkRBxy4GhNKP7xWw9gbdHx6rNmE
+NIqkqMTDxw1aoz4BjnAopFUtFClXqLXIJYiNqoDGIJ1SBBuNRf1Ewj5B4eLLCn9D
+kIQ0oHUCgYAVZ+/BzpzvAC499GNSFPVjmAwhK3+tG0Esm8UFRhYCR4f3j4ZZPDMb
+oHMuGE169fldnHyeKPb+PlF6idEclAulGlGXly9Jrhu9NEc1bS7XbrV9OutS/+Fz
+JyIYfTO/w8nXc9mKFpRM3j3IEJoCbnw2YUxF6VACz2pnFAGZo7iLvwKBgHeapYCY
+/aBZlu3k4c/eLoZT1EvQT5XN2eOM1Hcjv5aIhe5uZzxCou2B+27iOwF/jgp7CdpL
+ic58OblIq5MiHHpdN6KbrA7ZBZqtJYv0Y59h50a9gr4uNqroVYDqAJVqg/RoNAvD
+pU/F1BrwQidvUpVAFY2df3PMaUbW61egUYdBAoGAMmwowOHjUCPZHLV+b4s4MOgZ
+kDAOskSwpZC0H2H8Han8cvX6kQZWVPGaAemuu6c5vhBtn8JExXuj+kOTgx67jmu3
+JcK09rRRJwQ36zbhG13FJLMjx0MM3HCGoDv8VTlLkAs6XZEHDakDeOoqYfNHEI/Y
+MPv+YF++tJQezSPCbpg=
+-----END PRIVATE KEY-----
+";
+    // Keys of types the STS does not sign with: each is refused at load.
+    const P521_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIHuAgEAMBAGByqGSM49AgEGBSuBBAAjBIHWMIHTAgEBBEIAaMu9qDgI3wXEQadL
+uXB38Cle9MJq1Yji96EJMDH6M2aPHoBVRjpMxs4L7nnPrZuOoma0CWZs90cl2YWT
+xZBtWJahgYkDgYYABAFXuB6Mr4BuV8471QdbSSX1vY/O21Ae6TVUpWW5Q+NLhfnu
+DfhAa7GurFYBopJbpmxVDqfTOBeuLKUq+GA9ewJZFwDxFpjuPU2MiKOtWqGXaILo
+1KZZ+hHmhM/Uf3hGVwooib6rH4dFi0fWE8OgH+qIz6C0dEDySv+R3UteUOGK4j/h
+7w==
+-----END PRIVATE KEY-----
+";
+    const ED448_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MEcCAQAwBQYDK2VxBDsEOXeDKwoyKNfqDK/lm2dMXnUWjXEr1R1RNW3C4If+YlP3
+Ohn0icpdK8HOTpn+evEvPH1a2noVMaiNPw==
+-----END PRIVATE KEY-----
+";
+    const RSA_1024_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIICdwIBADANBgkqhkiG9w0BAQEFAASCAmEwggJdAgEAAoGBAO6iXb24nzcoyuzN
+OJmZXU9JvwIO/AK4TfGT5dV1BcNNz5J6dzvBo5WOTvS8PdQNBSENxncMEFZscn7S
+Rm6Ee3e0DzZtiAz3gTrsj9GzZIdWdmukvv91XOquxQb44Jv+vy9Lo9PawXlr7ZZ+
+FZPAU+dvp4qBky8kS4QuPJTEHofPAgMBAAECgYAV1S0WaonGlijauXvwMaPj2S9s
+lMphxVL8QzfH68j3MWtIT4QRJ4o76KU4pvBRMk/B0mzR/3yPK6TeDYb8HYreH5Ff
+SVO3xYVbqufhZmAuodhBRjcGdpZP5evAQ5+cdsXwd2ldL4OfAfZTR1v4W9IS1r3w
+QE8ZvsqF4pocC7SMYQJBAP2BXSoN0oFjGs73MXz+sq/hEYC6kSXFeRjvRzkkt4AS
+MtKsCGXshkzeULRx0UH+W3AK24F8c58hwUX6ltL1g2MCQQDw+4nn+0qh9cU/xYcu
+pSWvVznB+fv9ab07KlzkzHRcasF+3fs8yAiSc0wI3EzVq4G3gm0nZV/mqtexx23l
+hZOlAkEApy8qlvJ4spX+dyH1BD8g7vcayO/Bi8x4+aXMLfZ2AkN+OwvzmexsAcPY
+K7ioTcKG4RR4ASRnSDpFsXX7A/OgiwJAduppfwROK+Xv1CxRLP9pvUC5y7LkWoTX
+UF7zQCR0NzanDUfVNoUvVbV3i9fKQpZDiJ7f5lTsIhOkJKJY5K4p0QJBAKWzKNYf
+8UF0yRp4JZCg67F36XsKCavJ7nMhhUboVtX1I5VOFBq8NcuJpHH9FxjB4awrfCR+
+rpFA7wLgKGYPDmg=
+-----END PRIVATE KEY-----
+";
+    // An ML-DSA-65 key (seed-only PKCS#8): jsonwebtoken 12.0.0 has no ML-DSA algorithm, so
+    // the STS cannot sign with one yet and must say so rather than sign with something else.
+    const ML_DSA_65_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MDQCAQAwCwYJYIZIAWUDBAMSBCKAIKI77p5jh9zMCTEewsua7V5NGYVavp1/ZC8d
+j10la8XR
+-----END PRIVATE KEY-----
+";
+
+    fn sts_with(key: &str) -> Result<Sts, StsError> {
+        Sts::new(
+            "https://mediatore.test",
+            "k1",
+            key.as_bytes(),
+            SignedDuration::from_mins(15),
+        )
+    }
+
+    /// Mint one token, then verify it the way a relying party does: the key is found in the
+    /// published JWKS by the header's `kid`, and the algorithm is the one the JWK names.
+    /// Returns the header's `alg` and the published JWK.
+    fn mint_and_verify_through_jwks(sts: &Sts) -> (Algorithm, serde_json::Value) {
+        let subject = subject_at(DEX);
+        let m = sts
+            .mint(&MintRequest {
+                subject: &subject,
+                actor_spiffe_id: "spiffe://td/banlieue/claim/x",
+                claim_uid: Uuid::new_v4(),
+                audience: "grafana",
+                groups: vec![],
+                ttl: SignedDuration::from_mins(5),
+            })
+            .unwrap();
+        let header = jsonwebtoken::decode_header(&m.token).unwrap();
+        let jwks: jsonwebtoken::jwk::JwkSet = serde_json::from_value(sts.jwks().clone()).unwrap();
+        let jwk = jwks.find(header.kid.as_deref().unwrap()).unwrap();
+        let published = sts.jwks()["keys"][0].clone();
+        let alg: Algorithm = published["alg"].as_str().unwrap().parse().unwrap();
+        assert_eq!(header.alg, alg, "the header and the JWK name one algorithm");
+        let key = jsonwebtoken::DecodingKey::from_jwk(jwk).unwrap();
+        let mut validation = jsonwebtoken::Validation::new(alg);
+        validation.set_audience(&["grafana"]);
+        validation.set_issuer(&["https://mediatore.test"]);
+        let data = jsonwebtoken::decode::<serde_json::Value>(&m.token, &key, &validation).unwrap();
+        assert_eq!(data.claims["sub"], "octocat");
+        (header.alg, published)
+    }
+
+    #[test]
+    fn a_p256_key_signs_es256_and_publishes_an_ec_p256_jwk() {
+        let sts = test_sts();
+        assert_eq!(sts.algorithm(), Algorithm::ES256);
+        let (alg, jwk) = mint_and_verify_through_jwks(&sts);
+        assert_eq!(alg, Algorithm::ES256);
+        assert_eq!(
+            (&jwk["kty"], &jwk["crv"], &jwk["alg"], &jwk["use"]),
+            (
+                &"EC".into(),
+                &"P-256".into(),
+                &"ES256".into(),
+                &"sig".into()
+            )
+        );
+    }
+
+    #[test]
+    fn a_p384_key_signs_es384_and_publishes_an_ec_p384_jwk() {
+        let sts = sts_with(P384_KEY).unwrap();
+        assert_eq!(sts.algorithm(), Algorithm::ES384);
+        let (alg, jwk) = mint_and_verify_through_jwks(&sts);
+        assert_eq!(alg, Algorithm::ES384);
+        assert_eq!(
+            (&jwk["kty"], &jwk["crv"], &jwk["alg"], &jwk["kid"]),
+            (&"EC".into(), &"P-384".into(), &"ES384".into(), &"k1".into())
+        );
+    }
+
+    #[test]
+    fn an_ed25519_key_signs_eddsa_and_publishes_an_okp_jwk() {
+        let sts = sts_with(ED25519_KEY).unwrap();
+        assert_eq!(sts.algorithm(), Algorithm::EdDSA);
+        let (alg, jwk) = mint_and_verify_through_jwks(&sts);
+        assert_eq!(alg, Algorithm::EdDSA);
+        assert_eq!(
+            (&jwk["kty"], &jwk["crv"], &jwk["alg"]),
+            (&"OKP".into(), &"Ed25519".into(), &"EdDSA".into())
+        );
+        assert!(jwk.get("d").is_none(), "never the private part");
+    }
+
+    #[test]
+    fn an_rsa_key_signs_ps256_and_publishes_an_rsa_jwk() {
+        let sts = sts_with(RSA_2048_KEY).unwrap();
+        assert_eq!(sts.algorithm(), Algorithm::PS256);
+        let (alg, jwk) = mint_and_verify_through_jwks(&sts);
+        assert_eq!(alg, Algorithm::PS256, "PSS, never PKCS#1 v1.5");
+        assert_eq!((&jwk["kty"], &jwk["alg"]), (&"RSA".into(), &"PS256".into()));
+        assert!(jwk["n"].as_str().is_some_and(|n| !n.is_empty()));
+        assert!(jwk.get("d").is_none(), "never the private part");
+    }
+
+    #[test]
+    fn a_key_of_any_other_type_is_refused_at_load() {
+        for (name, key) in [
+            ("P-521", P521_KEY),
+            ("Ed448", ED448_KEY),
+            ("RSA 1024", RSA_1024_KEY),
+            ("ML-DSA-65", ML_DSA_65_KEY),
+            (
+                "not a key",
+                "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+            ),
+            ("empty", ""),
+        ] {
+            let err = sts_with(key).expect_err(name);
+            assert!(matches!(err, StsError::UnsupportedKey), "{name}: {err}");
+            assert!(err.to_string().starts_with("signing key"), "{name}: {err}");
+        }
     }
 
     #[test]

@@ -758,6 +758,7 @@ mod tests {
 
     fn route() -> Route {
         Route {
+            key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
             traps_body: mediatore_proto::trip::TrapsBody::Match,
             audience: Some("internal-api".into()),
             endpoint: "api.example.com:443".parse().unwrap(),

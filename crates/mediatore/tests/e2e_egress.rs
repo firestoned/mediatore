@@ -194,6 +194,7 @@ fn state(
 ) -> Arc<AppState> {
     let sts = test_sts();
     Arc::new(AppState {
+        key_exchanges: std::collections::BTreeMap::new(),
         tripwires,
         telemetry: mediatore_api::Telemetry::disabled(),
         inject: std::collections::BTreeMap::new(),
@@ -210,6 +211,7 @@ fn state(
             trust_domain: TRUST_DOMAIN.into(),
         },
         validator: Validator::new(vec![IssuerConfig {
+            key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
             url: idp.issuer.clone(),
             backend: Backend::Sts,
             client_id: "mediatore".into(),

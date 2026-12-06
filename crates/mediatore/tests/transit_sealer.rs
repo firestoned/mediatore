@@ -31,6 +31,7 @@ fn config(fake: &FakeTransit, token_file: std::path::PathBuf) -> TransitConfig {
         role: ROLE.into(),
         token_file,
         auth_mount: "kubernetes".into(),
+        key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
     }
 }
 

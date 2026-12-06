@@ -42,6 +42,12 @@ data:
       tls_cert_file = "/tls/server.pem"
       tls_key_file = "/tls/server-key.pem"
       tls_min_version = "tls13"
+      # Every client of this OpenBao in kind offers X25519MLKEM768 (the broker on
+      # mediatore-proto's tls.rs, notaio on rustls with aws-lc-rs, SPIRE's vault upstream
+      # authority and the bao CLI on Go 1.26 and later, the kubelet's probe on Go 1.26),
+      # so the hybrid is the only group: a classical-only client is refused, which
+      # dex-e2e.sh asserts (roadmap 19, K-4).
+      tls_key_exchange_preferences = ["X25519MLKEM768"]
     }
     storage "inmem" {}
 ---

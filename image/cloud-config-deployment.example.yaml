@@ -53,6 +53,10 @@ stages:
               socket_path = "/run/spire/sockets/agent.sock"
               data_dir = "/var/lib/spire/agent"
               log_level = "INFO"
+              # ADR-0087, roadmap 19 K-4: the agent offers X25519MLKEM768 alone to the server.
+              experimental {
+                require_pq_kem = true
+              }
             }
             plugins {
               NodeAttestor "tpm" {

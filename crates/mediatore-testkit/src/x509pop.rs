@@ -7,7 +7,7 @@
 
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose,
+    KeyUsagePurpose, SignatureAlgorithm,
 };
 
 use crate::pem::armour;
@@ -17,6 +17,7 @@ pub struct HostCa {
     params: CertificateParams,
     key: KeyPair,
     pem: String,
+    alg: &'static SignatureAlgorithm,
 }
 
 fn named(cn: &str) -> CertificateParams {
@@ -45,13 +46,41 @@ impl HostCa {
     /// If rcgen cannot generate a key or sign, which no test should see.
     #[must_use]
     pub fn with_constraints(cn: &str, is_ca: IsCa) -> Self {
+        Self::with_constraints_and_algorithm(cn, is_ca, crate::svid::P256)
+    }
+
+    /// As [`Self::new`], the CA's key and every leaf key on `alg` (for example
+    /// [`crate::svid::ML_DSA_65`]).
+    ///
+    /// # Panics
+    /// If rcgen cannot generate a key or sign, which no test should see.
+    #[must_use]
+    pub fn with_algorithm(cn: &str, alg: &'static SignatureAlgorithm) -> Self {
+        Self::with_constraints_and_algorithm(cn, IsCa::Ca(BasicConstraints::Constrained(0)), alg)
+    }
+
+    /// As [`Self::with_constraints`], on `alg`.
+    ///
+    /// # Panics
+    /// If rcgen cannot generate a key or sign, which no test should see.
+    #[must_use]
+    pub fn with_constraints_and_algorithm(
+        cn: &str,
+        is_ca: IsCa,
+        alg: &'static SignatureAlgorithm,
+    ) -> Self {
         mediatore_proto::tls::ensure_provider();
-        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("a P-256 key");
+        let key = KeyPair::generate_for(alg).expect("a host CA key");
         let mut params = named(cn);
         params.is_ca = is_ca;
         let cert = params.self_signed(&key).expect("a self-signed host CA");
         let pem = armour("CERTIFICATE", cert.der());
-        Self { params, key, pem }
+        Self {
+            params,
+            key,
+            pem,
+            alg,
+        }
     }
 
     /// The CA certificate, as PEM: what goes inline on the `Provider`.
@@ -69,12 +98,44 @@ impl HostCa {
     /// If rcgen cannot generate a key or sign, which no test should see.
     #[must_use]
     pub fn leaf_pem(&self, subject_cn: &str) -> String {
-        let guest = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("a P-256 key");
+        let guest = KeyPair::generate_for(self.alg).expect("a guest key");
         let mut leaf = named(subject_cn);
         leaf.is_ca = IsCa::ExplicitNoCa;
         leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         let issuer = Issuer::from_params(&self.params, &self.key);
         let cert = leaf.signed_by(&guest, &issuer).expect("a signed leaf");
         armour("CERTIFICATE", cert.der())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject as _;
+
+    use super::*;
+
+    /// `id-ml-dsa-65` (2.16.840.1.101.3.4.3.18), DER-encoded.
+    const ML_DSA_65_OID: &[u8] = &[
+        0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12,
+    ];
+    /// `ecdsa-with-SHA256` (1.2.840.10045.4.3.2), DER-encoded.
+    const ECDSA_SHA256_OID: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+
+    fn carries(pem: &str, oid: &[u8]) -> bool {
+        let der = CertificateDer::from_pem_slice(pem.as_bytes()).expect("pem");
+        der.windows(oid.len()).any(|w| w == oid)
+    }
+
+    #[test]
+    fn the_host_ca_and_its_leaves_take_the_algorithm() {
+        let p256 = HostCa::new("host");
+        assert!(carries(p256.pem(), ECDSA_SHA256_OID));
+        assert!(carries(&p256.leaf_pem("guest"), ECDSA_SHA256_OID));
+
+        let ml_dsa = HostCa::with_algorithm("host", crate::svid::ML_DSA_65);
+        assert!(carries(ml_dsa.pem(), ML_DSA_65_OID));
+        assert!(!carries(ml_dsa.pem(), ECDSA_SHA256_OID));
+        assert!(carries(&ml_dsa.leaf_pem("guest"), ML_DSA_65_OID));
     }
 }

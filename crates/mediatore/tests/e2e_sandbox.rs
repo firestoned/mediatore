@@ -32,6 +32,7 @@ struct Harness {
 /// API, store and entries.
 fn app_state(idp: &FakeIdp, sandboxes: &Arc<MemorySandboxes>, front_door: bool) -> AppState {
     AppState {
+        key_exchanges: std::collections::BTreeMap::new(),
         tripwires: mediatore_api::Tripwires::default(),
         telemetry: mediatore_api::Telemetry::disabled(),
         inject: std::collections::BTreeMap::new(),
@@ -48,6 +49,7 @@ fn app_state(idp: &FakeIdp, sandboxes: &Arc<MemorySandboxes>, front_door: bool) 
             trust_domain: "sandbox.test".into(),
         },
         validator: Validator::new(vec![IssuerConfig {
+            key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
             url: idp.issuer.clone(),
             backend: Backend::Sts,
             client_id: "mediatore".into(),

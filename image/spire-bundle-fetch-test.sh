@@ -33,7 +33,9 @@ want="--fail
 --show-error
 --proto
 =https
---tlsv1.2
+--tlsv1.3
+--curves
+X25519MLKEM768:X25519:P-256
 --connect-timeout
 5
 --max-time
@@ -56,7 +58,7 @@ want=$(printf '%s\n' "$want" | sed "s/bundle.json.tmp.[0-9][0-9]*/bundle.json.tm
 [ "$(cat "$SPIRE_BUNDLE_OUT")" = "$good" ] || { echo "✗ the bundle was not written"; exit 1; }
 [ "$(stat -c %a "$SPIRE_BUNDLE_OUT" 2>/dev/null || stat -f %Lp "$SPIRE_BUNDLE_OUT")" = 644 ] || { echo "✗ the bundle is not 0644"; exit 1; }
 ls "$d" | grep -q 'bundle.json.tmp' && { echo "✗ a temporary file was left"; exit 1; } || true
-echo "✓ one pinned https request to the gateway's bundle leg under the endpoint's own hostname, written 0644"
+echo "✓ one pinned https request to the gateway's bundle leg under the endpoint's own hostname, TLS 1.3 with X25519MLKEM768 offered first, written 0644"
 
 # 2. without SPIRE_BUNDLE_CA the system trust store is used (no --cacert)
 STUB_BODY=$good run SPIRE_BUNDLE_HOST=spire.home.example SPIRE_BUNDLE_PORT=3131 SPIRE_BUNDLE_GATEWAY=198.51.100.1 >/dev/null

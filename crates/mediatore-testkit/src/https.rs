@@ -12,7 +12,7 @@ use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyPair, KeyUsagePurpose, SanType,
+    Issuer, KeyPair, KeyUsagePurpose, SanType, SignatureAlgorithm,
 };
 use rustls::RootCertStore;
 use rustls::pki_types::PrivateKeyDer;
@@ -52,8 +52,32 @@ impl TlsUpstream {
         router: axum::Router,
         versions: &[&'static rustls::SupportedProtocolVersion],
     ) -> Self {
+        Self::start_with(router, versions, crate::svid::P256).await
+    }
+
+    /// As [`Self::start`], the CA's key and the server's on `alg` (for example
+    /// [`crate::svid::ML_DSA_65`]).
+    ///
+    /// # Panics
+    /// As [`Self::start`].
+    pub async fn start_with_algorithm(
+        router: axum::Router,
+        alg: &'static SignatureAlgorithm,
+    ) -> Self {
+        Self::start_with(router, &[&rustls::version::TLS13], alg).await
+    }
+
+    /// As [`Self::start_with_versions`], the CA's key and the server's on `alg`.
+    ///
+    /// # Panics
+    /// As [`Self::start`].
+    pub async fn start_with(
+        router: axum::Router,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+        alg: &'static SignatureAlgorithm,
+    ) -> Self {
         mediatore_proto::tls::ensure_provider();
-        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("ca key");
+        let ca_key = KeyPair::generate_for(alg).expect("ca key");
         let mut ca = CertificateParams::default();
         ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
@@ -69,7 +93,7 @@ impl TlsUpstream {
         let ca_pem = crate::pem::armour("CERTIFICATE", ca_cert.der());
         let issuer = Issuer::new(ca, ca_key);
 
-        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("leaf key");
+        let key = KeyPair::generate_for(alg).expect("leaf key");
         let mut leaf = CertificateParams::default();
         leaf.subject_alt_names = vec![
             SanType::IpAddress(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
@@ -141,5 +165,31 @@ impl TlsUpstream {
             host: self.addr.ip().to_string(),
             port: self.addr.port(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn get(upstream: &TlsUpstream) -> u16 {
+        let client = reqwest::Client::builder()
+            .tls_backend_preconfigured(upstream.client_config())
+            .build()
+            .expect("client");
+        client
+            .get(format!("https://localhost:{}/", upstream.addr.port()))
+            .send()
+            .await
+            .expect("a TLS 1.3 round trip")
+            .status()
+            .as_u16()
+    }
+
+    #[tokio::test]
+    async fn an_ml_dsa_upstream_is_reached_by_a_client_trusting_its_ca() {
+        let router = axum::Router::new().route("/", axum::routing::get(|| async { "ok" }));
+        let upstream = TlsUpstream::start_with_algorithm(router, crate::svid::ML_DSA_65).await;
+        assert_eq!(get(&upstream).await, 200);
     }
 }

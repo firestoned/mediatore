@@ -3,13 +3,23 @@
 
 # 19: Post-quantum cryptography everywhere
 
-**Status: in progress** (S-7, notaio's bundles, built 2026-12-04, `hybrid` the default since 2026-12-05: [ADR-0085](../../docs/adr/0085-notaios-hybrid-bundle-signatures-an-algorithm-per-key-and-a-signature-requirement.md); opened 2026-12-03 with an audit of the tree at `c341693`). The rule is that every piece of
+**Status: in progress** (phase 0 done and phases 1 and 2 built in part 2026-12-05 by [ADR-0087](../../docs/adr/0087-post-quantum-cryptography-the-hybrid-where-both-ends-are-ours-ml-dsa-signatures-one-register.md): K-1 closed, K-3 narrowed to the operator's opt-in, `tls.group` logged and `key_exchange` on every endpoint the broker's and the guest's configuration can carry it for K-2, K-4 observed and pinned in the kind tiers where the component lets us, `make pqc-check`, kind's SPIRE CA on `ec-p384`, S-1, S-2 and S-5 agile; S-7, notaio's bundles, built 2026-12-04, `hybrid` the default since 2026-12-05: [ADR-0085](../../docs/adr/0085-notaios-hybrid-bundle-signatures-an-algorithm-per-key-and-a-signature-requirement.md); opened 2026-12-03 with an audit of the tree at `c341693`). The rule is that every piece of
 work in this repo is post-quantum or a recorded exception with a way out (`.claude/rules/post-quantum-cryptography.md`).
 The audit's answer: **key exchange and symmetric cryptography meet the rule today; signatures do not.** This roadmap
 is the path from there to no exception left, and its register is where every remaining classical path is written down.
 
 Depends on roadmap 01 (the mutual TLS it hardens), roadmap 02 (SPIRE on the cluster) and roadmap 10 (the gateway's
-Envoy). Its ADR is not yet written and has no number.
+Envoy). Its ADR is [ADR-0087](../../docs/adr/0087-post-quantum-cryptography-the-hybrid-where-both-ends-are-ours-ml-dsa-signatures-one-register.md)
+(accepted 2026-12-05): ML-KEM-768 in the X25519 hybrid for key exchange, the only group where both ends are ours;
+ML-DSA-65 for new signing keys and ML-DSA-87 for long-lived roots; hybrid signatures (both required) during the
+transition, composite not yet; the algorithm from the key, never from the code; this register the one place an
+exception lives.
+
+The register below has a machine-readable mirror: `scripts/pqc-allowlist.txt`, read by `make pqc-check`
+(`scripts/pqc-check.sh`, part of `make check` and of CI's build workflow). Every place a classical identifier is
+allowed in the tree is a line there naming its row (or `fixture`, for a test modelling a classical peer); the check
+reads the row ids from this table, so an entry naming a row that is not here fails, and so does a line that covers
+nothing. Adding, closing or narrowing a row changes this table, the allowlist and threat-model R-8 in the same commit.
 
 ## Where it is today (audit of 2026-12-03)
 
@@ -19,7 +29,8 @@ Envoy). Its ADR is not yet written and has no number.
 | --- | --- | --- |
 | The sandbox leg (guest and jail to the broker, the forwarder to a gateway) | TLS 1.3, X25519MLKEM768 the only group, AES-256-GCM-SHA384 the only suite | `crates/mediatore-tls/src/provider.rs`; `crates/mediatore-tls/tests/handshake.rs` refuses a classical-only peer; the kind tier asserts the group from the broker's log (`dev/kind/mtls-e2e.sh`) |
 | Every other TLS client built here | rustls `prefer-post-quantum`: the hybrid is the first key share offered | the unit tests in `crates/mediatore-proto/src/tls.rs` |
-| The gateway's Envoy listeners | TLS 1.3 only, the hybrid first in `ecdh_curves` | `image/gateway/envoy/*.yaml.in`, `make gateway-render-check`, the gateway kind tier |
+| The gateway's Envoy listeners (since 2026-12-05, K-1 closed) | TLS 1.3 only, X25519MLKEM768 the only group in `ecdh_curves`: every client is built here | `image/gateway/envoy/*.yaml.in`, `dev/kind/gateway/envoy.yaml`; `image/gateway/key-exchange-check.sh` in `make gateway-render-check`; the gateway kind tier's classical-client probe (`dev/kind/gateway-e2e.sh`) |
+| TLS floors (since 2026-12-05) | TLS 1.3 everywhere we build or render, the inject Envoy's upstream and the bundle fetch included; 1.2 only by the K-3 opt-in | `image/gateway/key-exchange-check.sh`; `image/spire-bundle-fetch-test.sh` (`make bundle-fetch-test`); `make pqc-check` |
 | Sealed envelopes and stored output | AES-256-GCM under a 32-byte key, or OpenBao transit `aes256-gcm96` derived | `crates/mediatore-store/src/seal.rs`, `dev/kind/openbao-setup.sh` |
 | Keyed hashes and digests | HMAC-SHA-256, SHA-256; no SHA-1, MD5 or AES-128 anywhere in `crates/` | `crates/mediatore-api/src/trapslice.rs`; the search in the rule's last section |
 | One provider | `aws-lc-rs` only; `ring` and OpenSSL banned | `deny.toml`; `cargo tree -i ring` prints nothing |
@@ -37,23 +48,24 @@ can be forged only once a quantum computer exists, so no exposure for traffic re
 
 | # | What is classical | Where | Why today | Revisit when |
 | --- | --- | --- | --- | --- |
-| K-1 | The gateway's listeners accept X25519 and P-256 after the hybrid, although the clients we ship offer the hybrid alone | `image/gateway/envoy/gateway.yaml.in`, `image/gateway/envoy/inject.yaml.in`, `dev/kind/gateway/envoy.yaml` (`ecdh_curves`) | Written before each listener's set of clients was pinned down | Phase 1: now |
-| K-2 | Clients to systems we do not operate fall back to a classical group when the server has no ML-KEM: identity providers, the Kubernetes API (kube-rs's own config), OpenBao, registries, a policy's upstreams | `crates/mediatore-proto/src/tls.rs` and its callers | The far end chooses; refusing would cut off a provider that has not moved | Phase 1 makes the choice visible and refusable per endpoint; the fallback goes when each far end is observed on ML-KEM |
-| K-3 | TLS 1.2, which has no ML-KEM group: the egress proxy's opt-in, the inject Envoy's upstream floor, the bundle fetch's curl floor | `MEDIATORE_EGRESS_MIN_TLS` (`crates/mediatore-guest/src/egress.rs`, the `tls12` feature in `Cargo.toml`); `image/gateway/envoy/inject.yaml.in` (`TLSv1_2`); `image/spire-bundle-fetch` (`--tlsv1.2`) | An upstream a bundle lists may have no 1.3; the two others are floors never revisited | Phase 1 for the two floors; the opt-in stays an operator's recorded choice until no listed upstream needs it |
-| K-4 | Sessions between binaries that are not ours: SPIRE agent to server, the controller manager and the broker to the API server, Dex | the deployment (`deploy/`, `dev/kind/spire/`) | Their group is chosen by their own TLS stack (Go offers the hybrid by default in recent releases); it has never been observed here | Phase 1: observe it in kind, then pin it where the component lets us |
-| S-1 | The STS token: ES256 over P-256, the algorithm a constant | `crates/mediatore-sts/src/lib.rs` (`Algorithm::ES256`, `public_jwk`) | `jsonwebtoken` 12.0.0 has no ML-DSA algorithm (source read 2026-12-03); the audiences that verify our tokens read JOSE as it is deployed | A JOSE library on `aws-lc-rs` signs ML-DSA and the consumers can verify it |
-| S-2 | Identity-provider tokens verified as ES256, ES384 or RS256 only | `algorithm_of` in `crates/mediatore-entra/src/lib.rs` | The provider chooses; Dex and Entra issue nothing else | The provider publishes a post-quantum key in its JWKS |
+| K-1 | **Closed 2026-12-05.** The gateway's listeners accepted X25519 and P-256 after the hybrid, although the clients we ship offer the hybrid alone; they now take `X25519MLKEM768` alone | `image/gateway/envoy/gateway.yaml.in`, `image/gateway/envoy/inject.yaml.in`, `dev/kind/gateway/envoy.yaml` (`ecdh_curves`), pinned by `image/gateway/key-exchange-check.sh` | Every client of both listeners is the egress proxy's forwarder or the test kit's gateway-probe, both on `mediatore_tls::client_config` (ADR-0087 decision 3) | A listener gains a client not built here: it goes back to hybrid-first, and this row reopens |
+| K-2 | Clients to systems we do not operate fall back to a classical group when the server has no ML-KEM: identity providers, the Kubernetes API (kube-rs's own config), OpenBao, registries, an audience's or a policy's upstreams, the inject Envoy's upstream, the SPIRE bundle endpoint (`--curves X25519MLKEM768:X25519:P-256`) | `crates/mediatore-proto/src/tls.rs` and its callers; `image/gateway/envoy/inject.yaml.in` (the origination's `ecdh_curves`); `image/spire-bundle-fetch` | The far end chooses; refusing would cut off a provider that has not moved. Since 2026-12-05 every client built in `mediatore_proto::tls` logs the negotiated group once per connection (`tls.group`), and every endpoint the configuration can carry it on takes `key_exchange: hybrid-first \| hybrid-only`: `issuers[].key_exchange`, `audiences[].key_exchange` (carried to the guest's egress proxy as `Route.key_exchange`), the guest's direct pull (`MEDIATORE_REGISTRY_KEY_EXCHANGE`, `--registry-key-exchange`) and the OpenBao endpoints (`store.sealing.transit`, `issuers[].entra.transit`, `policy.audience_definitions.openbao`). What cannot carry it yet: audiences from signed bundles (`mode: bundles`) and a policy bundle's direct egress (notaio's pinned schema has no field for it; it would be read in `CatalogView::add`), and the gateway-placed upstream (`inject: gateway`, the Envoy origination in `image/gateway/envoy/inject.yaml.in`, where `hybrid-only` is refused at start). The kube client and the two Envoy and curl legs log nothing | The fallback goes, endpoint by endpoint, once `tls.group` shows that far end on ML-KEM and `hybrid-only` is set for it |
+| K-3 | TLS 1.2, which has no ML-KEM group, only as the egress proxy's operator opt-in `MEDIATORE_EGRESS_MIN_TLS=1.2`, which logs a warning at start naming this row (narrowed 2026-12-05: the inject Envoy's upstream floor and the bundle fetch's curl floor are TLS 1.3) | `crates/mediatore-guest/src/egress.rs` (`Proxy::with_upstream_trust`), `egress_upstream_config` in `crates/mediatore-proto/src/tls.rs`, the `tls12` feature in `Cargo.toml` | An upstream a bundle lists may have no 1.3 | No listed upstream needs it: the opt-in and the `tls12` feature go (phase 4) |
+| K-4 | Sessions between binaries that are not ours: SPIRE agent to server, the SPIRE server to OpenBao, the controller manager and the broker to the API server, Dex | the deployment (`deploy/`, `dev/kind/spire/`); the probes in `dev/kind/kx-probe.sh` | Their group is chosen by their own TLS stack (Go offers the hybrid by default since 1.24). Pinned since 2026-12-05 where the component lets us: Dex (`tlsMinVersion: "1.3"`, `tlsCurvePreferences: [X25519MLKEM768]`, `dev/kind/dex/dex.yaml`) and OpenBao (`tls_key_exchange_preferences`, `dev/kind/openbao/openbao.yaml`) in kind; the SPIRE agent with `experimental { require_pq_kem = true }` (`dev/kind/spire/values.yaml`, `image/spire/agent.conf`, `image/spire/agent-x509pop.conf`, both `image/cloud-config-deployment*.example.yaml`), so it offers ML-KEM groups only. Still classical-capable: the SPIRE server's API listener (SPIRE 1.15.3 reads the same setting but never applies it there, spiffe/spire#7167, fixed in 1.15.4), the SPIRE server's vault upstream authority client and datastore (the setting never reaches them), and the API server (no setting to pin) | The SPIRE pin moves to 1.15.4: the server refuses classical clients and `dev/kind/mtls-e2e.sh` gains `kx_refuses_classical` for it; the Kubernetes API server gains a group setting |
+| S-1 | The STS token: ES256, ES384, EdDSA or PS256, the algorithm the signing key's type gives (agile since 2026-12-05: `SIGNING_KEY_TYPES`, the JWKS from the key, any other key refused at load) | `crates/mediatore-sts/src/lib.rs` (`SIGNING_KEY_TYPES`, `load_signing_key`) | `jsonwebtoken` 12.0.0 has no ML-DSA algorithm (source read 2026-12-03 and again 2026-12-05); the audiences that verify our tokens read JOSE as it is deployed | A JOSE library on `aws-lc-rs` signs ML-DSA and the consumers can verify it: then an ML-DSA row in `SIGNING_KEY_TYPES` and a new key, no other change |
+| S-2 | Identity-provider tokens verified as ES256, ES384 or RS256 only (by table since 2026-12-05: `VERIFYING_KEY_TYPES`, from the JWK's key type and curve; a JWK whose own `alg` disagrees is refused) | `algorithm_of`, `VERIFYING_KEY_TYPES` in `crates/mediatore-entra/src/lib.rs` | The provider chooses; Dex and Entra issue nothing else, and the library verifies no ML-DSA | The provider publishes a post-quantum key in its JWKS and the library verifies it: a row in the table |
 | S-3 | The Entra client assertion: PS256 with an RSA key | `crates/mediatore-entra/src/assertion.rs` | Entra accepts certificate credentials of this kind only | Entra accepts a post-quantum credential |
-| S-4 | SVIDs and the CA chain above them: ECDSA or RSA from SPIRE (kind runs `ca_key_type: rsa-2048`; the upstream root in kind is EC P-384 with a ten-year life) | `dev/kind/spire/spire.yaml`, `dev/kind/spire/server-conf-patch.yaml`, `dev/kind/openbao-setup.sh`; the trust anchor of ADR-0031 | SPIRE 1.15.3 offers no post-quantum key type | SPIRE issues ML-DSA SVIDs; the long-lived root is the first key to move |
-| S-5 | The `x509pop` node certificate and the host intermediates: EC P-256, and the code refuses any other key type | `crates/mediatore-guest/src/nodecert.rs`, `crates/mediatore-spire/src/x509pop.rs`; ADR-0049 decision 3, ADR-0050 ("post-quantum is not decided here") | P-256 is the one type tested against the stock agent's `x509pop` plugin | Phase 2 makes the key type a parameter; the switch waits on the agent's plugin accepting ML-DSA |
+| S-4 | SVIDs and the CA chain above them: ECDSA or RSA from SPIRE (kind runs `ca_key_type: ec-p384` since 2026-12-05, `rsa-2048` before; the upstream root in kind is EC P-384 with a ten-year life) | `dev/kind/spire/spire.yaml`, `dev/kind/spire/server-conf-patch.yaml`, `dev/kind/spire/values.yaml`, `dev/kind/openbao-setup.sh`; the trust anchor of ADR-0031 | SPIRE 1.15.3 offers no post-quantum key type; `ec-p384` is the strongest it offers | SPIRE issues ML-DSA SVIDs; the long-lived root is the first key to move, to ML-DSA-87 by ADR-0031's two-root procedure (ADR-0087 decision 1) |
+| S-5 | The `x509pop` node certificate and the host intermediates: EC P-256 (the default) or P-384; a parameter since 2026-12-05 (`--key-type`, `MEDIATORE_NODE_CERT_KEY_TYPE`), and the host CA's type read from its key, anything else refused | `crates/mediatore-guest/src/nodecert.rs` (`NodeKeyType`), `crates/mediatore-spire/src/x509pop.rs` (`HostCaKeyType`); ADR-0049 decision 3, ADR-0050 ("post-quantum is not decided here") | SPIRE 1.15.3's `x509pop` (Go's `crypto/x509`) cannot use an ML-DSA key; banlieue's host signer takes `ec-p256` alone | The agent's plugin and the server accept ML-DSA, and banlieue's signer issues it: then a row in each table |
 | S-6 | TPM attestation: an RSA endorsement key, endorsement certificates signed by a classical CA | `crates/mediatore-guest/src/identity.rs` (`tpm2_createek -G rsa`), `crates/mediatore-proto/src/ek.rs` (fails closed without an RSA EK), `deploy/spire-tpm/` | The vTPMs (swtpm, Cloud Hypervisor's) and the SPIRE tpm plugin implement classical TPM 2.0 key types | A TPM library revision with post-quantum keys is implemented by swtpm and by the plugin (to be confirmed at phase 3) |
 | S-7 | notaio's policy and audience bundles under `policy.signatures: any`, a written opt-in since 2026-12-05 (the default is `hybrid`): one valid signature is enough, so an Ed25519 signature alone is still admitted | `crates/mediatore-policy/src/lib.rs` (`trust`; `From<TrustedKeys> for Trust` is `any`, for tests); `policy.signatures` in the broker's config (`hybrid_signatures` in `crates/mediatore/src/config.rs`) | Since 2026-12-04 ([ADR-0085](../../docs/adr/0085-notaios-hybrid-bundle-signatures-an-algorithm-per-key-and-a-signature-requirement.md)) a deployment can require the hybrid, and since 2026-12-05 (notaio v0.13.0) it is the default; `any` stays for a deployment between rollout steps 2 and 3, before every bundle carries both signatures | Every deployment reads hybrid bundles only: `any` is removed, and with it this row |
 | S-8 | Release artefacts: images signed keyless with Cosign, build provenance attestations | `.github/workflows/build.yaml`; the `cosign verify` in `docs/guides/deploying.md` | Sigstore's certificates and log are classical | Sigstore's public instance issues a post-quantum signature |
 | S-9 | The certificates of every TLS server that is not ours (the web PKI, a private PKI named by `ca_file`) | the roots in `crates/mediatore-proto/src/tls.rs` | The authorities issue classical certificates | The authorities issue post-quantum ones; nothing to build here, rustls already verifies ML-DSA |
 
-Threat-model R-8 names S-1 and S-4 only, and says this repo needs no change the day SPIRE issues ML-DSA SVIDs. S-5
-and S-6 show that is too narrow: the node certificate's key type is fixed in code and the TPM path is RSA end to end.
-Phase 0 corrects it.
+Threat-model R-8 named S-1 and S-4 only, and said this repo needs no change the day SPIRE issues ML-DSA SVIDs. S-5
+and S-6 showed that was too narrow. Since the pass of 2026-12-05 R-8 names every row above (S-1 to S-9, K-2 to K-4)
+and says what still changes here when SPIRE moves: S-5's tables, S-6's RSA path and S-1's JOSE library. Each K row
+also has a row under its trust boundary in the threat model's §6.
 
 ## What cannot be fixed here
 
@@ -72,46 +84,83 @@ Phase 0 corrects it.
 
 - [x] Audit the tree and write the register (this document, 2026-12-03)
 - [x] The working rule: `.claude/rules/post-quantum-cryptography.md`, named in `CLAUDE.md` and `AGENTS.md` (2026-12-03)
-- [ ] The ADR: the algorithms (ML-KEM-768 in the X25519 hybrid for key exchange; the ML-DSA parameter set for
-      signatures, and whether a long-lived root takes a larger one), hybrid or composite signatures against pure
-      ML-DSA during the transition, what "both ends ours" covers, and that the register here is the only place an
+- [x] The ADR: [ADR-0087](../../docs/adr/0087-post-quantum-cryptography-the-hybrid-where-both-ends-are-ours-ml-dsa-signatures-one-register.md)
+      (accepted 2026-12-05): ML-KEM-768 in the X25519 hybrid for key exchange; ML-DSA-65 for signatures and ML-DSA-87
+      for a root living longer than a year; hybrid signatures (both required) during the transition, composite not
+      until the libraries implement a standard; what "both ends ours" covers; the register here the only place an
       exception lives
-- [ ] CALM: the relationships carry their key exchange and signature algorithm where they do not already;
-      `make calm-validate` and `make calm-diagrams`
-- [ ] Threat-model pass: R-8 widened to S-1 through S-9, the sentence "this repo needs no change" corrected, a row
-      per K exception under its trust boundary; stamp bumped
+- [x] CALM: every relationship carries its key exchange and signature algorithm and its register rows
+      (`docs/architecture/calm/architecture.json`, the table in `docs/architecture/diagrams/system.md`, 2026-12-05)
+- [x] Threat-model pass (2026-12-05): R-8 rewritten to name S-1 through S-9 and K-2 through K-4, the sentence "this
+      repo needs no change" corrected, a row per K exception under its trust boundary (TB-4, TB-5, TB-7, TB-9, TB-10,
+      TB-11, TB-15, TB-16, TB-17), stamp bumped to ADR-0087
 
 ### Phase 1: close what is ours, with no one else to wait for
 
-- [ ] **K-1.** Per gateway listener, establish every client that dials it (the forwarder, the pull listener, the
-      relay's legs, the bundle fetch). A listener all of whose clients are ours offers `X25519MLKEM768` alone; a test
-      first: a classical-only client refused in the gateway kind tier and in `make gateway-render-check`
-- [ ] **K-2.** Every outbound client logs the negotiated group once per connection (the broker's sandbox listener
-      already does); a per-endpoint setting (an issuer, the store's OpenBao, a registry) that requires the hybrid and
-      fails closed, off by default, with e2e coverage in `crates/mediatore/tests/e2e_dev.rs` for the refusal
-- [ ] **K-3.** `image/spire-bundle-fetch` and the inject Envoy's upstream floor moved to TLS 1.3 unless a named
-      upstream forbids it; the `MEDIATORE_EGRESS_MIN_TLS=1.2` opt-in logs, at start, that the route is classical
-- [ ] **K-4.** The kind tiers read and assert the group negotiated by SPIRE agent to server, by the broker to the API
-      server and by the broker to Dex and OpenBao; pin it in the component's configuration where one exists
-- [ ] **A guard in `make check`.** A `make pqc-check` target that fails when a classical identifier (a TLS version
-      below 1.3, a classical group or signature constant, SHA-1, MD5, AES-128) appears outside an allowlist kept
-      beside this register, so a new exception cannot arrive unnoticed
-- [ ] Kind's SPIRE moved off `rsa-2048` to the strongest key type SPIRE offers, as the stand-in until S-4 closes
+- [x] **K-1.** Every client of both gateway listeners is the egress proxy's forwarder (the tunnel, the pull listener's
+      requests, the inject port) or the test kit's gateway-probe; the relay terminates no TLS and the bundle fetch
+      crosses it end to end. Both listeners offer `X25519MLKEM768` alone since 2026-12-05, pinned by
+      `image/gateway/key-exchange-check.sh` in `make gateway-render-check` (which proves it refuses a classical group
+      appended). The gateway kind tier's classical-client probe (`dev/kind/gateway-e2e.sh`, `handshake_failure`
+      before any certificate) is written; its first run on the build host is owed
+- [x] **K-2.** Built 2026-12-05: every client built in `mediatore_proto::tls` logs the negotiated group once per
+      connection (`tls.group`), and `key_exchange: hybrid-first | hybrid-only` is on every endpoint the configuration
+      can carry it: `issuers[].key_exchange`, `audiences[].key_exchange` (to the guest as `Route.key_exchange`, left
+      off the wire when `hybrid-first`), `MEDIATORE_REGISTRY_KEY_EXCHANGE` / `--registry-key-exchange` for the guest's
+      direct pull, and the OpenBao endpoints (`store.sealing.transit`, `issuers[].entra.transit`,
+      `policy.audience_definitions.openbao`). Refused at start: `hybrid-only` on an `inject: gateway` audience (the
+      gateway's Envoy makes that connection and keeps the fallback) and `hybrid-only` with an `http` URL. Tests:
+      `an_endpoint_set_hybrid_only_refuses_a_classical_only_server_at_start` and
+      `an_issuer_set_hybrid_only_refuses_a_classical_only_identity_provider` (`crates/mediatore/tests/e2e_dev.rs`),
+      `an_upstream_set_hybrid_only_is_refused_when_it_has_no_ml_kem_and_reached_when_it_has` and
+      `a_registry_set_hybrid_only_is_refused_when_it_has_no_ml_kem` (`crates/mediatore/tests/egress_upstream_tls.rs`).
+      What remains is in the register row: bundle audiences and a policy's direct egress (a notaio schema field
+      first), the gateway-placed upstream, and the legs that log no group (the kube client, the inject Envoy, the
+      bundle fetch's curl)
+- [x] **K-3.** `image/spire-bundle-fetch` (`--tlsv1.3 --curves X25519MLKEM768:X25519:P-256`) and the inject Envoy's
+      upstream floor (`TLSv1_3`, the hybrid first) moved to TLS 1.3 on 2026-12-05; the `MEDIATORE_EGRESS_MIN_TLS=1.2`
+      opt-in warns once at start that the route is classical
+      (`the_tls_1_2_opt_in_warns_once_at_start_that_the_route_is_classical`). The row stays for the opt-in alone
+- [x] **K-4.** Written 2026-12-05: the probes in `dev/kind/kx-probe.sh` (`kx_refuses_classical`,
+      `kx_accepts_hybrid`, `kx_broker_negotiated`). `dev/kind/dex-e2e.sh` asserts from the broker's `tls.group` that
+      it negotiated X25519MLKEM768 with Dex and with OpenBao, and that both refuse a classical-only client (Dex and
+      OpenBao pinned to the hybrid alone in `dev/kind/dex/dex.yaml` and `dev/kind/openbao/openbao.yaml`);
+      `dev/kind/mtls-e2e.sh` probes the SPIRE server and the API server accepting the hybrid. The SPIRE agent runs
+      `experimental { require_pq_kem = true }` in kind and in the guest images, so an agent that attested negotiated
+      an ML-KEM group; the server's API listener still accepts classical clients until the pin moves to SPIRE 1.15.4
+      (spiffe/spire#7167), when `kx_refuses_classical` is added for it. The API server has no setting to pin, and the
+      broker's kube-rs side logs no group, so only the far end's acceptance is proven. CI's runners (OpenSSL 3.0, no
+      ML-KEM) set `MEDIATORE_KIND_OPENSSL_NO_MLKEM=1` (`.github/workflows/e2e.yaml`) and print `NOT PROVEN` for the
+      hybrid-accept probes; the build host proves them. The kind tiers: run on the build host before merge
+- [x] **A guard in `make check`.** `make pqc-check` (`scripts/pqc-check.sh`, its self-test `make pqc-check-test`)
+      fails on a classical identifier (a TLS version below 1.3, a classical group or signature constant, SHA-1, MD5,
+      AES-128) outside `scripts/pqc-allowlist.txt`, on an entry naming no row or a row this register does not have,
+      and on an entry that covers nothing; in `make check` and in CI's build workflow (2026-12-05)
+- [x] Kind's SPIRE moved off `rsa-2048` to `ec-p384`, the strongest key type SPIRE 1.15.3 offers, as the stand-in
+      until S-4 closes (`dev/kind/spire/spire.yaml`, `server-conf-patch.yaml`, `values.yaml`, 2026-12-05). The TPM
+      attestation path: `make kind-e2e-tpm` on the build host is owed before the change is handed back
 
 ### Phase 2: algorithm agility for the signatures we make and check
 
 Depends on the ADR. No algorithm changes yet; the code stops assuming one.
 
-- [ ] **S-1.** The STS takes its algorithm from the signing key's type; the JWKS publishes what the key is; a test
-      per key type. ML-DSA added the day the JOSE library signs it (check `jsonwebtoken` and the JOSE registrations
-      for ML-DSA at the start of this phase)
-- [ ] **S-2.** `algorithm_of` driven by a table, a post-quantum key type added when the library verifies it; an
-      unknown type still refused (fail closed, with its test)
-- [ ] **S-5.** The node certificate's key type and the host intermediate's a parameter, P-256 the default; the
-      verifier in `crates/mediatore-spire/src/x509pop.rs` accepts what `aws-lc-rs` verifies. This is the TPM
-      attestation path's neighbour: `make kind-e2e-tpm` on the build host before the change is handed back
-- [ ] The test kit's CAs take an algorithm everywhere (`TestCa::with_algorithm` already does), and each e2e suite
-      runs once under an ML-DSA trust domain
+- [x] **S-1.** The STS takes its algorithm from the signing key's type (`SIGNING_KEY_TYPES`: EC P-256 ES256, EC P-384
+      ES384, Ed25519 EdDSA, RSA of 2048 bits or more PS256), the JWKS publishes what the key is, a test per key type
+      and one that any other key is refused at load (2026-12-05). `jsonwebtoken` 12.0.0 has no ML-DSA (source read
+      2026-12-05), so no ML-DSA row yet
+- [x] **S-2.** `algorithm_of` driven by a table (`VERIFYING_KEY_TYPES`), a JWK whose own `alg` disagrees with its row
+      refused, an unknown type refused, each with its test (2026-12-05); no post-quantum row, since the library
+      verifies none
+- [ ] **S-5.** Built 2026-12-05: the node certificate's key type is a parameter (`--key-type`,
+      `MEDIATORE_NODE_CERT_KEY_TYPE`, `ec-p256` the default or `ec-p384`), and `crates/mediatore-spire/src/x509pop.rs`
+      reads a host CA's type from its key and accepts EC P-256 and P-384 only: narrower than what `aws-lc-rs`
+      verifies, on purpose, since SPIRE 1.15.3's `x509pop` cannot use ML-DSA and banlieue's signer is P-256 only (the
+      host intermediate's type is banlieue's to choose). Open: `make kind-e2e-tpm` on the build host, owed before this
+      is handed back
+- [ ] The test kit's CAs take an algorithm everywhere, and `each_trust_domain!` runs the mutual-TLS, forwarder,
+      gateway and telemetry pipeline suites (`e2e_mtls.rs`, `e2e_forward.rs`, `e2e_gateway.rs`,
+      `crates/mediatore-telemetry/tests/pipeline.rs`) under P-256 and ML-DSA-65 (2026-12-05). Open: the other e2e
+      suites
 
 ### Phase 3: ML-DSA where another project had to move first
 

@@ -1,0 +1,65 @@
+# Copyright (c) 2026 Erick Bourgeois, mediatore
+# SPDX-License-Identifier: Apache-2.0
+#
+# Where a classical identifier is allowed (`make pqc-check`, scripts/pqc-check.sh).
+# Every entry names its row in the register of roadmap 19
+# (.github/community/19-post-quantum-cryptography.md), or `fixture` for a test fixture
+# that models a classical peer. An entry that covers nothing fails the check: when an
+# exception goes, its line goes with it.
+#
+# <path-glob> <regex> # <row> <why>
+
+# K-3: TLS 1.2, the recorded operator opt-in MEDIATORE_EGRESS_MIN_TLS=1.2
+crates/mediatore-proto/src/tls.rs rustls::version::TLS12 # K-3 the egress proxy's TLS 1.2 opt-in, off unless an operator sets it
+crates/mediatore-proto/src/tls.rs tls12_session # K-3 methods of rustls's ClientSessionStore the wrapper delegates; used only when a config enables TLS 1.2
+crates/mediatore-tls/src/verify.rs verify_tls12_signature # K-3 a method every rustls verifier implements; reached only when a config enables TLS 1.2
+crates/mediatore/tests/egress_upstream_tls.rs (TLS12|tls12) # K-3 proves the opt-in is needed for a TLS 1.2 host and is not the default
+
+# K-2: an upstream that is not ours, hybrid first then classical. The indentation is the
+# inject upstream's tls_params (14 spaces); the listener's (18) stays uncovered, so a
+# classical group back on the listener fails the check.
+image/gateway/envoy/inject.yaml.in ^ {14}ecdh_curves: \["X25519MLKEM768", # K-2 the inject upstream is a far end not ours
+
+# S-1: the STS token, ES256 until a JOSE library on aws-lc-rs signs ML-DSA
+crates/mediatore-sts/src/lib.rs (ES256|ES384|EdDSA|PS256) # S-1 the STS algorithm, taken from the signing key's type, and its tests
+crates/mediatore/tests/e2e_dev.rs Algorithm::ES256 # S-1 verifies the STS token the broker issued
+crates/mediatore/tests/e2e_egress.rs Algorithm::ES256 # S-1 verifies the STS token the broker issued
+
+# S-2: identity-provider tokens, the algorithm the provider chooses
+crates/mediatore-entra/src/lib.rs (ES256|ES384|RS256) # S-2 algorithm_of and its tests: Dex and Entra issue nothing else
+
+# S-3: the Entra client assertion, PS256 with an RSA key
+crates/mediatore-entra/src/assertion.rs PS256 # S-3 Entra accepts certificate credentials of this kind only
+crates/mediatore-proto/src/cert.rs PS256 # S-3 the RSA check on the assertion certificate
+crates/mediatore-testkit/src/transit.rs PS256 # S-3 the fake transit engine signs the assertion as OpenBao does
+crates/mediatore-testkit/src/lib.rs PS256 # S-3 the fake IdP verifies the client assertion as Entra does
+
+# S-5: the x509pop node certificate, EC (P-256, P-384)
+crates/mediatore-guest/src/nodecert.rs PKCS_ECDSA_P(256|384) # S-5 the EC key types tested against the stock agent's x509pop plugin
+
+crates/mediatore-spire/src/x509pop.rs PKCS_ECDSA_P(256|384) # S-5 tests of the host intermediates' accepted EC key types
+
+# S-4: SVIDs from SPIRE
+dev/kind/spire/values.yaml rsa-2048 # S-4 a comment naming the chart default the kind values override
+
+# Test fixtures modelling a classical peer (rules/post-quantum-cryptography.md, Exceptions)
+crates/mediatore-testkit/src/lib.rs ES256 # fixture the fake IdP mints ES256 tokens, as Dex does (S-2)
+crates/mediatore-testkit/src/https.rs (TLS12|PKCS_ECDSA_P256) # fixture an upstream on a P-256 private CA, optionally TLS 1.2 only (K-3, S-9)
+crates/mediatore-testkit/src/bin/tls_fixture.rs PKCS_ECDSA_P256 # fixture a P-256 private CA, as a far end's PKI issues (S-9)
+crates/mediatore-testkit/src/pem.rs PKCS_ECDSA_P256 # fixture a P-256 test key
+crates/mediatore-testkit/src/svid.rs PKCS_ECDSA_P256 # fixture SVIDs in the key type SPIRE issues (S-4)
+crates/mediatore-testkit/src/entra.rs (ECDSA_P256|PKCS_RSA) # fixture Entra's signing key and the RSA assertion certificate (S-2, S-3)
+crates/mediatore-tls/src/material.rs PKCS_ECDSA_P256 # fixture a test key in the unit tests
+crates/mediatore-tls/src/server.rs PKCS_ECDSA_P256 # fixture a test key in the unit tests
+crates/mediatore-tls/tests/handshake.rs kx_group::X25519 # fixture a classical-only client, proven refused by the sandbox leg
+crates/mediatore-entra/src/lib.rs "alg": "PS256" # fixture a JWK published for another algorithm than its key type signs, proven refused (S-2)
+crates/mediatore/tests/e2e_dev.rs kx_group::X25519 # fixture a classical-only far end, proven refused under key_exchange: hybrid-only (K-2)
+crates/mediatore/tests/e2e_dev.rs "alg": "ES256", "kid": "k" # fixture an unsigned bearer in an identity provider's shape, only its iss is read (S-2)
+crates/mediatore/tests/egress_upstream_tls.rs kx_group::X25519 # fixture a classical-only upstream and registry, proven refused under key_exchange: hybrid-only (K-2)
+crates/mediatore-proto/src/tls.rs (tls1\.2|TLS12)", # fixture spellings the TLS floor parser refuses
+crates/mediatore-proto/src/image.rs @md5: # fixture a digest algorithm the image reference parser refuses
+crates/mediatore-proto/src/lib.rs "sha1" # fixture an unknown attestation field the parser refuses
+crates/mediatore-guest/src/draw.rs ES256 # fixture a tripwire decoy in a service-account token's shape, never signed or verified
+crates/mediatore-guest/src/nodecert.rs "rsa-2048", # fixture a key type the node certificate refuses
+image/gateway/key-exchange-check.sh (classical|floor)\.yaml # fixture the self-test breaches it renders to prove the gateway check refuses them (K-1, K-3)
+crates/mediatore-proto/src/tls.rs (kx_group|NamedGroup)::X25519([^M]|$) # fixture a classical-only server, proving hybrid-only refuses it and hybrid-first logs it (K-2)

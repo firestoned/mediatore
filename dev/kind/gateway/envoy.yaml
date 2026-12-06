@@ -49,9 +49,12 @@ static_resources:
                 tls_params:
                   tls_minimum_protocol_version: TLSv1_3
                   tls_maximum_protocol_version: TLSv1_3
-                  # The hybrid first (threat model R-8's reference); classical after it for
-                  # a client that cannot offer it.
-                  ecdh_curves: ["X25519MLKEM768", "X25519", "P-256"]
+                  # The hybrid alone (roadmap 19, K-1): every client of this listener is
+                  # built here (the egress proxy's forwarder, the test kit's gateway-probe,
+                  # both on mediatore_tls::client_config), and offers nothing else. A
+                  # classical-only client is refused in the handshake. Pinned by
+                  # image/gateway/key-exchange-check.sh (make gateway-render-check).
+                  ecdh_curves: ["X25519MLKEM768"]
                 alpn_protocols: ["http/1.1"]
                 tls_certificate_sds_secret_configs:
                   - name: "spiffe://sandbox.test/gateway"

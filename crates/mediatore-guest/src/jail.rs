@@ -336,6 +336,7 @@ mod tests {
     /// A real draw for a claim routed to one API, from the OS's random source.
     fn drawn() -> crate::draw::Draw {
         let routes = [mediatore_proto::Route {
+            key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
             traps_body: mediatore_proto::trip::TrapsBody::Match,
             audience: Some("internal-api".into()),
             endpoint: "api.example.com:443".parse().unwrap(),

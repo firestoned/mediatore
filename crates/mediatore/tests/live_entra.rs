@@ -43,6 +43,7 @@ async fn the_live_tenant_exchanges_refreshes_for_mediatore_and_refreshes_for_the
         },
     };
     let issuer = IssuerConfig {
+        key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
         url: issuer_url.clone(),
         backend: Backend::EntraObo,
         client_id: client_id.clone(),
