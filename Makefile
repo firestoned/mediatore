@@ -4,7 +4,7 @@
 # All CI logic lives here (rules/github-workflows.md): workflows install tools
 # and call these targets, and every target runs identically locally.
 
-.PHONY: all help fmt fmt-check lint test deny audit openapi adr-numbers adr-numbers-test pqc-check pqc-check-test check ci-preempt sbom dist dist-e2e dist-chmod image base-image guest-image guest-image-check crds e2e live-admission-test release-assets release-assets-test dist-darwin set-version set-version-test \
+.PHONY: all help fmt fmt-check lint test deny audit openapi adr-numbers adr-numbers-test pqc-check pqc-check-test spire-pq-check spire-pq-check-test check ci-preempt sbom dist dist-e2e dist-chmod image base-image guest-image guest-image-check crds e2e live-admission-test release-assets release-assets-test dist-darwin set-version set-version-test \
         kind-install kind-create kind-delete kind-down kind-spire kind-deploy kind-up \
         kind-images kind-dex kind-openbao kind-broker kind-banlieue-crds kind-e2e-entries kind-e2e-mtls kind-e2e-watcher kind-e2e-sandbox \
         kind-e2e-dex kind-e2e kind-e2e-ci kind-e2e-logs \
@@ -111,7 +111,7 @@ audit: ## cargo-audit advisory scan (CI uses the security-scan composite action)
 openapi: ## Regenerate docs/api/openapi.json from the code (the test fails when the file is stale)
 	UPDATE_OPENAPI=1 cargo test -p mediatore-api --lib openapi::tests::the_committed_file_is_the_generated_document
 
-check: fmt lint test deny adr-numbers pqc-check ## The pre-commit gate: fmt + clippy + test + deny + one file per ADR number + no unregistered classical crypto
+check: fmt lint test deny adr-numbers pqc-check spire-pq-check ## The pre-commit gate: fmt + clippy + test + deny + one file per ADR number + no unregistered classical crypto + SPIRE's require_pq_kem in step
 
 adr-numbers: ## Refuse an ADR number used by two files in docs/adr (two pairs grandfathered by name)
 	./scripts/check-adr-numbers.sh docs/adr
@@ -131,6 +131,12 @@ pqc-check: ## Refuse a classical crypto identifier outside scripts/pqc-allowlist
 
 pqc-check-test: ## Prove pqc-check passes the tree and refuses a new classical identifier, an entry with no register row, and a stale entry
 	./scripts/pqc-check-test.sh
+
+spire-pq-check: ## Refuse drift in SPIRE's require_pq_kem between deploy/spire-pq, the kind SPIRE and the guest images (roadmap 19, K-4)
+	./scripts/spire-pq-check.sh
+
+spire-pq-check-test: ## Prove spire-pq-check passes the tree and refuses a source set to false, unset, set twice or missing
+	./scripts/spire-pq-check-test.sh
 
 ci-preempt: ## Cancel the CI runs CI_PREEMPT_EVENT supersedes (push: the runs of the PR that GITHUB_SHA merged; release: main's runs); needs gh and GH_REPO
 	./scripts/ci-preempt.sh $(CI_PREEMPT_EVENT)

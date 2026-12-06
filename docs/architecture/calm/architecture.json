@@ -835,7 +835,7 @@
       },
       "protocol": "TLS",
       "metadata": {
-        "key-exchange": "SPIRE's own TLS stack (ADR-0087 decision 3); in kind the agent offers ML-KEM groups only (requirePQKEM, dev/kind/spire/values.yaml) and the server's API listener accepts classical clients until SPIRE 1.15.4, register row K-4",
+        "key-exchange": "SPIRE's own TLS stack (ADR-0087 decision 3); in kind the agent and the server run requirePQKEM (dev/kind/spire/values.yaml, SPIRE 1.15.5), so the agent offers ML-KEM groups only and the server's API listener refuses classical clients (spiffe/spire#7167, from 1.15.4); in production the same through deploy/spire-pq, kept in step by scripts/spire-pq-check.sh, register row K-4",
         "signature": "SPIRE CA chain, classical; the projected token signed by the API server",
         "pqc-register": [
           "K-4",
@@ -858,7 +858,7 @@
       },
       "protocol": "TLS",
       "metadata": {
-        "key-exchange": "the agent's ML-KEM groups only (experimental require_pq_kem: image/spire/agent.conf, image/spire/agent-x509pop.conf); the server's API listener still accepts classical clients until SPIRE 1.15.4 (spiffe/spire#7167), register row K-4",
+        "key-exchange": "the agent's ML-KEM groups only (experimental require_pq_kem: image/spire/agent.conf, image/spire/agent-x509pop.conf); the server's API listener refuses classical clients from SPIRE 1.15.4 (spiffe/spire#7167; kind pins 1.15.5, production through deploy/spire-pq, kept in step by scripts/spire-pq-check.sh), register row K-4",
         "signature": "SPIRE CA chain; TPM attestation over an RSA endorsement key",
         "pqc-register": [
           "K-4",
@@ -1257,7 +1257,7 @@
       },
       "protocol": "HTTPS",
       "metadata": {
-        "key-exchange": "SPIRE's own TLS stack, not observed: require_pq_kem never reaches the vault upstream authority's client; kind's OpenBao accepts X25519MLKEM768 alone (dev/kind/openbao/openbao.yaml), register row K-4",
+        "key-exchange": "SPIRE's own TLS stack, not observed: require_pq_kem applies to inbound listeners only, so it never reaches the vault upstream authority's client; kind's OpenBao accepts X25519MLKEM768 alone (dev/kind/openbao/openbao.yaml), register row K-4",
         "signature": "OpenBao's certificate; the intermediate it signs under the classical root (ADR-0031)",
         "pqc-register": [
           "K-4",
@@ -1449,7 +1449,7 @@
       "protocol": "TLS",
       "metadata": {
         "status": "implemented",
-        "key-exchange": "the agent's ML-KEM groups only (experimental require_pq_kem: image/spire/agent.conf, image/spire/agent-x509pop.conf); the server's API listener still accepts classical clients until SPIRE 1.15.4 (spiffe/spire#7167), register row K-4",
+        "key-exchange": "the agent's ML-KEM groups only (experimental require_pq_kem: image/spire/agent.conf, image/spire/agent-x509pop.conf); the server's API listener refuses classical clients from SPIRE 1.15.4 (spiffe/spire#7167; kind pins 1.15.5, production through deploy/spire-pq, kept in step by scripts/spire-pq-check.sh), register row K-4",
         "signature": "SPIRE CA chain; the x509pop node certificate EC P-256 by default, P-384 configurable (--key-type, MEDIATORE_NODE_CERT_KEY_TYPE), under the host intermediate (S-5)",
         "pqc-register": [
           "K-4",

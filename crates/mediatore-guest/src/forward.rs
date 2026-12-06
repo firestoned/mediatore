@@ -719,6 +719,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
 
 #[cfg(test)]
 mod tests {
+    //! Every test that builds a trust domain (`TestCa::new`) runs twice
+    //! (`mediatore_testkit::each_trust_domain!`): `<name>::p256` and `<name>::ml_dsa_65`, the CA
+    //! and every SVID on that algorithm (roadmap 19 phase 2).
+
     use std::cell::RefCell;
 
     use super::*;
@@ -961,7 +965,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(
+        a_connect_to_an_address_that_never_answers_is_given_up_at_the_connect_bound
+    );
     async fn a_connect_to_an_address_that_never_answers_is_given_up_at_the_connect_bound() {
         let ca = mediatore_testkit::TestCa::new("sandbox.test");
         let material = mediatore_testkit::MemoryMaterial::new(
@@ -1071,7 +1077,9 @@ mod tests {
         p.shutdown().await.unwrap();
     }
 
-    #[tokio::test]
+    mediatore_testkit::each_trust_domain!(
+        the_dialer_says_what_it_is_and_a_forwarder_needs_a_gateway_and_a_trust_domain
+    );
     async fn the_dialer_says_what_it_is_and_a_forwarder_needs_a_gateway_and_a_trust_domain() {
         assert_eq!(Dialer::Direct.to_string(), "direct");
         let ca = mediatore_testkit::TestCa::new("sandbox.test");
