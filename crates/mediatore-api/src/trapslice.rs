@@ -942,12 +942,11 @@ mod tests {
                 },
             )
             .unwrap();
-            let env =
-                sign_trap_catalogue_bundle_with(
-                    &p,
-                    &[&Ed25519Signer::from_seed("notaio:v1", [seed; 32])],
-                )
-                .unwrap();
+            let env = sign_trap_catalogue_bundle_with(
+                &p,
+                &[&Ed25519Signer::from_seed("notaio:v1", [seed; 32])],
+            )
+            .unwrap();
             serde_json::to_vec(&env).unwrap()
         }
 

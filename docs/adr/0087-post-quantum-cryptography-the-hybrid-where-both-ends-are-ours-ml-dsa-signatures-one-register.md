@@ -10,7 +10,7 @@ algorithms, what "both ends ours" means, the transition shape for signatures, an
 may live. It changes no token shape, no route and no SPIFFE ID; it adds one per-endpoint setting
 (decision 4), one log field (decision 4), one `make` target and one allowlist file (decision 8), and
 moves one kind configuration value (decision 7). Every register row it names is a row of
-[roadmap 19](../../.github/community/19-post-quantum-cryptography.md) (K-1 to K-4, S-1 to S-9), cited by
+[roadmap 19](https://github.com/firestoned/mediatore/blob/main/.github/community/19-post-quantum-cryptography.md) (K-1 to K-4, S-1 to S-9), cited by
 its id.
 
 ## Context
