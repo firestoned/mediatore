@@ -25,6 +25,7 @@ pub(crate) fn rendered_routes(routes: &[Route]) -> Vec<RenderedRoute> {
             audience: r.audience.clone(),
             endpoint: r.endpoint.clone(),
             rules: r.rules.clone(),
+            key_exchange: r.key_exchange,
         })
         .collect()
 }

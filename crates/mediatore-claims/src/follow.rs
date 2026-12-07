@@ -5,6 +5,7 @@
 //! sandbox is still inside it. One pure function, [`serve_under`], read by every answer for a
 //! claim (a mint, `GET /v1/me`, the gateway's answer and credential), so they cannot disagree.
 
+use mediatore_proto::tls::KeyExchange;
 use mediatore_proto::{Endpoint, EndpointRule, FollowReason, Rendered, RenderedRoute};
 
 use crate::shadow::rule_covers;
@@ -92,7 +93,10 @@ fn admitted(current: &Current<'_>, ttl_seconds: u32) -> Result<(), FollowReason>
 fn within(rendered: &Rendered, current: &Current<'_>) -> Result<(), FollowReason> {
     let routes_inside = rendered.routes.iter().all(|r| {
         current.routes.iter().any(|c| {
-            c.audience == r.audience && c.endpoint == r.endpoint && rules_within(&r.rules, &c.rules)
+            c.audience == r.audience
+                && c.endpoint == r.endpoint
+                && rules_within(&r.rules, &c.rules)
+                && key_exchange_within(r.key_exchange, c.key_exchange)
         })
     });
     let egress_inside = rendered.egress.iter().all(|e| current.egress.contains(e));
@@ -101,6 +105,13 @@ fn within(rendered: &Rendered, current: &Current<'_>) -> Result<(), FollowReason
     } else {
         Err(FollowReason::RenderedWider)
     }
+}
+
+/// ADR-0089 decision 6: a route the guest dials `hybrid-first` is wider than one the current
+/// bundle requires `hybrid-only`, since it still accepts a classical group; the reverse is
+/// stricter, so inside.
+fn key_exchange_within(rendered: KeyExchange, current: KeyExchange) -> bool {
+    !(current == KeyExchange::HybridOnly && rendered == KeyExchange::HybridFirst)
 }
 
 /// Whether every request `rendered` admits, `current` admits too. An empty list admits every
@@ -138,6 +149,7 @@ mod tests {
             audience: Some(audience.to_owned()),
             endpoint: ep("git.example.com", 443),
             rules,
+            key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
         }
     }
 
@@ -185,6 +197,39 @@ mod tests {
 
     fn repo_read() -> Vec<EndpointRule> {
         vec![rule("GET", "/repos/**")]
+    }
+
+    fn hybrid_only(mut r: RenderedRoute) -> RenderedRoute {
+        r.key_exchange = mediatore_proto::tls::KeyExchange::HybridOnly;
+        r
+    }
+
+    #[test]
+    fn a_route_the_current_bundle_tightens_to_hybrid_only_is_rendered_wider() {
+        // ADR-0089 decision 6: the guest still offers the classical groups the current bundle
+        // forbids on that route.
+        let r = rendered(3, vec![route("git", repo_read())]);
+        let now = Now::at(4, vec![hybrid_only(route("git", repo_read()))]);
+        assert_eq!(
+            serve_under(Render::Recorded(&r), &now.current(), 900),
+            Err(FollowReason::RenderedWider)
+        );
+    }
+
+    #[test]
+    fn a_route_rendered_hybrid_only_is_inside_a_current_hybrid_first_one() {
+        // Stricter than the current bundle requires: inside.
+        let r = rendered(3, vec![hybrid_only(route("git", repo_read()))]);
+        let now = Now::at(4, vec![route("git", repo_read())]);
+        assert_eq!(
+            serve_under(Render::Recorded(&r), &now.current(), 900),
+            Ok(())
+        );
+        let both = Now::at(4, vec![hybrid_only(route("git", repo_read()))]);
+        assert_eq!(
+            serve_under(Render::Recorded(&r), &both.current(), 900),
+            Ok(())
+        );
     }
 
     #[test]

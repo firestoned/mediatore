@@ -297,6 +297,14 @@ pub fn audience_of(
         }
         _ => {}
     }
+    // ADR-0089 decision 3: the gateway's Envoy originates a gateway-placed audience's upstream
+    // TLS and keeps a classical fallback, so a signed `hybrid-only` there is never served (the
+    // file refuses the pair at start, ADR-0087 decision 4).
+    if d.key_exchange.is_hybrid_only() && d.credential.placement == Placement::Gateway {
+        return Err(Inadmissible::NotBuilt(
+            "key_exchange: hybrid-only with gateway placement",
+        ));
+    }
     if d.credential.backend == Backend::Secret && d.credential.format == CredentialFormat::Basic {
         return Err(Inadmissible::NotBuilt(
             "an operator-held credential in basic format",
@@ -610,6 +618,10 @@ pub struct Shape {
     /// `skip` when the proxy does not match tripwire bait in the request bodies (ADR-0069
     /// decision 6: the file's `traps_body`, a bundle's signed `traps.body`), otherwise `match`.
     pub traps_body: &'static str,
+    /// `hybrid-only` when the proxy offers X25519MLKEM768 alone to the endpoints (the file's
+    /// `key_exchange`, a bundle's signed `keyExchange`, ADR-0089 decision 7), otherwise
+    /// `hybrid-first`.
+    pub key_exchange: &'static str,
 }
 
 /// The shadow comparison's `ca` for a bundle `caRef` with no signed digest: never equal to a
@@ -664,6 +676,7 @@ impl Shape {
             max_ttl,
             ca: None,
             traps_body: "match",
+            key_exchange: "hybrid-first",
         }
     }
 
@@ -672,6 +685,18 @@ impl Shape {
     #[must_use]
     pub fn with_traps_body_skip(mut self, skip: bool) -> Self {
         self.traps_body = if skip { "skip" } else { "match" };
+        self
+    }
+
+    /// The same shape with the proxy offering X25519MLKEM768 alone when `hybrid_only` (see
+    /// [`Shape::key_exchange`]).
+    #[must_use]
+    pub fn with_hybrid_only(mut self, hybrid_only: bool) -> Self {
+        self.key_exchange = if hybrid_only {
+            "hybrid-only"
+        } else {
+            "hybrid-first"
+        };
         self
     }
 
@@ -718,6 +743,7 @@ pub fn shape_of(d: &AudienceDefinition) -> Shape {
         d.rules.iter().map(|r| (r.method.clone(), r.path.clone())),
         i64::from(d.max_ttl_seconds),
     )
+    .with_hybrid_only(d.key_exchange.is_hybrid_only())
 }
 
 /// The shape of an admitted audience: its definition's, with the CA its bundle pins.
@@ -753,6 +779,7 @@ pub fn differences(file: &Shape, bundle: &Shape) -> Vec<&'static str> {
     check("max_ttl", file.max_ttl == bundle.max_ttl);
     check("ca", file.ca == bundle.ca);
     check("traps_body", file.traps_body == bundle.traps_body);
+    check("key_exchange", file.key_exchange == bundle.key_exchange);
     out
 }
 
@@ -1029,6 +1056,7 @@ impl AudienceReflector {
                     audience = %name,
                     kind = %kind.as_str(),
                     role = %if a.is_registry() { "registry" } else { "api" },
+                    key_exchange = %a.definition.key_exchange.as_str(),
                     version,
                     not_after = %a.not_after,
                     "audience definition admitted"
@@ -1250,6 +1278,7 @@ mod tests {
             rules: Vec::new(),
             max_ttl_seconds: 900,
             ca_ref: None,
+            key_exchange: mediatore_policy::types::KeyExchange::HybridFirst,
         }
     }
 
@@ -1578,6 +1607,65 @@ mod tests {
         assert_eq!(
             differences(&shape_of(&plain.definition), &shape_of_audience(&plain)),
             Vec::<&str>::new()
+        );
+    }
+
+    /// A definition signed `keyExchange: hybrid-only` (notaio ADR-0034), placed at `placement`.
+    fn hybrid_only(placement: Placement) -> AudienceDefinition {
+        let mut d = definition("a.example.com:443");
+        d.credential.placement = placement;
+        d.key_exchange = mediatore_policy::types::KeyExchange::HybridOnly;
+        d
+    }
+
+    #[test]
+    fn a_hybrid_only_definition_is_admitted_through_the_proxy_and_refused_at_the_gateway() {
+        use mediatore_policy::types::KeyExchange;
+        // ADR-0089 decision 2: the signed setting is kept on the admitted definition.
+        let a = audience_of(
+            &payload("team-a", "a", hybrid_only(Placement::Proxy)),
+            PLATFORM,
+        )
+        .unwrap();
+        assert_eq!(a.definition.key_exchange, KeyExchange::HybridOnly);
+        // Decision 3: the gateway's Envoy originates a gateway-placed audience's upstream TLS
+        // with a classical fallback, so the pair is never served.
+        let r = audience_of(
+            &payload("team-a", "a", hybrid_only(Placement::Gateway)),
+            PLATFORM,
+        )
+        .unwrap_err();
+        assert_eq!(r.code(), "NotBuilt", "{r}");
+        assert!(r.to_string().contains("hybrid-only"), "{r}");
+        assert!(r.to_string().contains("gateway placement"), "{r}");
+        // Unset, the gateway placement is admitted as before.
+        let plain = audience_of(
+            &payload("team-a", "a", definition("a.example.com:443")),
+            PLATFORM,
+        )
+        .unwrap();
+        assert_eq!(plain.definition.key_exchange, KeyExchange::HybridFirst);
+    }
+
+    #[test]
+    fn the_shadow_comparison_names_a_key_exchange_the_file_and_the_bundle_disagree_on() {
+        // ADR-0089 decision 7.
+        let only = audience_of(
+            &payload("team-a", "a", hybrid_only(Placement::Proxy)),
+            PLATFORM,
+        )
+        .unwrap();
+        let same = shape_of(&only.definition);
+        assert_eq!(same.key_exchange, "hybrid-only");
+        assert_eq!(
+            differences(&same, &shape_of_audience(&only)),
+            Vec::<&str>::new()
+        );
+        let file_first = shape_of(&only.definition).with_hybrid_only(false);
+        assert_eq!(file_first.key_exchange, "hybrid-first");
+        assert_eq!(
+            differences(&file_first, &shape_of_audience(&only)),
+            vec!["key_exchange"]
         );
     }
 

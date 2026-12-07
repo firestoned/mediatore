@@ -1045,6 +1045,40 @@ spec:
     - { method: GET, path: "/v2/**" }
     - { method: HEAD, path: "/v2/**" }
   maxTtlSeconds: 300
+---
+# notaio ADR-0034 (v0.15.0), mediatore ADR-0089: an upstream reached post-quantum only, signed
+# under audience-bundle/v3. Through the proxy it is admitted; at the gateway it is not taken.
+apiVersion: sandbox.firestoned.io/v1alpha2
+kind: SandboxAudience
+metadata:
+  name: e2e-pq
+  namespace: $NS
+spec:
+  credential:
+    backend: none
+    placement: proxy
+  endpoints: ["pq.$NS.svc.cluster.local:443"]
+  rules: []
+  maxTtlSeconds: 300
+  keyExchange: hybrid-only
+---
+apiVersion: sandbox.firestoned.io/v1alpha2
+kind: SandboxAudience
+metadata:
+  name: e2e-pq-gateway
+  namespace: $NS
+spec:
+  credential:
+    backend: secret
+    placement: gateway
+    format: bearer
+    source:
+      secretRef: { name: e2e-egress-token, tokenKey: token }
+  endpoints: ["pq-gateway.$NS.svc.cluster.local:443"]
+  rules:
+    - { method: GET, path: "/**" }
+  maxTtlSeconds: 300
+  keyExchange: hybrid-only
 YAML
   # Only now the switch: a policy granting e2e-egress needs its definition visible (notaio L027).
   "${K[@]}" -n notaio-system set env deployment/notaio NOTAIO_AUDIENCE_PLATFORM_NAMESPACE="$NSPLAT" >/dev/null
@@ -1053,12 +1087,18 @@ YAML
   wait_for "$TIMEOUT" "notaio's $NS/e2e-egress-audience" audience_published "$NS" e2e-egress
   wait_for "$TIMEOUT" "notaio's $NSPLAT/e2e-platform-audience" audience_published "$NSPLAT" e2e-platform
   wait_for "$TIMEOUT" "notaio's $NS/e2e-registry-audience" audience_published "$NS" e2e-registry
+  wait_for "$TIMEOUT" "notaio's $NS/e2e-pq-audience" audience_published "$NS" e2e-pq
+  wait_for "$TIMEOUT" "notaio's $NS/e2e-pq-gateway-audience" audience_published "$NS" e2e-pq-gateway
   audience_schema() { "${K[@]}" -n "$1" get configmap "$2-audience" -o jsonpath='{.data.audience\.dsse\.json}' | jq -r .payload | base64 -d | jq -r .schema; }
   [ "$(audience_schema "$NS" e2e-registry)" = "sandbox.firestoned.io/audience-bundle/v2" ] \
     || fail "the registry audience was not signed under audience-bundle/v2: $(audience_schema "$NS" e2e-registry)"
   [ "$(audience_schema "$NS" e2e-egress)" = "sandbox.firestoned.io/audience-bundle/v1" ] \
     || fail "the API audience did not stay audience-bundle/v1: $(audience_schema "$NS" e2e-egress)"
-  echo "notaio published the three audience bundles (e2e-registry under audience-bundle/v2, the API ones under v1); platform audience namespace $NSPLAT"
+  for pq in e2e-pq e2e-pq-gateway; do
+    [ "$(audience_schema "$NS" "$pq")" = "sandbox.firestoned.io/audience-bundle/v3" ] \
+      || fail "$pq (keyExchange: hybrid-only) was not signed under audience-bundle/v3: $(audience_schema "$NS" "$pq")"
+  done
+  echo "notaio published the five audience bundles (e2e-registry under audience-bundle/v2, the API ones under v1, the two keyExchange: hybrid-only ones under v3); platform audience namespace $NSPLAT"
 
   say "ADR-0055: the broker restarted once into policy.audience_definitions.mode: bundles, audiences[] removed"
   AUD_CFG=$(cat <<CFG
@@ -1081,6 +1121,15 @@ CFG
   wait_for "$TIMEOUT" "the registry definition admitted" log_has "audience definition admitted" "audience=e2e-registry"
   broker_logs | grep -F "audience definition admitted" | grep -F "audience=e2e-registry" | grep -qF "role=registry" || fail "e2e-registry was not admitted as a registry"
   broker_logs | grep -F "audience definition admitted" | grep -F "audience=e2e-egress" | grep -qF "role=api" || fail "e2e-egress was not admitted as an API audience"
+  # ADR-0089 decisions 2 and 3: the signed key exchange is read, and refused where the gateway's
+  # Envoy would originate the upstream TLS.
+  wait_for "$TIMEOUT" "the hybrid-only definition admitted" log_has "audience definition admitted" "audience=e2e-pq "
+  broker_logs | grep -F "audience definition admitted" | grep -F "audience=e2e-pq " | grep -qF "key_exchange=hybrid-only" || fail "e2e-pq was not admitted as hybrid-only"
+  broker_logs | grep -F "audience definition admitted" | grep -F "audience=e2e-egress" | grep -qF "key_exchange=hybrid-first" || fail "e2e-egress was not admitted as hybrid-first"
+  wait_for "$TIMEOUT" "the hybrid-only gateway definition not taken" log_has "audience definition not taken" "audience=e2e-pq-gateway"
+  broker_logs | grep -F "audience definition not taken" | grep -F "audience=e2e-pq-gateway" | grep -qF "NotBuilt" || fail "e2e-pq-gateway was not refused as NotBuilt"
+  broker_logs | grep -F "audience definition admitted" | grep -qF "audience=e2e-pq-gateway" && fail "e2e-pq-gateway was admitted"
+  echo "the broker admitted e2e-pq as hybrid-only and refused e2e-pq-gateway (NotBuilt), ADR-0089"
   wait_for "$TIMEOUT" "the team Secret read" log_has "audience credential read (ADR-0055)" "audience=e2e-egress"
   wait_for "$TIMEOUT" "the platform credential read from OpenBao KV" log_has "audience credential read (ADR-0055)" "audience=e2e-platform"
   broker_logs | grep -qF "$TEAM_V1" && fail "the broker logged the team credential"

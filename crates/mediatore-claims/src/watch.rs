@@ -3656,6 +3656,7 @@ mod tests {
                 rules: Vec::new(),
                 max_ttl_seconds: 300,
                 ca_ref: None,
+                key_exchange: mediatore_policy::types::KeyExchange::HybridFirst,
             }
         }
 

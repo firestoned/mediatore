@@ -51,6 +51,8 @@ pub struct CatalogView {
     ca_withheld: BTreeSet<String>,
     /// The audiences signed `traps: {body: skip}` (notaio ADR-0029, ADR-0069 decision 6).
     body_skip: BTreeSet<String>,
+    /// The audiences signed `keyExchange: hybrid-only` (notaio ADR-0034, ADR-0089 decision 2).
+    hybrid_only: BTreeSet<String>,
 }
 
 fn header_of(a: &Audience) -> String {
@@ -114,6 +116,11 @@ impl CatalogView {
         }
         if a.skips_body {
             self.body_skip.insert(name.clone());
+        }
+        // ADR-0089 decision 2. `audience_of` has refused the pair with gateway placement
+        // (decision 3), so every audience recorded here is placed by the proxy.
+        if a.definition.key_exchange.is_hybrid_only() {
+            self.hybrid_only.insert(name.clone());
         }
         // ADR-0084 decision 4: never a route without its CA, which would be the public roots.
         if a.definition.ca_ref.is_some() {
@@ -379,12 +386,15 @@ impl AudienceView<'_> {
     }
 
     /// How the egress proxy negotiates the TLS key exchange with its endpoints (roadmap 19,
-    /// register row K-2): the file's `key_exchange`. A bundle's audience definition (notaio's
-    /// schema) has no such field, so every catalog audience is `hybrid-first`.
+    /// register row K-2): the file's `key_exchange`, or under `bundles` the signed definition's
+    /// `keyExchange` (notaio ADR-0034, ADR-0089 decision 2).
     #[must_use]
     pub fn key_exchange(&self, audience: &str) -> mediatore_proto::tls::KeyExchange {
         match &self.source {
             Source::File(st) => st.key_exchanges.get(audience).copied().unwrap_or_default(),
+            Source::Catalog(v) if v.hybrid_only.contains(audience) => {
+                mediatore_proto::tls::KeyExchange::HybridOnly
+            }
             Source::Catalog(_) => mediatore_proto::tls::KeyExchange::HybridFirst,
         }
     }

@@ -2876,7 +2876,7 @@ fn handed(st: &AppState, rec: &ClaimRecord) -> (Vec<Endpoint>, Vec<Route>) {
     let audience_endpoints = audience_egress(st, rec);
     let direct = served_direct_egress(st, rec, &audience_endpoints);
     let mut egress = audience_endpoints;
-    egress.extend(direct.iter().cloned());
+    egress.extend(direct.iter().map(|(e, _)| e.clone()));
     // A registry audience's endpoints are the puller's, never the workload's (ADR-0063 decision 5): the jail's
     // destinations leave them out, and their routes are pull-only.
     let pull = pull_endpoints(st, rec);
@@ -2931,14 +2931,14 @@ fn handed(st: &AppState, rec: &ClaimRecord) -> (Vec<Endpoint>, Vec<Route>) {
             // there; every other route is placed by the proxy.
             inject_port: view.inject(a).is_some().then_some(st.inject_port).flatten(),
             pull_only: view.is_registry(a),
-            // Roadmap 19, register row K-2: the file's `key_exchange`; `hybrid-first` from a
-            // bundle, whose audience definition has no such field.
+            // Roadmap 19, register row K-2: the file's `key_exchange`, or the bundle's signed
+            // `keyExchange` (ADR-0089 decision 2).
             key_exchange: view.key_exchange(a),
         })
-        .chain(direct.into_iter().map(|e| Route {
-            // A policy bundle's direct egress: notaio's schema has no key exchange field, so
-            // `hybrid-first` (roadmap 19, register row K-2).
-            key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
+        .chain(direct.into_iter().map(|(e, key_exchange)| Route {
+            // A policy bundle's direct egress: the entry's signed `keyExchange` (ADR-0089
+            // decision 4).
+            key_exchange,
             traps_body: mediatore_proto::trip::TrapsBody::Match,
             audience: None,
             endpoint: e,
@@ -3158,7 +3158,7 @@ fn claims_bundle(
 fn egress_of(st: &AppState, rec: &ClaimRecord) -> Vec<Endpoint> {
     let mut egress = audience_egress(st, rec);
     let direct = served_direct_egress(st, rec, &egress);
-    egress.extend(direct);
+    egress.extend(direct.into_iter().map(|(e, _)| e));
     // A policy's direct egress must not bring a placed host back into the tunnel list.
     let placed = placed_endpoints(st, rec);
     egress.retain(|e| !placed.contains(e));
@@ -3172,7 +3172,11 @@ fn egress_of(st: &AppState, rec: &ClaimRecord) -> Vec<Endpoint> {
 /// audience's, sorted; in `shadow`, none, with the log line saying what enforce would add.
 /// Empty without a `policy` section, a policy on the record or a usable bundle
 /// ([`claims_bundle`]: one signed for a namespace outside the record's sources is not).
-fn served_direct_egress(st: &AppState, rec: &ClaimRecord, audience: &[Endpoint]) -> Vec<Endpoint> {
+fn served_direct_egress(
+    st: &AppState,
+    rec: &ClaimRecord,
+    audience: &[Endpoint],
+) -> Vec<(Endpoint, mediatore_proto::tls::KeyExchange)> {
     let Some(pe) = st.policy_egress.as_ref() else {
         return vec![];
     };
@@ -3186,10 +3190,19 @@ fn served_direct_egress(st: &AppState, rec: &ClaimRecord, audience: &[Endpoint])
     for n in &direct.not_served {
         tracing::debug!(claim_uid = %rec.uid, policy_uid = uid, endpoint = %n.endpoint, reason = n.reason, "direct egress not served");
     }
-    let added: Vec<Endpoint> = direct
+    let added: Vec<(Endpoint, mediatore_proto::tls::KeyExchange)> = direct
         .served
         .into_iter()
         .filter(|e| !audience.contains(e))
+        .map(|e| {
+            // ADR-0089 decision 4: the entry's signed `keyExchange`.
+            let kx = if direct.hybrid_only.contains(&e) {
+                mediatore_proto::tls::KeyExchange::HybridOnly
+            } else {
+                mediatore_proto::tls::KeyExchange::HybridFirst
+            };
+            (e, kx)
+        })
         .collect();
     match pe.mode {
         mediatore_claims::policy::EgressMode::Enforce => added,
@@ -3199,7 +3212,7 @@ fn served_direct_egress(st: &AppState, rec: &ClaimRecord, audience: &[Endpoint])
                     claim_uid = %rec.uid,
                     policy_uid = uid,
                     bundle_version = bundle.meta.version,
-                    would_add = %added.iter().map(ToString::to_string).collect::<Vec<_>>().join(","),
+                    would_add = %added.iter().map(|(e, _)| e.to_string()).collect::<Vec<_>>().join(","),
                     "policy.egress is shadow: direct egress not served"
                 );
             }
@@ -5446,6 +5459,18 @@ mod tests {
         direct: Option<&[&str]>,
         mode: mediatore_claims::policy::EgressMode,
     ) -> (PolicyEgress, String) {
+        let direct: Option<Vec<(&str, bool)>> =
+            direct.map(|d| d.iter().map(|e| (*e, false)).collect());
+        bundle_shaped_kx(audiences, direct.as_deref(), mode).await
+    }
+
+    /// [`bundle_shaped`], each direct entry `(endpoint, hybrid_only)`: signed `keyExchange:
+    /// hybrid-only` when `true` (notaio ADR-0034, ADR-0089 decision 4).
+    async fn bundle_shaped_kx(
+        audiences: &[&str],
+        direct: Option<&[(&str, bool)]>,
+        mode: mediatore_claims::policy::EgressMode,
+    ) -> (PolicyEgress, String) {
         let now = Timestamp::now();
         let base = mediatore_testkit::policy::fresh_bundle(now, 1).payload;
         let mut content = base.content.clone();
@@ -5455,10 +5480,15 @@ mod tests {
         if let Some(direct) = direct {
             content.egress = direct
                 .iter()
-                .map(|endpoint| {
+                .map(|(endpoint, hybrid_only)| {
                     mediatore_policy::types::EgressRule {
                         endpoint: (*endpoint).into(),
                         rules: vec![],
+                        key_exchange: if *hybrid_only {
+                            mediatore_policy::types::KeyExchange::HybridOnly
+                        } else {
+                            mediatore_policy::types::KeyExchange::HybridFirst
+                        },
                     }
                     .into()
                 })
@@ -8287,6 +8317,62 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_direct_entry_signed_hybrid_only_is_a_hybrid_only_route_withheld_from_an_old_guest()
+         {
+            use mediatore_proto::tls::KeyExchange;
+            // ADR-0089 decision 4: the entry's signed `keyExchange` is its direct route's; the
+            // gateway's list is unchanged.
+            let (pe, uid) = bundle_shaped_kx(
+                &["internal-git"],
+                Some(&[(POLICY_DIRECT, true)]),
+                EgressMode::Enforce,
+            )
+            .await;
+            let mut st = base_state();
+            st.policy_egress = Some(PolicyEgress {
+                sources: sandboxes_draw_from(POLICY_NS),
+                ..pe
+            });
+            let st: Shared = Arc::new(st);
+            let mut rec = claim(&[], None);
+            rec.policy_uid = Some(uid);
+            let rec = stored(&st, rec).await;
+            assert_eq!(tunnels(&st, &rec).await, [POLICY_DIRECT]);
+            let (egress, routes) = handed(&st, &rec);
+            let direct: Endpoint = POLICY_DIRECT.parse().unwrap();
+            let route = routes
+                .iter()
+                .find(|r| r.endpoint == direct)
+                .expect("the direct route");
+            assert_eq!(route.audience, None);
+            assert_eq!(route.key_exchange, KeyExchange::HybridOnly);
+            // Decision 5: ADR-0088 withholds it, and its endpoint, from a guest that does not
+            // declare `key_exchange`, as it does a file audience's.
+            let (egress, routes) = withhold_undeclared(&rec, &HeaderMap::new(), egress, routes);
+            assert!(routes.iter().all(|r| r.endpoint != direct), "{routes:?}");
+            assert!(!egress.contains(&direct), "{egress:?}");
+            // Unset, the same entry is `hybrid-first`.
+            let (pe, uid) = bundle_shaped_kx(
+                &["internal-git"],
+                Some(&[(POLICY_DIRECT, false)]),
+                EgressMode::Enforce,
+            )
+            .await;
+            let mut st = base_state();
+            st.policy_egress = Some(PolicyEgress {
+                sources: sandboxes_draw_from(POLICY_NS),
+                ..pe
+            });
+            let st: Shared = Arc::new(st);
+            let mut rec = claim(&[], None);
+            rec.policy_uid = Some(uid);
+            let rec = stored(&st, rec).await;
+            let (_, routes) = handed(&st, &rec);
+            let route = routes.iter().find(|r| r.endpoint == direct).unwrap();
+            assert_eq!(route.key_exchange, KeyExchange::HybridFirst);
+        }
+
+        #[tokio::test]
         async fn a_mapped_policy_namespace_serves_its_direct_egress_under_enforce() {
             let (st, rec) = serving(EgressMode::Enforce, sandboxes_draw_from(POLICY_NS)).await;
             assert_eq!(tunnels(&st, &rec).await, [POLICY_DIRECT]);
@@ -9582,6 +9668,7 @@ mod tests {
                 }],
                 max_ttl_seconds: 120,
                 ca_ref: None,
+                key_exchange: mediatore_policy::types::KeyExchange::HybridFirst,
             }
         }
 
@@ -9698,16 +9785,41 @@ mod tests {
 
             /// The routes `GET /v1/me` hands the pool VM `ek` for its claim.
             async fn routes(&self, ek: &str) -> Vec<Route> {
-                let (status, body, _) = call(
+                self.routes_declaring(ek, None).await
+            }
+
+            /// [`Self::routes`], the request listing `fields` in `Mediatore-Route-Fields`
+            /// (ADR-0088) when given.
+            async fn routes_declaring(&self, ek: &str, fields: Option<&str>) -> Vec<Route> {
+                let headers: Vec<(&str, &str)> = fields
+                    .map(|v| (mediatore_proto::ROUTE_FIELDS_HEADER, v))
+                    .into_iter()
+                    .collect();
+                let (status, body, _) = call_with(
                     &self.st,
                     "GET",
                     "/v1/me",
                     Some(&self.st.naming.node_id(ek)),
+                    &headers,
                     serde_json::Value::Null,
                 )
                 .await;
                 assert_eq!(status, StatusCode::OK, "{body}");
                 serde_json::from_value::<Me>(body).unwrap().routes
+            }
+
+            /// `d` signed at `version` and applied, its outcome returned.
+            async fn apply(
+                &self,
+                ns: &str,
+                name: &str,
+                version: u64,
+                d: AudienceDefinition,
+            ) -> mediatore_claims::audience::AudienceOutcome {
+                let a = signed_audience_pinned(Timestamp::now(), version, ns, name, d, None);
+                self.reflector
+                    .applied(&audience_configmap(ns, name, &a.envelope))
+                    .await
             }
         }
 
@@ -9838,6 +9950,113 @@ mod tests {
                 rig.st.view("team-b").traps_body("model"),
                 mediatore_proto::trip::TrapsBody::Match
             );
+        }
+
+        #[tokio::test]
+        async fn a_bundle_audience_signed_hybrid_only_is_routed_hybrid_only_to_a_declaring_guest() {
+            use mediatore_proto::tls::KeyExchange;
+            // ADR-0089 decision 2: under `bundles` the key exchange is the signed definition's.
+            capture_logs();
+            let rig = Rig::new();
+            let mut model = def(B::None, P::Proxy, "model.example:443");
+            model.key_exchange = mediatore_policy::types::KeyExchange::HybridOnly;
+            rig.define("team-a", "model", model).await;
+            rig.define(
+                "team-a",
+                "plain",
+                def(B::None, P::Proxy, "plain.example:443"),
+            )
+            .await;
+            rig.refresh().await;
+            let view = rig.st.view("team-a");
+            assert_eq!(view.key_exchange("model"), KeyExchange::HybridOnly);
+            assert_eq!(view.key_exchange("plain"), KeyExchange::HybridFirst);
+            // The admission line says which, so an operator (and the kind tier) can read it.
+            let logs = captured();
+            let admitted = |a: &str| {
+                logs.lines()
+                    .find(|l| {
+                        l.contains("audience definition admitted")
+                            && l.contains(&format!("audience={a} "))
+                    })
+                    .unwrap_or_else(|| panic!("no admission line for {a}: {logs}"))
+                    .to_owned()
+            };
+            assert!(admitted("model").contains("key_exchange=hybrid-only"));
+            assert!(admitted("plain").contains("key_exchange=hybrid-first"));
+            rig.st
+                .store
+                .put_node(NodeRecord {
+                    ek_hash: "ek1".into(),
+                    node_id: rig.st.naming.agent_id("ek1"),
+                    dmi_uuid: Uuid::new_v4(),
+                    hostname: "pool-1".into(),
+                    provider: None,
+                    banned: false,
+                    registered_at: Timestamp::now(),
+                })
+                .await
+                .unwrap();
+            stored(
+                &rig.st,
+                claim_in(
+                    "team-a",
+                    &["model", "plain"],
+                    Some(rig.st.naming.agent_id("ek1")),
+                ),
+            )
+            .await;
+            let of = |routes: &[Route], a: &str| {
+                routes
+                    .iter()
+                    .find(|r| r.audience.as_deref() == Some(a))
+                    .map(|r| r.key_exchange)
+            };
+            let declared = rig
+                .routes_declaring("ek1", Some(mediatore_proto::ROUTE_FIELDS_ENFORCED))
+                .await;
+            assert_eq!(of(&declared, "model"), Some(KeyExchange::HybridOnly));
+            assert_eq!(of(&declared, "plain"), Some(KeyExchange::HybridFirst));
+            // Decision 5: withheld from a guest that does not declare the field (ADR-0088).
+            let undeclared = rig.routes("ek1").await;
+            assert_eq!(of(&undeclared, "model"), None, "withheld");
+            assert_eq!(of(&undeclared, "plain"), Some(KeyExchange::HybridFirst));
+        }
+
+        #[tokio::test]
+        async fn a_bundle_audience_signed_hybrid_only_with_gateway_placement_is_withdrawn() {
+            // ADR-0089 decision 3: inadmissible, and the version held before is withdrawn rather
+            // than left serving with the inject Envoy's classical fallback.
+            let rig = Rig::new();
+            let first = rig
+                .apply(
+                    "team-a",
+                    "git",
+                    1,
+                    def(B::Secret, P::Gateway, "git.example:443"),
+                )
+                .await;
+            assert!(
+                matches!(
+                    first,
+                    mediatore_claims::audience::AudienceOutcome::Admitted { .. }
+                ),
+                "{first:?}"
+            );
+            rig.refresh().await;
+            assert!(rig.st.view("team-a").exists("git"));
+            let mut only = def(B::Secret, P::Gateway, "git.example:443");
+            only.key_exchange = mediatore_policy::types::KeyExchange::HybridOnly;
+            let second = rig.apply("team-a", "git", 2, only).await;
+            assert!(
+                !matches!(
+                    second,
+                    mediatore_claims::audience::AudienceOutcome::Admitted { .. }
+                ),
+                "{second:?}"
+            );
+            rig.refresh().await;
+            assert!(!rig.st.view("team-a").exists("git"), "withdrawn");
         }
 
         #[tokio::test]

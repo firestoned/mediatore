@@ -747,6 +747,15 @@ mod tests {
             "v4-refused-without-subjects",
             "v4-refused-null-member",
             "v4-refused-unmodelled-member",
+            // notaio v0.15.0 (its ADR-0034 decision 9, mediatore ADR-0089): the signed key
+            // exchange of an egress entry, under bundle v5 only.
+            "v5-accepted-key-exchange-hybrid-only",
+            "v4-accepted-key-exchange-absent",
+            "v5-refused-key-exchange-unknown",
+            "v5-refused-key-exchange-hybrid-first-written",
+            "v4-refused-key-exchange-under-v4",
+            "v5-refused-without-key-exchange",
+            "v5-refused-v5-under-v4-type",
         ] {
             assert!(names.contains(&name), "no vector {name}");
         }
@@ -754,17 +763,23 @@ mod tests {
         assert!(failed.is_empty(), "{failed:#?}");
     }
 
-    /// The payload of every vector notaio accepts has the shape of the kit's JSON Schema
-    /// (`bundle-v4.schema.json`): the members the schema requires, `subjects` among them,
+    /// The payload of every vector notaio accepts has the shape of the kit's JSON Schema for its
+    /// own schema (`bundle-v4.schema.json`, or `bundle-v5.schema.json` for an egress entry signed
+    /// `keyExchange`, notaio ADR-0034): the members the schema requires, `subjects` among them,
     /// nothing it does not model, and the schema string it pins. A structural check, not a
     /// validator: the verdicts above are what decide admission.
     #[test]
     fn every_accepted_vector_has_the_shape_of_its_schema() {
         use base64::Engine as _;
-        use sandboxpolicy_bundle::SCHEMA_V4;
+        use sandboxpolicy_bundle::{SCHEMA_V4, SCHEMA_V5};
 
-        let kit: serde_json::Value = serde_json::from_str(conformance::PAYLOAD_SCHEMA_JSON)
-            .expect("the kit's schema parses");
+        let kit_of = |json: &str| -> serde_json::Value {
+            serde_json::from_str(json).expect("the kit's schema parses")
+        };
+        let (v4, v5) = (
+            kit_of(conformance::PAYLOAD_SCHEMA_V4_JSON),
+            kit_of(conformance::PAYLOAD_SCHEMA_V5_JSON),
+        );
         let names = |v: &serde_json::Value| -> Vec<String> {
             v.as_array()
                 .expect("a list of names")
@@ -773,6 +788,7 @@ mod tests {
                 .collect()
         };
         let mut seen = 0_usize;
+        let mut seen_v5 = 0_usize;
         for v in &suite().vectors {
             if !matches!(v.expect, Expect::Accepted { .. }) {
                 continue;
@@ -780,9 +796,15 @@ mod tests {
             seen += 1;
             let bytes = STANDARD.decode(&v.envelope.payload).expect("base64");
             let payload: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON");
-            assert_eq!(payload["schema"], SCHEMA_V4, "{}", v.name);
+            let (kit, schema) = if payload["schema"] == SCHEMA_V5 {
+                seen_v5 += 1;
+                (&v5, SCHEMA_V5)
+            } else {
+                assert_eq!(payload["schema"], SCHEMA_V4, "{}", v.name);
+                (&v4, SCHEMA_V4)
+            };
             if let Some(pinned) = kit["properties"]["schema"].get("const") {
-                assert_eq!(pinned, SCHEMA_V4, "{}", v.name);
+                assert_eq!(pinned, schema, "{}", v.name);
             }
             for required in names(&kit["required"]) {
                 assert!(payload.get(&required).is_some(), "{}: {required}", v.name);
@@ -799,7 +821,15 @@ mod tests {
             }
         }
         assert!(seen >= 5, "accepted vectors: {seen}");
-        assert!(names(&kit["$defs"]["BundleContent"]["required"]).contains(&"subjects".to_owned()));
+        assert!(
+            seen_v5 >= 1,
+            "an accepted bundle v5 vector (notaio v0.15.0)"
+        );
+        for kit in [&v4, &v5] {
+            assert!(
+                names(&kit["$defs"]["BundleContent"]["required"]).contains(&"subjects".to_owned())
+            );
+        }
     }
 
     #[tokio::test]
@@ -947,10 +977,20 @@ mod tests {
         );
         // notaio v0.9.1 (its ADR-0022 decision 3): a registry definition is accepted under
         // `audience-bundle/v2` only, and a schema that disagrees with the role is refused.
+        // notaio v0.15.0 (its ADR-0034 decision 9, mediatore ADR-0089): `keyExchange:
+        // hybrid-only` under `audience-bundle/v3` only, either role.
         for (name, accepted) in [
             ("accepted-registry-v2", true),
             ("refused-v1-with-role", false),
             ("refused-v2-without-role", false),
+            ("accepted-key-exchange-hybrid-only-v3", true),
+            ("accepted-registry-key-exchange-hybrid-only-v3", true),
+            ("accepted-key-exchange-absent", true),
+            ("refused-key-exchange-unknown", false),
+            ("refused-key-exchange-hybrid-first-written", false),
+            ("refused-v1-with-key-exchange", false),
+            ("refused-v2-with-key-exchange", false),
+            ("refused-v3-without-key-exchange", false),
         ] {
             let v = suite
                 .vectors
