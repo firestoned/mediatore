@@ -1163,7 +1163,7 @@
       },
       "protocol": "HTTPS",
       "metadata": {
-        "key-exchange": "hybrid-first, classical fallback; hybrid-only per file audience (audiences[].key_exchange, carried as Route.key_exchange and withheld from a guest whose GET /v1/me does not list key_exchange in Mediatore-Route-Fields, ADR-0088; not settable for bundle audiences or a policy's direct egress); TLS 1.3 unless MEDIATORE_EGRESS_MIN_TLS=1.2 (logged as classical)",
+        "key-exchange": "hybrid-first, classical fallback; hybrid-only per file audience (audiences[].key_exchange), per bundle audience and per policy direct egress entry (notaio's signed keyExchange, ADR-0089), carried as Route.key_exchange and withheld from a guest whose GET /v1/me does not list key_exchange in Mediatore-Route-Fields (ADR-0088); TLS 1.3 unless MEDIATORE_EGRESS_MIN_TLS=1.2 (logged as classical)",
         "signature": "the downstream's certificate (Mozilla roots or ca_file)",
         "pqc-register": [
           "K-2",
@@ -1302,7 +1302,7 @@
       },
       "protocol": "HTTPS",
       "metadata": {
-        "key-exchange": "TLS 1.3, Envoy offers the hybrid first, classical fallback (the far end chooses); hybrid-only cannot be set here and is refused at start for an inject: gateway audience",
+        "key-exchange": "TLS 1.3, Envoy offers the hybrid first, classical fallback (the far end chooses); hybrid-only cannot be set here: refused at start for a file inject: gateway audience, and a bundle audience signed hybrid-only with gateway placement is inadmissible (ADR-0089 decision 3)",
         "signature": "the audience's certificate",
         "pqc-register": [
           "K-2",

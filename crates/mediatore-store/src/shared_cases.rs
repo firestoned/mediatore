@@ -194,6 +194,8 @@ pub async fn what_the_guest_rendered_and_the_follow_verdict_survive_a_write(f: &
                 method: "GET".into(),
                 path: "/repos/**".into(),
             }],
+            // ADR-0089 decision 6: the key exchange survives the write too.
+            key_exchange: mediatore_proto::tls::KeyExchange::HybridOnly,
         }],
         egress: vec!["git.example.com:443".parse().unwrap()],
     };

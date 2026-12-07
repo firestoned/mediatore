@@ -268,6 +268,7 @@ nav:
       - "ADR-0086: Telemetry exported over OTLP/HTTP on the broker's SVID, a closed schema, off by default": adr/0086-telemetry-exported-over-otlp-http-on-the-brokers-svid-a-closed-schema-off-by-default.md
       - "ADR-0087: Post-quantum cryptography: the hybrid key exchange where both ends are ours, ML-DSA signatures, one register": adr/0087-post-quantum-cryptography-the-hybrid-where-both-ends-are-ours-ml-dsa-signatures-one-register.md
       - "ADR-0088: A guest declares the route fields it enforces, and a hybrid-only route is withheld from one that does not": adr/0088-a-guest-declares-the-route-fields-it-enforces-and-a-hybrid-only-route-is-withheld-from-one-that-does-not.md
+      - "ADR-0089: The key exchange notaio signs is read from audience and policy bundles": adr/0089-the-key-exchange-notaio-signs-is-read-from-audience-and-policy-bundles.md
   - Security:
       - Threat model: security/threat-model.md
       - NIST AI 800-1 crosswalk: security/nist-ai-800-1.md

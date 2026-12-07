@@ -704,6 +704,7 @@ mod tests {
             audience: Some(audience.into()),
             endpoint: endpoint(host, 443),
             rules: vec![],
+            key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
         };
         Rendered {
             bundle_version: 3,

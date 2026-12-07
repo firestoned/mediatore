@@ -426,8 +426,8 @@ policy:
   namespace and a claim's namespace have been listed after a start, the API answers `503
   audiences_not_synced` and the watcher holds the sandbox. A `secret` audience whose credential is
   not readable answers `503 credential_unavailable`. Not served yet, and refused when admitted
-  (`NotBuilt`): a `caRef` with `placement: gateway`, and an operator-held credential in `basic`
-  format.
+  (`NotBuilt`): a `caRef` with `placement: gateway`, `keyExchange: hybrid-only` with
+  `placement: gateway`, and an operator-held credential in `basic` format.
 - **An upstream on your own PKI** (`caRef`, notaio v0.10.0, more details [here](../adr/0084-a-bundle-audiences-ca-reference-is-read-live-and-pinned-on-its-route.md)):
   put the CA bundle in a ConfigMap in the audience's namespace, and set `spec.caSha256` on the
   `SandboxAudience` to the SHA-256 of its exact bytes
@@ -438,6 +438,15 @@ policy:
   leaves the audience with no route and `503 credential_unavailable`; it is never served against the
   public roots. To rotate the CA without a gap, put the new bundle under a second key, point the
   `SandboxAudience` at it with its digest, then remove the old key.
+- **An upstream reached post-quantum only** (`keyExchange: hybrid-only`, notaio v0.15.0, more
+  details [here](../adr/0089-the-key-exchange-notaio-signs-is-read-from-audience-and-policy-bundles.md)):
+  set it on the `SandboxAudience` spec, or on a `SandboxPolicy` `spec.egress[]` entry, and the
+  egress proxy offers that upstream X25519MLKEM768 alone and refuses one without ML-KEM, as
+  `audiences[].key_exchange` does in the file. A guest image that does not declare the field is
+  handed no route there (ADR-0088). Upgrade every broker that reads the bundle first: an older one
+  refuses the bundle (`audience-bundle/v3`, bundle v5), and the audience or policy is unavailable
+  there. Under `policy.follow: enforce` a running claim whose policy tightens an upstream to
+  `hybrid-only` is refused `policy_changed` at its next ask.
 
 An audience in the platform namespace is a platform audience, usable from every namespace; one in any
 other namespace is a team audience, usable only by claims in that namespace. The kind comes from the

@@ -175,15 +175,22 @@ or a classical group), `tls.server` and `tls.post_quantum`. Each outbound endpoi
 | An audience's upstreams | `audiences[].key_exchange`: carried on each of the audience's routes (`GET /v1/me`), the guest's egress proxy reaching those endpoints with the hybrid alone, through the route's own CA or the default trust, at TLS 1.3 whatever `MEDIATORE_EGRESS_MIN_TLS` says. A `role: registry` audience's pull through the proxy follows it too. Withheld from a guest that does not send `Mediatore-Route-Fields: key_exchange` (below) | at the request: the workload gets `502`; from an older guest, `404 no_route` |
 | The guest's direct pull (a pool without gateways) | `MEDIATORE_REGISTRY_KEY_EXCHANGE` (`--registry-key-exchange`) on the guest, beside `MEDIATORE_REGISTRY_CA` | at the pull: the claim ends `pull_failed` |
 
-`hybrid-only` needs an `https` URL for OpenBao and for an issuer. What does not take the setting,
-and keeps the logged fallback:
+`hybrid-only` needs an `https` URL for OpenBao and for an issuer.
 
-- an audience defined by a signed bundle (`policy.audience_definitions.mode: bundles`) and a
-  policy bundle's direct egress: notaio's bundle schema has no such field, so their routes are
-  `hybrid-first`;
-- an `inject: gateway` audience: its upstream TLS is originated by the gateway's Envoy, not by the
-  egress proxy, so `key_exchange: hybrid-only` on it is refused at start rather than promising what
-  nothing there enforces.
+An audience defined by a signed bundle (`policy.audience_definitions.mode: bundles`) and a policy
+bundle's direct egress take the setting from the bundle, not from this file: notaio v0.15.0 signs
+`keyExchange: hybrid-only` on a `SandboxAudience` and on a `SandboxPolicy` egress entry, and the
+broker carries it on their routes as it carries `audiences[].key_exchange`
+([ADR-0089](../adr/0089-the-key-exchange-notaio-signs-is-read-from-audience-and-policy-bundles.md)).
+Under `shadow` the comparison of the file with the bundle names a `key_exchange` the two disagree
+on. Every broker reading the bundle runs a release that reads the field before an author writes it:
+an older one refuses the bundle, and the audience or policy is unavailable there.
+
+What does not take the setting, and keeps the logged fallback: an `inject: gateway` audience. Its
+upstream TLS is originated by the gateway's Envoy, not by the egress proxy, so `key_exchange:
+hybrid-only` on it is refused at start, and a bundle audience signed `hybrid-only` with gateway
+placement is not taken (and one held before is withdrawn), rather than promising what nothing
+there enforces.
 
 `Route.key_exchange` is left off the wire when `hybrid-first`. A guest image older than ADR-0087
 does not know the field and would ignore it, so the broker hands a `hybrid-only` route only to a

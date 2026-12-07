@@ -441,6 +441,7 @@ mod tests {
             EgressRule {
                 endpoint: "pypi.org:443".into(),
                 rules: vec![],
+                key_exchange: mediatore_policy::types::KeyExchange::HybridFirst,
             }
             .into(),
         );
@@ -594,11 +595,13 @@ mod tests {
             EgressRule {
                 endpoint: "repo.home.example:443".into(),
                 rules: vec![],
+                key_exchange: mediatore_policy::types::KeyExchange::HybridFirst,
             }
             .into(),
             EgressRule {
                 endpoint: "192.0.2.7:443".into(),
                 rules: vec![],
+                key_exchange: mediatore_policy::types::KeyExchange::HybridFirst,
             }
             .into(),
         ];
@@ -636,11 +639,13 @@ mod tests {
             EgressRule {
                 endpoint: "pypi.org:443".into(),
                 rules: vec![],
+                key_exchange: mediatore_policy::types::KeyExchange::HybridFirst,
             }
             .into(),
             EgressRule {
                 endpoint: "192.0.2.7:443".into(),
                 rules: vec![],
+                key_exchange: mediatore_policy::types::KeyExchange::HybridFirst,
             }
             .into(),
         ];

@@ -978,6 +978,7 @@ async fn cache_with_direct_egress_in(
                 } else {
                     vec![]
                 },
+                key_exchange: mediatore_policy::types::KeyExchange::HybridFirst,
             }
             .into()
         })

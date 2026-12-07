@@ -104,6 +104,10 @@ pub struct DirectEgress {
     pub served: Vec<Endpoint>,
     /// Entries refused, in bundle order.
     pub not_served: Vec<NotServed>,
+    /// The served endpoints an entry signs `keyExchange: hybrid-only` (notaio ADR-0034,
+    /// ADR-0089 decision 4): the proxy offers them X25519MLKEM768 alone. Of two entries for one
+    /// endpoint, `hybrid-only` wins.
+    pub hybrid_only: std::collections::BTreeSet<Endpoint>,
 }
 
 /// Sort `bundle`'s direct `egress[]` (ADR-0030 decision 3). The gateway matches the CONNECT
@@ -135,6 +139,9 @@ pub fn direct_egress(bundle: &BundlePayload) -> DirectEgress {
             continue;
         }
         endpoint.host = endpoint.host.to_ascii_lowercase();
+        if entry.key_exchange.is_hybrid_only() {
+            out.hybrid_only.insert(endpoint.clone());
+        }
         out.served.push(endpoint);
     }
     out.served.sort();
@@ -1375,10 +1382,17 @@ mod tests {
     }
 
     fn bundle_with_egress(entries: &[(&str, bool)]) -> BundlePayload {
+        let entries: Vec<(&str, bool, bool)> =
+            entries.iter().map(|(e, r)| (*e, *r, false)).collect();
+        bundle_with_key_exchange(&entries)
+    }
+
+    /// `(endpoint, with_rules, hybrid_only)` per egress entry (notaio ADR-0034).
+    fn bundle_with_key_exchange(entries: &[(&str, bool, bool)]) -> BundlePayload {
         let mut b = mediatore_testkit::policy::fresh_bundle(Timestamp::now(), 1).payload;
         b.content.egress = entries
             .iter()
-            .map(|(endpoint, with_rules)| {
+            .map(|(endpoint, with_rules, hybrid_only)| {
                 mediatore_policy::types::EgressRule {
                     endpoint: (*endpoint).into(),
                     rules: if *with_rules {
@@ -1389,11 +1403,37 @@ mod tests {
                     } else {
                         vec![]
                     },
+                    key_exchange: if *hybrid_only {
+                        mediatore_policy::types::KeyExchange::HybridOnly
+                    } else {
+                        mediatore_policy::types::KeyExchange::HybridFirst
+                    },
                 }
                 .into()
             })
             .collect();
         b
+    }
+
+    #[test]
+    fn direct_egress_reports_the_served_endpoints_an_entry_signs_hybrid_only() {
+        // ADR-0089 decision 4: the signed `keyExchange` of an egress entry, on the endpoint it
+        // serves; of two entries for one endpoint, `hybrid-only` wins; an entry the gateway does
+        // not serve contributes nothing.
+        let b = bundle_with_key_exchange(&[
+            ("Model.Example:443", false, true),
+            ("plain.example:443", false, false),
+            ("twice.example:443", false, false),
+            ("twice.example:443", false, true),
+            ("ruled.example:443", true, true),
+            ("*.wild.example:443", false, true),
+        ]);
+        let d = direct_egress(&b);
+        let only: Vec<String> = d.hybrid_only.iter().map(ToString::to_string).collect();
+        assert_eq!(only, ["model.example:443", "twice.example:443"]);
+        assert!(d.hybrid_only.iter().all(|e| d.served.contains(e)));
+        let unset = direct_egress(&bundle_with_egress(&[("plain.example:443", false)]));
+        assert!(unset.hybrid_only.is_empty());
     }
 
     #[test]
@@ -1566,11 +1606,13 @@ mod tests {
         assert_eq!(e.ttl_cap, None);
     }
 
-    /// notaio v0.10.0 reads schema v4 and nothing else (its roadmap 05 phase 7): a bundle of
-    /// another schema, signed under a trusted key, is refused by the reflector with nothing
+    /// notaio v0.10.0 reads schema v4 and nothing else (its roadmap 05 phase 7), and v0.15.0 adds
+    /// v5 for an egress entry signed `keyExchange` (its ADR-0034, ADR-0089): a bundle of a schema
+    /// it does not write, signed under a trusted key, is refused by the reflector with nothing
     /// cached and no floor moved, whichever payload type it travels under; a v3 envelope, which
-    /// v0.9.x still admitted, is refused on its payload type before its signature is read. The
-    /// same bytes saying `v4` are admitted, so each refusal is the schema's alone.
+    /// v0.9.x still admitted, is refused on its payload type before its signature is read; and a
+    /// v5 payload with no entry signed `keyExchange` is refused as v4 content under the wrong
+    /// schema. The same bytes saying `v4` are admitted, so each refusal is the schema's alone.
     #[tokio::test]
     async fn a_bundle_of_a_schema_notaio_does_not_write_is_refused_and_moves_nothing() {
         use mediatore_testkit::policy::{bundle_configmap, signed_bundle_v4, signed_raw};
@@ -1595,17 +1637,25 @@ mod tests {
         );
         let object = format!("{}-bundle", policy.name);
         let mut payload = serde_json::to_value(&v4.payload).unwrap();
-        payload["schema"] = "sandbox.firestoned.io/bundle/v5".into();
-        let v5 = serde_json::to_vec(&payload).unwrap();
-        for (payload_type, code) in [
-            (PAYLOAD_TYPE_V4, "Schema"),
-            (PAYLOAD_TYPE_V3, "PayloadType"),
+        let relabelled = |payload: &mut serde_json::Value, schema: &str| {
+            payload["schema"] = schema.into();
+            serde_json::to_vec(payload).unwrap()
+        };
+        let v6 = relabelled(&mut payload, "sandbox.firestoned.io/bundle/v6");
+        let v5 = relabelled(&mut payload, sandboxpolicy_bundle::SCHEMA_V5);
+        for (payload_type, bytes, code) in [
+            (PAYLOAD_TYPE_V4, &v6, "Schema"),
+            (PAYLOAD_TYPE_V3, &v6, "PayloadType"),
             (
-                "application/vnd.firestoned.sandboxpolicy.bundle.v5+json",
+                "application/vnd.firestoned.sandboxpolicy.bundle.v6+json",
+                &v6,
                 "PayloadType",
             ),
+            // Under its own type, v5 content with no entry signed `keyExchange` (notaio's
+            // `v5-refused-without-key-exchange`).
+            (sandboxpolicy_bundle::PAYLOAD_TYPE_V5, &v5, "Schema"),
         ] {
-            let cm = bundle_configmap(&policy.namespace, &object, &signed_raw(payload_type, &v5));
+            let cm = bundle_configmap(&policy.namespace, &object, &signed_raw(payload_type, bytes));
             assert_eq!(
                 reflector.applied_at(&cm, now).await,
                 Outcome::Refused { code },

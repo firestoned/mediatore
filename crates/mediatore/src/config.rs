@@ -144,7 +144,7 @@ pub struct AudienceConfig {
     /// (roadmap 19, register row K-2): `hybrid-first` (the default) or `hybrid-only`, which
     /// refuses an upstream that does not negotiate X25519MLKEM768. Carried on the route. Refused
     /// with `inject: gateway`, whose upstream TLS the gateway originates. For the audiences of
-    /// this file; a bundle-defined audience has no such field and is `hybrid-first`.
+    /// this file; a bundle-defined audience carries notaio's signed `keyExchange` (ADR-0089).
     #[serde(default)]
     pub key_exchange: mediatore_proto::tls::KeyExchange,
 }
@@ -219,6 +219,7 @@ impl AudienceConfig {
             self.max_ttl,
         )
         .with_traps_body_skip(self.traps_body == TrapsBody::Skip)
+        .with_hybrid_only(self.key_exchange == mediatore_proto::tls::KeyExchange::HybridOnly)
     }
 
     /// The public headers placed beside the credential (`secret_extra_headers`, `extra_headers`).
@@ -5215,8 +5216,29 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
             }],
             max_ttl_seconds: 900,
             ca_ref: None,
+            key_exchange: mediatore_policy::types::KeyExchange::HybridFirst,
         };
         assert_eq!(differences(file, &shape_of(&signed)), Vec::<&str>::new());
+        // ADR-0089 decision 7: the file's `key_exchange` against the bundle's `keyExchange`.
+        let signed_only = AudienceDefinition {
+            key_exchange: mediatore_policy::types::KeyExchange::HybridOnly,
+            ..signed
+        };
+        assert_eq!(
+            differences(file, &shape_of(&signed_only)),
+            vec!["key_exchange"]
+        );
+        let cfg_only = Config::parse(
+            "trust_domain: sandbox.test\nissuers: []\nlisten: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }\ndev_mode: true\naudiences:\n  - name: anthropic\n    via: secret\n    secret_file: /s\n    secret_header: x-api-key\n    secret_extra_headers:\n      - { name: anthropic-version, value: \"2023-06-01\" }\n    egress: [\"api.anthropic.com:443\"]\n    rules:\n      - { method: POST, path: \"/v1/messages\" }\n    key_exchange: hybrid-only\n",
+        )
+        .unwrap();
+        assert_eq!(
+            differences(
+                &cfg_only.audience_shapes()["anthropic"],
+                &shape_of(&signed_only)
+            ),
+            Vec::<&str>::new()
+        );
     }
 
     /// notaio ADR-0022: a signed `role: registry` definition has the shape of the file's registry
@@ -5252,6 +5274,7 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
             }],
             max_ttl_seconds: 900,
             ca_ref: None,
+            key_exchange: mediatore_policy::types::KeyExchange::HybridFirst,
         };
         assert_eq!(
             differences(file, &shape_of(&signed(R::Registry))),

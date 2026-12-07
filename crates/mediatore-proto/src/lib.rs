@@ -305,6 +305,10 @@ pub struct RenderedRoute {
     /// The rules; empty admits every method and path.
     #[serde(default)]
     pub rules: Vec<EndpointRule>,
+    /// The key exchange the guest was handed for it (ADR-0089 decision 6). Written only when
+    /// `hybrid-only`; a record without it reads `hybrid-first`.
+    #[serde(default, skip_serializing_if = "tls::KeyExchange::is_hybrid_first")]
+    pub key_exchange: tls::KeyExchange,
 }
 
 /// Why a running claim is not served under its policy's current bundle (ADR-0061 decision 3).
@@ -1866,6 +1870,27 @@ fn word_ok(s: &str, max: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rendered_route_records_its_key_exchange_only_when_hybrid_only() {
+        // ADR-0089 decision 6: a record written before the field reads `hybrid-first`, what a
+        // guest was handed from a bundle then, and `hybrid-first` keeps a record's bytes as they
+        // were.
+        let old: RenderedRoute = serde_json::from_str(
+            r#"{"audience":"git","endpoint":{"host":"git.example.com","port":443}}"#,
+        )
+        .unwrap();
+        assert_eq!(old.key_exchange, tls::KeyExchange::HybridFirst);
+        let first = serde_json::to_value(&old).unwrap();
+        assert!(first.get("key_exchange").is_none(), "{first}");
+        let only = RenderedRoute {
+            key_exchange: tls::KeyExchange::HybridOnly,
+            ..old
+        };
+        let json = serde_json::to_value(&only).unwrap();
+        assert_eq!(json["key_exchange"], "hybrid-only");
+        assert_eq!(serde_json::from_value::<RenderedRoute>(json).unwrap(), only);
+    }
 
     #[test]
     fn the_route_fields_header_lists_a_field_only_by_its_exact_token() {
