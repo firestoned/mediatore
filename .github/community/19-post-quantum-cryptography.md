@@ -119,9 +119,10 @@ also has a row under its trust boundary in the threat model's §6.
       `hybrid-only` route (and its endpoint) from a request that does not list it, with a warning per claim naming the
       audience (`withhold_undeclared`, `crates/mediatore-api/src/lib.rs`; e2e
       `a_guest_that_does_not_declare_key_exchange_gets_no_route_to_a_hybrid_only_audience`).
-      What remains is in the register row: bundle audiences and a policy's direct egress (a notaio schema field
-      first), the gateway-placed upstream, and the legs that log no group (the kube client, the inject Envoy, the
-      bundle fetch's curl)
+      Bundle audiences and a policy's direct egress followed on 2026-12-06 with notaio's signed `keyExchange`
+      ([ADR-0089](../../docs/adr/0089-the-key-exchange-notaio-signs-is-read-from-audience-and-policy-bundles.md)).
+      What remains is in the register row: the gateway-placed upstream, and the legs that log no group (the kube
+      client, the inject Envoy, the bundle fetch's curl)
 - [x] **K-3.** `image/spire-bundle-fetch` (`--tlsv1.3 --curves X25519MLKEM768:X25519:P-256`) and the inject Envoy's
       upstream floor (`TLSv1_3`, the hybrid first) moved to TLS 1.3 on 2026-12-05; the `MEDIATORE_EGRESS_MIN_TLS=1.2`
       opt-in warns once at start that the route is classical
@@ -162,7 +163,7 @@ Depends on the ADR. No algorithm changes yet; the code stops assuming one.
 - [ ] **S-5.** Built 2026-12-05: the node certificate's key type is a parameter (`--key-type`,
       `MEDIATORE_NODE_CERT_KEY_TYPE`, `ec-p256` the default or `ec-p384`), and `crates/mediatore-spire/src/x509pop.rs`
       reads a host CA's type from its key and accepts EC P-256 and P-384 only: narrower than what `aws-lc-rs`
-      verifies, on purpose, since SPIRE 1.15.3's `x509pop` cannot use ML-DSA and banlieue's signer is P-256 only (the
+      verifies, on purpose, since SPIRE 1.15.5's `x509pop` cannot use ML-DSA and banlieue's signer is P-256 only (the
       host intermediate's type is banlieue's to choose). Open: `make kind-e2e-tpm` on the build host, owed before this
       is handed back
 - [x] The test kit's CAs take an algorithm everywhere, and `each_trust_domain!` runs every suite that builds a trust

@@ -179,7 +179,7 @@ impl Phantom {
         let mut bytes = [0u8; 32];
         aws_lc_rs::rand::fill(&mut bytes)
             .map_err(|_| anyhow::anyhow!("the random source failed"))?;
-        Ok(Self(hex::encode(bytes)))
+        Ok(Self(mediatore_proto::hex::encode(bytes)))
     }
 
     /// From its stored text (the file the guest wrote), trimmed; refuses an empty one.

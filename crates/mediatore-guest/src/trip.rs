@@ -3166,9 +3166,9 @@ table inet mediatore_sandbox {\n  chain output {\n    type filter hook output pr
                         mediatore_proto::trip::ProcessIdentity {
                             exe: "nc".into(),
                             origin: mediatore_proto::trip::ProcessOrigin::Image,
-                            sha256: Some(hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
-                                b"nc"
-                            ))),
+                            sha256: Some(mediatore_proto::hex::encode(
+                                <sha2::Sha256 as sha2::Digest>::digest(b"nc")
+                            )),
                             // No nsjail in this fake: no jail's namespace is known.
                             jail: false,
                         }

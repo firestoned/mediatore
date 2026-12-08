@@ -377,7 +377,7 @@ fn credential_fingerprint(head: &str) -> String {
         })
         .map_or_else(
             || "none".to_owned(),
-            |v| hex::encode(Sha256::digest(v.as_bytes()))[..16].to_owned(),
+            |v| mediatore_proto::hex::encode(Sha256::digest(v.as_bytes()))[..16].to_owned(),
         )
 }
 

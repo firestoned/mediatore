@@ -121,7 +121,6 @@ p256         = "0.14"
 base64       = "0.23"
 security-framework = "3"
 sha2         = "0.11"
-hex          = "0.4"
 # The workload rootfs (ADR-0021): OCI layers are tar, gzip-compressed or not; flate2's Rust
 # back end (miniz_oxide), no C.
 tar          = "0.4"
@@ -181,8 +180,7 @@ aho-corasick     = "1"
 percent-encoding = "2"
 crc32fast        = "1"
 
-# test-only (mock API server for the kube entry manager; test CA for SVIDs)
-tower-test     = "0.4"
+# test-only (test CA for SVIDs)
 # Test CA for SVIDs; also shipped since ADR-0049's amendment of 2026-11-24, in the guest's
 # node-cert role (its key and CSR), on the aws-lc-rs provider like everything else.
 rcgen          = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }

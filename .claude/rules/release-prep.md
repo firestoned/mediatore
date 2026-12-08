@@ -19,6 +19,11 @@ What counts as a waiver:
   `allow-wrappers` when there are any. An entry nothing in `Cargo.lock` needs any more
   widens what the next dependency may bring in without a review, so it goes. `[bans]
   deny` (`ring`, `openssl-sys`) is policy, not an allowance, and is never pruned here.
+- **Copied code** (ADR-0090, `rules/small-dependencies.md`): every module marked
+  `under ADR-0090` is invisible to `cargo deny`. Check each marker's upstream crate and
+  version against the RustSec advisory database; an advisory against the copied lines is
+  fixed in the copy. A marker whose crate is back in `Cargo.lock` through another
+  dependency is a candidate to drop the copy.
 
 For each one, before the tag:
 
@@ -51,6 +56,7 @@ entry with a justification that names what would end it.
 ```sh
 ls .vex/ 2>/dev/null                                   # every file reviewed
 rg -n '^ignore' -A10 deny.toml; cat .cargo/audit.toml   # entries match, each justified
+rg -n 'under ADR-0090' crates                          # every copy checked against RustSec
 cargo deny check 2>&1 | rg 'not-encountered|unmatched|unused'   # prints nothing
 cargo deny check                                        # green with what remains
 ```

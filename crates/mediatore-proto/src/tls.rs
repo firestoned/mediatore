@@ -453,7 +453,7 @@ pub fn ca_bundle_fingerprints(pem: &[u8]) -> Result<Vec<String>, std::io::Error>
     let mut fingerprints = Vec::new();
     for cert in CertificateDer::pem_slice_iter(pem) {
         let cert = cert.map_err(|e| std::io::Error::other(format!("CA bundle: {e}")))?;
-        fingerprints.push(hex::encode(Sha256::digest(cert.as_ref())));
+        fingerprints.push(crate::hex::encode(Sha256::digest(cert.as_ref())));
     }
     if fingerprints.len() != blocks {
         return Err(std::io::Error::other(
@@ -478,7 +478,7 @@ mod tests {
         assert_eq!(fp.len(), 1);
         assert_eq!(fp[0].len(), 64);
         let der = rustls::pki_types::CertificateDer::from_pem_slice(&one).unwrap();
-        assert_eq!(fp[0], hex::encode(Sha256::digest(der.as_ref())));
+        assert_eq!(fp[0], crate::hex::encode(Sha256::digest(der.as_ref())));
         assert_eq!(ca_bundle_fingerprints(&two).unwrap().len(), 2);
         let with_key = [
             one.clone(),

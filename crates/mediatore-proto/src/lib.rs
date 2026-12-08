@@ -9,6 +9,7 @@
 
 pub mod cert;
 pub mod ek;
+pub mod hex;
 pub mod image;
 pub mod tls;
 pub mod trip;
@@ -193,7 +194,7 @@ impl Subject {
         h.update(self.issuer.as_bytes());
         h.update(b"|");
         h.update(self.id.as_bytes());
-        let digest = hex::encode(h.finalize());
+        let digest = crate::hex::encode(h.finalize());
         format!("sb-{}", &digest[..USERNAME_HASH_LEN])
     }
 }

@@ -51,6 +51,8 @@ uuid.workspace = true
 kube.workspace = true
 k8s-openapi.workspace = true
 axum.workspace = true
+# The mock service under the kube clients' tests (`mock_service`, copied from tower-test, ADR-0090).
+tower = { workspace = true, features = ["util"] }
 futures.workspace = true
 # The TLS upstream the egress proxy is tested against (ADR-0025).
 hyper.workspace = true
@@ -68,7 +70,6 @@ base64.workspace = true
 serde_json.workspace = true
 jiff.workspace = true
 sha2.workspace = true
-hex.workspace = true
 tar.workspace = true
 flate2.workspace = true
 anyhow.workspace = true

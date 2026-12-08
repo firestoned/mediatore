@@ -308,7 +308,7 @@ pub fn node_key(naming: &Naming, att: &NodeAttestation) -> Result<String, SpireE
         }
         NodeAttestation::X509pop { .. } => {
             let id = agent_id_for(naming, att)?;
-            Ok(hex::encode(Sha256::digest(id.as_bytes())))
+            Ok(mediatore_proto::hex::encode(Sha256::digest(id.as_bytes())))
         }
     }
 }
@@ -400,7 +400,7 @@ impl NodeIdentity {
         };
         validate_common_name(issuer)?;
         validate_common_name(subject)?;
-        if hex::encode(Sha256::digest(self.agent_id.as_bytes())) != self.key {
+        if mediatore_proto::hex::encode(Sha256::digest(self.agent_id.as_bytes())) != self.key {
             return Err(invalid(
                 "the node key is not the SHA-256 of this x509pop agent ID",
             ));
@@ -433,7 +433,10 @@ pub fn certificate_identities(pem: &str) -> Result<Vec<(String, String)>, SpireE
             let der = cert
                 .to_der()
                 .map_err(|e| SpireError::Invalid(format!("certificate: {e}")))?;
-            Ok((common_name_of(cert)?, hex::encode(Sha256::digest(der))))
+            Ok((
+                common_name_of(cert)?,
+                mediatore_proto::hex::encode(Sha256::digest(der)),
+            ))
         })
         .collect()
 }
@@ -452,7 +455,7 @@ pub fn node_key_of_agent_id(agent_id: &str) -> Option<String> {
     let key = match tpm_hash {
         Some(hash) => hash.to_owned(),
         None if path.starts_with(X509POP_AGENT_PREFIX) => {
-            hex::encode(Sha256::digest(agent_id.as_bytes()))
+            mediatore_proto::hex::encode(Sha256::digest(agent_id.as_bytes()))
         }
         None => return None,
     };
@@ -849,7 +852,7 @@ mod tests {
     #[test]
     fn an_identity_whose_agent_id_is_not_one_of_the_two_shapes_is_refused() {
         let x = NodeIdentity::of(&naming(), &x509()).unwrap();
-        let key_of = |id: &str| hex::encode(Sha256::digest(id.as_bytes()));
+        let key_of = |id: &str| mediatore_proto::hex::encode(Sha256::digest(id.as_bytes()));
         let refused = |key: &str, agent_id: &str| {
             NodeIdentity::stored(key, agent_id)
                 .validate(Some(TD))

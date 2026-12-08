@@ -47,7 +47,10 @@ pub const TOKEN: &str = "fake-registry-token";
 /// `sha256:<hex>` of `bytes`.
 #[must_use]
 pub fn digest(bytes: &[u8]) -> String {
-    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+    format!(
+        "sha256:{}",
+        mediatore_proto::hex::encode(Sha256::digest(bytes))
+    )
 }
 
 /// One entry of a layer tar.

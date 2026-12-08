@@ -25,6 +25,9 @@ Full rules, adapted from banlieue, live in `.claude/rules/`:
   allowance (advisory ignores, licenses, git sources, skips) and `.cargo/audit.toml`; remove the stale ones.
 - `rules/post-quantum-cryptography.md`: what post-quantum requires of new work (key exchange, symmetric,
   signatures, one provider, a test), and how an exception is recorded in roadmap 19.
+- `rules/small-dependencies.md`: a dependency we use less than 500 lines of is copied in and removed
+  (ADR-0090), never for cryptography, `unsafe`, macros, interface crates, upstream data or a crate
+  that stays in the graph anyway.
 - Roadmaps: status board in `ROADMAPS.md`, detail docs in `.github/community/NN-name.md`
   (lowercase-hyphen, contiguous from 00; renumbering fixes every `roadmap NN` reference in
   the same commit). Update the board row in the same commit that changes an item's state.

@@ -82,7 +82,7 @@ pub struct HeldCa {
 /// The lowercase hex SHA-256 of `bytes`: a `caSha256`, and a file CA as the shadow compares it.
 #[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    mediatore_proto::hex::encode(Sha256::digest(bytes))
 }
 
 /// `raw` as the CA of an audience whose bundle signed `signed` (ADR-0084 decisions 2 and 3): the

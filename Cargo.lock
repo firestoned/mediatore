@@ -2082,7 +2082,6 @@ dependencies = [
  "base64 0.23.1",
  "clap",
  "futures",
- "hex",
  "http",
  "http-body-util",
  "jiff",
@@ -2105,7 +2104,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "tower-test",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -2194,7 +2192,6 @@ dependencies = [
  "clap",
  "crc32fast",
  "flate2",
- "hex",
  "http",
  "http-body",
  "http-body-util",
@@ -2261,7 +2258,6 @@ name = "mediatore-proto"
 version = "0.5.0"
 dependencies = [
  "base64 0.23.1",
- "hex",
  "jiff",
  "rcgen",
  "rustls",
@@ -2283,19 +2279,18 @@ version = "0.5.0"
 dependencies = [
  "async-trait",
  "futures",
- "hex",
  "http",
  "http-body-util",
  "k8s-openapi",
  "kube",
  "mediatore-proto",
+ "mediatore-testkit",
  "rcgen",
  "serde",
  "serde_json",
  "sha2",
  "thiserror",
  "tokio",
- "tower-test",
  "tracing",
  "uuid",
  "x509-cert 0.3.1",
@@ -2308,7 +2303,6 @@ dependencies = [
  "async-trait",
  "aws-lc-rs",
  "base64 0.23.1",
- "hex",
  "jiff",
  "mediatore-openbao",
  "mediatore-proto",
@@ -2372,7 +2366,6 @@ dependencies = [
  "clap",
  "flate2",
  "futures",
- "hex",
  "hyper",
  "hyper-util",
  "jiff",
@@ -2397,6 +2390,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-rustls",
+ "tower",
  "uuid",
 ]
 
@@ -4182,17 +4176,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tokio-test"
-version = "0.4.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12bc5db7778a8e08ee255090861e0e7aac55e784300077e7ed293c7be36168b2"
-dependencies = [
- "futures-core",
- "tokio",
- "tokio-stream",
-]
-
-[[package]]
 name = "tokio-util"
 version = "0.7.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4317,20 +4300,6 @@ name = "tower-service"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
-
-[[package]]
-name = "tower-test"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4546773ffeab9e4ea02b8872faa49bb616a80a7da66afc2f32688943f97efa7"
-dependencies = [
- "futures-util",
- "pin-project",
- "tokio",
- "tokio-test",
- "tower-layer",
- "tower-service",
-]
 
 [[package]]
 name = "tracing"

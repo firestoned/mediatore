@@ -587,7 +587,11 @@ mod tests {
         step("POST", "clusterstaticentries", status, body)
     }
 
-    fn respond(send: tower_test::mock::SendResponse<Response<Body>>, status: u16, body: Vec<u8>) {
+    fn respond(
+        send: mediatore_testkit::mock_service::SendResponse<Response<Body>>,
+        status: u16,
+        body: Vec<u8>,
+    ) {
         send.send_response(
             Response::builder()
                 .status(status)
@@ -598,7 +602,8 @@ mod tests {
     }
 
     fn manager(steps: Vec<Step>) -> (KubeEntryManager, tokio::task::JoinHandle<()>) {
-        let (svc, mut handle) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+        let (svc, mut handle) =
+            mediatore_testkit::mock_service::pair::<Request<Body>, Response<Body>>();
         let client = Client::new(svc, "default");
         let task = tokio::spawn(async move {
             for s in steps {
@@ -839,7 +844,8 @@ mod tests {
     #[tokio::test]
     async fn never_set_times_out_instead_of_assuming() {
         let name = node_entry_name(EK);
-        let (svc, mut handle) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+        let (svc, mut handle) =
+            mediatore_testkit::mock_service::pair::<Request<Body>, Response<Body>>();
         let client = Client::new(svc, "default");
         let task = tokio::spawn(async move {
             let list_body = serde_json::to_vec(&json!({
@@ -1068,7 +1074,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_api_server_that_does_not_answer_fails_the_self_check_as_unreachable() {
-        let (svc, handle) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+        let (svc, handle) =
+            mediatore_testkit::mock_service::pair::<Request<Body>, Response<Body>>();
         drop(handle); // nothing listens: every request fails before any answer
         let m = KubeEntryManager::new(
             Client::new(svc, "default"),

@@ -41,7 +41,7 @@ pub async fn host_table(expected: bool) -> HostTable {
 pub fn classify(nft: std::io::Result<(bool, Vec<u8>)>, expected: bool) -> HostTable {
     match nft {
         Ok((true, stdout)) if !stdout.is_empty() => HostTable::Loaded {
-            sha256: hex::encode(Sha256::digest(&stdout)),
+            sha256: mediatore_proto::hex::encode(Sha256::digest(&stdout)),
         },
         _ if expected => HostTable::Missing,
         _ => HostTable::NotLoaded,
@@ -177,7 +177,7 @@ mod tests {
     #[test]
     fn the_host_table_is_hashed_when_listed_and_its_absence_named_by_what_was_expected() {
         let text = b"table inet mediatore_host {\n  chain input {\n    type filter hook input priority filter; policy drop;\n  }\n}\n".to_vec();
-        let want = hex::encode(Sha256::digest(&text));
+        let want = mediatore_proto::hex::encode(Sha256::digest(&text));
         assert_eq!(
             classify(Ok((true, text.clone())), true),
             HostTable::Loaded {

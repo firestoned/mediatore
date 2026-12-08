@@ -659,7 +659,7 @@ impl Ruleset {
     /// SHA-256 of [`Self::render`], hex: what the log carries so a change is visible.
     #[must_use]
     pub fn sha256(&self) -> String {
-        hex::encode(Sha256::digest(self.render().as_bytes()))
+        mediatore_proto::hex::encode(Sha256::digest(self.render().as_bytes()))
     }
 
     /// SHA-256 of the script with the draw left out, hex: the decoy ports, their loopback
@@ -2002,7 +2002,7 @@ table inet mediatore_sandbox {
         assert_eq!(a.sha256(), b.sha256());
         assert_eq!(
             a.sha256(),
-            hex::encode(Sha256::digest(a.render().as_bytes()))
+            mediatore_proto::hex::encode(Sha256::digest(a.render().as_bytes()))
         );
         assert_eq!(a.sha256().len(), 64);
     }

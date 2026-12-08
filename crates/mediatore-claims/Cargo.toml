@@ -42,7 +42,6 @@ schemars.workspace = true
 clap.workspace = true
 # The Kubernetes store (ADR-0034): the node label digest and the Secret's base64.
 sha2.workspace = true
-hex.workspace = true
 base64.workspace = true
 
 [dev-dependencies]
@@ -55,8 +54,8 @@ rcgen.workspace = true
 # The storage contract's shared cases (ADR-0057 decision 6), run over the Kubernetes store.
 mediatore-store = { workspace = true, features = ["test-support"] }
 sandboxpolicy-bundle.workspace = true
-# A fake Kubernetes API for the store's cross-namespace Secret tests (ADR-0046 decision 9).
-tower-test.workspace = true
+# A fake Kubernetes API for the store's cross-namespace Secret tests (ADR-0046 decision 9) is
+# `mediatore_testkit::mock_service`.
 http.workspace = true
 http-body-util.workspace = true
 # The ClusterSPIFFEID admission policy's own regular expressions, run against templates

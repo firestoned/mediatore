@@ -460,7 +460,7 @@ mod tests {
     /// ID it is parented to. Returns the entry and its key.
     fn x509pop_entry(issuer: &str, subject: &str) -> (EntryRef, String) {
         let parent = format!("spiffe://sandbox.test/spire/agent/x509pop/{issuer}/{subject}");
-        let key = hex::encode(sha2::Sha256::digest(parent.as_bytes()));
+        let key = mediatore_proto::hex::encode(sha2::Sha256::digest(parent.as_bytes()));
         let entry = EntryRef {
             name: format!("mediatore-node-{key}"),
             kind: EntryKind::Node,
