@@ -1,0 +1,40 @@
+# Copyright (c) 2026 Erick Bourgeois, mediatore
+# SPDX-License-Identifier: Apache-2.0
+#
+# gitleaks findings in history reviewed as false positives, one fingerprint each
+# (commit:file:rule:line). Patterns belong in .gitleaks.toml; this is only for one-off
+# occurrences already committed. Every entry was checked: none is a live credential.
+
+# A made-up AKIA key the egress tripwire tests match on (since split in two in the source so
+# no scanner reads it as a key).
+6ea82c2a65c2528656e0d15ab7c88a1059a0f1f1:crates/mediatore-guest/src/egress.rs:aws-access-token:4425
+6ea82c2a65c2528656e0d15ab7c88a1059a0f1f1:crates/mediatore-guest/src/egress.rs:aws-access-token:4777
+6ea82c2a65c2528656e0d15ab7c88a1059a0f1f1:crates/mediatore-guest/src/egress.rs:aws-access-token:4778
+6ea82c2a65c2528656e0d15ab7c88a1059a0f1f1:crates/mediatore-guest/src/egress.rs:aws-access-token:4779
+6ea82c2a65c2528656e0d15ab7c88a1059a0f1f1:crates/mediatore-guest/src/trapmatch.rs:aws-access-token:1442
+6ea82c2a65c2528656e0d15ab7c88a1059a0f1f1:crates/mediatore/tests/e2e_egress.rs:aws-access-token:971
+6ea82c2a65c2528656e0d15ab7c88a1059a0f1f1:crates/mediatore/tests/e2e_egress.rs:aws-access-token:975
+e8debedca6b9b4e39b67591d5d9719815e4ada9b:crates/mediatore-guest/src/egress.rs:aws-access-token:4425
+e8debedca6b9b4e39b67591d5d9719815e4ada9b:crates/mediatore-guest/src/egress.rs:aws-access-token:4777
+e8debedca6b9b4e39b67591d5d9719815e4ada9b:crates/mediatore-guest/src/egress.rs:aws-access-token:4778
+e8debedca6b9b4e39b67591d5d9719815e4ada9b:crates/mediatore-guest/src/egress.rs:aws-access-token:4779
+e8debedca6b9b4e39b67591d5d9719815e4ada9b:crates/mediatore-guest/src/trapmatch.rs:aws-access-token:1442
+e8debedca6b9b4e39b67591d5d9719815e4ada9b:crates/mediatore/tests/e2e_egress.rs:aws-access-token:971
+e8debedca6b9b4e39b67591d5d9719815e4ada9b:crates/mediatore/tests/e2e_egress.rs:aws-access-token:975
+
+# The STS's #[cfg(test)] throwaway keys ("Throwaway keys for tests only", openssl genpkey).
+dc243a872f44f9cc48443ef2e065be1210950541:crates/mediatore-sts/src/lib.rs:private-key:1050
+dc243a872f44f9cc48443ef2e065be1210950541:crates/mediatore-sts/src/lib.rs:private-key:1057
+dc243a872f44f9cc48443ef2e065be1210950541:crates/mediatore-sts/src/lib.rs:private-key:1061
+dc243a872f44f9cc48443ef2e065be1210950541:crates/mediatore-sts/src/lib.rs:private-key:1091
+dc243a872f44f9cc48443ef2e065be1210950541:crates/mediatore-sts/src/lib.rs:private-key:1100
+dc243a872f44f9cc48443ef2e065be1210950541:crates/mediatore-sts/src/lib.rs:private-key:1105
+dc243a872f44f9cc48443ef2e065be1210950541:crates/mediatore-sts/src/lib.rs:private-key:1124
+e5b588474405bbe066b8a955f1f188cdebcddbf5:crates/mediatore-sts/src/lib.rs:private-key:168
+f589b2bdd4c62f989421ecf9d1f3e3a1ac014d3d:crates/mediatore-sts/src/lib.rs:private-key:1050
+f589b2bdd4c62f989421ecf9d1f3e3a1ac014d3d:crates/mediatore-sts/src/lib.rs:private-key:1057
+f589b2bdd4c62f989421ecf9d1f3e3a1ac014d3d:crates/mediatore-sts/src/lib.rs:private-key:1061
+f589b2bdd4c62f989421ecf9d1f3e3a1ac014d3d:crates/mediatore-sts/src/lib.rs:private-key:1091
+f589b2bdd4c62f989421ecf9d1f3e3a1ac014d3d:crates/mediatore-sts/src/lib.rs:private-key:1100
+f589b2bdd4c62f989421ecf9d1f3e3a1ac014d3d:crates/mediatore-sts/src/lib.rs:private-key:1105
+f589b2bdd4c62f989421ecf9d1f3e3a1ac014d3d:crates/mediatore-sts/src/lib.rs:private-key:1124
