@@ -26,7 +26,9 @@
 // `TempDir::{path, keep, close}` and `NamedTempFile::{new, path}`. The random part of a name
 // comes from aws-lc-rs (already a dependency of this crate) where upstream used fastrand, so
 // the copy adds no dependency; the temp-dir override, suffixes, permissions, `append`,
-// `persist`, the unnamed and spooled files are not copied. Unix only, like every test here.
+// `persist`, the unnamed and spooled files are not copied. A directory is made at mode 0700
+// where upstream took the process default, since tests keep keys in them. Unix only, like
+// every test here.
 
 //! Uniquely named temporary directories and files for tests, removed on drop: never a
 //! predictable path under the shared temp directory.
@@ -83,11 +85,11 @@ impl<'a> Builder<'a> {
     ///
     /// The directory could not be created.
     pub fn tempdir(&self) -> io::Result<TempDir> {
-        create_helper(&std::env::temp_dir(), self.prefix, |path| create_dir(&path))
+        create_helper(&temp_base(), self.prefix, |path| create_dir(&path))
     }
 
     fn tempfile(&self) -> io::Result<NamedTempFile> {
-        create_helper(&std::env::temp_dir(), self.prefix, |path| {
+        create_helper(&temp_base(), self.prefix, |path| {
             use std::os::unix::fs::OpenOptionsExt as _;
             let file = OpenOptions::new()
                 .read(true)
@@ -186,10 +188,24 @@ impl Drop for NamedTempFile {
     }
 }
 
-/// Create a directory at `path`, as upstream's `dir::imp::unix::create` with no permissions
-/// given: the mode is the process default under its umask.
+/// The system's temp directory, which every name is made under.
+///
+/// It is shared and may be set by `TMPDIR`, which is what Semgrep's
+/// `rust.lang.security.temp-dir.temp-dir` warns of. Nothing here trusts a path in it: the
+/// name is random from the system's generator, it is created exclusively (an existing name is
+/// retried, never reused, and a symbolic link planted at it is not followed), and what is made
+/// is private (a directory 0700, a file 0600). Tests only: this crate is never in a shipped
+/// binary.
+fn temp_base() -> PathBuf {
+    std::env::temp_dir() // nosemgrep: rust.lang.security.temp-dir.temp-dir
+}
+
+/// Create a directory at `path`, as upstream's `dir::imp::unix::create`, but at mode 0700
+/// (before the umask) rather than the process default: only its owner may list or enter it.
 fn create_dir(path: &Path) -> io::Result<TempDir> {
+    use std::os::unix::fs::DirBuilderExt as _;
     std::fs::DirBuilder::new()
+        .mode(0o700)
         .create(path)
         .with_err_path(path)
         .map(|()| TempDir {
@@ -302,7 +318,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().to_path_buf();
         assert!(path.is_dir());
-        assert!(path.starts_with(std::env::temp_dir()));
+        assert!(path.starts_with(temp_base()));
         let name = path.file_name().unwrap().to_str().unwrap();
         assert!(name.starts_with(".tmp"), "{name}");
         assert_eq!(name.len(), ".tmp".len() + NUM_RAND_CHARS);
@@ -370,6 +386,14 @@ mod tests {
         .unwrap();
         assert_eq!(tries, 3);
         assert!(made.path().is_dir());
+    }
+
+    /// Tests keep keys and tokens in these directories: no other user may list or enter one.
+    #[test]
+    fn a_tempdir_is_private() {
+        let dir = tempdir().unwrap();
+        let mode = std::fs::metadata(dir.path()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]

@@ -102,7 +102,7 @@ also has a row under its trust boundary in the threat model's §6.
       crosses it end to end. Both listeners offer `X25519MLKEM768` alone since 2026-12-05, pinned by
       `image/gateway/key-exchange-check.sh` in `make gateway-render-check` (which proves it refuses a classical group
       appended). The gateway kind tier's classical-client probe (`dev/kind/gateway-e2e.sh`, `handshake_failure`
-      before any certificate) is written; its first run on the build host is owed
+      before any certificate) passed on the build host on 2026-12-08 at `f0f5f0f`
 - [x] **K-2.** Built 2026-12-05: every client built in `mediatore_proto::tls` logs the negotiated group once per
       connection (`tls.group`), and `key_exchange: hybrid-first | hybrid-only` is on every endpoint the configuration
       can carry it: `issuers[].key_exchange`, `audiences[].key_exchange` (to the guest as `Route.key_exchange`, left
@@ -140,14 +140,15 @@ also has a row under its trust boundary in the threat model's §6.
       `make spire-pq-check`. The API server has no setting to pin, and the
       broker's kube-rs side logs no group, so only the far end's acceptance is proven. CI's runners (OpenSSL 3.0, no
       ML-KEM) set `MEDIATORE_KIND_OPENSSL_NO_MLKEM=1` (`.github/workflows/e2e.yaml`) and print `NOT PROVEN` for the
-      hybrid-accept probes; the build host proves them. The kind tiers: run on the build host before merge
+      hybrid-accept probes; the build host proves them: `make kind-e2e` passed there on 2026-12-08 at `f0f5f0f`
+      (the SPIRE server, the API server, Dex and OpenBao on X25519MLKEM768, the classical-only clients refused)
 - [x] **A guard in `make check`.** `make pqc-check` (`scripts/pqc-check.sh`, its self-test `make pqc-check-test`)
       fails on a classical identifier (a TLS version below 1.3, a classical group or signature constant, SHA-1, MD5,
       AES-128) outside `scripts/pqc-allowlist.txt`, on an entry naming no row or a row this register does not have,
       and on an entry that covers nothing; in `make check` and in CI's build workflow (2026-12-05)
 - [x] Kind's SPIRE moved off `rsa-2048` to `ec-p384`, the strongest key type SPIRE 1.15.3 (and 1.15.5) offers, as the stand-in
       until S-4 closes (`dev/kind/spire/spire.yaml`, `server-conf-patch.yaml`, `values.yaml`, 2026-12-05). The TPM
-      attestation path: `make kind-e2e-tpm` on the build host is owed before the change is handed back
+      attestation path under it: `make kind-e2e-tpm` passed on the build host on 2026-12-08 at `f0f5f0f`
 
 ### Phase 2: algorithm agility for the signatures we make and check
 
@@ -160,12 +161,12 @@ Depends on the ADR. No algorithm changes yet; the code stops assuming one.
 - [x] **S-2.** `algorithm_of` driven by a table (`VERIFYING_KEY_TYPES`), a JWK whose own `alg` disagrees with its row
       refused, an unknown type refused, each with its test (2026-12-05); no post-quantum row, since the library
       verifies none
-- [ ] **S-5.** Built 2026-12-05: the node certificate's key type is a parameter (`--key-type`,
+- [x] **S-5.** Built 2026-12-05: the node certificate's key type is a parameter (`--key-type`,
       `MEDIATORE_NODE_CERT_KEY_TYPE`, `ec-p256` the default or `ec-p384`), and `crates/mediatore-spire/src/x509pop.rs`
       reads a host CA's type from its key and accepts EC P-256 and P-384 only: narrower than what `aws-lc-rs`
       verifies, on purpose, since SPIRE 1.15.5's `x509pop` cannot use ML-DSA and banlieue's signer is P-256 only (the
-      host intermediate's type is banlieue's to choose). Open: `make kind-e2e-tpm` on the build host, owed before this
-      is handed back
+      host intermediate's type is banlieue's to choose). Proven 2026-12-08 at `f0f5f0f` on the build host:
+      `make kind-e2e-tpm` and the x509pop tier in `make kind-e2e` pass
 - [x] The test kit's CAs take an algorithm everywhere, and `each_trust_domain!` runs every suite that builds a trust
       domain under P-256 and ML-DSA-65: the mutual-TLS, forwarder, gateway and telemetry pipeline suites
       (`e2e_mtls.rs`, `e2e_forward.rs`, `e2e_gateway.rs`, `crates/mediatore-telemetry/tests/pipeline.rs`, 2026-12-05),
