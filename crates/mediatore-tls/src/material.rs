@@ -286,8 +286,8 @@ mod tests {
 
     /// A private directory of this test's own (mode 0700, a random name, gone on drop) and
     /// the socket path inside it: never a predictable name in the shared temp directory.
-    fn socket_dir() -> (tempfile::TempDir, std::path::PathBuf) {
-        let dir = tempfile::tempdir().expect("a private directory");
+    fn socket_dir() -> (mediatore_testkit::tempfile::TempDir, std::path::PathBuf) {
+        let dir = mediatore_testkit::tempfile::tempdir().expect("a private directory");
         let path = dir.path().join("agent.sock");
         (dir, path)
     }

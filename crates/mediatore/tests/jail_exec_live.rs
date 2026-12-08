@@ -121,7 +121,7 @@ sys.exit(0)
     pub fn run() {
         let bin = env!("CARGO_BIN_EXE_mediatore");
         // A private directory of this test's own, a random name, gone on drop.
-        let root = tempfile::tempdir().unwrap();
+        let root = mediatore_testkit::tempfile::tempdir().unwrap();
         let root = root.path();
         let allowed = root.join("allowed");
         let denied = root.join("denied");

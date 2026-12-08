@@ -26,6 +26,7 @@ pub mod registry;
 pub mod sandboxes;
 pub mod svid;
 pub mod telemetry;
+pub mod tempfile;
 pub mod transit;
 pub mod x509pop;
 

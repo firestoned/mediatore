@@ -833,7 +833,7 @@ mod tests {
 
     #[test]
     fn the_file_source_refuses_an_invalid_catalogue_and_a_reload_keeps_the_last_good_one() {
-        let dir = tempfile::Builder::new()
+        let dir = mediatore_testkit::tempfile::Builder::new()
             .prefix("trapslice-")
             .tempdir()
             .unwrap()

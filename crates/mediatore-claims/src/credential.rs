@@ -986,7 +986,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_platform_credential_is_read_from_openbao_kv() {
-        let jwt = tempfile::NamedTempFile::new().unwrap();
+        let jwt = mediatore_testkit::tempfile::NamedTempFile::new().unwrap();
         std::fs::write(jwt.path(), "sa-jwt").unwrap();
         let fake = FakeTransit::spawn("mediatore", "sa-jwt", "unused").await;
         fake.put_kv("secret", "platform/registry", &[("token", "from-bao")]);

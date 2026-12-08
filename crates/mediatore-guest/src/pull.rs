@@ -345,8 +345,8 @@ mod tests {
 
     #[test]
     fn emptying_a_directory_removes_links_and_never_what_they_point_at() {
-        let root = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        let root = mediatore_testkit::tempfile::tempdir().unwrap();
+        let outside = mediatore_testkit::tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("victim"), b"keep").unwrap();
         let dir = root.path().join("rootfs");
         std::fs::create_dir_all(dir.join("usr/bin")).unwrap();

@@ -3,7 +3,7 @@
 
 # ADR-0090: A dependency we use less than 500 lines of is copied in
 
-**Status:** Accepted, implemented 2026-12-07: the rule (`.claude/rules/small-dependencies.md`) and the two copies decision 7 calls for; `tempfile` still to be counted · **Date:** 2026-12-07
+**Status:** Accepted, implemented 2026-12-07: the rule (`.claude/rules/small-dependencies.md`) and the two copies decision 7 calls for; the third, `tempfile`, 2026-12-08 · **Date:** 2026-12-07
 
 ## Context
 
@@ -87,7 +87,7 @@ with one number and the cases where the number does not apply.
    | --- | --- | --- | --- |
    | `hex` | `encode`, `decode` (6 crates) | about 150 (`lib.rs` encode and `FromHex` paths, `error.rs`) | **Copied** 2026-12-07: `crates/mediatore-proto/src/hex.rs`, 52 lines of code. `hex` stays in `Cargo.lock` only through `nono`'s `sigstore-*` crates, so it leaves if `nono` does |
    | `tower-test` (dev) | `mock::pair`, `Handle`, `SendResponse` (testkit) | under 400 (`mock/mod.rs`, `future.rs`, `error.rs`), no `unsafe` | **Copied** 2026-12-07: `crates/mediatore-testkit/src/mock_service.rs`, 87 lines of code (without `allow` and `send_error`, upstream's shared state went); `tower-test` and `tokio-test` leave `Cargo.lock` |
-   | `tempfile` (dev) | `tempdir`, `TempDir`, `Builder`, `NamedTempFile` | near 500 by estimate; one `unsafe` block in `lib.rs`, the Unix paths on `rustix` | **Count before acting**: copy if the counted path is under 500 and the copy is `std` only |
+   | `tempfile` (dev) | `tempdir`, `TempDir`, `Builder`, `NamedTempFile` | about 300, counted 2026-12-08 (`Builder`, `util::create_helper`, `error.rs`, `TempDir`, `dir/imp/unix.rs`, `create_named`); no `unsafe` on the path, which is `std` but for `fastrand` naming | **Copied** 2026-12-08: `crates/mediatore-testkit/src/tempfile.rs`, 195 lines of code; the random names from `aws-lc-rs` in place of `fastrand`, so nothing is added. `tempfile` leaves `Cargo.lock`; `fastrand`, `rustix` and `once_cell` stay through `spiffe`, `backon`, `xattr` and `rustls` |
    | `tokio-stream` | `wrappers::UnixListenerStream` | 73 | Stays: `tonic` keeps it in the graph (decision 3) |
    | `crc32fast` | `hash` | about 100 (`baseline.rs`) | Stays: `flate2` keeps it |
    | `percent-encoding` | `AsciiSet`, `utf8_percent_encode`, `percent_decode` | about 300 | Stays: `url`, `reqwest`, `axum`, `kube` keep it |
@@ -106,9 +106,10 @@ with one number and the cases where the number does not apply.
 
 ## Consequences
 
-- Two copies made (`hex`, `tower-test`), test first, and one count owed (`tempfile`). Neither
-  changes a trust boundary. `mediatore-spire` takes `mediatore-testkit` as a dev-dependency for
-  the mock, a cycle through `mediatore-claims` that cargo allows for dev-dependencies.
+- Three copies made (`hex`, `tower-test`, `tempfile`), test first. None changes a trust
+  boundary. `mediatore-spire` and `mediatore-openbao` take `mediatore-testkit` as a
+  dev-dependency for them, a cycle through `mediatore-claims` that cargo allows for
+  dev-dependencies.
 - **Outside the rule, found by the audit:** `nono` brings 32 crates into the guest on Linux that
   nothing else does (`cargo tree --prune nono`, x86_64 musl), eight of them `sigstore-*`, for a
   Landlock ruleset we build in about 30 lines (`capability_set`,

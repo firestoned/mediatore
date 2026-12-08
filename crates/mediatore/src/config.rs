@@ -5924,7 +5924,7 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
 
     /// A directory with a catalogue of `ports` ports and a hex slice key, for `tripwires.catalogue`.
     fn catalogue_files(ports: usize) -> (std::path::PathBuf, String) {
-        let dir = tempfile::Builder::new()
+        let dir = mediatore_testkit::tempfile::Builder::new()
             .prefix("mediatore-catalogue-")
             .tempdir()
             .unwrap()

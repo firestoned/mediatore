@@ -22,7 +22,9 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
+# Temporary directories (`mediatore_testkit::tempfile`, ADR-0090). A dev-dependency cycle through
+# mediatore-claims, which cargo allows.
+mediatore-testkit.workspace = true
 
 [lints]
 workspace = true

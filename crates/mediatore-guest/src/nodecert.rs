@@ -732,7 +732,7 @@ mod tests {
                 assert_eq!(issued.chain_len(), 1);
             }
             // Created and reloaded with the configured type.
-            let dir = tempfile::tempdir().unwrap();
+            let dir = mediatore_testkit::tempfile::tempdir().unwrap();
             let first = load_or_create_key(dir.path(), kt).unwrap();
             assert_eq!(NodeKeyType::of(&first), Some(kt));
             let again = load_or_create_key(dir.path(), kt).unwrap();
@@ -773,7 +773,7 @@ mod tests {
 
     #[test]
     fn a_key_on_disk_of_another_type_is_refused_not_replaced() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mediatore_testkit::tempfile::tempdir().unwrap();
         let p256 = load_or_create_key(dir.path(), NodeKeyType::EcP256).unwrap();
         assert!(matches!(
             load_or_create_key(dir.path(), NodeKeyType::EcP384).unwrap_err(),
@@ -832,7 +832,7 @@ mod tests {
         );
 
         // Stored as one file, leaf first: the agent's certificate_path.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mediatore_testkit::tempfile::tempdir().unwrap();
         store(dir.path(), &issued).unwrap();
         let written = fs::read(dir.path().join(CERT_FILE)).unwrap();
         let certs = Certificate::load_pem_chain(&written).unwrap();
@@ -985,7 +985,7 @@ mod tests {
 
     #[test]
     fn the_key_is_created_once_owner_only_and_reloaded() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mediatore_testkit::tempfile::tempdir().unwrap();
         let d = dir.path().join("x509pop");
         let first = load_or_create_key(&d, NodeKeyType::EcP256).unwrap();
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
@@ -1001,7 +1001,7 @@ mod tests {
 
     #[test]
     fn a_key_readable_by_others_is_refused_not_repaired() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mediatore_testkit::tempfile::tempdir().unwrap();
         load_or_create_key(dir.path(), NodeKeyType::EcP256).unwrap();
         let key = dir.path().join(KEY_FILE);
         fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
@@ -1018,7 +1018,7 @@ mod tests {
 
     #[test]
     fn store_writes_a_lone_leaf_and_no_empty_chain_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mediatore_testkit::tempfile::tempdir().unwrap();
         let key = load_or_create_key(dir.path(), NodeKeyType::EcP256).unwrap();
         let issued = parse_reply(valid_leaf(&key).as_bytes(), &key, unix_now()).unwrap();
         store(dir.path(), &issued).unwrap();
@@ -1039,7 +1039,7 @@ mod tests {
 
     #[test]
     fn renew_without_a_leaf_on_disk_says_so() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mediatore_testkit::tempfile::tempdir().unwrap();
         assert!(matches!(
             leaf_not_after(dir.path()).unwrap_err(),
             NodeCertError::Missing(_)

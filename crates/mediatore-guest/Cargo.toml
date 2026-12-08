@@ -67,8 +67,7 @@ libc.workspace = true
 mediatore-testkit.workspace = true
 # The fake registry and token host of the anonymous-pull tests (ADR-0082): routers behind the test kit's TLS upstream.
 axum.workspace = true
-# node-cert: a private directory per test, and the fake signer's validity times.
-tempfile.workspace = true
+# node-cert: the fake signer's validity times.
 time.workspace = true
 
 [features]

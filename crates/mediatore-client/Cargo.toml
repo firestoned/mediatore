@@ -29,8 +29,7 @@ aws-lc-rs.workspace = true
 security-framework.workspace = true
 
 [dev-dependencies]
-# A private temporary directory for the CA file test.
-tempfile.workspace = true
+# Also the private temporary directory of the CA file test (`mediatore_testkit::tempfile`).
 mediatore-testkit.workspace = true
 uuid.workspace = true
 

@@ -4934,7 +4934,7 @@ async fn an_endpoint_set_hybrid_only_refuses_a_classical_only_server_at_start() 
     use mediatore_store::seal::{TransitConfig, TransitSealer};
 
     let addr = classical_only_tls_server();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = mediatore_testkit::tempfile::tempdir().unwrap();
     let token_file = dir.path().join("token");
     std::fs::write(&token_file, "sa-jwt").unwrap();
     let cfg = |key_exchange| TransitConfig {

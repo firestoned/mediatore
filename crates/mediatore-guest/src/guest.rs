@@ -1118,7 +1118,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_x509pop_node_sends_its_leafs_names_and_never_opens_the_tpm() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mediatore_testkit::tempfile::tempdir().unwrap();
         let ca = mediatore_testkit::x509pop::HostCa::new("hv-01");
         std::fs::write(
             dir.path().join(crate::nodecert::CERT_FILE),
@@ -1149,7 +1149,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_x509pop_node_without_a_usable_certificate_does_not_start() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mediatore_testkit::tempfile::tempdir().unwrap();
         let dir_arg = dir.path().to_str().unwrap();
         let args = |extra: &[&str]| {
             let mut v = vec!["--node-attestation", "x509pop", "--node-cert-dir", dir_arg];
@@ -1185,7 +1185,7 @@ mod tests {
     async fn each_registration_attempt_carries_the_names_of_the_certificate_as_it_is_then() {
         use mediatore_proto::{Attestation, NodeRegistration};
         use mediatore_testkit::x509pop::HostCa;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mediatore_testkit::tempfile::tempdir().unwrap();
         let cert = dir.path().join(crate::nodecert::CERT_FILE);
         std::fs::write(&cert, HostCa::new("hv-01").leaf_pem("vm-uid-1")).unwrap();
         let args = guest_args(&[

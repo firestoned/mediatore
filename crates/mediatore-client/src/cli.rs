@@ -1031,7 +1031,7 @@ mod tests {
 
     #[test]
     fn a_ca_file_without_a_certificate_is_refused() {
-        let dir = tempfile::Builder::new()
+        let dir = mediatore_testkit::tempfile::Builder::new()
             .prefix("mediatore-ca-")
             .tempdir()
             .unwrap();
