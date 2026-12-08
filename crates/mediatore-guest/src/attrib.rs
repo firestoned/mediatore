@@ -687,7 +687,7 @@ fn hash(reader: &mut dyn Read, deadline: Instant) -> Option<String> {
         }
         digest.update(&buffer[..n]);
     }
-    Some(hex::encode(digest.finalize()))
+    Some(mediatore_proto::hex::encode(digest.finalize()))
 }
 
 // ---------- NETLINK_SOCK_DIAG ----------
@@ -1191,7 +1191,7 @@ mod tests {
     }
 
     fn sha(content: &[u8]) -> String {
-        hex::encode(Sha256::digest(content))
+        mediatore_proto::hex::encode(Sha256::digest(content))
     }
 
     fn named(exe: &str, origin: ProcessOrigin, content: &[u8], jail: bool) -> TripProcess {

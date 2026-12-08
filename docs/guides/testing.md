@@ -23,7 +23,8 @@ a real cluster address or a real credential in a tracked file.
 `cargo fmt`, clippy with pedantic lints as errors, every test, `cargo deny`. The fakes
 are deliberately as strict as the real thing: `MemoryEntries` refuses the same inputs
 `KubeEntryManager` refuses, and `KubeEntryManager` itself is driven against a scripted
-fake API server (`tower-test`) whose every step asserts the request it received
+fake API server (`mediatore_testkit::mock_service`, copied from `tower-test` under
+ADR-0090) whose every step asserts the request it received
 (`crates/mediatore-spire/src/kube.rs`). A fake more permissive than production hides
 bugs, so anything a live tier finds the fake got wrong is fixed in the fake in the
 same change.

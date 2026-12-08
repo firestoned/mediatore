@@ -225,7 +225,7 @@ impl LocalKeySealer {
     /// so a rotated key is told apart and the key itself is never written anywhere.
     #[must_use]
     pub fn new(key: [u8; KEY_LEN]) -> Self {
-        let key_id = hex::encode(&Sha256::digest(key)[..8]);
+        let key_id = mediatore_proto::hex::encode(&Sha256::digest(key)[..8]);
         // Infallible: the algorithm's key length is KEY_LEN by construction.
         let unbound = UnboundKey::new(&AES_256_GCM, &key)
             .unwrap_or_else(|_| unreachable!("AES-256-GCM takes {KEY_LEN} bytes"));
@@ -257,7 +257,7 @@ impl LocalKeySealer {
                     ))
                 })?
                 .trim();
-            let decoded = hex::decode(text).map_err(|_| {
+            let decoded = mediatore_proto::hex::decode(text).map_err(|_| {
                 SealError::Key(format!(
                     "expected {KEY_LEN} raw bytes or {} hex characters",
                     KEY_LEN * 2

@@ -337,7 +337,7 @@ impl Rng<'_> {
         self.0.fill(&mut b)?;
         b[6] = (b[6] & 0x0f) | 0x40;
         b[8] = (b[8] & 0x3f) | 0x80;
-        let h = hex::encode(b);
+        let h = mediatore_proto::hex::encode(b);
         Ok(format!(
             "{}-{}-{}-{}-{}",
             &h[..8],

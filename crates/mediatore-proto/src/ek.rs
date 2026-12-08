@@ -45,7 +45,7 @@ pub fn ek_hash_from_pem(pem: &str) -> Result<String, EkError> {
         .subject_public_key_info()
         .to_der()
         .map_err(|e| EkError::Parse(e.to_string()))?;
-    Ok(hex::encode(Sha256::digest(spki)))
+    Ok(crate::hex::encode(Sha256::digest(spki)))
 }
 
 /// The agent-ID hash for a VM from everything banlieue published for it: the first
@@ -59,7 +59,7 @@ pub fn ek_hash_from_pems<S: AsRef<str>>(pems: &[S]) -> Result<String, EkError> {
         let spki = cert.tbs_certificate().subject_public_key_info();
         if spki.algorithm.oid.to_string() == RSA_ENCRYPTION_OID {
             let der = spki.to_der().map_err(|e| EkError::Parse(e.to_string()))?;
-            return Ok(hex::encode(Sha256::digest(der)));
+            return Ok(crate::hex::encode(Sha256::digest(der)));
         }
     }
     Err(EkError::NoRsaCertificate(pems.len()))

@@ -234,7 +234,7 @@ impl Issued {
     /// The serial number, hex: logged in place of the certificate.
     #[must_use]
     pub fn serial_hex(&self) -> String {
-        hex::encode(self.leaf.tbs_certificate().serial_number().as_bytes())
+        mediatore_proto::hex::encode(self.leaf.tbs_certificate().serial_number().as_bytes())
     }
 
     /// The issuer, RFC 4514: logged in place of the certificate.

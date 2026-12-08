@@ -1403,7 +1403,7 @@ mod tests {
         let none = http::HeaderMap::new();
         let every_byte = PLAIN.bytes().fold(String::new(), |mut text, b| {
             text.push('%');
-            text.push_str(&hex::encode([b]));
+            text.push_str(&mediatore_proto::hex::encode([b]));
             text
         });
         for path in [

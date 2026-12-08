@@ -15,7 +15,6 @@ doctest = false
 [dependencies]
 mediatore-proto.workspace = true
 sha2.workspace = true
-hex.workspace = true
 x509-cert.workspace = true   # the per-host CA bundle's common names (ADR-0049)
 async-trait.workspace = true
 futures.workspace = true
@@ -30,7 +29,9 @@ uuid.workspace = true
 
 [dev-dependencies]
 rcgen = { workspace = true, features = ["pem"] }   # PEM output for the CA-bundle fixtures
-tower-test.workspace = true
+# The fake Kubernetes API (`mock_service`, ADR-0090). A dev-dependency cycle through
+# mediatore-claims, which cargo allows; only tower and http types cross it.
+mediatore-testkit.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 

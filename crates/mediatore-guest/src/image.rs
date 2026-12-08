@@ -606,7 +606,10 @@ impl Puller {
             .trim()
             .to_string();
         let body = read_capped(resp, &format!("{reference}: manifest {by}")).await?;
-        let digest = format!("sha256:{}", hex::encode(Sha256::digest(&body)));
+        let digest = format!(
+            "sha256:{}",
+            mediatore_proto::hex::encode(Sha256::digest(&body))
+        );
         if is_digest(by) {
             anyhow::ensure!(
                 digest == by,
@@ -813,7 +816,7 @@ impl Puller {
                 d.digest,
                 d.size
             );
-            let got = format!("sha256:{}", hex::encode(hasher.finalize()));
+            let got = format!("sha256:{}", mediatore_proto::hex::encode(hasher.finalize()));
             anyhow::ensure!(
                 got == d.digest,
                 "blob {} hashes to {got}; the registry served other bytes",

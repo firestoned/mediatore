@@ -1181,7 +1181,7 @@ fn head_of(sb: &AgentSandbox) -> Result<ClaimRecord, StoreError> {
 /// since a label value holds 63 characters and the ID does not fit.
 #[must_use]
 pub fn node_label(node_id: &str) -> String {
-    hex::encode(Sha256::digest(node_id.as_bytes()))[..32].to_owned()
+    mediatore_proto::hex::encode(Sha256::digest(node_id.as_bytes()))[..32].to_owned()
 }
 
 /// The issuer's session Secret's name for a sandbox.
@@ -1195,7 +1195,7 @@ pub fn session_name(sandbox_uid: Uuid) -> String {
 /// object name; the label carries the name itself.
 #[must_use]
 pub fn delegation_name(sandbox_uid: Uuid, audience: &str) -> String {
-    let digest = hex::encode(Sha256::digest(audience.as_bytes()));
+    let digest = mediatore_proto::hex::encode(Sha256::digest(audience.as_bytes()));
     format!("mediatore-session-{sandbox_uid}-{}", &digest[..16])
 }
 
@@ -2055,7 +2055,7 @@ fn sandbox_node_of(rec: &NodeRecord) -> SandboxNode {
 pub fn floor_name(namespace: &str, name: &str) -> String {
     if name.contains('/') {
         let digest = Sha256::digest(format!("{namespace}/{name}").as_bytes());
-        return format!("aud-{}", &hex::encode(digest)[..40]);
+        return format!("aud-{}", &mediatore_proto::hex::encode(digest)[..40]);
     }
     format!("{namespace}.{name}")
 }
@@ -2956,7 +2956,8 @@ mod tests {
 
         /// The same, with no sealer: what a broker without `store.sealing` would hold.
         pub fn store_unsealed(state: &Arc<Mutex<State>>) -> KubeStore {
-            let (svc, mut handle) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+            let (svc, mut handle) =
+                mediatore_testkit::mock_service::pair::<Request<Body>, Response<Body>>();
             let state = Arc::clone(state);
             tokio::spawn(async move {
                 while let Some((req, send)) = handle.next_request().await {
