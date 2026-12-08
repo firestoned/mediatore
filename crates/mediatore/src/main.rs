@@ -1337,7 +1337,7 @@ mod tests {
     #[test]
     fn a_bundle_of_host_cas_under_names_of_their_own_passes_and_lists_them() {
         use mediatore_testkit::x509pop::HostCa;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mediatore_testkit::tempfile::tempdir().unwrap();
         let write = |name: &str, pem: &str| {
             let path = dir.path().join(name);
             std::fs::write(&path, pem).unwrap();
@@ -1368,7 +1368,7 @@ mod tests {
     fn a_bundle_with_a_shared_name_a_loose_ca_or_an_unreadable_file_is_refused_by_name() {
         use mediatore_testkit::x509pop::HostCa;
         use rcgen::{BasicConstraints, IsCa};
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mediatore_testkit::tempfile::tempdir().unwrap();
         let write = |name: &str, pem: &str| {
             let path = dir.path().join(name);
             std::fs::write(&path, pem).unwrap();

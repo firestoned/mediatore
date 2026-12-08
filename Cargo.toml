@@ -184,9 +184,6 @@ crc32fast        = "1"
 # Test CA for SVIDs; also shipped since ADR-0049's amendment of 2026-11-24, in the guest's
 # node-cert role (its key and CSR), on the aws-lc-rs provider like everything else.
 rcgen          = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
-# A uniquely named private directory for a test's socket or tree, removed on drop: never a
-# predictable path under the shared temp directory.
-tempfile       = "3"
 time           = "0.3"
 
 [workspace.lints.rust]

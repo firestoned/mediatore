@@ -83,7 +83,7 @@ mod tests {
 
     #[test]
     fn the_names_are_those_of_the_leaf_node_cert_wrote_whatever_follows_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mediatore_testkit::tempfile::tempdir().unwrap();
         let ca = HostCa::new("hv-01");
         let leaf = ca.leaf_pem("3f0c2a1e-7b1d-4e0a-9c55-0a1b2c3d4e5f");
         let want = LeafNames {
@@ -99,7 +99,7 @@ mod tests {
 
     #[test]
     fn a_missing_file_an_unparsable_one_and_a_bad_name_are_each_an_error_that_says_so() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mediatore_testkit::tempfile::tempdir().unwrap();
         let missing = x509pop_names(dir.path()).unwrap_err().to_string();
         assert!(
             missing.contains("cannot read the node certificate") && missing.contains("cert.pem"),

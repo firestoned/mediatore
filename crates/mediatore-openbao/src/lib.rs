@@ -416,7 +416,7 @@ mod tests {
     async fn an_openbao_that_never_answers_is_unavailable_within_the_timeout() {
         let (url, held) = silent_listener().await;
         // A private directory, removed when dropped: never the shared temp dir.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mediatore_testkit::tempfile::tempdir().unwrap();
         let token_file = dir.path().join("token.jwt");
         std::fs::write(&token_file, "not-a-real-token").unwrap();
         let cfg: TransitConfig = serde_json::from_value(serde_json::json!({

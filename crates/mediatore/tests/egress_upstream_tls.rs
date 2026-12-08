@@ -329,7 +329,7 @@ async fn a_registry_set_hybrid_only_is_refused_when_it_has_no_ml_kem() {
     let (hybrid, hybrid_ca) =
         upstream_with_groups(rustls::crypto::aws_lc_rs::default_provider().kx_groups);
     let pull = |registry: mediatore_proto::Endpoint, ca: String, kx: KeyExchange| async move {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mediatore_testkit::tempfile::tempdir().unwrap();
         let rootfs = dir.path().join("rootfs");
         let scratch = dir.path().join("scratch");
         std::fs::create_dir_all(&rootfs).unwrap();

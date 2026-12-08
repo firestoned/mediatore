@@ -774,7 +774,7 @@ mod tests {
     struct Fixture {
         root: PathBuf,
         /// A short path: a unix socket's is bounded.
-        _socket_tmp: tempfile::TempDir,
+        _socket_tmp: mediatore_testkit::tempfile::TempDir,
         socket_dir: PathBuf,
         uid: u32,
         gid: u32,
@@ -786,7 +786,7 @@ mod tests {
         fn new(mode: TrapsMode) -> Self {
             let root = mediatore_testkit::tempdir();
             let me = std::fs::metadata(&root).unwrap();
-            let socket_tmp = tempfile::tempdir().unwrap();
+            let socket_tmp = mediatore_testkit::tempfile::tempdir().unwrap();
             Self {
                 socket_dir: socket_tmp.path().join("trap"),
                 _socket_tmp: socket_tmp,

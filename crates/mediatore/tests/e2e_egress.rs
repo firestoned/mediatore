@@ -1198,7 +1198,7 @@ mod tripwires {
         sink: Arc<DevTripSink>,
         uid: u32,
         _socket: SocketGuard,
-        _dir: tempfile::TempDir,
+        _dir: mediatore_testkit::tempfile::TempDir,
     }
 
     impl Armed {
@@ -1224,7 +1224,8 @@ mod tripwires {
             denied: DeniedSwitches,
         ) -> Armed {
             use std::os::unix::fs::MetadataExt as _;
-            let dir = tempfile::tempdir().expect("a short directory for the socket");
+            let dir =
+                mediatore_testkit::tempfile::tempdir().expect("a short directory for the socket");
             let uid = std::fs::metadata(dir.path()).expect("stat").uid();
             let nft = Arc::new(RecordingNft::default());
             let sink = Arc::new(DevTripSink {

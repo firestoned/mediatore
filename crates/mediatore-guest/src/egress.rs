@@ -5552,7 +5552,7 @@ mod tests {
     #[tokio::test]
     async fn the_proxy_is_not_ready_until_it_is_armed() {
         use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mediatore_testkit::tempfile::tempdir().unwrap();
         let path = dir.path().join("trap.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let traps = drawn(TripMode::Enforce, ClassAction::Report);
@@ -5601,7 +5601,7 @@ mod tests {
     #[tokio::test]
     async fn a_proxy_that_is_handed_no_draw_or_a_draw_it_cannot_check_is_not_armed() {
         use tokio::io::AsyncWriteExt as _;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mediatore_testkit::tempfile::tempdir().unwrap();
         // No socket at all.
         assert!(
             TrapLink::connect(&dir.path().join("none.sock"))
@@ -6430,7 +6430,7 @@ mod tests {
     #[tokio::test]
     async fn a_guest_that_decided_a_trip_stops_the_proxy_at_once_and_the_proxy_stays_up() {
         use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mediatore_testkit::tempfile::tempdir().unwrap();
         let path = dir.path().join("trap.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let traps = drawn(TripMode::Enforce, ClassAction::Report);

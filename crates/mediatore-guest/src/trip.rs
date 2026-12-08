@@ -2391,7 +2391,7 @@ table inet mediatore_sandbox {\n  chain output {\n    type filter hook output pr
     async fn the_proxy_is_told_a_trip_was_decided_before_the_cut_lands() {
         // NIT of the review: under enforce the proxy refuses at once from the guest's decision,
         // not from the cut. Here the cut takes long enough that the message must come first.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mediatore_testkit::tempfile::tempdir().unwrap();
         let me = own_uid(dir.path());
         let wire = armed(
             TripMode::Enforce,
@@ -2580,7 +2580,7 @@ table inet mediatore_sandbox {\n  chain output {\n    type filter hook output pr
 
     #[tokio::test]
     async fn the_socket_admits_the_sandbox_uid_and_refuses_any_other_peer() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mediatore_testkit::tempfile::tempdir().unwrap();
         let me = own_uid(dir.path());
         // Another uid is the sandbox's: this test's own connection is refused, with nothing.
         let (trips, mut noted) = Trips::recording(TripMode::Enforce);
@@ -2635,7 +2635,7 @@ table inet mediatore_sandbox {\n  chain output {\n    type filter hook output pr
 
     #[tokio::test]
     async fn a_proxy_that_never_says_armed_is_an_arming_failure() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mediatore_testkit::tempfile::tempdir().unwrap();
         let me = own_uid(dir.path());
         let (trips, _noted) = Trips::recording(TripMode::Enforce);
         let mut guard = serve_socket(&dir.path().join("t"), me, drawn(), trips)
@@ -2647,7 +2647,7 @@ table inet mediatore_sandbox {\n  chain output {\n    type filter hook output pr
 
     #[tokio::test]
     async fn the_socket_is_a_path_in_a_root_owned_directory_and_never_abstract() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mediatore_testkit::tempfile::tempdir().unwrap();
         let me = own_uid(dir.path());
         let (trips, _noted) = Trips::recording(TripMode::Enforce);
         // A directory left group- and world-writable by an earlier run is made 0711 again,
@@ -2699,7 +2699,7 @@ table inet mediatore_sandbox {\n  chain output {\n    type filter hook output pr
 
     #[tokio::test]
     async fn a_frame_over_the_bound_or_an_unknown_message_closes_the_connection() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = mediatore_testkit::tempfile::tempdir().unwrap();
         let me = own_uid(dir.path());
         let over = "x".repeat(TRAP_FRAME_MAX + 1);
         let cases: [&[u8]; 5] = [

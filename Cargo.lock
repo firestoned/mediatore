@@ -2028,7 +2028,6 @@ dependencies = [
  "serde",
  "serde-saphyr",
  "serde_json",
- "tempfile",
  "tokio",
  "tonic",
  "tracing",
@@ -2062,7 +2061,6 @@ dependencies = [
  "sandboxpolicy-bundle",
  "serde",
  "serde_json",
- "tempfile",
  "tokio",
  "tower",
  "tower-http 0.7.1",
@@ -2101,7 +2099,6 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "sha2",
- "tempfile",
  "thiserror",
  "tokio",
  "tracing",
@@ -2125,7 +2122,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "tempfile",
  "tokio",
  "uuid",
 ]
@@ -2213,7 +2209,6 @@ dependencies = [
  "sha2",
  "socket2",
  "tar",
- "tempfile",
  "thiserror",
  "time",
  "tokio",
@@ -2229,10 +2224,10 @@ name = "mediatore-openbao"
 version = "0.5.0"
 dependencies = [
  "mediatore-proto",
+ "mediatore-testkit",
  "reqwest",
  "serde",
  "serde_json",
- "tempfile",
  "thiserror",
  "tokio",
  "tracing",
@@ -2408,7 +2403,6 @@ dependencies = [
  "rcgen",
  "rustls",
  "spiffe",
- "tempfile",
  "thiserror",
  "tokio",
  "tokio-rustls",
@@ -4022,19 +4016,6 @@ dependencies = [
  "filetime",
  "libc",
  "xattr",
-]
-
-[[package]]
-name = "tempfile"
-version = "3.27.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
-dependencies = [
- "fastrand",
- "getrandom 0.4.4",
- "once_cell",
- "rustix",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -52,8 +52,6 @@ tower = { workspace = true, features = ["util"] }
 tracing-subscriber.workspace = true
 # A counting front door, to prove a refused namespace issues no read (ADR-0046 decision 5).
 async-trait.workspace = true
-# A private temporary directory for the catalogue file tests (ADR-0080).
-tempfile.workspace = true
 # Signed trap catalogue bundles for the bundle source's tests (ADR-0080 decisions 2 and 3).
 sandboxpolicy-bundle.workspace = true
 
