@@ -140,6 +140,7 @@ extra:
 
 nav:
   - Home: index.md
+  - Feature status: status.md
   - Guides:
       - Running workloads on a claimed VM: guides/running-workloads.md
       - Deploying on a homelab cluster: guides/deploying.md
