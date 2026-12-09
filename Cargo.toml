@@ -53,8 +53,10 @@ mediatore-telemetry = { path = "crates/mediatore-telemetry" }
 # v0.5.9 (banlieue ADR-0132) makes the claim's `poolRef` optional beside `poolSelector` and
 # adds `status.poolRef`, which ADR-0044 mirrors; v0.5.10 (banlieue ADR-0135) adds the claim's
 # `selection.strategy`, which ADR-0047 carries; v0.6.0 moves it to kube 5.2 (RUSTSEC-2026-0600
-# in kube-client 5.0.0) and Rust 1.95. cargo deny allows this one git source.
-banlieue-api = { git = "https://github.com/firestoned/banlieue", tag = "v0.6.0", package = "banlieue-api", default-features = false }
+# in kube-client 5.0.0) and Rust 1.95; v0.7.4 is on kube 5.3, the floor below, and adds the cloud
+# providers' machine types (EC2, Azure, Lambda MicroVMs), none of which this workspace reads.
+# cargo deny allows this one git source.
+banlieue-api = { git = "https://github.com/firestoned/banlieue", tag = "v0.7.4", package = "banlieue-api", default-features = false }
 
 # notaio's bundle verifier, version floor and conformance vectors (ADR-0026 decision 1), pinned
 # to a signed release tag (notaio ADR-0014). No kube, no schemars: the `schema` feature stays off.
