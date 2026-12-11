@@ -413,6 +413,31 @@ pub trait ClaimStore: LogStore {
     async fn revoke_claim(&self, uid: Uuid, at: Timestamp) -> Result<(), StoreError>;
     /// The live claim bound to a node (by the node's SPIRE agent SPIFFE ID).
     async fn get_claim_by_node(&self, node_id: &str) -> Result<ClaimRecord, StoreError>;
+    /// [`get_claim_by_node`](Self::get_claim_by_node), held for up to `hold` while the node has
+    /// no live claim (ADR-0092 decision 3): the claim as soon as one is bound to it, or
+    /// `NotFound` once `hold` has passed with none. Any other error ends the wait with it.
+    ///
+    /// The default reads again every 250 ms, which suits a store held in memory; a store on a
+    /// cluster overrides it with a watch, so that an idle node costs no read at all.
+    async fn wait_for_claim_by_node(
+        &self,
+        node_id: &str,
+        hold: std::time::Duration,
+    ) -> Result<ClaimRecord, StoreError> {
+        const EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+        let until = tokio::time::Instant::now() + hold;
+        loop {
+            match self.get_claim_by_node(node_id).await {
+                Err(StoreError::NotFound(_)) => {}
+                found => return found,
+            }
+            let left = until.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return Err(StoreError::NotFound(node_id.to_owned()));
+            }
+            tokio::time::sleep(EVERY.min(left)).await;
+        }
+    }
     /// The newest claim ever bound to a node, live or ended, while its record is kept:
     /// [`get_claim_by_node`](Self::get_claim_by_node) answers live ones only, and a trip
     /// report can arrive after its claim ended (ADR-0069 decision 9). `NotFound` when the
@@ -1061,6 +1086,57 @@ mod tests {
         use super::*;
 
         crate::shared_suite!(MemoryStore::default());
+    }
+
+    /// ADR-0092 decision 3: a wait for a node's claim answers the moment one is bound to it, and
+    /// is `NotFound` once the hold is over with none, never before.
+    #[tokio::test]
+    async fn a_wait_for_a_nodes_claim_ends_when_one_is_bound_or_the_hold_is_over() {
+        use std::time::{Duration, Instant};
+        let node = "spiffe://sandbox.test/spire/agent/tpm/ek-wait";
+        let store = Arc::new(MemoryStore::default());
+
+        // Nothing is ever bound: the whole hold passes, then `NotFound`.
+        let began = Instant::now();
+        let unbound = store
+            .wait_for_claim_by_node(node, Duration::from_millis(300))
+            .await;
+        assert!(
+            matches!(unbound, Err(StoreError::NotFound(_))),
+            "{unbound:?}"
+        );
+        assert!(began.elapsed() >= Duration::from_millis(300));
+
+        // A claim is bound to the node while the wait is held: it is answered long before the
+        // hold's end.
+        let uid = Uuid::new_v4();
+        let binder = store.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let mut rec = conformance::claim(uid);
+            rec.node_id = Some(node.into());
+            rec.expires_at = Some(Timestamp::now() + jiff::SignedDuration::from_hours(1));
+            binder.put_claim(rec).await.unwrap();
+        });
+        let began = Instant::now();
+        let got = store
+            .wait_for_claim_by_node(node, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(got.uid, uid);
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "answered at the bind, not at the hold's end: {:?}",
+            began.elapsed()
+        );
+
+        // A claim that is already there is answered at once.
+        let began = Instant::now();
+        store
+            .wait_for_claim_by_node(node, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert!(began.elapsed() < Duration::from_millis(100));
     }
 
     /// The summary is kept while the record is and no longer: the memory store's own half of

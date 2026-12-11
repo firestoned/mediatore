@@ -2346,6 +2346,71 @@ impl ClaimStore for KubeStore {
             .ok_or_else(|| StoreError::NotFound(node_id.to_owned()))
     }
 
+    /// ADR-0092 decision 3: `get_claim_by_node`, then, while the node has none, one watch of the
+    /// sandboxes labelled with it (the selector the lookup lists by), reading the claim again on
+    /// each event. From resourceVersion `0` a watch replays the objects that match already, so a
+    /// bind between the first read and the watch is not missed; the label lands one patch before
+    /// the record (`write_record`), so the first event may find no record and the second does.
+    /// A watch the server ends (its `timeoutSeconds`) is opened again until the hold is over.
+    async fn wait_for_claim_by_node(
+        &self,
+        node_id: &str,
+        hold: std::time::Duration,
+    ) -> Result<ClaimRecord, StoreError> {
+        use futures::TryStreamExt as _;
+        use kube::api::{WatchEvent, WatchParams};
+        // The least a watch is kept before the next is opened, so a server that ends one at
+        // once is not asked again in a loop.
+        const REOPEN: std::time::Duration = std::time::Duration::from_millis(250);
+        match self.get_claim_by_node(node_id).await {
+            Err(StoreError::NotFound(_)) => {}
+            found => return found,
+        }
+        let until = tokio::time::Instant::now() + hold;
+        let selector = format!("{NODE_LABEL}={}", node_label(node_id));
+        loop {
+            let left = until.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return Err(StoreError::NotFound(node_id.to_owned()));
+            }
+            let opened = tokio::time::Instant::now();
+            let timeout = u32::try_from(left.as_secs().max(1)).unwrap_or(u32::MAX);
+            let params = WatchParams::default().labels(&selector).timeout(timeout);
+            let stream = self
+                .all_sandboxes()
+                .watch(&params, "0")
+                .await
+                .map_err(|e| backend(&e))?;
+            futures::pin_mut!(stream);
+            loop {
+                let left = until.saturating_duration_since(tokio::time::Instant::now());
+                let Ok(next) = tokio::time::timeout(left, stream.try_next()).await else {
+                    return Err(StoreError::NotFound(node_id.to_owned()));
+                };
+                match next.map_err(|e| backend(&e))? {
+                    Some(WatchEvent::Added(_) | WatchEvent::Modified(_)) => {
+                        match self.get_claim_by_node(node_id).await {
+                            Err(StoreError::NotFound(_)) => {}
+                            found => return found,
+                        }
+                    }
+                    Some(WatchEvent::Error(status)) => {
+                        return Err(StoreError::Backend(format!(
+                            "watch of the node's sandboxes: {} {}",
+                            status.code, status.reason
+                        )));
+                    }
+                    Some(WatchEvent::Deleted(_) | WatchEvent::Bookmark(_)) => {}
+                    None => break,
+                }
+            }
+            let wait = REOPEN
+                .saturating_sub(opened.elapsed())
+                .min(until.saturating_duration_since(tokio::time::Instant::now()));
+            tokio::time::sleep(wait).await;
+        }
+    }
+
     async fn last_claim_by_node(&self, node_id: &str) -> Result<ClaimRecord, StoreError> {
         // The list of `get_claim_by_node`, without its test for a live claim: a trip report
         // can arrive after its claim ended (ADR-0069 decision 9).
@@ -2935,6 +3000,8 @@ mod tests {
             pub log: Vec<(String, String)>,
             /// The paths of the lists that asked for metadata only.
             pub metadata_lists: Vec<String>,
+            /// How many watches of sandboxes were opened.
+            pub watches: usize,
             /// Every patch, in order: the path and the body as sent.
             pub patches: Vec<(String, serde_json::Value)>,
             /// How many of the next sandbox patches find that another writer got in first:
@@ -2989,11 +3056,40 @@ mod tests {
                         query: &query,
                         partial,
                     };
-                    let (code, body) = answer(&mut state.lock().unwrap(), &call, sent);
+                    // A watch from resourceVersion `0`, as the API server answers one: every
+                    // object that matches, as an `ADDED` event, one JSON object a line, and
+                    // then the stream ends (as it does at its `timeoutSeconds`).
+                    let watching = method == "GET"
+                        && path.ends_with("/agentsandboxes")
+                        && query.split('&').any(|p| p == "watch=true");
+                    let (code, body) = if watching {
+                        let st = state.lock().unwrap();
+                        let selector = query
+                            .split('&')
+                            .find_map(|p| p.strip_prefix("labelSelector="))
+                            .unwrap_or("");
+                        let mut lines = Vec::new();
+                        for sb in st.sandboxes.iter().filter(|s| matches(s, selector)) {
+                            lines.extend(
+                                serde_json::to_vec(
+                                    &serde_json::json!({"type": "ADDED", "object": sb}),
+                                )
+                                .unwrap(),
+                            );
+                            lines.push(b'\n');
+                        }
+                        (200, lines)
+                    } else {
+                        let (code, body) = answer(&mut state.lock().unwrap(), &call, sent);
+                        (code, serde_json::to_vec(&body).unwrap())
+                    };
                     {
                         let mut st = state.lock().unwrap();
                         if partial {
                             st.metadata_lists.push(path.clone());
+                        }
+                        if watching {
+                            st.watches += 1;
                         }
                         st.log.push((method, path));
                     }
@@ -3001,7 +3097,7 @@ mod tests {
                         Response::builder()
                             .status(code)
                             .header("content-type", "application/json")
-                            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                            .body(Body::from(body))
                             .unwrap(),
                     );
                 }
@@ -3949,6 +4045,53 @@ mod tests {
         );
         assert_eq!(st.sandboxes[0]["status"]["record"]["entryId"], "entry-1");
         assert_eq!(st.sandboxes[0]["status"]["record"]["nodeId"], node);
+    }
+
+    /// ADR-0092 decision 3: a node with no claim waits on a watch of the sandboxes labelled with
+    /// it, and is answered when the label and the record land, not by reading every 250 ms.
+    #[tokio::test]
+    async fn a_wait_for_a_nodes_claim_watches_the_sandboxes_labelled_with_it() {
+        use std::time::{Duration, Instant};
+        let node = "spiffe://sandbox.test/spire/agent/tpm/bbbb";
+        let (state, claim) = fake::seed(false);
+        let store = Arc::new(fake::store(&state));
+
+        // No claim is bound to the node: the hold passes, a watch was opened, and the answer is
+        // `NotFound`.
+        let began = Instant::now();
+        let unbound = store
+            .wait_for_claim_by_node(node, Duration::from_millis(400))
+            .await;
+        assert!(
+            matches!(unbound, Err(StoreError::NotFound(_))),
+            "{unbound:?}"
+        );
+        assert!(began.elapsed() >= Duration::from_millis(400));
+        assert!(
+            state.lock().unwrap().watches >= 1,
+            "a wait watches the node's sandboxes"
+        );
+
+        // The claim is bound to the node while a wait is held: the wait returns it.
+        let binder = store.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let mut rec = binder.get_claim(claim).await.unwrap();
+            rec.node_id = Some(node.into());
+            binder.update_claim(rec).await.unwrap();
+        });
+        let began = Instant::now();
+        let got = store
+            .wait_for_claim_by_node(node, Duration::from_secs(20))
+            .await
+            .unwrap();
+        assert_eq!(got.uid, claim);
+        assert_eq!(got.node_id.as_deref(), Some(node));
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "answered at the bind: {:?}",
+            began.elapsed()
+        );
     }
 
     #[tokio::test]

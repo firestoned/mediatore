@@ -401,6 +401,49 @@ Where it lives and for how long:
   the requester passed `--logs` and the operator set `logs.enabled: true`
   ([the store guide](the-store.md#workload-output) has the operator side).
 
+### Where the setup time went
+
+A claim that asked for output (`--logs`) opens with lines the guest itself wrote, before the
+workload's first line, saying how long each part of the setup took
+([more details here](../adr/0094-the-guest-says-where-a-claims-setup-time-went-on-the-claims-output.md)).
+They begin `mediatore: `, which no workload line does by itself, and they take the first
+sequence numbers. The times are the guest's own clock, in milliseconds; this is an example,
+not a measurement:
+
+```text
+mediatore: setup user 85 ms
+mediatore: setup tmpfs 12 ms
+mediatore: setup ruleset_resolve 310 ms
+mediatore: setup ruleset_load 95 ms
+mediatore: setup proxy_ready 9870 ms
+mediatore: setup pull_via_proxy 41200 ms
+mediatore: setup report 140 ms
+mediatore: pull from registry.internal:5000: manifest 640 ms, layers 3, requests 8, total 41190 ms
+mediatore: pull request 1 manifest at 0 ms: 4xx, first byte 210 ms, body 0 ms, 0 bytes
+mediatore: pull request 2 token at 215 ms: 2xx, first byte 380 ms, body 4 ms, 1210 bytes
+mediatore: pull request 3 manifest at 600 ms: 2xx, first byte 35 ms, body 2 ms, 940 bytes
+mediatore: pull request 4 blob at 650 ms: 2xx, first byte 20000 ms, body 6200 ms, 5210000 bytes
+mediatore: pull layer 0: 5210000 bytes, fetch 26200 ms, unpack 1900 ms
+```
+
+- **A `setup` line is a stage, in the order it ran.** `proxy_ready` is the wait for the egress
+  proxy to start, which includes the wait for the claim's identity to reach it; `pull_via_proxy`
+  (or `pull_direct` when the pool has no gateways) is the whole image pull, and `report` is the
+  guest telling the broker what it ran. The stage `user` is the sandbox user's creation.
+- **A `pull request` line is one request the guest's registry client made.** Its kind is
+  `manifest`, `token` or `blob` (a `4xx` first manifest request is the registry's challenge).
+  `at` is when it was sent, from the start of the pull; `first byte` is from the request sent to
+  the response's headers, which covers the claim's proxy, the gateway and the registry together,
+  so a long one means the time is on the way to the registry, not in the download; `body` is the
+  time to read and store the answer.
+- **A `pull layer` line is one layer**: its compressed bytes, how long its blob took to fetch
+  and how long it took to unpack. Layers are fetched side by side, so their fetch times overlap
+  and do not add up to the pull's total.
+- At most 64 requests are listed, then a line counting the rest. The lines hold names and
+  numbers and the registry's host as you wrote it in `--image`, never a URL, a header or anything
+  the registry said.
+
+
 ## Interaction patterns
 
 Because nothing inbound reaches the VM, pick one of:

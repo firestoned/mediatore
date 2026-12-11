@@ -2658,13 +2658,6 @@ async fn claim_of_node_peer(
     route: &'static str,
 ) -> Result<ClaimRecord, ApiError> {
     let node = node_of_peer(st, headers, peer, route).await?;
-    let no_claim = || {
-        ApiError::new(
-            StatusCode::NOT_FOUND,
-            "no_claim",
-            Some("no live claim bound to this node".into()),
-        )
-    };
     let rec = st
         .store
         .get_claim_by_node(&node.node_id)
@@ -2674,6 +2667,65 @@ async fn claim_of_node_peer(
         return Err(no_claim());
     }
     Ok(rec)
+}
+
+/// What a node with no live claim is told.
+fn no_claim() -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "no_claim",
+        Some("no live claim bound to this node".into()),
+    )
+}
+
+/// ADR-0092 decision 1: the longest a `GET /v1/me` is held, whatever it asks for. Below the guest's
+/// 30 second read bound and well below a load balancer's idle timeout.
+const ME_MAX_HOLD_SECS: u64 = 25;
+/// ADR-0092 decision 4: the most `GET /v1/me` held in a process at once. A request past it is
+/// answered at once, as if it had asked for no hold.
+const ME_MAX_HELD: usize = 1024;
+
+/// The nodes whose `GET /v1/me` is held now (ADR-0092 decision 4), by node ID: one hold per node,
+/// and `ME_MAX_HELD` in all. A process-wide set, as [`WITHHELD_WARNINGS`] is a process-wide
+/// limiter: it holds nothing of any size, and a request that finds it full is simply not held.
+static ME_HELD: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// A node's place among the held calls, given back when it is dropped.
+struct MeHold(String);
+
+impl MeHold {
+    /// A place for `node_id`, or `None` when it holds one already or the process holds the most.
+    fn take(node_id: &str) -> Option<Self> {
+        let mut held = ME_HELD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (held.len() < ME_MAX_HELD && held.insert(node_id.to_owned()))
+            .then(|| Self(node_id.to_owned()))
+    }
+}
+
+impl Drop for MeHold {
+    fn drop(&mut self) {
+        ME_HELD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+/// ADR-0092 decision 1: the whole seconds a `Prefer: wait=<seconds>` asks for, `None` when there
+/// is none, it is `0`, or it is not a whole number. Other preferences in the header are ignored.
+fn wait_asked(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get_all(header::HeaderName::from_static("prefer"))
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|token| token.split_once('='))
+        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("wait"))
+        .find_map(|(_, value)| value.trim().trim_matches('"').parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
 }
 
 /// The per-claim limit on what a node writes to its claim's record with `POST /v1/me/report`:
@@ -2833,6 +2885,7 @@ async fn report(
         image_digest = %body.image_digest,
         sandbox_ruleset_sha256 = %body.sandbox_ruleset_sha256,
         host_table = ?body.host_table,
+        stages = body.stages.len(),
         "guest report recorded"
     );
     let report = ClaimReport {
@@ -3008,13 +3061,59 @@ fn withhold_undeclared(
     (egress, kept)
 }
 
+/// `GET /v1/me`. With `Prefer: wait=<seconds>` a node with no live claim is held for up to
+/// [`ME_MAX_HOLD_SECS`] and answered the moment one is bound to it (ADR-0092); the answer to a
+/// request that was held, a `404` at the end included, carries `Preference-Applied: wait=<n>`.
 async fn me(
     State(st): State<Shared>,
     headers: HeaderMap,
     peer: Option<Extension<PeerSpiffeId>>,
-) -> Result<Json<Me>, ApiError> {
-    let peer = peer.as_ref().map(|e| &e.0);
-    let rec = claim_of_node_peer(&st, &headers, peer, route::ME).await?;
+) -> Response {
+    let mut applied = None;
+    let answer = me_answer(&st, &headers, peer.as_ref().map(|e| &e.0), &mut applied).await;
+    let mut response = match answer {
+        Ok(me) => Json(me).into_response(),
+        Err(e) => e.into_response(),
+    };
+    if let Some(secs) = applied
+        && let Ok(value) = header::HeaderValue::from_str(&format!("wait={secs}"))
+    {
+        response
+            .headers_mut()
+            .insert(header::HeaderName::from_static("preference-applied"), value);
+    }
+    response
+}
+
+/// What `GET /v1/me` answers, and in `applied` the seconds it held the call for, if it did.
+async fn me_answer(
+    st: &Shared,
+    headers: &HeaderMap,
+    peer: Option<&PeerSpiffeId>,
+    applied: &mut Option<u64>,
+) -> Result<Me, ApiError> {
+    let st = st.clone();
+    // The caller is known before anything is held (ADR-0092 decision 2).
+    let node = node_of_peer(&st, headers, peer, route::ME).await?;
+    let rec = match st.store.get_claim_by_node(&node.node_id).await {
+        Ok(rec) => rec,
+        Err(StoreError::NotFound(_)) if wait_asked(headers).is_some() => {
+            // A place among the held calls, or the call is answered at once as ever.
+            let secs = wait_asked(headers).map_or(0, |s| s.min(ME_MAX_HOLD_SECS));
+            let hold = MeHold::take(&node.node_id).ok_or_else(no_claim)?;
+            *applied = Some(secs);
+            let found = st
+                .store
+                .wait_for_claim_by_node(&node.node_id, std::time::Duration::from_secs(secs))
+                .await;
+            drop(hold);
+            found.map_err(|_| no_claim())?
+        }
+        Err(_) => return Err(no_claim()),
+    };
+    if rec.tripped.is_some() {
+        return Err(no_claim());
+    }
     audiences_ready(&st, &rec.namespace)?;
     let expires_at = rec
         .expires_at
@@ -3025,7 +3124,7 @@ async fn me(
     // ADR-0088 decision 2: the slice is drawn from every route, so a decoy never lands on a
     // withheld upstream and one claim gets one slice whichever guest asks.
     let traps = st.tripwires.policy_for(rec.uid, &every_route);
-    let (egress, routes) = withhold_undeclared(&rec, &headers, egress, every_route);
+    let (egress, routes) = withhold_undeclared(&rec, headers, egress, every_route);
     if rendering {
         follow::record_rendered(&st, &rec, &egress, &routes).await;
     }
@@ -3039,7 +3138,7 @@ async fn me(
     if let Some(c) = &registry_credential {
         tracing::debug!(claim_uid = %rec.uid, registry = %c.host, "registry credential attached");
     }
-    Ok(Json(Me {
+    Ok(Me {
         traps,
         claim_uid: rec.uid,
         subject: rec.subject,
@@ -3049,7 +3148,7 @@ async fn me(
         routes,
         registry_credential,
         gateways: st.gateways.clone(),
-    }))
+    })
 }
 
 /// An operator-held credential for an audience `via: secret` (ADR-0032), as the broker
@@ -4580,6 +4679,19 @@ mod tests {
         headers: &[(&str, &str)],
         body: serde_json::Value,
     ) -> (StatusCode, serde_json::Value, String) {
+        let (status, body, text, _) = call_full(st, method, uri, peer, headers, body).await;
+        (status, body, text)
+    }
+
+    /// [`call_with`], and the response's headers too.
+    pub(super) async fn call_full(
+        st: &Shared,
+        method: &str,
+        uri: &str,
+        peer: Option<&str>,
+        headers: &[(&str, &str)],
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value, String, HeaderMap) {
         let mut req = Request::builder()
             .method(method)
             .uri(uri)
@@ -4595,6 +4707,7 @@ mod tests {
             .await
             .unwrap();
         let status = resp.status();
+        let response_headers = resp.headers().clone();
         let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
             .await
             .unwrap();
@@ -4603,6 +4716,7 @@ mod tests {
             status,
             serde_json::from_str(&text).unwrap_or(serde_json::Value::Null),
             text,
+            response_headers,
         )
     }
 
@@ -5334,6 +5448,7 @@ mod tests {
             image_digest: format!("sha256:{}", "a".repeat(64)),
             sandbox_ruleset_sha256: "b".repeat(64),
             host_table: HostTable::NotLoaded,
+            stages: vec![],
         })
         .unwrap();
         for _ in 0..2 {
@@ -9147,11 +9262,163 @@ mod tests {
         (st, inner, node, rec)
     }
 
+    /// ADR-0092: a broker with one registered node, `ek`, and no claim bound to it. Each test
+    /// names its own node: the registry of held requests is the process's.
+    async fn broker_with_an_idle_node(ek: &str) -> (Shared, String) {
+        let st: Shared = Arc::new(placed_state());
+        st.store
+            .put_node(NodeRecord {
+                ek_hash: ek.into(),
+                node_id: st.naming.agent_id(ek),
+                dmi_uuid: Uuid::new_v4(),
+                hostname: "pool-1".into(),
+                provider: None,
+                banned: false,
+                registered_at: Timestamp::now(),
+            })
+            .await
+            .unwrap();
+        let node = st.naming.node_id(ek);
+        (st, node)
+    }
+
+    /// `GET /v1/me` as `node`, asking the broker to hold the call for `wait` seconds.
+    async fn held_me(
+        st: &Shared,
+        node: &str,
+        wait: &str,
+    ) -> (StatusCode, serde_json::Value, HeaderMap) {
+        let (status, body, _, headers) = call_full(
+            st,
+            "GET",
+            "/v1/me",
+            Some(node),
+            &[("prefer", wait)],
+            serde_json::Value::Null,
+        )
+        .await;
+        (status, body, headers)
+    }
+
+    fn applied(headers: &HeaderMap) -> Option<&str> {
+        headers
+            .get("preference-applied")
+            .and_then(|v| v.to_str().ok())
+    }
+
+    #[tokio::test]
+    async fn a_call_that_asks_for_no_hold_is_answered_at_once_as_ever() {
+        let (st, node) = broker_with_an_idle_node("ek-hold-none").await;
+        for headers in [&[][..], &[("prefer", "wait=0")], &[("prefer", "wait=soon")]] {
+            let began = std::time::Instant::now();
+            let (status, body, _, out) = call_full(
+                &st,
+                "GET",
+                "/v1/me",
+                Some(&node),
+                headers,
+                serde_json::Value::Null,
+            )
+            .await;
+            assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "no_claim"));
+            assert_eq!(applied(&out), None, "{headers:?}: nothing was held");
+            assert!(began.elapsed() < std::time::Duration::from_millis(500));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_held_call_with_no_claim_ends_in_the_same_404_and_says_it_was_held() {
+        let (st, node) = broker_with_an_idle_node("ek-hold-timeout").await;
+        let began = std::time::Instant::now();
+        let (status, body, out) = held_me(&st, &node, "wait=1").await;
+        assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "no_claim"));
+        assert_eq!(applied(&out), Some("wait=1"));
+        assert!(
+            began.elapsed() >= std::time::Duration::from_secs(1),
+            "held for the whole hold: {:?}",
+            began.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_held_call_is_answered_the_moment_a_claim_is_bound_to_the_node() {
+        let (st, node) = broker_with_an_idle_node("ek-hold-bind").await;
+        let binder = st.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            stored(
+                &binder,
+                claim(&["grafana"], Some(binder.naming.agent_id("ek-hold-bind"))),
+            )
+            .await;
+        });
+        let began = std::time::Instant::now();
+        // Asks for far more than the broker holds: the answer says how much it did.
+        let (status, _, out) = held_me(&st, &node, "wait=999").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            applied(&out),
+            Some("wait=25"),
+            "the hold is bounded at 25 s"
+        );
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(3),
+            "answered at the bind, not at the hold's end: {:?}",
+            began.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_node_holds_one_call_at_a_time() {
+        let (st, node) = broker_with_an_idle_node("ek-hold-one").await;
+        let first = {
+            let (st, node) = (st.clone(), node.clone());
+            tokio::spawn(async move { held_me(&st, &node, "wait=2").await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // The second finds the first holding: answered at once, not held, and not marked as held.
+        let began = std::time::Instant::now();
+        let (status, body, out) = held_me(&st, &node, "wait=2").await;
+        assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "no_claim"));
+        assert_eq!(applied(&out), None);
+        assert!(began.elapsed() < std::time::Duration::from_millis(500));
+        let (status, _, out) = first.await.unwrap();
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(applied(&out), Some("wait=2"));
+        // The first one's end frees the node: a later call is held again.
+        let (_, _, out) = held_me(&st, &node, "wait=1").await;
+        assert_eq!(applied(&out), Some("wait=1"));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_held_for_a_caller_that_is_not_a_registered_node() {
+        let (st, _) = broker_with_an_idle_node("ek-hold-auth").await;
+        let stranger = st.naming.node_id("ek-never-registered");
+        let began = std::time::Instant::now();
+        let (status, _, out) = held_me(&st, &stranger, "wait=5").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "node not registered");
+        assert_eq!(applied(&out), None);
+        assert!(began.elapsed() < std::time::Duration::from_millis(500));
+        // No peer identity at all: refused as it is without a hold.
+        let (status, _, _, _) = call_full(
+            &st,
+            "GET",
+            "/v1/me",
+            None,
+            &[("prefer", "wait=5")],
+            serde_json::Value::Null,
+        )
+        .await;
+        assert_ne!(status, StatusCode::OK);
+        assert!(began.elapsed() < std::time::Duration::from_secs(1));
+    }
+
     fn a_guest_report() -> serde_json::Value {
         serde_json::to_value(GuestReport {
             image_digest: format!("sha256:{}", "a".repeat(64)),
             sandbox_ruleset_sha256: "b".repeat(64),
             host_table: HostTable::NotLoaded,
+            stages: vec![],
         })
         .unwrap()
     }

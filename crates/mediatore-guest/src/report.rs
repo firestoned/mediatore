@@ -149,6 +149,7 @@ mod tests {
             image_digest: format!("sha256:{}", "ab".repeat(32)),
             sandbox_ruleset_sha256: "cd".repeat(32),
             host_table: HostTable::NotLoaded,
+            stages: vec![],
         };
         let started = std::time::Instant::now();
         let r = tokio::time::timeout(NEVER, send(&client, &report)).await;
@@ -208,6 +209,34 @@ mod tests {
         );
     }
 
+    /// A report with stages round-trips, an older guest's report (no `stages`) still reads, and a
+    /// stage name outside the fixed alphabet is refused.
+    #[test]
+    fn a_report_carries_its_setup_stages_and_an_older_one_without_them_reads() {
+        let mut r = GuestReport {
+            image_digest: format!("sha256:{}", "ab".repeat(32)),
+            sandbox_ruleset_sha256: "cd".repeat(32),
+            host_table: HostTable::NotLoaded,
+            stages: vec![mediatore_proto::SetupStage {
+                stage: "proxy_ready".into(),
+                ended_at: "2026-11-27T10:00:00.123Z".parse().unwrap(),
+                took_ms: 1200,
+            }],
+        };
+        let json = serde_json::to_string(&r).unwrap();
+        assert_eq!(serde_json::from_str::<GuestReport>(&json).unwrap(), r);
+        r.stages.clear();
+        let old = serde_json::to_string(&r).unwrap();
+        assert!(!old.contains("stages"));
+        assert_eq!(serde_json::from_str::<GuestReport>(&old).unwrap(), r);
+        r.stages.push(mediatore_proto::SetupStage {
+            stage: "Bad Name".into(),
+            ended_at: "2026-11-27T10:00:00Z".parse().unwrap(),
+            took_ms: 1,
+        });
+        assert!(r.validate().is_err());
+    }
+
     #[test]
     fn a_report_of_a_loaded_table_validates_and_a_bad_hash_does_not() {
         let good = GuestReport {
@@ -216,6 +245,7 @@ mod tests {
             host_table: HostTable::Loaded {
                 sha256: "ef".repeat(32),
             },
+            stages: vec![],
         };
         assert_eq!(good.validate(), Ok(()));
         let mut bad = good.clone();
