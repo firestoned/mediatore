@@ -399,6 +399,13 @@
           "sandbox_ruleset_sha256": {
             "description": "SHA-256 of the sandbox uid's ruleset as loaded (`net::Ruleset::sha256`), hex.",
             "type": "string"
+          },
+          "stages": {
+            "description": "Where the setup time went, one entry per stage in the order they ran, each with the guest's\nwall clock when it ended. Absent from an older guest's report. Never a credential.",
+            "items": {
+              "$ref": "#/components/schemas/SetupStage"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -762,6 +769,32 @@
           "Spread"
         ],
         "type": "string"
+      },
+      "SetupStage": {
+        "description": "One stage of a claim's setup on the guest (user, tmpfs, image pull, ruleset, proxy ready, ...):\nits name from the guest's fixed set, when it ended on the guest's clock, and how long it took,\nso it began `took_ms` before `ended_at`.",
+        "properties": {
+          "ended_at": {
+            "description": "When it ended, by the guest's clock.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "stage": {
+            "description": "The stage's name: lowercase letters, digits and underscores.",
+            "type": "string"
+          },
+          "took_ms": {
+            "description": "How long it took, in milliseconds.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "stage",
+          "ended_at",
+          "took_ms"
+        ],
+        "type": "object"
       },
       "TripClass": {
         "description": "Every tripwire class, one closed enum (so a label set built from it is fixed).",

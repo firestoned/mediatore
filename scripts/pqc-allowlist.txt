@@ -51,6 +51,7 @@ crates/mediatore-testkit/src/svid.rs PKCS_ECDSA_P256 # fixture SVIDs in the key 
 crates/mediatore-testkit/src/entra.rs (ECDSA_P256|PKCS_RSA) # fixture Entra's signing key and the RSA assertion certificate (S-2, S-3)
 crates/mediatore-tls/src/material.rs PKCS_ECDSA_P256 # fixture a test key in the unit tests
 crates/mediatore-tls/src/server.rs PKCS_ECDSA_P256 # fixture a test key in the unit tests
+crates/mediatore-tls/tests/svid_retry.rs PKCS_ECDSA_P256 # fixture the SVID a stand-in Workload API serves, in the key type SPIRE issues (S-4)
 crates/mediatore-tls/tests/handshake.rs kx_group::X25519 # fixture a classical-only client, proven refused by the sandbox leg
 crates/mediatore-entra/src/lib.rs "alg": "PS256" # fixture a JWK published for another algorithm than its key type signs, proven refused (S-2)
 crates/mediatore/tests/e2e_dev.rs kx_group::X25519 # fixture a classical-only far end, proven refused under key_exchange: hybrid-only (K-2)

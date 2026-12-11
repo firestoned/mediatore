@@ -1233,6 +1233,7 @@ async fn report_round_trip(h: &Harness, claim: &ClaimResponse, uid: uuid::Uuid, 
         host_table: mediatore_proto::HostTable::Loaded {
             sha256: "ef".repeat(32),
         },
+        stages: vec![],
     };
     let before_report: ClaimResponse = h
         .http

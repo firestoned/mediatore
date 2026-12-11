@@ -65,6 +65,21 @@ pub fn endpoint(socket: &str) -> String {
     }
 }
 
+/// How soon a source asks the agent again after a failed attempt: the first retry after
+/// [`RETRY_MIN`], then, at the longest, every [`RETRY_MAX`].
+///
+/// A claim's proxy starts before the agent has synced the claim's entry, and until it has
+/// the agent answers "no identity issued". The `spiffe` crate's backoff for that answer
+/// starts at one second and doubles to ten, so an SVID that appears just after an attempt
+/// could wait seconds for the next. The cap is honoured and the minimum is not below one
+/// second for that answer, so a one second cap makes the retry about flat at one second: a
+/// source has the identity within about a second of the agent holding it, whatever it waited
+/// before. The cost is one call a second to the agent's local socket while no identity is
+/// there, which is a local call and ends with the first SVID.
+const RETRY_MIN: Duration = Duration::from_millis(200);
+/// See [`RETRY_MIN`].
+const RETRY_MAX: Duration = Duration::from_secs(1);
+
 /// The Workload API as a source: the `spiffe` crate's `X509Source`, which keeps the SVID
 /// and its key in memory and re-fetches on rotation (ADR-0007 decision 1).
 pub struct WorkloadApiSource {
@@ -95,7 +110,10 @@ impl WorkloadApiSource {
     /// absent and waits on one that never answers, both without end; a role that cannot
     /// get its identity has to fail closed, not hang, so the wait is bounded here.
     pub async fn connect(endpoint: &str, wait: Duration) -> Result<Self, TlsError> {
-        let build = X509Source::builder().endpoint(endpoint).build();
+        let build = X509Source::builder()
+            .endpoint(endpoint)
+            .reconnect_backoff(RETRY_MIN, RETRY_MAX)
+            .build();
         let source = tokio::time::timeout(wait, build)
             .await
             .map_err(|_elapsed| {
@@ -120,6 +138,7 @@ impl WorkloadApiSource {
     pub async fn connect_as(endpoint: &str, path: &str, wait: Duration) -> Result<Self, TlsError> {
         let build = X509Source::builder()
             .endpoint(endpoint)
+            .reconnect_backoff(RETRY_MIN, RETRY_MAX)
             .picker(ExactPath(path.to_owned()))
             .build();
         let source = tokio::time::timeout(wait, build)

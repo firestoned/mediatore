@@ -18,7 +18,7 @@ use mediatore_proto::{Attestation, Me, NodeRegistered, NodeRegistration, Provide
 use reqwest::Method;
 use uuid::Uuid;
 
-use crate::client::SandboxClient;
+use crate::client::{CallClass, SandboxClient};
 use crate::{
     arm, egress, identity, image, jail, logs, net, pull, ready, report, sandboxfs, segment,
     supervise, trip, user,
@@ -26,12 +26,96 @@ use crate::{
 
 /// Seconds between registration retries while mediatore is unreachable.
 const REGISTER_RETRY_SECS: u64 = 5;
-/// Seconds between `GET /v1/me` polls while no claim is bound.
+/// Seconds between `GET /v1/me` calls while no claim is bound, for a broker that does not hold the
+/// call (ADR-0092).
 const ME_POLL_SECS: u64 = 5;
+/// Seconds the guest asks the broker to hold `GET /v1/me` for, while no claim is bound (ADR-0092
+/// decision 5): below the stream call's 30 second idle bound, and the broker's own limit.
+const ME_HOLD_SECS: u64 = 25;
 /// How long the egress proxy gets to report ready before the claim fails. Longer than the
 /// proxy's own wait for the claim SVID (`client::WORKLOAD_API_WAIT`), so that a claim
 /// whose entry never reaches the agent ends with the proxy's error, which names it.
 const PROXY_READY_SECS: u64 = 120;
+
+/// The wall time of each stage of a claim's setup, so that a slow claim says where the time went.
+/// A lap runs from the one before it; the log line carries the claim's UID and the stage's name,
+/// never anything the claim holds.
+struct Lap {
+    claim_uid: Uuid,
+    last: std::time::Instant,
+    /// The stages done so far and how long each took, in the order they ran (ADR-0094).
+    stages: Vec<(&'static str, u64, jiff::Timestamp)>,
+}
+
+impl Lap {
+    fn new(claim_uid: Uuid) -> Self {
+        Self {
+            claim_uid,
+            last: std::time::Instant::now(),
+            stages: Vec::new(),
+        }
+    }
+
+    /// The time since the previous lap, which starts the next one.
+    fn take(&mut self) -> std::time::Duration {
+        let now = std::time::Instant::now();
+        now.duration_since(std::mem::replace(&mut self.last, now))
+    }
+
+    /// End a stage: say how long it took.
+    fn done(&mut self, stage: &'static str) {
+        let took = u64::try_from(self.take().as_millis()).unwrap_or(u64::MAX);
+        tracing::info!(
+            claim_uid = %self.claim_uid,
+            stage,
+            took_ms = took,
+            "claim setup stage done"
+        );
+        self.stages.push((stage, took, jiff::Timestamp::now()));
+    }
+
+    /// The stages done so far, as the report carries them to the claim's record: the broker and the
+    /// run's summary then show when each ended, not only how long it took.
+    fn report_stages(&self) -> Vec<mediatore_proto::SetupStage> {
+        self.stages
+            .iter()
+            .map(|(stage, took_ms, ended_at)| mediatore_proto::SetupStage {
+                stage: (*stage).to_owned(),
+                ended_at: *ended_at,
+                took_ms: *took_ms,
+            })
+            .collect()
+    }
+
+    /// One line for each stage done, in the order they ran (ADR-0094 decision 1): the stage's name, from the
+    /// guest's own fixed set, and its milliseconds.
+    fn lines(&self) -> Vec<String> {
+        self.stages
+            .iter()
+            .map(|(stage, ms, _)| format!("mediatore: setup {stage} {ms} ms"))
+            .collect()
+    }
+}
+
+/// Say where the claim's setup time went on its own output stream, before the workload's first line (ADR-0094).
+/// `lines` exists only for a claim that asked for output (ADR-0045 decision 1); without it nothing is said.
+fn say_setup(
+    lines: &mut Option<logs::GuestLines>,
+    lap: &Lap,
+    registry: &str,
+    timings: &image::PullTimings,
+) {
+    let Some(lines) = lines.as_mut() else {
+        return;
+    };
+    for line in lap
+        .lines()
+        .into_iter()
+        .chain(image::format_pull_timings(registry, timings))
+    {
+        lines.say(&line);
+    }
+}
 
 /// Arguments of the `guest` role.
 #[derive(Debug, clap::Args)]
@@ -386,13 +470,52 @@ async fn register(
     }
 }
 
-/// Poll until a claim is bound to this node.
+/// Whether the broker says it held the call (`Preference-Applied: wait=<n>`, ADR-0092).
+fn was_held(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get_all("preference-applied")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|token| {
+            token
+                .split_once('=')
+                .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("wait"))
+        })
+}
+
+/// How long to wait before asking again after a `404 no_claim` that took `took` (ADR-0092
+/// decision 5): not at all after a hold the broker says it kept and that lasted, the poll interval
+/// after any other answer. A broker that says it held and answered in a blink is not trusted to
+/// have: the guest never asks a broker in a loop with no pause.
+fn pause_after_no_claim(held: bool, took: std::time::Duration) -> std::time::Duration {
+    if held && took >= std::time::Duration::from_millis(900) {
+        std::time::Duration::ZERO
+    } else {
+        std::time::Duration::from_secs(ME_POLL_SECS)
+    }
+}
+
+/// Wait until a claim is bound to this node: one call the broker holds until then (ADR-0092), asked
+/// again as it ends; against a broker that does not hold, a poll every [`ME_POLL_SECS`].
 async fn wait_for_subject(client: &SandboxClient) -> anyhow::Result<Me> {
+    let prefer = format!("wait={ME_HOLD_SECS}");
     loop {
-        match client.send(Method::GET, "/v1/me", None::<&()>).await {
+        let began = std::time::Instant::now();
+        let pause = match client
+            .send_with_headers(
+                CallClass::Stream,
+                Method::GET,
+                "/v1/me",
+                None::<&()>,
+                &[("prefer", prefer.as_str())],
+            )
+            .await
+        {
             Ok(r) if r.status().is_success() => return Ok(r.json().await?),
             Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => {
                 tracing::debug!("no claim bound yet");
+                pause_after_no_claim(was_held(r.headers()), began.elapsed())
             }
             Ok(r) => {
                 anyhow::bail!(
@@ -403,9 +526,10 @@ async fn wait_for_subject(client: &SandboxClient) -> anyhow::Result<Me> {
             }
             Err(e) => {
                 tracing::warn!(error = %e, "mediatore unreachable; retrying");
+                std::time::Duration::from_secs(ME_POLL_SECS)
             }
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(ME_POLL_SECS)).await;
+        };
+        tokio::time::sleep(pause).await;
     }
 }
 
@@ -421,6 +545,12 @@ async fn tear_down(sandbox_root: &std::path::Path, me: &Me, username: &str, trip
             "the VM may be held for the operator after this trip: the sandbox uid is cut and dead, its files kept read-only and noexec; the guest starts nothing more, and the VM's destruction takes the files (ADR-0079)"
         );
     }
+}
+
+/// The sandbox user the claim's subject runs as: created if it is not there, and its uid and gid.
+async fn sandbox_user(me: &Me, username: &str) -> anyhow::Result<(u32, u32)> {
+    user::ensure(&me.subject).await?;
+    Ok((user::uid(username).await?, user::gid(username).await?))
 }
 
 /// Run the guest role: register, wait for a claim, set up the user and the jail, supervise
@@ -511,9 +641,9 @@ pub async fn run(args: GuestArgs) -> anyhow::Result<()> {
         "agent binary {} is not a file; the jail needs the pinned binary",
         args.agent_binary.display()
     );
-    user::ensure(&me.subject).await?;
-    let uid = user::uid(&username).await?;
-    let gid = user::gid(&username).await?;
+    let mut lap = Lap::new(me.claim_uid);
+    let (uid, gid) = sandbox_user(&me, &username).await?;
+    lap.done("user");
 
     // 5. Build and run the sandbox, then tear down. Also tear down on an error: no
     //    partial-trust mode.
@@ -526,6 +656,7 @@ pub async fn run(args: GuestArgs) -> anyhow::Result<()> {
         &reference,
         uid,
         gid,
+        lap,
         &mut tripped,
     )
     .await;
@@ -666,6 +797,7 @@ async fn serve_claim(
     reference: &mediatore_proto::image::ImageReference,
     uid: u32,
     gid: u32,
+    mut lap: Lap,
     tripped: &mut bool,
 ) -> anyhow::Result<()> {
     let tmpfs = sandboxfs::Tmpfs {
@@ -674,6 +806,7 @@ async fn serve_claim(
     };
     tmpfs.mount().await?;
     let layout = sandboxfs::prepare(&args.sandbox_root, uid, gid)?;
+    lap.done("tmpfs");
     let bounds = pull_bounds(
         args.pull_idle_secs,
         args.pull_deadline_secs,
@@ -746,7 +879,10 @@ async fn serve_claim(
         )
         .await
         {
-            Ok(pulled) => Some(pulled),
+            Ok(pulled) => {
+                lap.done("pull_direct");
+                Some(pulled)
+            }
             Err(failure) => return end_for_pull(client, me, failure, shipping).await,
         }
     } else {
@@ -761,6 +897,7 @@ async fn serve_claim(
         args.egress_proxy_port,
     )
     .await?;
+    lap.done("ruleset_resolve");
     // A gateway-placed route's request goes from the proxy to `gateway:INJECT_PORT`, and the
     // proxy's sockets carry the sandbox uid (ADR-0040 decision 7): the uid's table names that
     // port at each gateway for a claim that has such a route, and for no other.
@@ -840,6 +977,7 @@ async fn serve_claim(
     // What the log line below says of the ruleset is the claim's own: never how many decoys were drawn.
     let destinations = ruleset.allow.len();
     let mut loaded = arm::load(arming.as_ref(), ruleset).await?;
+    lap.done("ruleset_load");
     let (ruleset, sha256) = (loaded.ruleset.clone(), loaded.sha256.clone());
     if let Some(mode) = loaded.mode() {
         tracing::info!(claim_uid = %me.claim_uid, mode = mode.as_str(), "the claim's traps are armed (ADR-0069)");
@@ -867,6 +1005,8 @@ async fn serve_claim(
             ready: std::time::Duration::from_secs(PROXY_READY_SECS),
         })
         .await?;
+    // The proxy reports ready once it holds the claim's SVID: this stage includes the wait for the SPIRE entry to reach the agent.
+    lap.done("proxy_ready");
     tracing::info!(
         claim_uid = %me.claim_uid,
         pid = proxy.id(),
@@ -894,7 +1034,10 @@ async fn serve_claim(
         };
         // No credential: the gateway places it. A pull that fails for good ends the claim, with the proxy.
         match pull_attempts(&placed, None, me, reference, &layout, &plan, &mut lines).await {
-            Ok(p) => p,
+            Ok(p) => {
+                lap.done("pull_via_proxy");
+                p
+            }
             Err(failure) => {
                 let _ = proxy.start_kill();
                 let _ = proxy.wait().await;
@@ -913,8 +1056,13 @@ async fn serve_claim(
         image_digest: pulled.digest.clone(),
         sandbox_ruleset_sha256: sha256.clone(),
         host_table: report::host_table(ruleset.shape == net::Shape::Gateways).await,
+        stages: lap.report_stages(),
     };
-    match report::send(client, &guest_report).await {
+    let reported = report::send(client, &guest_report).await;
+    lap.done("report");
+    // The owner's own output opens with where the setup went, before the workload's first line (ADR-0094).
+    say_setup(&mut lines, &lap, &reference.registry, &pulled.timings);
+    match reported {
         Ok(()) => tracing::info!(
             claim_uid = %me.claim_uid,
             image_digest = %guest_report.image_digest,
@@ -1036,6 +1184,106 @@ async fn serve_claim(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    /// ADR-0092 decision 5: a `404` the broker held for the whole of its hold is asked again at
+    /// once; one it answered at once (an older broker, a broker at its limit, or one that says it
+    /// held and did not) waits the poll interval first, so the guest never spins on the broker.
+    #[test]
+    fn a_no_claim_is_asked_again_at_once_only_after_a_real_hold() {
+        let poll = Duration::from_secs(super::ME_POLL_SECS);
+        assert_eq!(
+            super::pause_after_no_claim(true, Duration::from_secs(25)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            super::pause_after_no_claim(true, Duration::from_secs(1)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            super::pause_after_no_claim(true, Duration::from_millis(40)),
+            poll
+        );
+        assert_eq!(
+            super::pause_after_no_claim(false, Duration::from_secs(25)),
+            poll
+        );
+        assert_eq!(super::pause_after_no_claim(false, Duration::ZERO), poll);
+    }
+
+    /// The answer says it held the call when it carries `Preference-Applied: wait=<n>`.
+    #[test]
+    fn a_held_answer_is_one_that_carries_preference_applied() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert!(!super::was_held(&headers));
+        headers.insert("preference-applied", "return=minimal".parse().unwrap());
+        assert!(
+            !super::was_held(&headers),
+            "another preference is not a hold"
+        );
+        headers.insert("preference-applied", "wait=25".parse().unwrap());
+        assert!(super::was_held(&headers));
+        headers.insert(
+            "preference-applied",
+            "respond-async, wait=3".parse().unwrap(),
+        );
+        assert!(super::was_held(&headers));
+    }
+
+    /// ADR-0094 decisions 1 and 4: a claim that asked for output is told each stage of its setup, in the
+    /// order they ran, then its pull, as the guest's own lines under the first sequence numbers; a claim
+    /// that did not is told nothing.
+    #[test]
+    fn a_claim_that_asked_for_output_is_told_its_setup_and_one_that_did_not_is_not() {
+        let mut lap = super::Lap::new(uuid::Uuid::nil());
+        let stages = ["user", "tmpfs", "proxy_ready", "pull_via_proxy", "report"];
+        for stage in stages {
+            lap.done(stage);
+        }
+        let timings = crate::image::PullTimings::default();
+
+        let queue = std::sync::Arc::new(crate::logs::Queue::default());
+        let mut lines = Some(crate::logs::GuestLines::new(queue.clone()));
+        super::say_setup(&mut lines, &lap, "registry.internal:5000", &timings);
+        let records = queue.take_batch(usize::MAX).records;
+        let said: Vec<&str> = records.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(said.len(), stages.len() + 1, "{said:?}");
+        for (line, stage) in said.iter().zip(stages) {
+            assert!(
+                line.starts_with(&format!("mediatore: setup {stage} ")) && line.ends_with(" ms"),
+                "{line}"
+            );
+        }
+        assert!(
+            said[stages.len()].starts_with("mediatore: pull from registry.internal:5000: "),
+            "{said:?}"
+        );
+        let seqs: Vec<u64> = records.iter().map(|r| r.seq).collect();
+        assert_eq!(seqs, (1..=said.len() as u64).collect::<Vec<_>>());
+        assert_eq!(
+            lines.as_ref().map(crate::logs::GuestLines::last_seq),
+            Some(6)
+        );
+
+        // No opt-in, no stream of the claim's own to say them on (`serve_claim` makes `GuestLines` only for
+        // `workload.logs`): `say_setup` has nothing to write to and does nothing.
+        let mut none: Option<crate::logs::GuestLines> = None;
+        super::say_setup(&mut none, &lap, "registry.internal:5000", &timings);
+        assert!(none.is_none());
+    }
+
+    /// Each lap is the time since the one before it, not since the start, so the laps of a
+    /// claim's setup add up to its whole and none counts a stage twice.
+    #[test]
+    fn a_lap_measures_from_the_previous_lap() {
+        let mut lap = super::Lap::new(uuid::Uuid::nil());
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let first = lap.take();
+        let second = lap.take();
+        assert!(first >= std::time::Duration::from_millis(40), "{first:?}");
+        assert!(second < first, "{second:?} counted the first lap again");
+    }
+
     /// The guest role's arguments, parsed as the binary parses them.
     fn guest_args(extra: &[&str]) -> Result<super::GuestArgs, clap::Error> {
         use clap::Parser as _;

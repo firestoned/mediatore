@@ -30,6 +30,11 @@ tracing.workspace = true
 [dev-dependencies]
 mediatore-testkit.workspace = true
 rcgen.workspace = true
+# The stand-in Workload API of tests/svid_retry.rs: a tonic server on a unix socket, in tests only.
+tonic.workspace = true
+tonic-prost = "0.14"
+prost = "0.14"
+tokio-stream = { version = "0.1", features = ["net"] }
 
 [lints]
 workspace = true

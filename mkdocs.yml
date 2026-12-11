@@ -272,6 +272,8 @@ nav:
       - "ADR-0089: The key exchange notaio signs is read from audience and policy bundles": adr/0089-the-key-exchange-notaio-signs-is-read-from-audience-and-policy-bundles.md
       - "ADR-0090: A dependency we use less than 500 lines of is copied in": adr/0090-a-dependency-we-use-less-than-500-lines-of-is-copied-in.md
       - "ADR-0091: The jail's Landlock layer on the landlock crate, without nono": adr/0091-the-jails-landlock-layer-on-the-landlock-crate-without-nono.md
+      - "ADR-0092: A guest waits for its claim on one held request, not by polling": adr/0092-a-guest-waits-for-its-claim-on-one-held-request.md
+      - "ADR-0094: The guest says where a claim's setup time went, on the claim's own output": adr/0094-the-guest-says-where-a-claims-setup-time-went-on-the-claims-output.md
   - Security:
       - Threat model: security/threat-model.md
       - NIST AI 800-1 crosswalk: security/nist-ai-800-1.md

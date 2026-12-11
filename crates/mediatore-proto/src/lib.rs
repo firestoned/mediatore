@@ -229,6 +229,27 @@ pub struct GuestReport {
     pub sandbox_ruleset_sha256: String,
     /// The host table.
     pub host_table: HostTable,
+    /// Where the setup time went, one entry per stage in the order they ran, each with the guest's
+    /// wall clock when it ended. Absent from an older guest's report. Never a credential.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<SetupStage>,
+}
+
+/// The most stages a report may carry; the guest has fewer than a dozen.
+pub const MAX_SETUP_STAGES: usize = 32;
+
+/// One stage of a claim's setup on the guest (user, tmpfs, image pull, ruleset, proxy ready, ...):
+/// its name from the guest's fixed set, when it ended on the guest's clock, and how long it took,
+/// so it began `took_ms` before `ended_at`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct SetupStage {
+    /// The stage's name: lowercase letters, digits and underscores.
+    pub stage: String,
+    /// When it ended, by the guest's clock.
+    pub ended_at: Timestamp,
+    /// How long it took, in milliseconds.
+    pub took_ms: u64,
 }
 
 impl GuestReport {
@@ -258,6 +279,22 @@ impl GuestReport {
             && !hex64(sha256)
         {
             return Err("host_table.sha256 is not 64 hex characters".into());
+        }
+        if self.stages.len() > MAX_SETUP_STAGES {
+            return Err(format!("more than {MAX_SETUP_STAGES} stages"));
+        }
+        if let Some(bad) = self.stages.iter().find(|s| {
+            s.stage.is_empty()
+                || s.stage.len() > 48
+                || !s
+                    .stage
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        }) {
+            return Err(format!(
+                "stage name {:?} is not 1 to 48 of a-z, 0-9, _",
+                bad.stage
+            ));
         }
         Ok(())
     }

@@ -12,6 +12,7 @@
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use mediatore_proto::image::{ImageReference, is_sha256_digest as is_digest};
@@ -125,6 +126,185 @@ pub struct Pulled {
     pub layers: usize,
     /// Bytes fetched for the layers.
     pub bytes: u64,
+    /// Where the pull's time went (ADR-0094).
+    pub timings: PullTimings,
+}
+
+/// What a request of a pull was for (ADR-0094 decision 2). The client sends no ping: a registry's challenge
+/// is a `401` on the first manifest request, then a token request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestKind {
+    /// A manifest, or the index that names it.
+    Manifest,
+    /// A bearer token from the registry's realm.
+    Token,
+    /// A layer's blob.
+    Blob,
+}
+
+impl RequestKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Manifest => "manifest",
+            Self::Token => "token",
+            Self::Blob => "blob",
+        }
+    }
+}
+
+/// One request of a pull, as the guest's own registry client saw it: numbers and a kind, never a URL, a header or a
+/// word the registry said (ADR-0094 decision 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestTiming {
+    /// What it was for.
+    pub kind: RequestKind,
+    /// The hundreds digit of the answer's status: `2` for `2xx`, `4` for `4xx`.
+    pub status_class: u8,
+    /// When it was sent, in milliseconds from the start of the pull.
+    pub at_ms: u64,
+    /// From the request sent to the response's headers: the proxy, the gateway and the upstream together.
+    pub ttfb_ms: u64,
+    /// From the headers to the end of the body.
+    pub body_ms: u64,
+    /// The body's bytes.
+    pub bytes: u64,
+}
+
+/// One layer of a pull: its place, its compressed size and the time each half took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayerTiming {
+    /// Its place in the manifest.
+    pub index: usize,
+    /// Its compressed bytes.
+    pub bytes: u64,
+    /// The blob's fetch.
+    pub fetch_ms: u64,
+    /// Its unpack into the rootfs.
+    pub apply_ms: u64,
+}
+
+/// Where a pull's time went (ADR-0094 decision 2).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PullTimings {
+    /// The first manifest request, from the start of the pull to its answer.
+    pub manifest_ms: u64,
+    /// Each layer, in manifest order.
+    pub layers: Vec<LayerTiming>,
+    /// Every request, in the order it was sent.
+    pub requests: Vec<RequestTiming>,
+    /// The whole pull.
+    pub total_ms: u64,
+}
+
+/// The most request lines said for one pull (ADR-0094 decision 2); the rest are counted.
+pub const MAX_REQUEST_LINES: usize = 64;
+
+/// The lines that say where `timings` of a pull from `registry` went (ADR-0094 decisions 2 to 4). The registry's
+/// host is the owner's own `workload.image`; everything else is a name or a number, so nothing a registry, a
+/// gateway or an image says can reach a line. At most [`MAX_REQUEST_LINES`] requests are listed.
+#[must_use]
+pub fn format_pull_timings(registry: &str, timings: &PullTimings) -> Vec<String> {
+    let mut lines = vec![format!(
+        "mediatore: pull from {registry}: manifest {} ms, layers {}, requests {}, total {} ms",
+        timings.manifest_ms,
+        timings.layers.len(),
+        timings.requests.len(),
+        timings.total_ms
+    )];
+    for (n, r) in timings.requests.iter().take(MAX_REQUEST_LINES).enumerate() {
+        lines.push(format!(
+            "mediatore: pull request {} {} at {} ms: {}xx, first byte {} ms, body {} ms, {} bytes",
+            n + 1,
+            r.kind.as_str(),
+            r.at_ms,
+            r.status_class,
+            r.ttfb_ms,
+            r.body_ms,
+            r.bytes
+        ));
+    }
+    if timings.requests.len() > MAX_REQUEST_LINES {
+        lines.push(format!(
+            "mediatore: pull {} more requests not listed",
+            timings.requests.len() - MAX_REQUEST_LINES
+        ));
+    }
+    for l in &timings.layers {
+        lines.push(format!(
+            "mediatore: pull layer {}: {} bytes, fetch {} ms, unpack {} ms",
+            l.index, l.bytes, l.fetch_ms, l.apply_ms
+        ));
+    }
+    lines
+}
+
+/// The requests of one pull, noted as they finish by whichever task made them, and the pull's clock (ADR-0094
+/// decision 2). Shared by a pull's session and every copy of it, so the layers fetched side by side note into one.
+struct Clock {
+    started: std::time::Instant,
+    requests: std::sync::Mutex<Vec<RequestTiming>>,
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            requests: std::sync::Mutex::default(),
+        }
+    }
+}
+
+impl Clock {
+    /// Milliseconds since the pull began.
+    fn now_ms(&self) -> u64 {
+        millis_since(self.started)
+    }
+
+    fn note(&self, request: RequestTiming) {
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(request);
+    }
+
+    /// The requests noted so far, in the order they were sent.
+    fn requests(&self) -> Vec<RequestTiming> {
+        let mut all = self
+            .requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        all.sort_by_key(|r| r.at_ms);
+        all
+    }
+}
+
+/// When a request was sent and how long its headers took: what [`Puller::get`] hands back beside the response, for
+/// the caller to finish with the body's time and size.
+#[derive(Debug, Clone, Copy)]
+struct Sent {
+    at_ms: u64,
+    ttfb_ms: u64,
+}
+
+impl Sent {
+    /// The request, finished: its body took `body_ms` and held `bytes`.
+    fn done(
+        self,
+        kind: RequestKind,
+        status: reqwest::StatusCode,
+        body_ms: u64,
+        bytes: u64,
+    ) -> RequestTiming {
+        RequestTiming {
+            kind,
+            status_class: u8::try_from(status.as_u16() / 100).unwrap_or(0),
+            at_ms: self.at_ms,
+            ttfb_ms: self.ttfb_ms,
+            body_ms,
+            bytes,
+        }
+    }
 }
 
 /// A registry, or the claim's proxy in front of it, answered a request of the pull with a status
@@ -251,12 +431,67 @@ struct Placed {
 
 /// One pull's credentials: the operator's, when the claim carries one (ADR-0022), and the
 /// bearer token the registry's challenge yields. Kept for the pull only.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Session {
     token: Option<String>,
     basic: Option<(String, Secret)>,
     /// The registry challenged with `Basic`: send the credential on the requests themselves.
     send_basic: bool,
+    /// The pull's clock and the requests it notes (ADR-0094); shared by every copy of the session.
+    clock: Arc<Clock>,
+}
+
+/// How many layers are fetched ahead of the one being applied, the one being applied included.
+///
+/// This is also the bound on the staged data: the scratch directory is the sandbox's tmpfs, which holds the
+/// unpacked image too, so layers fetched and not yet applied must not pile up. At most this many compressed
+/// layers (each at most its descriptor's `size`, which a blob over it is refused for) are staged at once, and a
+/// layer is only fetched once one before it has been applied and its staged file removed.
+const LAYERS_IN_FLIGHT: usize = 3;
+
+/// Milliseconds since `since`, for the pull's log lines.
+fn millis_since(since: std::time::Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// A layer fetched into the scratch directory: where it is, how big, and how long the fetch took.
+struct Fetched {
+    staged: PathBuf,
+    size: u64,
+    fetch_ms: u64,
+}
+
+/// The fetches of a pull still running or waiting to be applied, in layer order. Dropped, they stop: a pull that is
+/// cancelled (the deadline) or fails leaves no task fetching on.
+#[derive(Default)]
+struct Fetches(std::collections::VecDeque<tokio::task::JoinHandle<anyhow::Result<Fetched>>>);
+
+impl Fetches {
+    /// Stop every fetch and wait for it to stop, then remove what any of them staged under `scratch`.
+    async fn cancel(&mut self, scratch: &Path) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+        for handle in self.0.drain(..) {
+            let _ = handle.await;
+        }
+        let Ok(mut dir) = tokio::fs::read_dir(scratch).await else {
+            return;
+        };
+        while let Ok(Some(entry)) = dir.next_entry().await {
+            if entry.file_name().to_string_lossy().starts_with("layer-") {
+                let _ = tokio::fs::remove_file(entry.path()).await;
+            }
+        }
+    }
+}
+
+impl Drop for Fetches {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
 }
 
 impl Puller {
@@ -410,9 +645,10 @@ impl Puller {
     async fn get(
         &self,
         session: &mut Session,
+        kind: RequestKind,
         url: &str,
         accept: Option<&str>,
-    ) -> anyhow::Result<reqwest::Response> {
+    ) -> anyhow::Result<(reqwest::Response, Sent)> {
         if let Some(p) = &self.placed
             && url.starts_with(&format!("{}/", p.base))
         {
@@ -423,7 +659,13 @@ impl Puller {
             if let Some(a) = accept {
                 req = req.header(reqwest::header::ACCEPT, a);
             }
+            let sent = session.clock.now_ms();
+            let began = std::time::Instant::now();
             let resp = req.send().await?;
+            let sent = Sent {
+                at_ms: sent,
+                ttfb_ms: millis_since(began),
+            };
             anyhow::ensure!(
                 !resp.status().is_redirection(),
                 "{url}: the registry redirected the request; a redirect would leave the gateway, refused (ADR-0043)"
@@ -436,10 +678,12 @@ impl Puller {
                 }
                 .into());
             }
-            return Ok(resp);
+            return Ok((resp, sent));
         }
         let registry = reqwest::Url::parse(url)?;
         for attempt in 0..2 {
+            let at_ms = session.clock.now_ms();
+            let began = std::time::Instant::now();
             let (resp, at) = self
                 .send_following(url, |mut req, same_host| {
                     if let Some(a) = accept {
@@ -458,9 +702,15 @@ impl Puller {
                     req
                 })
                 .await?;
+            let sent = Sent {
+                at_ms,
+                ttfb_ms: millis_since(began),
+            };
             if resp.status() != reqwest::StatusCode::UNAUTHORIZED || attempt == 1 {
-                return Ok(resp);
+                return Ok((resp, sent));
             }
+            // The challenge: a request of its own, its body never read (ADR-0094).
+            session.clock.note(sent.done(kind, resp.status(), 0, 0));
             // The host a redirect led to does not get to name a realm the credential is then presented at, nor to
             // switch the credential onto the requests. Only the origin is printed: a content URL can carry a signature.
             anyhow::ensure!(
@@ -476,7 +726,10 @@ impl Puller {
                 .ok_or_else(|| anyhow::anyhow!("{url}: 401 without a challenge"))?;
             match parse_challenge(&header) {
                 Some(Challenge::Bearer(c)) => {
-                    session.token = Some(self.token(&c, session.basic.as_ref(), &registry).await?);
+                    session.token = Some(
+                        self.token(&c, session.basic.as_ref(), &registry, &session.clock)
+                            .await?,
+                    );
                 }
                 Some(Challenge::Basic) => {
                     anyhow::ensure!(
@@ -498,6 +751,7 @@ impl Puller {
         c: &BearerChallenge,
         basic: Option<&(String, Secret)>,
         registry: &reqwest::Url,
+        clock: &Clock,
     ) -> anyhow::Result<String> {
         #[derive(Deserialize)]
         struct TokenResponse {
@@ -524,6 +778,8 @@ impl Puller {
             ),
         };
         realm.query_pairs_mut().extend_pairs(&query);
+        let at_ms = clock.now_ms();
+        let began = std::time::Instant::now();
         let (resp, _) = self
             .send_following(realm.as_str(), |mut req, same_host| {
                 if same_host && let Some((user, password)) = basic {
@@ -543,7 +799,19 @@ impl Puller {
                 " (no credential configured for this registry)"
             }
         );
+        let sent = Sent {
+            at_ms,
+            ttfb_ms: millis_since(began),
+        };
+        let status = resp.status();
+        let reading = std::time::Instant::now();
         let body = read_capped(resp, &format!("token endpoint {}", c.realm)).await?;
+        clock.note(sent.done(
+            RequestKind::Token,
+            status,
+            millis_since(reading),
+            body.len() as u64,
+        ));
         // The parser's own message can quote what it read, and what it read here is a token.
         let t: TokenResponse = serde_json::from_slice(&body)
             .map_err(|_| anyhow::anyhow!("token endpoint {} did not answer with JSON", c.realm))?;
@@ -588,7 +856,9 @@ impl Puller {
         by: &str,
     ) -> anyhow::Result<(String, Manifest)> {
         let url = format!("{}/manifests/{by}", self.base(reference));
-        let resp = self.get(session, &url, Some(ACCEPT)).await?;
+        let (resp, sent) = self
+            .get(session, RequestKind::Manifest, &url, Some(ACCEPT))
+            .await?;
         if !resp.status().is_success() {
             return Err(self
                 .answered(resp, format!("{reference}: manifest {by}"))
@@ -605,7 +875,15 @@ impl Puller {
             .unwrap_or_default()
             .trim()
             .to_string();
+        let status = resp.status();
+        let reading = std::time::Instant::now();
         let body = read_capped(resp, &format!("{reference}: manifest {by}")).await?;
+        session.clock.note(sent.done(
+            RequestKind::Manifest,
+            status,
+            millis_since(reading),
+            body.len() as u64,
+        ));
         let digest = format!(
             "sha256:{}",
             mediatore_proto::hex::encode(Sha256::digest(&body))
@@ -690,6 +968,7 @@ impl Puller {
             );
             session.basic = Some((c.username.clone(), c.password.clone()));
         }
+        let started = std::time::Instant::now();
         let by = reference.manifest_reference();
         let (mut digest, mut manifest) = self.manifest(&mut session, reference, by).await?;
         if matches!(
@@ -734,40 +1013,151 @@ impl Puller {
             .map(|l| layer_encoding(&l.media_type))
             .collect::<anyhow::Result<Vec<_>>>()?;
 
-        let mut bytes = 0;
-        for (n, (layer, encoding)) in manifest.layers.iter().zip(encodings).enumerate() {
-            anyhow::ensure!(
-                is_digest(&layer.digest),
-                "{reference}: layer {n} digest {:?} is not sha256",
-                layer.digest
-            );
-            let staged = scratch.join(format!("layer-{n}"));
-            let size = self
-                .fetch_blob(&mut session, reference, layer, &staged)
-                .await?;
-            bytes += size;
-            let rootfs = rootfs.to_path_buf();
-            let staged_for_apply = staged.clone();
-            let applied = tokio::task::spawn_blocking(move || {
-                apply_layer(&staged_for_apply, encoding, &rootfs)
-            })
-            .await?;
-            let _ = tokio::fs::remove_file(&staged).await;
-            let applied = applied
-                .map_err(|e| anyhow::anyhow!("{reference}: layer {n} ({}): {e}", layer.digest))?;
-            tracing::debug!(
-                layer = n,
-                digest = %layer.digest,
-                bytes = size,
-                entries = applied.entries,
-                skipped = applied.skipped,
-                "layer applied"
-            );
-        }
+        let manifest_ms = millis_since(started);
+        tracing::info!(
+            image_digest = %digest,
+            layers = manifest.layers.len(),
+            took_ms = manifest_ms,
+            "image manifest resolved"
+        );
+        let mut fetches = Fetches::default();
+        let applied = self
+            .fetch_and_apply(
+                &session,
+                reference,
+                &manifest.layers,
+                encodings,
+                rootfs,
+                scratch,
+                &mut fetches,
+            )
+            .await;
+        let (bytes, layer_timings) = match applied {
+            Ok(done) => done,
+            Err(e) => {
+                // Nothing fetched for a pull that failed stays behind: the other fetches stop, and what they staged goes.
+                fetches.cancel(scratch).await;
+                return Err(e);
+            }
+        };
         Ok(Pulled {
             digest,
             layers: manifest.layers.len(),
             bytes,
+            timings: PullTimings {
+                manifest_ms,
+                layers: layer_timings,
+                requests: session.clock.requests(),
+                total_ms: millis_since(started),
+            },
+        })
+    }
+
+    /// Fetch the layers up to [`LAYERS_IN_FLIGHT`] at a time and apply them one at a time, in manifest order: while
+    /// one is unpacked the next ones are on the wire. A layer is applied as soon as it and every one before it are
+    /// fetched; a fetch for layer `n + LAYERS_IN_FLIGHT` starts only once layer `n` is applied and its staged file gone,
+    /// which is the bound on what is staged. Each fetch is its own task with its own copy of the session (the token the
+    /// manifest's challenge yielded is in it), so one stalled blob holds up the layers after it and no other request.
+    /// Returns the compressed bytes pulled. The first failure, in layer order, ends the pull; the caller cancels the rest.
+    #[allow(clippy::too_many_arguments)] // the layers, their encodings, the session and the three places the pull works in
+    async fn fetch_and_apply(
+        &self,
+        session: &Session,
+        reference: &ImageReference,
+        layers: &[Descriptor],
+        encodings: Vec<LayerEncoding>,
+        rootfs: &Path,
+        scratch: &Path,
+        fetches: &mut Fetches,
+    ) -> anyhow::Result<(u64, Vec<LayerTiming>)> {
+        let mut bytes = 0;
+        let mut timings = Vec::with_capacity(layers.len());
+        let mut started = 0;
+        for (n, encoding) in encodings.into_iter().enumerate() {
+            while started < layers.len() && started < n + LAYERS_IN_FLIGHT {
+                fetches.0.push_back(tokio::spawn(self.clone().fetch_layer(
+                    session.clone(),
+                    reference.clone(),
+                    started,
+                    layers[started].clone(),
+                    scratch.join(format!("layer-{started}")),
+                )));
+                started += 1;
+            }
+            let handle = fetches
+                .0
+                .pop_front()
+                .ok_or_else(|| anyhow::anyhow!("{reference}: layer {n} has no fetch"))?;
+            let staged_layer = handle.await.map_err(|e| {
+                anyhow::anyhow!("{reference}: the fetch of layer {n} ended early: {e}")
+            })??;
+            let layer =
+                Self::apply_fetched(reference, n, &layers[n], staged_layer, encoding, rootfs)
+                    .await?;
+            bytes += layer.bytes;
+            timings.push(layer);
+        }
+        Ok((bytes, timings))
+    }
+
+    /// Fetch layer `n` into `staged`, verified against its descriptor; how long it took goes with it.
+    async fn fetch_layer(
+        self,
+        mut session: Session,
+        reference: ImageReference,
+        n: usize,
+        layer: Descriptor,
+        staged: PathBuf,
+    ) -> anyhow::Result<Fetched> {
+        anyhow::ensure!(
+            is_digest(&layer.digest),
+            "{reference}: layer {n} digest {:?} is not sha256",
+            layer.digest
+        );
+        let fetching = std::time::Instant::now();
+        let size = self
+            .fetch_blob(&mut session, &reference, &layer, &staged)
+            .await?;
+        Ok(Fetched {
+            staged,
+            size,
+            fetch_ms: millis_since(fetching),
+        })
+    }
+
+    /// Apply a fetched layer to `rootfs` and remove its staged file; one line saying how long each half took.
+    async fn apply_fetched(
+        reference: &ImageReference,
+        n: usize,
+        layer: &Descriptor,
+        fetched: Fetched,
+        encoding: LayerEncoding,
+        rootfs: &Path,
+    ) -> anyhow::Result<LayerTiming> {
+        let applying = std::time::Instant::now();
+        let rootfs = rootfs.to_path_buf();
+        let staged = fetched.staged.clone();
+        let applied =
+            tokio::task::spawn_blocking(move || apply_layer(&staged, encoding, &rootfs)).await?;
+        let _ = tokio::fs::remove_file(&fetched.staged).await;
+        let applied = applied
+            .map_err(|e| anyhow::anyhow!("{reference}: layer {n} ({}): {e}", layer.digest))?;
+        let apply_ms = millis_since(applying);
+        tracing::info!(
+            layer = n,
+            digest = %layer.digest,
+            bytes = fetched.size,
+            entries = applied.entries,
+            skipped = applied.skipped,
+            fetch_ms = fetched.fetch_ms,
+            apply_ms,
+            "layer applied"
+        );
+        Ok(LayerTiming {
+            index: n,
+            bytes: fetched.size,
+            fetch_ms: fetched.fetch_ms,
+            apply_ms,
         })
     }
 
@@ -781,8 +1171,9 @@ impl Puller {
         dest: &Path,
     ) -> anyhow::Result<u64> {
         let url = format!("{}/blobs/{}", self.base(reference), d.digest);
-        let mut resp = self.get(session, &url, None).await?;
-        if !resp.status().is_success() {
+        let (mut resp, sent) = self.get(session, RequestKind::Blob, &url, None).await?;
+        let status = resp.status();
+        if !status.is_success() {
             return Err(self
                 .answered(resp, format!("{reference}: blob {}", d.digest))
                 .await
@@ -797,6 +1188,7 @@ impl Puller {
         );
         let mut hasher = Sha256::new();
         let mut size = 0u64;
+        let reading = std::time::Instant::now();
         let result: anyhow::Result<()> = async {
             while let Some(chunk) = resp.chunk().await? {
                 size += chunk.len() as u64;
@@ -833,6 +1225,9 @@ impl Puller {
             let message = format!("{reference}: {e}");
             return Err(e.context(message));
         }
+        session
+            .clock
+            .note(sent.done(RequestKind::Blob, status, millis_since(reading), size));
         Ok(size)
     }
 }
@@ -1751,6 +2146,163 @@ mod tests {
         );
     }
 
+    /// Deterministic bytes that do not compress, so a gzip layer's size on the wire is about their length.
+    fn noise(seed: u8, len: usize) -> Vec<u8> {
+        let mut x = u32::from(seed).wrapping_mul(2_654_435_761).wrapping_add(1);
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x.to_le_bytes()[0]
+            })
+            .collect()
+    }
+
+    /// A layer holding one file of `len` bytes of noise, named for its seed.
+    fn noisy(seed: u8, len: usize) -> Layer {
+        Layer::new().file(&format!("l{seed}"), 0o644, &noise(seed, len))
+    }
+
+    /// How long a pull of `name:v1` from `reg` takes.
+    async fn timed_pull(reg: &FakeRegistry, name: &str) -> std::time::Duration {
+        let s = scratch();
+        let started = std::time::Instant::now();
+        puller(reg)
+            .pull(
+                &reference(reg, &format!("{name}:v1")),
+                None,
+                &s.rootfs,
+                &s.scratch,
+            )
+            .await
+            .unwrap();
+        started.elapsed()
+    }
+
+    #[tokio::test]
+    async fn layers_are_fetched_side_by_side_not_one_after_the_other() {
+        // Three layers of the same size, the registry paced by bytes: a pull that fetches them one at a time takes about
+        // three times what one layer takes, one that overlaps them about once. Twice is the line between them.
+        let reg = FakeRegistry::start().await;
+        let one = Image::new().layer(noisy(1, 400), Compression::Gzip).build();
+        let three = Image::new()
+            .layer(noisy(2, 400), Compression::Gzip)
+            .layer(noisy(3, 400), Compression::Gzip)
+            .layer(noisy(4, 400), Compression::Gzip)
+            .build();
+        reg.push("team/one", "v1", &one);
+        reg.push("team/three", "v1", &three);
+        reg.trickle_blobs(std::time::Duration::from_millis(2));
+        let alone = timed_pull(&reg, "team/one").await;
+        let together = timed_pull(&reg, "team/three").await;
+        assert!(
+            together < alone * 2,
+            "one layer took {alone:?}, three took {together:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn layers_are_applied_in_order_whichever_finishes_fetching_first() {
+        // The first layer is big and slow, the second small and fast: its whiteout of the first one's file arrives
+        // first and must still run second, or the file the whiteout removes would survive.
+        let reg = FakeRegistry::start().await;
+        let img = Image::new()
+            .layer(
+                Layer::new().dir("a", 0o755).file("a/x", 0o644, b"x").file(
+                    "big",
+                    0o644,
+                    &noise(9, 1500),
+                ),
+                Compression::Gzip,
+            )
+            .layer(
+                Layer::new().whiteout("a/x").file("a/y", 0o644, b"y"),
+                Compression::Gzip,
+            )
+            .build();
+        reg.push("team/tool", "v1", &img);
+        reg.trickle_blobs(std::time::Duration::from_millis(1));
+        let s = scratch();
+        puller(&reg)
+            .pull(
+                &reference(&reg, "team/tool:v1"),
+                None,
+                &s.rootfs,
+                &s.scratch,
+            )
+            .await
+            .unwrap();
+        assert!(!s.rootfs.join("a/x").exists(), "the whiteout ran second");
+        assert!(s.rootfs.join("a/y").exists());
+        assert!(s.rootfs.join("big").exists());
+    }
+
+    #[tokio::test]
+    async fn the_pull_fetches_ahead_by_a_bound_not_all_at_once() {
+        // The scratch directory is the sandbox's tmpfs, shared with the unpacked image: layers fetched and not yet
+        // applied are bounded. The first of six is slow, so the window holds while it finishes.
+        let reg = FakeRegistry::start().await;
+        let mut img = Image::new().layer(
+            Layer::new().file("big", 0o644, &noise(7, 1500)),
+            Compression::Gzip,
+        );
+        for seed in 20..25 {
+            img = img.layer(noisy(seed, 8), Compression::Gzip);
+        }
+        let img = img.build();
+        reg.push("team/tool", "v1", &img);
+        reg.trickle_blobs(std::time::Duration::from_millis(1));
+        let s = scratch();
+        let client = puller(&reg);
+        let image = reference(&reg, "team/tool:v1");
+        let pull = client.pull(&image, None, &s.rootfs, &s.scratch);
+        let watch = async {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            reg.blob_requests()
+        };
+        let (pulled, asked_while_the_first_was_slow) = tokio::join!(pull, watch);
+        pulled.unwrap();
+        assert_eq!(
+            asked_while_the_first_was_slow, LAYERS_IN_FLIGHT,
+            "the window is {LAYERS_IN_FLIGHT} layers"
+        );
+        assert_eq!(reg.blob_requests(), 6, "every layer was fetched in the end");
+        assert!(s.rootfs.join("l24").exists());
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_later_layer_fails_the_pull_and_leaves_nothing_staged() {
+        let reg = FakeRegistry::start().await;
+        let img = Image::new()
+            .layer(noisy(30, 64), Compression::Gzip)
+            .layer(noisy(31, 64), Compression::Gzip)
+            .layer(noisy(32, 64), Compression::Gzip)
+            .layer(noisy(33, 64), Compression::Gzip)
+            .build();
+        reg.push("team/tool", "v1", &img);
+        reg.tamper(&img.layers[2].digest());
+        let s = scratch();
+        let err = puller(&reg)
+            .pull(
+                &reference(&reg, "team/tool:v1"),
+                None,
+                &s.rootfs,
+                &s.scratch,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("the registry served other bytes"),
+            "{err:#}"
+        );
+        let staged: Vec<_> = std::fs::read_dir(&s.scratch)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(staged.is_empty(), "left staged: {staged:?}");
+    }
+
     #[tokio::test]
     async fn a_blob_whose_bytes_do_not_match_its_digest_is_refused() {
         let reg = FakeRegistry::start().await;
@@ -2521,5 +3073,176 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    /// A pull's timings by hand, for the formatter's exact output.
+    fn timings(requests: usize) -> PullTimings {
+        PullTimings {
+            manifest_ms: 420,
+            layers: vec![
+                LayerTiming {
+                    index: 0,
+                    bytes: 5_210_000,
+                    fetch_ms: 8_200,
+                    apply_ms: 1_900,
+                },
+                LayerTiming {
+                    index: 1,
+                    bytes: 312,
+                    fetch_ms: 95,
+                    apply_ms: 4,
+                },
+            ],
+            requests: (0..requests)
+                .map(|i| RequestTiming {
+                    kind: if i == 0 {
+                        RequestKind::Manifest
+                    } else {
+                        RequestKind::Blob
+                    },
+                    status_class: if i == 0 { 4 } else { 2 },
+                    at_ms: 10 * i as u64,
+                    ttfb_ms: 180 + i as u64,
+                    body_ms: 2 * i as u64,
+                    bytes: 100 * i as u64,
+                })
+                .collect(),
+            total_ms: 41_230,
+        }
+    }
+
+    #[test]
+    fn a_pulls_timings_are_said_as_numbers_and_names_in_exact_lines() {
+        // ADR-0094 decisions 2 to 4: the host once, then the requests in the order they were sent, then the
+        // layers, every line the guest's own.
+        assert_eq!(
+            format_pull_timings("registry.internal:5000", &timings(3)),
+            [
+                "mediatore: pull from registry.internal:5000: manifest 420 ms, layers 2, requests 3, total 41230 ms",
+                "mediatore: pull request 1 manifest at 0 ms: 4xx, first byte 180 ms, body 0 ms, 0 bytes",
+                "mediatore: pull request 2 blob at 10 ms: 2xx, first byte 181 ms, body 2 ms, 100 bytes",
+                "mediatore: pull request 3 blob at 20 ms: 2xx, first byte 182 ms, body 4 ms, 200 bytes",
+                "mediatore: pull layer 0: 5210000 bytes, fetch 8200 ms, unpack 1900 ms",
+                "mediatore: pull layer 1: 312 bytes, fetch 95 ms, unpack 4 ms",
+            ]
+        );
+    }
+
+    #[test]
+    fn requests_past_the_bound_are_counted_and_not_listed() {
+        let said = format_pull_timings("registry.internal:5000", &timings(MAX_REQUEST_LINES + 7));
+        let listed = said.iter().filter(|l| l.contains(" request ")).count();
+        assert_eq!(listed, MAX_REQUEST_LINES);
+        assert!(said.contains(&"mediatore: pull 7 more requests not listed".to_owned()));
+        // The header still counts them all, and the layers are still said.
+        assert!(said[0].contains(&format!("requests {}", MAX_REQUEST_LINES + 7)));
+        assert_eq!(said.iter().filter(|l| l.contains(" layer ")).count(), 2);
+        // Exactly the bound is not "more".
+        let exact = format_pull_timings("registry.internal:5000", &timings(MAX_REQUEST_LINES));
+        assert!(!exact.iter().any(|l| l.contains("more requests")));
+    }
+
+    #[tokio::test]
+    async fn a_pull_records_its_requests_its_layers_and_its_time() {
+        let reg = FakeRegistry::start().await;
+        let img = Image::new()
+            .layer(Layer::new().file("a", 0o644, b"one"), Compression::Gzip)
+            .layer(Layer::new().file("b", 0o644, b"two"), Compression::Gzip)
+            .layer(Layer::new().file("c", 0o644, b"three"), Compression::Gzip)
+            .build();
+        reg.push("team/tool", "v1", &img);
+        // A registry that wants a token: the first manifest request is the challenge.
+        reg.require_token(true);
+        let s = scratch();
+        let pulled = puller(&reg)
+            .pull(
+                &reference(&reg, "team/tool:v1"),
+                None,
+                &s.rootfs,
+                &s.scratch,
+            )
+            .await
+            .unwrap();
+        let t = &pulled.timings;
+        let kinds = |k: RequestKind| t.requests.iter().filter(|r| r.kind == k).count();
+        assert_eq!(kinds(RequestKind::Blob), 3, "one request for each layer");
+        assert_eq!(kinds(RequestKind::Token), 1, "one token for the whole pull");
+        assert_eq!(
+            kinds(RequestKind::Manifest),
+            2,
+            "the challenged one and the answered one"
+        );
+        let challenged = t
+            .requests
+            .iter()
+            .find(|r| r.kind == RequestKind::Manifest)
+            .unwrap();
+        assert_eq!(challenged.status_class, 4, "the challenge is a 4xx");
+        assert!(
+            t.requests
+                .iter()
+                .filter(|r| r.kind == RequestKind::Blob)
+                .all(|r| r.status_class == 2 && r.bytes > 0)
+        );
+        // A layer's numbers are its own: its index, its compressed size, in layer order.
+        assert_eq!(
+            t.layers.iter().map(|l| l.index).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        assert_eq!(
+            t.layers.iter().map(|l| l.bytes).sum::<u64>(),
+            pulled.bytes,
+            "the layers' bytes are the pull's"
+        );
+        assert!(t.total_ms >= t.manifest_ms);
+        assert_eq!(pulled.layers, 3);
+    }
+
+    #[tokio::test]
+    async fn nothing_a_registry_or_an_image_says_reaches_a_timing_line() {
+        // ADR-0094 decision 3: a hostile registry and image, full of URLs and credential-shaped strings in
+        // everything the registry and the layers carry, and a credential on the claim: no line has any of it.
+        let hostile = "https://evil.example/path?token=SECRETVALUE";
+        let reg = FakeRegistry::start().await;
+        let img = Image::new()
+            .layer(
+                Layer::new()
+                    .dir("https:", 0o755)
+                    .file("https:/evil.example", 0o644, hostile.as_bytes())
+                    .symlink("link-SECRETVALUE", hostile),
+                Compression::Gzip,
+            )
+            .build();
+        reg.push("team/tool", "v1", &img);
+        let password = fresh_password();
+        reg.require_credential("alice", &password);
+        let s = scratch();
+        let pulled = puller(&reg)
+            .credentials_over_plain_http_for_tests()
+            .pull(
+                &reference(&reg, "team/tool:v1"),
+                Some(&credential(&reg, "alice", &password)),
+                &s.rootfs,
+                &s.scratch,
+            )
+            .await
+            .unwrap();
+        let said = format_pull_timings(&reg.host(), &pulled.timings);
+        // The credentialed token request, the blobs and the layers are all among what is checked.
+        for part in [" token ", " blob ", " layer 0:"] {
+            assert!(said.iter().any(|l| l.contains(part)), "{part}: {said:?}");
+        }
+        for line in &said {
+            assert!(line.starts_with("mediatore: pull "), "{line}");
+            // Only the closed grammar: names, digits, and the host's own punctuation.
+            assert!(
+                line.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || " :,._-".contains(c)),
+                "{line}"
+            );
+            for word in ["http", "evil", "SECRETVALUE", "sha256", "alice", &password] {
+                assert!(!line.contains(word), "a withheld word is in {line}");
+            }
+        }
     }
 }

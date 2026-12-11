@@ -909,6 +909,7 @@ mod tests {
             image_digest: format!("sha256:{}", "0".repeat(64)),
             sandbox_ruleset_sha256: "0".repeat(64),
             host_table: mediatore_proto::HostTable::NotLoaded,
+            stages: vec![],
         })
         .unwrap()
     }

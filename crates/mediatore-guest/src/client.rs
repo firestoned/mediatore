@@ -206,6 +206,22 @@ impl SandboxClient {
         path: &str,
         body: Option<&impl Serialize>,
     ) -> anyhow::Result<reqwest::Response> {
+        self.send_with_headers(class, method, path, body, &[]).await
+    }
+
+    /// [`Self::send_as`] with `headers` added to the request: the wait for a claim asks the
+    /// broker to hold the call with `Prefer: wait=<seconds>` (ADR-0092).
+    ///
+    /// # Errors
+    /// No material, the broker unreachable, or no answer within the bounds.
+    pub async fn send_with_headers(
+        &self,
+        class: CallClass,
+        method: Method,
+        path: &str,
+        body: Option<&impl Serialize>,
+        headers: &[(&str, &str)],
+    ) -> anyhow::Result<reqwest::Response> {
         let url = format!("{}{path}", self.base);
         let asks_routes = method == Method::GET && path == "/v1/me";
         let req = match &self.transport {
@@ -237,6 +253,9 @@ impl SandboxClient {
         } else {
             req
         };
+        let req = headers
+            .iter()
+            .fold(req, |req, (name, value)| req.header(*name, *value));
         let req = match body {
             Some(b) => req.json(b),
             None => req,
@@ -455,6 +474,39 @@ mod tests {
             let head = head_sent(&client, CallClass::Control, method, path).await;
             assert!(!head.contains("mediatore-route-fields"), "{path}: {head}");
         }
+    }
+
+    mediatore_testkit::each_trust_domain!(a_call_carries_the_headers_it_is_given);
+    async fn a_call_carries_the_headers_it_is_given() {
+        // ADR-0092 decision 5: `Prefer: wait=<seconds>` rides the wait for a claim, beside the
+        // route fields, and no other call of the client sends it unasked.
+        let echo = SilentBroker::start(Silence::Echo).await;
+        let client = echo.client(Bounds::default());
+        let head = tokio::time::timeout(NEVER, async {
+            client
+                .send_with_headers(
+                    CallClass::Stream,
+                    Method::GET,
+                    "/v1/me",
+                    None::<&()>,
+                    &[("prefer", "wait=25")],
+                )
+                .await
+                .expect("an answer")
+                .text()
+                .await
+                .expect("the head")
+        })
+        .await
+        .expect("bounded")
+        .to_ascii_lowercase();
+        assert!(head.contains("prefer: wait=25\r\n"), "{head}");
+        assert!(
+            head.contains("mediatore-route-fields: key_exchange\r\n"),
+            "{head}"
+        );
+        let plain = head_sent(&client, CallClass::Stream, Method::GET, "/v1/me").await;
+        assert!(!plain.contains("prefer:"), "{plain}");
     }
 
     #[test]

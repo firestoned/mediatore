@@ -184,6 +184,7 @@ pub(crate) async fn a_claim_round_trips_every_field(s: &dyn ClaimStore) {
             host_table: mediatore_proto::HostTable::Loaded {
                 sha256: "ef".repeat(32),
             },
+            stages: vec![],
         },
     });
     rec.exit = Some(mediatore_proto::WorkloadExit {
