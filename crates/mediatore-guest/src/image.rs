@@ -3241,7 +3241,7 @@ mod tests {
                 "{line}"
             );
             for word in ["http", "evil", "SECRETVALUE", "sha256", "alice", &password] {
-                assert!(!line.contains(word), "{word} in {line}");
+                assert!(!line.contains(word), "a withheld word is in {line}");
             }
         }
     }

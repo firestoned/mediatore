@@ -291,7 +291,10 @@ impl GuestReport {
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
         }) {
-            return Err(format!("stage name {:?} is not 1 to 48 of a-z, 0-9, _", bad.stage));
+            return Err(format!(
+                "stage name {:?} is not 1 to 48 of a-z, 0-9, _",
+                bad.stage
+            ));
         }
         Ok(())
     }

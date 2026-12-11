@@ -3,7 +3,7 @@
 
 # ADR-0092: A guest waits for its claim on one held request, not by polling
 
-**Status:** Accepted · **Date:** 2026-12-10 · **Amends:** [ADR-0014](0014-one-binary-three-roles.md) (the guest's wait for a claim), [ADR-0019](0019-guestready-after-attestation-and-registration.md)
+**Status:** Accepted · **Date:** 2026-12-10 · **Amends:** [ADR-0014](0014-one-binary-roles-as-subcommands.md) (the guest's wait for a claim), [ADR-0019](0019-guestready-after-attestation-and-registration.md)
 
 ## Context
 
