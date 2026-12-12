@@ -9,6 +9,7 @@ resources:
   - crds/mediatore.io_agentsandboxes.yaml
   - crds/mediatore.io_sandboxnodes.yaml
   - crds/mediatore.io_policyfloors.yaml
+  - crds/mediatore.io_subjectblocks.yaml
   - serviceaccount.yaml
   - rbac.yaml
   - deployment.yaml

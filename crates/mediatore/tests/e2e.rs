@@ -16,4 +16,5 @@ mod e2e_mtls;
 mod e2e_sandbox;
 mod e2e_session;
 mod egress_upstream_tls;
+mod revoke_cli;
 mod transit_sealer;

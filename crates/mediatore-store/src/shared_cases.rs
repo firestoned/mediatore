@@ -28,7 +28,7 @@ use uuid::Uuid;
 use crate::seal::{FORMAT_SLOT, Sealed};
 use crate::{
     ClaimRecord, ClaimStore, DelegatedSession, MODIFY_ATTEMPTS, MemoryStore, Modified,
-    SessionRecord, StoreError, modify_claim,
+    SessionRecord, StoreError, SubjectBlock, active_block, modify_claim,
 };
 
 /// A store under test, and what a record needs before it can be put there.
@@ -95,6 +95,21 @@ macro_rules! shared_trip_suite {
     };
 }
 
+/// One `#[tokio::test]` per case of the subject blocks (ADR-0099 decision 4), each over a
+/// fresh fixture from `$make`.
+#[macro_export]
+macro_rules! shared_block_suite {
+    ($make:expr) => {
+        $crate::shared_suite!(@each $make;
+            a_subject_block_is_keyed_on_the_issuer_and_the_subject_id,
+            a_second_block_of_a_subject_replaces_the_first,
+            a_lifted_block_is_gone_and_lifting_none_is_not_found,
+            an_expired_block_is_listed_and_blocks_nothing,
+            a_block_with_no_time_left_or_an_unreadable_reason_is_refused,
+        );
+    };
+}
+
 /// A whole second: a Kubernetes `Time` keeps no more.
 fn at(secs: i64) -> Timestamp {
     Timestamp::from_second(1_700_000_000 + secs).unwrap()
@@ -138,6 +153,7 @@ fn record(uid: Uuid) -> ClaimRecord {
         exit: None,
         tripped: None,
         delegations: BTreeMap::new(),
+        deleting_since: None,
         version: None,
     }
 }
@@ -784,4 +800,155 @@ pub async fn a_fold_for_an_unknown_claim_is_not_found(f: &dyn Fixture) {
     );
     assert!(refused, "a fold for a claim with no record is not found");
     assert!(s.trips(unknown).await.unwrap().is_none());
+}
+
+/// A block of `issuer`/`id` from `at(from)` to `at(until)`.
+fn block(issuer: &str, id: &str, from: i64, until: i64) -> SubjectBlock {
+    SubjectBlock {
+        issuer: issuer.into(),
+        subject: id.into(),
+        blocked_at: at(from),
+        expires_at: at(until),
+        reason: Some("incident 42".into()),
+    }
+}
+
+fn subject_at(issuer: &str, id: &str) -> Subject {
+    Subject {
+        issuer: issuer.into(),
+        id: id.into(),
+        display: None,
+    }
+}
+
+/// ADR-0099 decision 4: a block names one subject at one issuer. The same id at another issuer,
+/// and another id at the same issuer, are not blocked.
+pub async fn a_subject_block_is_keyed_on_the_issuer_and_the_subject_id(f: &dyn Fixture) {
+    let s = f.store();
+    let issuer = "https://issuer.example.com";
+    s.put_subject_block(block(issuer, "octocat", 0, 600))
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get_subject_block(issuer, "octocat").await.unwrap(),
+        Some(block(issuer, "octocat", 0, 600))
+    );
+    assert!(
+        s.get_subject_block("https://other.example.com", "octocat")
+            .await
+            .unwrap()
+            .is_none(),
+        "the same id at another issuer is another subject"
+    );
+    assert!(
+        s.get_subject_block(issuer, "hexley")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(s.list_subject_blocks().await.unwrap().len(), 1);
+    let blocked = active_block(s, &subject_at(issuer, "octocat"), at(10))
+        .await
+        .unwrap();
+    assert!(blocked.is_some(), "an active block is found by the subject");
+    let other = active_block(
+        s,
+        &subject_at("https://other.example.com", "octocat"),
+        at(10),
+    )
+    .await
+    .unwrap();
+    assert!(other.is_none());
+}
+
+/// A second block of a subject replaces the first: the operator's latest statement holds, a
+/// shorter one included.
+pub async fn a_second_block_of_a_subject_replaces_the_first(f: &dyn Fixture) {
+    let s = f.store();
+    let issuer = "https://issuer.example.com";
+    s.put_subject_block(block(issuer, "octocat", 0, 600))
+        .await
+        .unwrap();
+    s.put_subject_block(block(issuer, "octocat", 10, 60))
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get_subject_block(issuer, "octocat").await.unwrap(),
+        Some(block(issuer, "octocat", 10, 60))
+    );
+    assert_eq!(s.list_subject_blocks().await.unwrap().len(), 1);
+}
+
+/// A lifted block is gone; lifting a subject with no block is `NotFound`, so a typo in the
+/// command is said, not taken as done.
+pub async fn a_lifted_block_is_gone_and_lifting_none_is_not_found(f: &dyn Fixture) {
+    let s = f.store();
+    let issuer = "https://issuer.example.com";
+    s.put_subject_block(block(issuer, "octocat", 0, 600))
+        .await
+        .unwrap();
+    s.put_subject_block(block(issuer, "hexley", 0, 600))
+        .await
+        .unwrap();
+    s.lift_subject_block(issuer, "octocat").await.unwrap();
+    assert!(
+        s.get_subject_block(issuer, "octocat")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        s.get_subject_block(issuer, "hexley")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let missing = s.lift_subject_block(issuer, "octocat").await;
+    assert!(
+        matches!(missing, Err(StoreError::NotFound(_))),
+        "{missing:?}"
+    );
+}
+
+/// A block past its expiry is still listed (until lifted) and blocks nothing.
+pub async fn an_expired_block_is_listed_and_blocks_nothing(f: &dyn Fixture) {
+    let s = f.store();
+    let issuer = "https://issuer.example.com";
+    s.put_subject_block(block(issuer, "octocat", 0, 60))
+        .await
+        .unwrap();
+    let subject = subject_at(issuer, "octocat");
+    assert!(active_block(s, &subject, at(59)).await.unwrap().is_some());
+    assert!(
+        active_block(s, &subject, at(60)).await.unwrap().is_none(),
+        "expired at its expiresAt"
+    );
+    assert_eq!(s.list_subject_blocks().await.unwrap().len(), 1);
+}
+
+/// Every store refuses the same blocks: one that ends before it starts, an empty issuer or id,
+/// and a reason too long or carrying a control character (it is printed on a terminal).
+pub async fn a_block_with_no_time_left_or_an_unreadable_reason_is_refused(f: &dyn Fixture) {
+    let s = f.store();
+    let issuer = "https://issuer.example.com";
+    let mut refused = vec![
+        block(issuer, "octocat", 60, 60),
+        block(issuer, "octocat", 60, 0),
+        block("", "octocat", 0, 60),
+        block(issuer, "", 0, 60),
+    ];
+    let mut long = block(issuer, "octocat", 0, 60);
+    long.reason = Some("x".repeat(257));
+    refused.push(long);
+    let mut control = block(issuer, "octocat", 0, 60);
+    control.reason = Some("line\u{1b}[2J".into());
+    refused.push(control);
+    for b in refused {
+        let answer = s.put_subject_block(b.clone()).await;
+        assert!(answer.is_err(), "{b:?} was stored");
+    }
+    assert_eq!(
+        s.list_subject_blocks().await.unwrap(),
+        Vec::<SubjectBlock>::new()
+    );
 }

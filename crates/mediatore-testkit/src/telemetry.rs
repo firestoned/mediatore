@@ -277,6 +277,16 @@ fn points_of(rm: &ResourceMetrics) -> Vec<CapturedPoint> {
                         push(p.attributes().map(kv).collect(), p.count() as f64);
                     }
                 }
+                AggregatedMetrics::U64(MetricData::Gauge(g)) => {
+                    for p in g.data_points() {
+                        push(p.attributes().map(kv).collect(), p.value() as f64);
+                    }
+                }
+                AggregatedMetrics::F64(MetricData::Gauge(g)) => {
+                    for p in g.data_points() {
+                        push(p.attributes().map(kv).collect(), p.value());
+                    }
+                }
                 other => push(vec![("unexpected".into(), format!("{other:?}"))], 0.0),
             }
         }

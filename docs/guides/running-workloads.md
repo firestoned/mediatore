@@ -60,8 +60,13 @@ need interactivity, the workload dials **out** (see
    On Dex the login also yields a refresh token (`offline_access`), which the next
    step delegates to mediatore: an issuer configured with a `session` requires it, and
    mediatore refreshes the session before every token it mints for the sandbox, so a
-   login revoked at Dex, or removed from the required group, stops the sandbox at its
-   next token (more details [here](../adr/0013-dex-session-delegation.md)). The CLI forgets the
+   login revoked at Dex, removed from the required group, or (under a namespace map) no
+   longer in a group the sandbox's namespace lists, stops the sandbox at its next minted token
+   (more details [here](../adr/0013-dex-session-delegation.md)). An audience served with the
+   operator's credential (`via: secret`) or your own delegated one (`via: delegated`) is
+   handed out without that refresh today, so those keep working until the sandbox's deadline
+   or the next minted token, whichever is first (a proposal to close this is
+   [ADR-0099](../adr/0099-cutting-a-running-claim-without-waiting-for-its-deadline.md)). The CLI forgets the
    refresh token once delegated (Dex rotates it); a second claim is a second login.
 
 2. Claim, naming the workload (an argument that starts with a dash goes in the `--arg=-p`

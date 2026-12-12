@@ -576,7 +576,18 @@ pub struct Limiter {
     period_secs: f64,
     buckets: std::sync::Mutex<Pruned<(f64, std::time::Instant)>>,
     locks: std::sync::Mutex<Pruned<Arc<tokio::sync::Mutex<()>>>>,
+    /// When each claim's session last passed its check upstream (ADR-0099 decision 1): a
+    /// success only, never a failure.
+    checked: std::sync::Mutex<Pruned<std::time::Instant>>,
+    /// How long a success stands in for the next `secret` or `delegated` issue:
+    /// [`SESSION_VERDICT_WINDOW`], and in a test what [`Limiter::with_verdict_window`] sets.
+    verdict_window: std::time::Duration,
 }
+
+/// How long a session check that passed stands in for the next `secret` or `delegated` issue
+/// of the same claim on this replica (ADR-0099 decision 1). Fixed, not configuration: the
+/// revocation bound the ADR states is the proxy's hold time plus this.
+pub const SESSION_VERDICT_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// A per-claim table and when it was last pruned, under one mutex.
 struct Pruned<V> {
@@ -634,7 +645,64 @@ impl Limiter {
             period_secs,
             buckets: std::sync::Mutex::new(Pruned::new(now)),
             locks: std::sync::Mutex::new(Pruned::new(now)),
+            checked: std::sync::Mutex::new(Pruned::new(now)),
+            verdict_window: SESSION_VERDICT_WINDOW,
         }
+    }
+
+    /// The same limiter with another window for a passed session check. For tests, which
+    /// cannot wait a minute; the broker always runs with [`SESSION_VERDICT_WINDOW`].
+    #[must_use]
+    pub fn with_verdict_window(mut self, window: std::time::Duration) -> Self {
+        self.verdict_window = window;
+        self
+    }
+
+    /// Whether `claim_uid`'s session passed its check upstream within the window (ADR-0099
+    /// decision 1).
+    #[must_use]
+    pub fn session_checked_recently(&self, claim_uid: Uuid) -> bool {
+        self.session_checked_recently_at(claim_uid, std::time::Instant::now())
+    }
+
+    fn session_checked_recently_at(&self, claim_uid: Uuid, now: std::time::Instant) -> bool {
+        let checked = self
+            .checked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        checked
+            .map
+            .get(&claim_uid)
+            .is_some_and(|at| now.saturating_duration_since(*at) < self.verdict_window)
+    }
+
+    /// Record that `claim_uid`'s session passed its check upstream now. Called on a success
+    /// only: a refusal or an outage records nothing, so the next issue asks again.
+    pub fn session_checked(&self, claim_uid: Uuid) {
+        self.session_checked_at(claim_uid, std::time::Instant::now());
+    }
+
+    fn session_checked_at(&self, claim_uid: Uuid, now: std::time::Instant) {
+        let window = self.verdict_window;
+        let mut checked = self
+            .checked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if checked.prune_due(now) {
+            checked
+                .map
+                .retain(|_, at| now.saturating_duration_since(*at) < window);
+        }
+        checked.map.insert(claim_uid, now);
+    }
+
+    /// Forget a claim's passed check: the claim was released, or its check failed.
+    pub fn session_unchecked(&self, claim_uid: Uuid) {
+        self.checked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map
+            .remove(&claim_uid);
     }
 
     /// The lock a refresh for `claim_uid` runs under.
@@ -902,7 +970,7 @@ impl IntoResponse for ApiError {
     tag = "probes",
     responses(
         (status = 200, description = "The broker can reach its store.", body = String, content_type = "text/plain"),
-        (status = 503, description = "The store is unreachable.", body = ErrorBody),
+        (status = 503, description = "The store is unreachable (`store_unavailable`), or the broker's own SVID is expiring with no update (`not_ready`).", body = ErrorBody),
     )
 )]
 async fn healthz(State(st): State<Shared>) -> Result<&'static str, ApiError> {
@@ -1094,11 +1162,11 @@ fn phase_of(rec: &ClaimRecord) -> ClaimPhase {
         (status = 201, description = "The sandbox was created; the claim binds as the pool allows.", body = ClaimResponse),
         (status = 400, description = "The body is malformed or names neither or both of pool_ref and pool_selector.", body = ErrorBody),
         (status = 401, description = "No bearer token, or one that does not validate.", body = ErrorBody),
-        (status = 403, description = "The caller's groups do not admit the request (the group gate, the namespace, the policy).", body = ErrorBody),
+        (status = 403, description = "The caller's groups do not admit the request (the group gate, the namespace, the policy), or an operator blocked the subject (`subject_blocked`).", body = ErrorBody),
         (status = 404, description = "The pool, the policy or the namespace is not found.", body = ErrorBody),
         (status = 422, description = "A field is not acceptable (for example ttl_exceeds_maximum or an unknown issuer).", body = ErrorBody),
         (status = 501, description = "A path this broker does not implement; never a permissive default.", body = ErrorBody),
-        (status = 503, description = "The store or the Kubernetes API cannot be reached.", body = ErrorBody),
+        (status = 503, description = "The store or the Kubernetes API cannot be reached, or no replica has renewed the watcher's Lease for `watcher.refuse_claims_after_stale_lease_secs` (`lease_stale`).", body = ErrorBody),
     )
 )]
 async fn create_claim(
@@ -1108,6 +1176,20 @@ async fn create_claim(
 ) -> Result<(StatusCode, Json<ClaimResponse>), ApiError> {
     let bearer_token = bearer(&headers)?.to_owned();
     let validated = caller(&st, &headers).await?;
+    // ADR-0099 decision 3: nothing would bind a claim while no replica renews the Lease.
+    if let Some(why) = st.sandboxes.as_ref().and_then(|f| f.refuse_new_claims()) {
+        tracing::warn!(subject = %validated.subject.id, %why, "claim refused: the watcher's Lease is stale (ADR-0099)");
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_code::LEASE_STALE,
+            Some(why),
+        ));
+    }
+    // ADR-0099 decision 4: a subject a responder blocked claims nothing until the block ends.
+    if let Some(block) = active_block_of(&st, &validated.subject).await? {
+        tracing::warn!(issuer = %validated.subject.issuer, subject = %validated.subject.id, expires_at = %block.expires_at, "claim refused: the subject is blocked (ADR-0099)");
+        return Err(subject_blocked(&block));
+    }
     // The namespace first (ADR-0046 decision 4): nothing is parked or written for a refusal.
     // In `dev_mode` the same check runs on the dev token's groups (decision 12): the testkit's
     // fake IdP puts the groups it was given in the token, and no header supplies any.
@@ -1417,6 +1499,7 @@ async fn dev_claim(
             exit: None,
             delegations: dev_delegations,
             namespace,
+            deleting_since: None,
             version: None,
         })
         .await
@@ -1990,6 +2073,31 @@ pub fn user_router(state: Shared) -> Router {
     telemetry::observed(router, &telemetry, mediatore_telemetry::Api::User)
         .layer(request_trace())
         .with_state(state)
+}
+
+/// What else `/healthz` answers for besides the store: `Err` with the reason while the broker
+/// must not be ready (its own SVID expiring with no update, `mediatore_tls::TlsConfigs::readiness`).
+pub type Readiness = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+/// `router` (the [`user_router`]) whose `/healthz` also answers `503 not_ready` while `ready`
+/// says no, so the probe takes the replica out of its Services before every guest and
+/// gateway is refused at the handshake. Every other route is untouched.
+pub fn with_readiness(router: Router, ready: Readiness) -> Router {
+    router.layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let ready = ready.clone();
+            async move {
+                if req.uri().path() == "/healthz"
+                    && let Err(why) = ready()
+                {
+                    tracing::warn!(%why, "not ready");
+                    return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "not_ready", Some(why))
+                        .into_response();
+                }
+                next.run(req).await
+            }
+        },
+    ))
 }
 
 /// The trace layer of both routers, with the span of [`classify::request_span`].
@@ -3140,6 +3248,20 @@ pub struct AudienceSecret {
     pub extra_headers: Vec<HeaderPair>,
     /// How long the proxy may keep its copy before asking again (decision 4).
     pub ttl: SignedDuration,
+    /// Whether a claim made at an issuer with no session may have it (ADR-0099 decision 2).
+    pub sessionless: Sessionless,
+}
+
+/// What a `via: secret` audience answers a claim made at an issuer with no `session` (or
+/// `entra`) block, whose subject nothing re-checks after the claim is made (ADR-0099
+/// decision 2). Stated per audience; required at start when such an issuer is configured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Sessionless {
+    /// Hand the credential as before.
+    Allow,
+    /// `403 sessionless_refused`: only a claim whose session is re-checked gets it.
+    Refuse,
 }
 
 /// How a `via: delegated` audience's credential is handed to the proxy (ADR-0035 decision 4).
@@ -3367,10 +3489,8 @@ async fn claim_egress(
     let now = Timestamp::now();
     // A claim a trap ended is not live from the moment `tripped` is on its record (ADR-0069
     // decision 9): the gateway drops what it cached, as for a released claim.
-    let Some(expires_at) = rec
-        .expires_at
-        .filter(|_| rec.tripped.is_none() && rec.is_live(now))
-    else {
+    // ... and so is one whose sandbox is being deleted, before its release lands.
+    let Some(expires_at) = rec.expires_at.filter(|_| rec.issues(now)) else {
         tracing::debug!(claim_uid = %uid, "gateway asked about a claim that is not live");
         return Err(unknown());
     };
@@ -3530,6 +3650,7 @@ type RefreshOutcome = (String, Option<Validated>, Option<(Secret, Timestamp)>);
 
 /// What a refresh left for the issue: the groups to mint (empty when the fresh token was
 /// not one mediatore can read), and for an audience Entra serves, its token.
+#[derive(Default)]
 struct Fresh {
     groups: Vec<String>,
     obo: Option<(Secret, Timestamp)>,
@@ -3612,6 +3733,22 @@ async fn refresh_session(
         release_quietly(st, rec.uid).await;
         return Err(session_revoked());
     }
+    // ADR-0046: the namespace map is read again with the refreshed groups, as the issuer's
+    // gate is. A subject who no longer holds a group the claim's namespace lists, at the
+    // issuer the claim was made under, loses the claim as one who left the gated group does.
+    if let Some(v) = &validated
+        && matches!(st.namespaces, Namespaces::Map(_))
+        && st
+            .namespaces
+            .matched_group(&rec.namespace, &rec.subject.issuer, &v.groups)
+            .is_none()
+    {
+        tracing::warn!(claim_uid = %rec.uid, subject = %rec.subject.id, namespace = %rec.namespace, "refreshed session no longer qualifies for the claim's namespace; claim released");
+        release_quietly(st, rec.uid).await;
+        return Err(ApiError::forbidden(
+            "the subject no longer qualifies for the claim's namespace; the claim is released",
+        ));
+    }
     // Sealed again at every refresh, always as format 2 (ADR-0057 decision 10): a session
     // stored as format 1 becomes 2 here.
     let envelope = sealer
@@ -3623,6 +3760,49 @@ async fn refresh_session(
         groups: validated.map(|v| v.groups).unwrap_or_default(),
         obo,
     })
+}
+
+/// The session check before an issue (ADR-0013 decision 4, ADR-0099 decision 1): the session
+/// of claim `claim_uid` refreshed upstream and gated again, one refresh at a time per claim,
+/// over the record as it is once the lock is held (the previous one may have rotated the
+/// envelope, or released the claim). When the issue `reuses` (a `secret` or `delegated`
+/// audience), a check that passed within the window stands for it and nothing is called. A
+/// pass starts the window; a failure ends it.
+async fn checked_session(
+    st: &AppState,
+    claim_uid: Uuid,
+    issuer: &mediatore_entra::IssuerConfig,
+    audience: &str,
+    obo: bool,
+    reuses: bool,
+) -> Result<Fresh, ApiError> {
+    if reuses && st.limiter.session_checked_recently(claim_uid) {
+        return Ok(Fresh::default());
+    }
+    let lock = st.limiter.refresh_lock(claim_uid);
+    let _held = lock.lock().await;
+    let rec = st
+        .store
+        .get_claim(claim_uid)
+        .await
+        .map_err(|_| ApiError::forbidden("unknown claim"))?;
+    if !rec.issues(Timestamp::now()) {
+        return Err(ApiError::forbidden("claim revoked or expired"));
+    }
+    if reuses && st.limiter.session_checked_recently(claim_uid) {
+        // Another issue of this claim checked while this one waited for the lock.
+        return Ok(Fresh::default());
+    }
+    match refresh_session(st, &rec, issuer, audience, obo).await {
+        Ok(fresh) => {
+            st.limiter.session_checked(claim_uid);
+            Ok(fresh)
+        }
+        Err(e) => {
+            st.limiter.session_unchecked(claim_uid);
+            Err(e)
+        }
+    }
 }
 
 /// Put a freshly sealed session envelope on the record of claim `claim_uid` as it is when it
@@ -3709,9 +3889,64 @@ fn session_revoked() -> ApiError {
 /// `Reconciler::release` for a refusal, logged rather than surfaced: the caller is told
 /// `403` either way, and a store or entry error here must not hide the revocation.
 async fn release_quietly(st: &AppState, claim_uid: Uuid) {
+    st.limiter.session_unchecked(claim_uid);
     if let Err(e) = reconciler(st).release(claim_uid).await {
         tracing::error!(%claim_uid, error = %e, "release after an upstream refusal failed");
     }
+}
+
+/// `403 sessionless_refused` (ADR-0099 decision 2): a `secret` audience set `sessionless:
+/// refuse`, asked for by a claim whose issuer has no session. Nothing is released.
+fn sessionless_refused(rec: &ClaimRecord, audience: &str, claim_uid: Uuid) -> ApiError {
+    tracing::warn!(%claim_uid, %audience, issuer = %rec.subject.issuer, "token refused: the audience refuses claims of an issuer with no session (ADR-0099)");
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        error_code::SESSIONLESS_REFUSED,
+        Some(
+            "this audience is served only to claims whose session the broker re-checks".to_owned(),
+        ),
+    )
+}
+
+/// `403 subject_blocked`: the answer for a subject under an active block (ADR-0099 decision 4).
+fn subject_blocked(block: &mediatore_store::SubjectBlock) -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        error_code::SUBJECT_BLOCKED,
+        Some(format!(
+            "the subject is blocked by an operator until {}",
+            block.expires_at
+        )),
+    )
+}
+
+/// The block that refuses `subject` now, read from the store (ADR-0099 decision 4). A store
+/// that cannot be read is `503`: a block that cannot be read is never taken as none.
+async fn active_block_of(
+    st: &AppState,
+    subject: &mediatore_proto::Subject,
+) -> Result<Option<mediatore_store::SubjectBlock>, ApiError> {
+    mediatore_store::active_block(st.store.as_ref(), subject, Timestamp::now())
+        .await
+        .map_err(|e| {
+            tracing::warn!(issuer = %subject.issuer, subject = %subject.id, error = %e, "subject block unreadable; refused");
+            ApiError::unavailable(format!("the subject blocks cannot be read: {e}"))
+        })
+}
+
+/// Every issue checks the subject's block (ADR-0099 decision 4): a blocked subject's claim is
+/// released and answered `403 subject_blocked`.
+async fn subject_not_blocked(
+    st: &AppState,
+    rec: &ClaimRecord,
+    claim_uid: Uuid,
+) -> Result<(), ApiError> {
+    let Some(block) = active_block_of(st, &rec.subject).await? else {
+        return Ok(());
+    };
+    tracing::warn!(%claim_uid, issuer = %rec.subject.issuer, subject = %rec.subject.id, expires_at = %block.expires_at, "token refused: the subject is blocked; claim released (ADR-0099)");
+    release_quietly(st, claim_uid).await;
+    Err(subject_blocked(&block))
 }
 
 async fn token(
@@ -3765,6 +4000,17 @@ fn still_configured<'a>(
             "the claim's issuer is no longer configured",
         ));
     };
+    // ADR-0046: under the map, the claim's namespace must still be listed for its issuer.
+    if let Namespaces::Map(m) = &st.namespaces
+        && !m
+            .get(&rec.namespace)
+            .is_some_and(|g| g.issuers.contains(&rec.subject.issuer))
+    {
+        tracing::warn!(%claim_uid, %audience, namespace = %rec.namespace, "token refused: the claim's namespace is no longer served for its issuer");
+        return Err(ApiError::forbidden(
+            "the claim's namespace is no longer served for its issuer",
+        ));
+    }
     if !st.view(&rec.namespace).exists(audience) {
         tracing::warn!(%claim_uid, %audience, "token refused: the audience is no longer configured");
         return Err(ApiError::forbidden("the audience is no longer configured"));
@@ -3842,6 +4088,8 @@ async fn issue_token_capped(
     placement: Placement,
     cap: Option<SignedDuration>,
 ) -> Result<TokenResponse, ApiError> {
+    // ADR-0099 decision 4: a subject a responder blocked gets nothing more, and its claim goes.
+    subject_not_blocked(st, &rec, claim_uid).await?;
     // Before any backend, the operator's `via: secret` included: nothing is handed to a claim
     // whose issuer or audience has left the configuration.
     let issuer = still_configured(st, &rec, &audience, claim_uid)?;
@@ -3849,15 +4097,45 @@ async fn issue_token_capped(
     let claim_end = rec.expires_at;
     let view = st.view(&rec.namespace);
     credential_available(&view, &audience, claim_uid)?;
+    let delegated = view.delegated(&audience);
+    let secret = delegated
+        .is_none()
+        .then(|| view.secret(&audience))
+        .flatten();
+    let has_session = issuer.session.is_some() || issuer.entra.is_some();
+    // ADR-0099 decision 2: an operator secret the operator kept from session-less issuers.
+    if let Some(sec) = secret
+        && !has_session
+        && sec.sessionless == Sessionless::Refuse
+    {
+        return Err(sessionless_refused(&rec, &audience, claim_uid));
+    }
+    let obo = view.is_obo(&audience);
+    if obo && issuer.entra.is_none() {
+        return Err(ApiError::forbidden(
+            "audience is served On-Behalf-Of and this claim has no Entra session",
+        ));
+    }
+    // ADR-0013 decision 4, ADR-0016 decision 2, ADR-0099 decision 1: a session issuer's record
+    // is refreshed upstream before every backend, for the audience's resource. A `secret` or
+    // `delegated` issue within a minute of a check that passed reuses it; the STS and Entra
+    // paths refresh every time. One refresh at a time per claim, over the record as it is once
+    // the lock is held: the previous one may have rotated the envelope, or released the claim.
+    let reuses = delegated.is_some() || secret.is_some();
+    let fresh = if has_session {
+        checked_session(st, claim_uid, issuer, &audience, obo, reuses).await?
+    } else {
+        Fresh::default()
+    };
     // ADR-0035: the caller's own credential, opened from the record's envelope for this
     // audience, handed with the header it goes in; it dies with the credential, the claim or
     // `max_ttl`, whichever is first.
-    if let Some(d) = view.delegated(&audience) {
+    if let Some(d) = delegated {
         return delegated_token(st, &rec, d, audience, claim_uid, placement).await;
     }
     // ADR-0032: an operator-held credential is handed as it is, with the header it goes in;
     // the proxy keeps it for `max_ttl` and asks again, through this same gate.
-    if let Some(sec) = view.secret(&audience) {
+    if let Some(sec) = secret {
         if placement == Placement::Proxy {
             tracing::info!(%claim_uid, %audience, subject = %rec.subject.id, backend = "secret", header = %sec.header, "token issued");
         }
@@ -3865,34 +4143,6 @@ async fn issue_token_capped(
         answer.expires_at = within_claim(answer.expires_at, claim_end);
         return Ok(answer);
     }
-    // ADR-0013 decision 4, ADR-0016 decision 2: a session issuer's record is refreshed
-    // upstream first, for the audience's resource. One refresh at a time per claim, over
-    // the record as it is once the lock is held: the previous one may have rotated the
-    // envelope, or released the claim.
-    let obo = view.is_obo(&audience);
-    if obo && issuer.entra.is_none() {
-        return Err(ApiError::forbidden(
-            "audience is served On-Behalf-Of and this claim has no Entra session",
-        ));
-    }
-    let fresh = if issuer.session.is_some() || issuer.entra.is_some() {
-        let lock = st.limiter.refresh_lock(claim_uid);
-        let _held = lock.lock().await;
-        let rec = st
-            .store
-            .get_claim(claim_uid)
-            .await
-            .map_err(|_| ApiError::forbidden("unknown claim"))?;
-        if !rec.is_live(Timestamp::now()) {
-            return Err(ApiError::forbidden("claim revoked or expired"));
-        }
-        refresh_session(st, &rec, issuer, &audience, obo).await?
-    } else {
-        Fresh {
-            groups: vec![],
-            obo: None,
-        }
-    };
     if let Some((token, expires_at)) = fresh.obo {
         // Entra's token lives as long as Entra says; what the proxy is told to keep it for
         // ends with the claim.
@@ -3977,8 +4227,10 @@ async fn token_claim(
         ApiError::forbidden("unknown claim")
     })?;
     // A claim a trap ended issues nothing from the moment `tripped` is on its record, before
-    // its release lands (ADR-0069 decision 9): the answer a released claim gets.
-    if rec.tripped.is_some() || !rec.is_live(Timestamp::now()) {
+    // its release lands (ADR-0069 decision 9): the answer a released claim gets. The same
+    // for a claim whose sandbox is being deleted: its release waits for the Lease holder,
+    // and this answer does not.
+    if !rec.issues(Timestamp::now()) {
         return Err(ApiError::forbidden("claim revoked or expired"));
     }
     audiences_ready(st, &rec.namespace)?;
@@ -4162,7 +4414,7 @@ async fn gateway_credential(
         }
         other => ApiError::internal(other.to_string()),
     })?;
-    if rec.expires_at.is_none() || rec.tripped.is_some() || !rec.is_live(Timestamp::now()) {
+    if rec.expires_at.is_none() || !rec.issues(Timestamp::now()) {
         tracing::debug!(%claim_uid, "gateway asked for a credential of a claim that is not live");
         return Err(unknown());
     }
@@ -4503,6 +4755,7 @@ mod tests {
                 header: "x-api-key".into(),
                 extra_headers: vec![pair("anthropic-version", "2023-06-01")],
                 ttl: SignedDuration::from_mins(15),
+                sessionless: Sessionless::Allow,
             },
         );
         st.secrets.insert(
@@ -4512,6 +4765,7 @@ mod tests {
                 header: "authorization".into(),
                 extra_headers: vec![],
                 ttl: SignedDuration::from_mins(15),
+                sessionless: Sessionless::Allow,
             },
         );
         st.delegated.insert(
@@ -4614,6 +4868,7 @@ mod tests {
             exit: None,
             delegations: BTreeMap::new(),
             namespace: "sandboxes".into(),
+            deleting_since: None,
             version: None,
         }
     }
@@ -5572,6 +5827,7 @@ mod tests {
                 header: "x-api-key".into(),
                 extra_headers: vec![],
                 ttl: SignedDuration::from_mins(5),
+                sessionless: Sessionless::Allow,
             },
         );
         st.inject.insert(
@@ -5740,6 +5996,236 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         assert_eq!(code(&body), "forbidden");
         assert!(!text.contains(SECRET_VALUE));
+    }
+
+    /// The namespace map is read at every issue: a claim whose namespace the operator took out
+    /// of the map, or no longer lists for the claim's issuer, gets nothing from any backend.
+    #[tokio::test]
+    async fn a_claim_whose_namespace_left_the_map_gets_no_credential() {
+        let grant = |issuer: &str| NamespaceGrant {
+            groups: vec!["team".into()],
+            issuers: vec![issuer.to_owned()],
+        };
+        let issuer = subject().issuer;
+        let mut listed = placed_state();
+        listed.namespaces =
+            Namespaces::Map(BTreeMap::from([("sandboxes".to_owned(), grant(&issuer))]));
+        let listed: Shared = Arc::new(listed);
+        let rec = stored(&listed, claim(&["grafana", "grafana-sts"], None)).await;
+        for a in ["grafana", "grafana-sts"] {
+            assert_eq!(token_for(&listed, &rec, a).await.0, StatusCode::OK, "{a}");
+        }
+        for map in [
+            BTreeMap::from([("team-b".to_owned(), grant(&issuer))]),
+            BTreeMap::from([("sandboxes".to_owned(), grant("https://other.test"))]),
+        ] {
+            let mut st = placed_state();
+            st.store = listed.store.clone();
+            st.namespaces = Namespaces::Map(map);
+            let st: Shared = Arc::new(st);
+            for a in ["grafana", "grafana-sts"] {
+                let (status, body, text) = token_for(&st, &rec, a).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{a}: {body}");
+                assert!(!text.contains("grafana-key"), "{a}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn healthz_is_503_while_the_readiness_check_says_no_and_nothing_else_moves() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let st: Shared = Arc::new(base_state());
+        let ok = Arc::new(AtomicBool::new(true));
+        let flag = ok.clone();
+        let router = with_readiness(
+            user_router(st),
+            Arc::new(move || {
+                if flag.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err("the svid expires in 60 s".to_owned())
+                }
+            }),
+        );
+        let get = |router: Router, uri: &'static str| async move {
+            let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            router.oneshot(req).await.unwrap().status()
+        };
+        assert_eq!(get(router.clone(), "/healthz").await, StatusCode::OK);
+        ok.store(false, Ordering::SeqCst);
+        assert_eq!(
+            get(router.clone(), "/healthz").await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            get(router, "/.well-known/jwks.json").await,
+            StatusCode::NOT_IMPLEMENTED,
+            "another route answers as it did"
+        );
+    }
+
+    /// A sandbox being deleted hands out nothing from the moment of the delete, before its
+    /// release lands: that release needs the Lease holder, and none may be running.
+    #[tokio::test]
+    async fn a_claim_whose_sandbox_is_being_deleted_gets_nothing_before_its_release_lands() {
+        let memory = mediatore_store::MemoryStore::shared();
+        let mut st = placed_state();
+        st.store = memory.clone();
+        let st: Shared = Arc::new(st);
+        let rec = stored(&st, claim(&["anthropic", "grafana", "grafana-sts"], None)).await;
+        let egress = |st: Shared| async move {
+            call(
+                &st,
+                "GET",
+                &format!("/v1/gateway/claims/{}", rec.uid),
+                Some(&gateway_peer()),
+                serde_json::Value::Null,
+            )
+            .await
+            .0
+        };
+        for a in ["grafana", "grafana-sts"] {
+            assert_eq!(token_for(&st, &rec, a).await.0, StatusCode::OK, "{a}");
+        }
+        assert_eq!(
+            ask(&st, rec.uid, Some(&gateway_peer()), "anthropic")
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(egress(st.clone()).await, StatusCode::OK);
+
+        memory
+            .mark_deleting(rec.uid, Timestamp::now())
+            .await
+            .unwrap();
+        for a in ["grafana", "grafana-sts"] {
+            let (status, body, text) = token_for(&st, &rec, a).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{a}: {body}");
+            assert!(body.get("access_token").is_none(), "{a}");
+            assert!(!text.contains("grafana-key"), "{a}");
+        }
+        let (status, _, text) = ask(&st, rec.uid, Some(&gateway_peer()), "anthropic").await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "the gateway drops what it cached"
+        );
+        assert!(!text.contains(SECRET_VALUE));
+        assert_eq!(egress(st.clone()).await, StatusCode::NOT_FOUND);
+        let held = st.store.get_claim(rec.uid).await.unwrap();
+        assert!(
+            held.revoked_at.is_none(),
+            "nothing was released here: the gate refuses on its own"
+        );
+    }
+
+    /// ADR-0099 decision 2: an operator secret set `sessionless: refuse` is not handed to a claim
+    /// whose issuer has no session; nothing is released and the claim's other audiences issue.
+    #[tokio::test]
+    async fn a_secret_audience_set_to_refuse_is_kept_from_a_session_less_issuers_claim() {
+        let mut st = placed_state();
+        st.secrets.get_mut("grafana").unwrap().sessionless = Sessionless::Refuse;
+        st.secrets.get_mut("anthropic").unwrap().sessionless = Sessionless::Refuse;
+        let st: Shared = Arc::new(st);
+        let rec = stored(&st, claim(&["grafana", "grafana-sts", "anthropic"], None)).await;
+        let (status, body, text) = token_for(&st, &rec, "grafana").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(code(&body), error_code::SESSIONLESS_REFUSED);
+        assert!(!text.contains("grafana-key"));
+        let (status, _, text) = ask(&st, rec.uid, Some(&gateway_peer()), "anthropic").await;
+        assert_ne!(status, StatusCode::OK, "the gateway places nothing either");
+        assert!(!text.contains(SECRET_VALUE));
+        assert_eq!(token_for(&st, &rec, "grafana-sts").await.0, StatusCode::OK);
+        let held = st.store.get_claim(rec.uid).await.unwrap();
+        assert!(
+            held.revoked_at.is_none(),
+            "a refusal by audience releases nothing"
+        );
+    }
+
+    /// ADR-0099 decision 4: on every issue the subject's block is read; a blocked subject gets
+    /// nothing from any backend and its claim is released. Another subject is not touched.
+    #[tokio::test]
+    async fn a_blocked_subject_gets_no_credential_from_any_backend_and_its_claim_is_released() {
+        let st: Shared = Arc::new(placed_state());
+        let rec = stored(&st, claim(&["grafana", "grafana-sts", "anthropic"], None)).await;
+        let mut other = claim(&["grafana"], None);
+        other.subject.id = "hexley".into();
+        let other = stored(&st, other).await;
+        assert_eq!(token_for(&st, &rec, "grafana").await.0, StatusCode::OK);
+        let now = Timestamp::now();
+        st.store
+            .put_subject_block(mediatore_store::SubjectBlock {
+                issuer: subject().issuer,
+                subject: "octocat".into(),
+                blocked_at: now,
+                expires_at: now + SignedDuration::from_hours(1),
+                reason: None,
+            })
+            .await
+            .unwrap();
+        let (status, body, text) = token_for(&st, &rec, "grafana-sts").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(code(&body), error_code::SUBJECT_BLOCKED);
+        assert!(body.get("access_token").is_none());
+        assert!(!text.contains("grafana-key"));
+        let held = st.store.get_claim(rec.uid).await.unwrap();
+        assert!(
+            held.revoked_at.is_some(),
+            "the blocked subject's claim is released"
+        );
+        for a in ["grafana", "grafana-sts"] {
+            assert_eq!(
+                token_for(&st, &rec, a).await.0,
+                StatusCode::FORBIDDEN,
+                "{a}"
+            );
+        }
+        let (status, _, text) = ask(&st, rec.uid, Some(&gateway_peer()), "anthropic").await;
+        assert_ne!(status, StatusCode::OK);
+        assert!(!text.contains(SECRET_VALUE));
+        assert_eq!(
+            token_for(&st, &other, "grafana").await.0,
+            StatusCode::OK,
+            "another subject issues as before"
+        );
+    }
+
+    /// A block that cannot be read is never taken as none: `503`, and nothing is released.
+    #[tokio::test]
+    async fn an_unreadable_block_answers_503_and_hands_out_nothing() {
+        let (st, inner, _, rec) = contended_broker(contended::OnUpdate::BlocksUnreadable).await;
+        let (status, body, text) = token_for(&st, &rec, "grafana").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(!text.contains("grafana-key"));
+        assert!(inner.get_claim(rec.uid).await.unwrap().revoked_at.is_none());
+    }
+
+    /// ADR-0099 decision 1: a passed session check stands for a minute, a failure for nothing.
+    #[test]
+    fn the_limiter_remembers_a_passed_check_for_its_window_and_forgets_on_demand() {
+        let l = Limiter::new(10);
+        let uid = Uuid::new_v4();
+        let t0 = std::time::Instant::now();
+        assert!(
+            !l.session_checked_recently_at(uid, t0),
+            "nothing checked yet"
+        );
+        l.session_checked_at(uid, t0);
+        let within = t0
+            + SESSION_VERDICT_WINDOW
+                .checked_sub(std::time::Duration::from_millis(1))
+                .unwrap();
+        assert!(l.session_checked_recently_at(uid, within));
+        assert!(!l.session_checked_recently_at(uid, t0 + SESSION_VERDICT_WINDOW));
+        assert!(
+            !l.session_checked_recently_at(Uuid::new_v4(), t0),
+            "per claim"
+        );
+        l.session_unchecked(uid);
+        assert!(!l.session_checked_recently_at(uid, t0));
+        assert_eq!(SESSION_VERDICT_WINDOW, std::time::Duration::from_secs(60));
     }
 
     #[tokio::test]
@@ -6765,6 +7251,8 @@ mod tests {
     struct Counting {
         inner: Arc<MemorySandboxes>,
         gets: std::sync::atomic::AtomicUsize,
+        /// What [`SandboxFrontDoor::refuse_new_claims`] answers (ADR-0099 decision 3).
+        stale: std::sync::Mutex<Option<String>>,
     }
 
     #[async_trait::async_trait]
@@ -6778,6 +7266,9 @@ mod tests {
         }
         async fn delete(&self, ns: &str, name: &str) -> Result<(), FrontDoorError> {
             self.inner.delete(ns, name).await
+        }
+        fn refuse_new_claims(&self) -> Option<String> {
+            self.stale.lock().unwrap().clone()
         }
     }
 
@@ -6803,6 +7294,7 @@ mod tests {
         let counting = Arc::new(Counting {
             inner: front.clone(),
             gets: std::sync::atomic::AtomicUsize::new(0),
+            stale: std::sync::Mutex::new(None),
         });
         let mut st = base_state();
         st.validator = Validator::new(vec![IssuerConfig {
@@ -6964,6 +7456,54 @@ mod tests {
     fn created(r: &(StatusCode, serde_json::Value, String)) -> String {
         assert_eq!(r.0, StatusCode::CREATED, "{}", r.2);
         r.1["name"].as_str().unwrap().to_owned()
+    }
+
+    /// ADR-0099 decision 3: once the Lease is stale past the threshold, a new claim is `503
+    /// lease_stale` and nothing is created; renewed, claims go through again.
+    #[tokio::test]
+    async fn a_stale_lease_refuses_new_claims_and_creates_nothing() {
+        let b = broker(Namespaces::Single("sandboxes".into()), false).await;
+        let token = b.token("octocat", &[]);
+        *b.counting.stale.lock().unwrap() = Some("no replica has renewed the Lease".into());
+        let (status, body, _) = b.create(&token, None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(code(&body), error_code::LEASE_STALE);
+        assert_eq!(b.front.all().len(), 0, "nothing created");
+        *b.counting.stale.lock().unwrap() = None;
+        created(&b.create(&token, None).await);
+    }
+
+    /// ADR-0099 decision 4: a blocked subject is refused at the front door before anything is
+    /// created or parked; an expired block, or another subject, is not.
+    #[tokio::test]
+    async fn a_blocked_subject_is_refused_a_claim_and_nothing_is_created() {
+        let b = broker(Namespaces::Single("sandboxes".into()), false).await;
+        let now = Timestamp::now();
+        let block = |id: &str, until: Timestamp| mediatore_store::SubjectBlock {
+            issuer: b.idp.issuer.clone(),
+            subject: id.into(),
+            blocked_at: now - SignedDuration::from_hours(2),
+            expires_at: until,
+            reason: Some("incident 42".into()),
+        };
+        b.st.store
+            .put_subject_block(block("octocat", now + SignedDuration::from_hours(1)))
+            .await
+            .unwrap();
+        b.st.store
+            .put_subject_block(block("hexley", now - SignedDuration::from_hours(1)))
+            .await
+            .unwrap();
+        let (status, body, _) = b.create(&b.token("octocat", &[]), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(code(&body), error_code::SUBJECT_BLOCKED);
+        assert_eq!(b.front.all().len(), 0, "nothing created");
+        created(&b.create(&b.token("hexley", &[]), None).await);
+        b.st.store
+            .lift_subject_block(&b.idp.issuer, "octocat")
+            .await
+            .unwrap();
+        created(&b.create(&b.token("octocat", &[]), None).await);
     }
 
     // ----- Namespaces, on their own -----
@@ -9026,6 +9566,8 @@ mod tests {
             Conflict,
             /// A release lands first, and the update is then refused.
             Release,
+            /// As `Conflict`, and the subject blocks cannot be read (ADR-0099 decision 4).
+            BlocksUnreadable,
         }
 
         pub(super) struct Contended {
@@ -9160,6 +9702,34 @@ mod tests {
                 next: PolicyFloor,
             ) -> Result<(), StoreError> {
                 self.inner.advance_policy_floor(held, next).await
+            }
+            async fn put_subject_block(
+                &self,
+                block: mediatore_store::SubjectBlock,
+            ) -> Result<(), StoreError> {
+                self.inner.put_subject_block(block).await
+            }
+            async fn get_subject_block(
+                &self,
+                issuer: &str,
+                subject: &str,
+            ) -> Result<Option<mediatore_store::SubjectBlock>, StoreError> {
+                if let OnUpdate::BlocksUnreadable = self.on_update {
+                    return Err(StoreError::Unavailable("the API server is away".into()));
+                }
+                self.inner.get_subject_block(issuer, subject).await
+            }
+            async fn list_subject_blocks(
+                &self,
+            ) -> Result<Vec<mediatore_store::SubjectBlock>, StoreError> {
+                self.inner.list_subject_blocks().await
+            }
+            async fn lift_subject_block(
+                &self,
+                issuer: &str,
+                subject: &str,
+            ) -> Result<(), StoreError> {
+                self.inner.lift_subject_block(issuer, subject).await
             }
             async fn ping(&self) -> Result<(), StoreError> {
                 self.inner.ping().await
@@ -9922,6 +10492,7 @@ mod tests {
                 st.audience_catalog = Some(AudienceCatalogSource {
                     live: reflector.live(),
                     credentials: cache.clone(),
+                    sessionless: Sessionless::Allow,
                 });
                 Self {
                     st: Arc::new(st),

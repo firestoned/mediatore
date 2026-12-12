@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use jiff::Timestamp;
 use mediatore_proto::trip::{TripClass, TripEvent, TripKind, TripMode, TripSource, TripTarget};
-use opentelemetry::metrics::{Counter, Histogram, Meter};
+use opentelemetry::metrics::{Counter, Histogram, Meter, MeterProvider as _, ObservableGauge};
 use opentelemetry::trace::{SpanKind, Status, TraceContextExt as _, Tracer as _};
 use opentelemetry::{Context, KeyValue};
 use uuid::Uuid;
@@ -83,7 +83,7 @@ impl Instruments {
 /// Every instrument and the sizes of its label domains, the route's being the routers' list,
 /// given by the caller. The product is the instrument's series count; it is known before the
 /// process starts (I-14).
-pub const SERIES: [(&str, &[usize]); 7] = [
+pub const SERIES: [(&str, &[usize]); 9] = [
     // api, method, route (given), status class
     (
         "http.server.request.duration",
@@ -106,6 +106,9 @@ pub const SERIES: [(&str, &[usize]); 7] = [
     ("mediatore.trip.reports.refused", &[TripRefusal::ALL.len()]),
     // signal, reason
     ("mediatore.telemetry.dropped", &[2, 2]),
+    // no label (ADR-0099 decision 3)
+    ("mediatore.lease.held", &[]),
+    ("mediatore.lease.renewal.age", &[]),
 ];
 
 /// The series count of every instrument, with `routes` route templates (one more for the
@@ -121,6 +124,47 @@ pub fn series_count(routes: usize) -> usize {
                 .product::<usize>()
         })
         .sum()
+}
+
+// ---------- the watcher's Lease ----------
+
+/// What the Lease gauges read at each collection (ADR-0099 decision 3): whether this replica
+/// holds the watcher's Lease, and how long ago it was last renewed as this replica last read it.
+pub type LeaseReading = std::sync::Arc<dyn Fn() -> (bool, std::time::Duration) + Send + Sync>;
+
+/// The two Lease gauges, held so their callbacks live as long as the pipeline.
+pub(crate) struct LeaseGauges {
+    _held: ObservableGauge<u64>,
+    _age: ObservableGauge<f64>,
+}
+
+impl crate::Telemetry {
+    /// Export `mediatore.lease.held` (1 on the holder, 0 elsewhere) and
+    /// `mediatore.lease.renewal.age` (seconds), read from `read` at each collection, with no
+    /// label (ADR-0099 decision 3). Disabled, nothing is registered. A second call replaces
+    /// the first.
+    pub fn observe_lease(&self, read: LeaseReading) {
+        let Some(inner) = self.inner() else { return };
+        let meter = inner.meter_provider.meter("mediatore");
+        let r = read.clone();
+        let held = meter
+            .u64_observable_gauge("mediatore.lease.held")
+            .with_description("1 on the replica holding the watcher's Lease, 0 elsewhere")
+            .with_callback(move |o| o.observe(u64::from(r().0), &[]))
+            .build();
+        let age = meter
+            .f64_observable_gauge("mediatore.lease.renewal.age")
+            .with_unit("s")
+            .with_description("Seconds since the watcher's Lease was last renewed, as read")
+            .with_callback(move |o| o.observe(read().1.as_secs_f64(), &[]))
+            .build();
+        if let Ok(mut slot) = inner.lease.lock() {
+            *slot = Some(LeaseGauges {
+                _held: held,
+                _age: age,
+            });
+        }
+    }
 }
 
 // ---------- requests ----------

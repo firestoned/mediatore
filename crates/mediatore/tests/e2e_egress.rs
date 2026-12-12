@@ -186,6 +186,25 @@ fn test_sts() -> Sts {
     .expect("sts")
 }
 
+/// The keyed audience's `via: secret` credential (ADR-0032), `x-api-key` with the beta header.
+fn keyed_secrets() -> std::collections::BTreeMap<String, mediatore_api::AudienceSecret> {
+    [(
+        KEYED.to_owned(),
+        mediatore_api::AudienceSecret {
+            value: mediatore_proto::Secret(KEYED_SECRET.into()),
+            header: "x-api-key".into(),
+            extra_headers: vec![mediatore_proto::HeaderPair {
+                name: "anthropic-beta".into(),
+                value: "oauth-2025-04-20".into(),
+            }],
+            ttl: SignedDuration::from_mins(15),
+            sessionless: mediatore_api::Sessionless::Allow,
+        },
+    )]
+    .into_iter()
+    .collect()
+}
+
 fn state(
     idp: &FakeIdp,
     upstream: &TlsUpstream,
@@ -273,20 +292,7 @@ fn state(
         no_credential: [PUBLIC.to_owned()].into_iter().collect(),
         // The operator's credential for the keyed audience (ADR-0032): in the broker's
         // memory alone, placed by the proxy in x-api-key with the beta header beside it.
-        secrets: [(
-            KEYED.to_owned(),
-            mediatore_api::AudienceSecret {
-                value: mediatore_proto::Secret(KEYED_SECRET.into()),
-                header: "x-api-key".into(),
-                extra_headers: vec![mediatore_proto::HeaderPair {
-                    name: "anthropic-beta".into(),
-                    value: "oauth-2025-04-20".into(),
-                }],
-                ttl: SignedDuration::from_mins(15),
-            },
-        )]
-        .into_iter()
-        .collect(),
+        secrets: keyed_secrets(),
         delegated: std::collections::BTreeMap::new(),
         registries: std::collections::BTreeMap::new(),
         registry_audiences: None,

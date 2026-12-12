@@ -53,7 +53,7 @@ one file and the node's registration entry selects on its path.
 | `token` | where a Workload API socket and a broker route exist (not inside the jail since) | trade the claim identity for a token; the egress proxy does this for the workload |
 | `gateway` | each gateway VM | [the authorizer](gateway.md) |
 | `login`, `logout`, `sandbox`, `session` | the person's machine | [the CLI](client-cli.md) |
-| `revoke` | an operator | revoke a claim at once (an admin stub) |
+| `revoke` | a responder | end a claim, ban a node, end a subject's claims and block its next ones, list and lift blocks, with the responder's own kubeconfig (ADR-0099) |
 
 ## A claim, from login to release
 

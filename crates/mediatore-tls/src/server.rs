@@ -5,6 +5,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use arc_swap::ArcSwap;
@@ -39,6 +40,25 @@ const CAP_WARN_INTERVAL: Duration = Duration::from_secs(10);
 /// How long the drain waits for open connections once `shutdown` resolved.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How close to its `notAfter` the listener's own SVID may come, once the source has stopped
+/// delivering updates, before [`TlsConfigs::readiness`] says the broker is not ready. A source
+/// that still delivers renews long before this (the SPIRE agent at half the SVID's life).
+pub const SVID_EXPIRY_MARGIN: Duration = Duration::from_secs(300);
+
+/// Why the listener's own SVID makes the broker not ready.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SvidUnready {
+    /// The SVID the listener serves has passed its `notAfter`: no peer accepts it.
+    #[error("the sandbox listener's SVID has expired and no update arrived")]
+    Expired,
+    /// Updates ended and the SVID expires within [`SVID_EXPIRY_MARGIN`].
+    #[error("the sandbox listener's SVID updates ended and it expires in {0} s")]
+    Expiring(u64),
+    /// Updates ended and the SVID's `notAfter` cannot be read, so nothing says it is valid.
+    #[error("the sandbox listener's SVID updates ended and its expiry cannot be read")]
+    Unknown,
+}
+
 /// The accept loop's bounds: [`serve`] uses the constants, a test its own.
 #[derive(Debug, Clone, Copy)]
 struct Limits {
@@ -63,6 +83,11 @@ pub struct PeerSpiffeId(pub String);
 /// The current server config, rebuilt whenever the source rotates.
 pub struct TlsConfigs {
     current: ArcSwap<ServerConfig>,
+    /// The `notAfter` of the leaf the current config serves, in Unix seconds; `0` when it
+    /// could not be read.
+    not_after: AtomicU64,
+    /// Set once the source stopped delivering updates for good.
+    updates_ended: AtomicBool,
 }
 
 impl TlsConfigs {
@@ -96,15 +121,17 @@ impl TlsConfigs {
         source: Arc<dyn MaterialSource>,
         authorizer: Authorizer,
     ) -> Result<Arc<Self>, TlsError> {
-        let initial = Self::build(source.current()?.as_ref(), &authorizer)?;
-        let configs = Arc::new(Self {
-            current: ArcSwap::from_pointee(initial),
-        });
+        let material = source.current()?;
+        let initial = Self::build(material.as_ref(), &authorizer)?;
+        let configs = Arc::new(Self::over(initial, &material));
         let weak = Arc::downgrade(&configs);
         tokio::spawn(async move {
             loop {
                 if let Err(e) = source.changed().await {
                     tracing::warn!(error = %e, "svid updates ended; serving the last material until it expires");
+                    if let Some(configs) = weak.upgrade() {
+                        configs.updates_ended.store(true, Ordering::SeqCst);
+                    }
                     break;
                 }
                 let Some(configs) = weak.upgrade() else { break };
@@ -114,6 +141,9 @@ impl TlsConfigs {
                 {
                     Ok((m, cfg)) => {
                         configs.current.store(Arc::new(cfg));
+                        configs
+                            .not_after
+                            .store(leaf_not_after(&m), Ordering::SeqCst);
                         tracing::info!(spiffe_id = %m.spiffe_id, "sandbox listener: material rotated");
                     }
                     Err(e) => {
@@ -129,6 +159,67 @@ impl TlsConfigs {
     pub fn current(&self) -> Arc<ServerConfig> {
         self.current.load_full()
     }
+
+    /// Serving `config`, built from `material`, with updates still expected.
+    fn over(config: ServerConfig, material: &Material) -> Self {
+        Self {
+            current: ArcSwap::from_pointee(config),
+            not_after: AtomicU64::new(leaf_not_after(material)),
+            updates_ended: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether the broker should say it is ready, as far as its own SVID goes, at `now`: not
+    /// once the SVID it serves has expired, and not once its source has stopped delivering
+    /// updates and that SVID is within [`SVID_EXPIRY_MARGIN`] of its `notAfter`. Every guest and
+    /// gateway is refused at the handshake from then on; this says so before it happens.
+    ///
+    /// # Errors
+    /// [`SvidUnready`], naming which.
+    pub fn readiness(&self, now: SystemTime) -> Result<(), SvidUnready> {
+        let not_after = match self.not_after.load(Ordering::SeqCst) {
+            0 => None,
+            secs => Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)),
+        };
+        judge_svid(not_after, self.updates_ended.load(Ordering::SeqCst), now)
+    }
+}
+
+/// [`TlsConfigs::readiness`] as a pure function of the leaf's `notAfter`, whether updates
+/// ended, and the time.
+fn judge_svid(
+    not_after: Option<SystemTime>,
+    updates_ended: bool,
+    now: SystemTime,
+) -> Result<(), SvidUnready> {
+    match (not_after, updates_ended) {
+        (Some(at), _) if now >= at => Err(SvidUnready::Expired),
+        (Some(at), true) => {
+            let left = at.duration_since(now).unwrap_or_default();
+            if left <= SVID_EXPIRY_MARGIN {
+                Err(SvidUnready::Expiring(left.as_secs()))
+            } else {
+                Ok(())
+            }
+        }
+        (None, true) => Err(SvidUnready::Unknown),
+        (_, false) => Ok(()),
+    }
+}
+
+/// The `notAfter` of `material`'s leaf in Unix seconds, `0` when there is none to read.
+fn leaf_not_after(material: &Material) -> u64 {
+    material
+        .chain
+        .first()
+        .and_then(|leaf| Certificate::from_der(leaf).ok())
+        .map_or(0, |cert| {
+            cert.tbs_certificate()
+                .validity()
+                .not_after
+                .to_unix_duration()
+                .as_secs()
+        })
 }
 
 /// Serve `router` over SPIFFE mTLS on `listener` until `shutdown` resolves, then drain.
@@ -338,9 +429,7 @@ mod tests {
             roots: Arc::new(roots),
         };
         let config = TlsConfigs::build(&material, &crate::verify::exact(id)).expect("a config");
-        Arc::new(TlsConfigs {
-            current: ArcSwap::from_pointee(config),
-        })
+        Arc::new(TlsConfigs::over(config, &material))
     }
 
     /// A listener with these bounds; returns its address and its task.
@@ -410,6 +499,83 @@ mod tests {
             lifetime_left(&CertificateDer::from(vec![0x30, 0x00]), at(Y2030 - 90)),
             None,
             "a certificate that does not parse bounds nothing: the connection is dropped"
+        );
+    }
+
+    #[test]
+    fn the_listeners_svid_is_judged_against_its_not_after_once_updates_end() {
+        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        let not_after = Some(at(Y2030));
+        let margin = SVID_EXPIRY_MARGIN.as_secs();
+        // Updates still flowing: ready until the SVID expires, however close it is.
+        assert_eq!(judge_svid(not_after, false, at(Y2030 - 10)), Ok(()));
+        // Updates ended: ready while the SVID has more than the margin left, then not.
+        assert_eq!(judge_svid(not_after, true, at(Y2030 - margin - 1)), Ok(()));
+        assert_eq!(
+            judge_svid(not_after, true, at(Y2030 - 60)),
+            Err(SvidUnready::Expiring(60)),
+            "an ended stream with an SVID near expiry is not ready"
+        );
+        // Expired: not ready, ended or not.
+        for ended in [false, true] {
+            assert_eq!(
+                judge_svid(not_after, ended, at(Y2030)),
+                Err(SvidUnready::Expired)
+            );
+        }
+        // Nothing readable: not ready once updates ended, since nothing says it is valid.
+        assert_eq!(judge_svid(None, false, at(Y2030)), Ok(()));
+        assert_eq!(judge_svid(None, true, at(Y2030)), Err(SvidUnready::Unknown));
+    }
+
+    /// A source whose updates end at once, serving `material` until then.
+    struct Ending(Arc<Material>);
+
+    impl MaterialSource for Ending {
+        fn current(&self) -> Result<Arc<Material>, TlsError> {
+            Ok(self.0.clone())
+        }
+
+        fn changed(&self) -> futures::future::BoxFuture<'_, Result<(), TlsError>> {
+            Box::pin(async { Err(TlsError::Config("the stream ended".into())) })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ended_update_stream_with_an_svid_near_expiry_reports_not_ready() {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("a key");
+        let mut params = rcgen::CertificateParams::default();
+        params.subject_alt_names = vec![rcgen::SanType::URI(
+            BROKER.try_into().expect("an IA5 string"),
+        )];
+        params.not_before = rcgen::date_time_ymd(2026, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2030, 1, 1);
+        let cert = params.self_signed(&key).expect("a certificate");
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.der().clone()).expect("a trust anchor");
+        let id = SpiffeId::new(BROKER).expect("a SPIFFE ID");
+        let material = Arc::new(Material {
+            spiffe_id: id.clone(),
+            chain: vec![cert.der().clone()],
+            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            roots: Arc::new(roots),
+        });
+        let configs = TlsConfigs::spawn(Arc::new(Ending(material)), crate::verify::exact(id))
+            .expect("configs");
+        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        let near = at(Y2030 - 60);
+        // The spawned task sees the end of the stream on its first poll.
+        for _ in 0..100 {
+            if configs.readiness(near).is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(configs.readiness(near), Err(SvidUnready::Expiring(60)));
+        assert_eq!(
+            configs.readiness(at(Y2030 - 3600)),
+            Ok(()),
+            "an hour left is still ready"
         );
     }
 

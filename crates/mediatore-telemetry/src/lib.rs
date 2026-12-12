@@ -35,7 +35,9 @@ use opentelemetry_sdk::trace::{
 
 pub use layer::{AllowlistLayer, LayerSlot};
 pub use schema::{Api, Method};
-pub use signals::{Request, TripChild, TripRefusal, TripResult, TripSpan, series_count};
+pub use signals::{
+    LeaseReading, Request, TripChild, TripRefusal, TripResult, TripSpan, series_count,
+};
 
 use export::{
     Bounded, CountedMetrics, CountedSpans, Dropped, METRICS_PATH, SvidClient, TRACES_PATH,
@@ -202,6 +204,8 @@ pub(crate) struct Inner {
     meter_provider: SdkMeterProvider,
     pub(crate) include_subject: bool,
     pub(crate) instruments: signals::Instruments,
+    /// The Lease gauges once registered (ADR-0099 decision 3), kept for the pipeline's life.
+    pub(crate) lease: std::sync::Mutex<Option<signals::LeaseGauges>>,
 }
 
 impl Telemetry {
@@ -332,6 +336,7 @@ impl Telemetry {
             instruments: signals::Instruments::new(&meter),
             meter_provider,
             include_subject: settings.include_subject,
+            lease: std::sync::Mutex::new(None),
         })))
     }
 

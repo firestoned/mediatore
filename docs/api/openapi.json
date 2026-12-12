@@ -1242,7 +1242,7 @@
                 }
               }
             },
-            "description": "The store is unreachable."
+            "description": "The store is unreachable (`store_unavailable`), or the broker's own SVID is expiring with no update (`not_ready`)."
           }
         },
         "summary": "Liveness: the broker can reach its store.",
@@ -1304,7 +1304,7 @@
                 }
               }
             },
-            "description": "The caller's groups do not admit the request (the group gate, the namespace, the policy)."
+            "description": "The caller's groups do not admit the request (the group gate, the namespace, the policy), or an operator blocked the subject (`subject_blocked`)."
           },
           "404": {
             "content": {
@@ -1344,7 +1344,7 @@
                 }
               }
             },
-            "description": "The store or the Kubernetes API cannot be reached."
+            "description": "The store or the Kubernetes API cannot be reached, or no replica has renewed the watcher's Lease for `watcher.refuse_claims_after_stale_lease_secs` (`lease_stale`)."
           }
         },
         "security": [

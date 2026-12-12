@@ -9,6 +9,7 @@
 //! the loop around it only reads and replaces the one Lease object.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
 use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
@@ -28,6 +29,68 @@ pub struct LeaseConfig {
     pub holder: String,
     /// How long a holder keeps the lease without renewing it.
     pub duration: Duration,
+}
+
+/// What this replica last read of the Lease (ADR-0099 decision 3): whether it holds it, and
+/// when the Lease was last renewed by whoever does. Written by [`run_as_leader`] at each read,
+/// every third of the duration; a read that fails changes nothing, so the age keeps growing.
+/// Read by the stale-Lease refusal of new claims and by the Lease gauges. Every replica keeps
+/// one; nothing here is ever a reason for readiness to fail.
+#[derive(Debug)]
+pub struct LeaseObserved {
+    held: AtomicBool,
+    /// The Lease's last `renewTime`, in whole seconds since the epoch; until the first read,
+    /// this replica's start, so a broker just started is not stale.
+    renewed_at: AtomicI64,
+}
+
+impl LeaseObserved {
+    /// Nothing read yet: not held, renewed as of `now`.
+    #[must_use]
+    pub fn new(now: Timestamp) -> Self {
+        Self {
+            held: AtomicBool::new(false),
+            renewed_at: AtomicI64::new(now.as_second()),
+        }
+    }
+
+    /// Whether this replica held the Lease at its last read or write of it.
+    #[must_use]
+    pub fn held(&self) -> bool {
+        self.held.load(Ordering::Relaxed)
+    }
+
+    /// How long ago the Lease was last renewed, as this replica last saw it; zero for a time
+    /// in the future (a clock ahead of ours).
+    #[must_use]
+    pub fn renewal_age(&self, now: Timestamp) -> Duration {
+        let secs = now.as_second() - self.renewed_at.load(Ordering::Relaxed);
+        Duration::from_secs(u64::try_from(secs).unwrap_or(0))
+    }
+
+    /// The Lease as read: who holds it and its last renewal. A Lease with no `renewTime` keeps
+    /// the last renewal seen.
+    pub fn read(&self, spec: Option<&LeaseSpec>, me: &str) {
+        let spec = spec.cloned().unwrap_or_default();
+        self.held.store(
+            spec.holder_identity.as_deref() == Some(me),
+            Ordering::Relaxed,
+        );
+        if let Some(t) = spec.renew_time {
+            self.renewed_at.store(t.0.as_second(), Ordering::Relaxed);
+        }
+    }
+
+    /// This replica wrote itself in at `now`: it holds the Lease, renewed now.
+    pub fn renewed(&self, now: Timestamp) {
+        self.held.store(true, Ordering::Relaxed);
+        self.renewed_at.store(now.as_second(), Ordering::Relaxed);
+    }
+
+    /// This replica stopped holding the Lease (a renewal that failed or was lost).
+    pub fn lost(&self) {
+        self.held.store(false, Ordering::Relaxed);
+    }
 }
 
 /// What a replica may do with the Lease as it currently stands.
@@ -108,7 +171,26 @@ pub fn next_spec(
 /// Read the Lease and, unless someone else holds it, write ourselves in. A conflicting
 /// write (another replica got there first) surfaces as an error, which the caller treats
 /// as "not leader this round".
-async fn try_hold(api: &Api<Lease>, cfg: &LeaseConfig) -> anyhow::Result<Verdict> {
+async fn try_hold(
+    api: &Api<Lease>,
+    cfg: &LeaseConfig,
+    observed: &LeaseObserved,
+) -> anyhow::Result<Verdict> {
+    let verdict = hold_once(api, cfg, observed).await;
+    if !matches!(verdict, Ok(Verdict::Acquire | Verdict::Renew)) {
+        // Held elsewhere, or not known to be ours: this replica does not hold it.
+        observed.lost();
+    }
+    verdict
+}
+
+/// [`try_hold`]'s one read and, unless someone else holds the Lease, one write, each recorded
+/// in `observed` as it lands.
+async fn hold_once(
+    api: &Api<Lease>,
+    cfg: &LeaseConfig,
+    observed: &LeaseObserved,
+) -> anyhow::Result<Verdict> {
     let now = Timestamp::now();
     match api.get_opt(&cfg.name).await? {
         None => {
@@ -122,9 +204,11 @@ async fn try_hold(api: &Api<Lease>, cfg: &LeaseConfig) -> anyhow::Result<Verdict
                 spec: Some(next_spec(None, &verdict, &cfg.holder, now, cfg.duration)),
             };
             api.create(&PostParams::default(), &lease).await?;
+            observed.renewed(now);
             Ok(verdict)
         }
         Some(mut lease) => {
+            observed.read(lease.spec.as_ref(), &cfg.holder);
             let verdict = judge(lease.spec.as_ref(), &cfg.holder, now, cfg.duration);
             if let Verdict::Held(_) = verdict {
                 return Ok(verdict);
@@ -138,6 +222,7 @@ async fn try_hold(api: &Api<Lease>, cfg: &LeaseConfig) -> anyhow::Result<Verdict
             ));
             api.replace(&cfg.name, &PostParams::default(), &lease)
                 .await?;
+            observed.renewed(now);
             Ok(verdict)
         }
     }
@@ -147,7 +232,14 @@ async fn try_hold(api: &Api<Lease>, cfg: &LeaseConfig) -> anyhow::Result<Verdict
 ///
 /// Never returns on its own: a replica that lost the lease goes back to waiting, and one
 /// whose work finished or failed tries again after an interval. Shut it down from outside.
-pub async fn run_as_leader<F, Fut>(client: Client, cfg: LeaseConfig, work: F) -> anyhow::Result<()>
+///
+/// Every read and write of the Lease is recorded in `observed` (ADR-0099 decision 3).
+pub async fn run_as_leader<F, Fut>(
+    client: Client,
+    cfg: LeaseConfig,
+    observed: std::sync::Arc<LeaseObserved>,
+    work: F,
+) -> anyhow::Result<()>
 where
     F: Fn() -> Fut,
     Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
@@ -155,7 +247,7 @@ where
     let api = Api::<Lease>::namespaced(client, &cfg.namespace);
     let interval = cfg.duration / 3;
     loop {
-        match try_hold(&api, &cfg).await {
+        match try_hold(&api, &cfg, &observed).await {
             Ok(Verdict::Held(by)) => {
                 tracing::debug!(lease = %cfg.name, holder = %by, "lease held elsewhere; waiting");
                 tokio::time::sleep(interval).await;
@@ -181,7 +273,7 @@ where
                     break;
                 }
                 () = tokio::time::sleep(interval) => {
-                    match try_hold(&api, &cfg).await {
+                    match try_hold(&api, &cfg, &observed).await {
                         Ok(Verdict::Renew | Verdict::Acquire) => {}
                         Ok(Verdict::Held(by)) => {
                             tracing::warn!(lease = %cfg.name, holder = %by, "lease lost; stopping the watcher");
@@ -219,6 +311,34 @@ mod tests {
             lease_duration_seconds: Some(seconds),
             ..LeaseSpec::default()
         }
+    }
+
+    #[test]
+    fn what_a_replica_reads_of_the_lease_is_its_holder_and_the_age_of_its_renewal() {
+        // ADR-0099 decision 3: a replica just started is not stale, whatever it has read.
+        let seen = LeaseObserved::new(at(100));
+        assert!(!seen.held());
+        assert_eq!(seen.renewal_age(at(100)), Duration::ZERO);
+        assert_eq!(seen.renewal_age(at(130)), Duration::from_secs(30));
+        // Another replica holds it, renewed at 120: not ours, and its age counts from 120.
+        seen.read(Some(&held_by("a", 120, 15)), "b");
+        assert!(!seen.held());
+        assert_eq!(seen.renewal_age(at(150)), Duration::from_secs(30));
+        // Ours, as read and as written.
+        seen.read(Some(&held_by("b", 140, 15)), "b");
+        assert!(seen.held());
+        seen.renewed(at(160));
+        assert_eq!(seen.renewal_age(at(160)), Duration::ZERO);
+        // A renewal that failed: no longer held, and the age keeps growing from the last one.
+        seen.lost();
+        assert!(!seen.held());
+        assert_eq!(seen.renewal_age(at(460)), Duration::from_secs(300));
+        // A renewal stamped ahead of this clock is not a negative age.
+        seen.read(Some(&held_by("a", 500, 15)), "b");
+        assert_eq!(seen.renewal_age(at(460)), Duration::ZERO);
+        // A Lease with no renewTime keeps the last renewal seen.
+        seen.read(Some(&LeaseSpec::default()), "b");
+        assert_eq!(seen.renewal_age(at(510)), Duration::from_secs(10));
     }
 
     #[test]

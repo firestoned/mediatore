@@ -143,6 +143,9 @@ Three facts shape it.
       children and events, and the five instruments, exactly as that decision names them.
     - **The exporter's own counter**, `mediatore.telemetry.dropped`.
     - **Whatever `tracing` span the allowlist layer passes** (decision 8).
+    - **Amended by [ADR-0099](0099-cutting-a-running-claim-without-waiting-for-its-deadline.md)
+      decision 3 (2026-12-11):** two gauges with no label, `mediatore.lease.held` and
+      `mediatore.lease.renewal.age`, under the same schema and series ceiling test.
 
 ## What is built
 

@@ -227,6 +227,15 @@ Two more settings follow from a second issuer:
   ([requesting a sandbox](requesting-a-sandbox.md#who-may-name-which-subject)). The start
   `warn`s while the key is not written.
 
+## An issuer without a session
+
+An issuer with no `session` block (and no `entra` block) is re-checked by nothing after a claim
+is made: its subject keeps the claim to its deadline whatever the identity provider says. While
+one is configured, every `via: secret` audience must state `sessionless: allow` or `refuse`, and
+under `policy.audience_definitions.mode: bundles` so must `policy.audience_definitions`; the
+broker does not start without it ([the Entra path](the-entra-path.md#audiences) has the
+example). Prefer a `session` block wherever the identity provider gives a refresh token.
+
 ## What stays the same everywhere
 
 - The subject written on the sandbox is the issuer URL plus the `subject_claim` value.

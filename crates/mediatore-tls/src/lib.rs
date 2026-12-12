@@ -42,7 +42,7 @@ mod verify;
 pub use client::{client_config, server_verifier};
 pub use material::{Material, MaterialSource, WorkloadApiSource, endpoint};
 pub use provider::sandbox_provider;
-pub use server::{PeerSpiffeId, TlsConfigs, serve};
+pub use server::{PeerSpiffeId, SVID_EXPIRY_MARGIN, SvidUnready, TlsConfigs, serve};
 pub use spiffe::{SpiffeId, TrustDomain};
 pub use verify::{Authorizer, PeerError, exact, leaf_spiffe_id};
 

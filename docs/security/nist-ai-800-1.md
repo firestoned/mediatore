@@ -129,8 +129,10 @@ inference server, these controls bound how they could leave (recommendation 3.3.
 
 ## Gaps, in the order they are worth closing
 
-1. **Operator revoke.** The admin endpoint behind `mediatore revoke` is not wired. Appendix B
-   "reduce access reactively" and practice 6.2 both depend on it.
+1. **Operator revoke.** Built in ADR-0099: `mediatore revoke` ends a claim, bans a node, ends a
+   subject's claims and blocks its next ones, through the Kubernetes API under the responder's own
+   RBAC ([incident response](../guides/incident-response.md)). What is left for Appendix B
+   "reduce access reactively" and practice 6.2 is the drill (gap 3).
 2. **Detection that is proven to work (6.1.3).** A scheduled canary claim that takes a
    tripwire on purpose and checks the kill and the report. Belongs with roadmap 17.
 3. **Incident drills and a runbook (6.2).** A command that fires a synthetic trip against a

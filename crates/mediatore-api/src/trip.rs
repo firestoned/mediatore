@@ -849,6 +849,27 @@ pub(crate) mod tests {
         ) -> Result<(), StoreError> {
             self.inner.advance_policy_floor(held, next).await
         }
+        async fn put_subject_block(
+            &self,
+            block: mediatore_store::SubjectBlock,
+        ) -> Result<(), StoreError> {
+            self.inner.put_subject_block(block).await
+        }
+        async fn get_subject_block(
+            &self,
+            issuer: &str,
+            subject: &str,
+        ) -> Result<Option<mediatore_store::SubjectBlock>, StoreError> {
+            self.inner.get_subject_block(issuer, subject).await
+        }
+        async fn list_subject_blocks(
+            &self,
+        ) -> Result<Vec<mediatore_store::SubjectBlock>, StoreError> {
+            self.inner.list_subject_blocks().await
+        }
+        async fn lift_subject_block(&self, issuer: &str, subject: &str) -> Result<(), StoreError> {
+            self.inner.lift_subject_block(issuer, subject).await
+        }
         async fn ping(&self) -> Result<(), StoreError> {
             self.inner.ping().await
         }

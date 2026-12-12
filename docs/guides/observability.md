@@ -40,6 +40,8 @@ is never a label.
 | `mediatore.trip.release` | histogram, ms (record write to release done) | `mediatore.trip.result` |
 | `mediatore.trip.reports.refused` | counter | `mediatore.trip.refusal` |
 | `mediatore.telemetry.dropped` | counter | `mediatore.telemetry.signal`, `mediatore.telemetry.reason` (`queue_full`, `export_failed`) |
+| `mediatore.lease.held` | gauge, 1 or 0 | none: 1 on the replica holding the watcher's Lease, 0 on every other |
+| `mediatore.lease.renewal.age` | gauge, s | none: how long ago the Lease was last renewed, as this replica last read it (each third of `watcher.lease_duration_secs`); it keeps growing while the reads fail |
 
 ## What is never exported
 
@@ -95,3 +97,29 @@ Nothing listens on the broker for this: export is push only.
 Nothing waits on it. A finished span goes into a bounded queue; a full queue drops the span and
 counts it, and a failed export drops its batch and counts it, on `mediatore.telemetry.dropped`.
 Requests and trip reports are answered exactly as without telemetry.
+
+## Alerting on the watcher's Lease
+
+One replica holds the watcher's Lease and runs the watcher, the reconcilers and every release
+(more details [here](../adr/0099-cutting-a-running-claim-without-waiting-for-its-deadline.md),
+decision 3). The others wait by design, so a Lease nobody renews never fails readiness: the API
+keeps serving, token issue keeps checking each claim's liveness and deadline, and nothing is
+released or bound until a replica holds the Lease again. Alert on it instead. With the gauges
+exported as Prometheus series (`.` becomes `_`), for the default 15 s lease duration:
+
+```yaml
+- alert: MediatoreLeaseNotHeld
+  expr: max(mediatore_lease_held) == 0 or absent(mediatore_lease_held)
+  for: 2m
+  annotations:
+    summary: No broker replica holds the watcher's Lease; nothing is bound or released.
+- alert: MediatoreLeaseStale
+  expr: max(mediatore_lease_renewal_age_seconds) > 30
+  for: 2m
+  annotations:
+    summary: A broker replica has not seen the watcher's Lease renewed for over twice its duration.
+```
+
+Use twice your `watcher.lease_duration_secs` as the threshold. Once the age passes
+`watcher.refuse_claims_after_stale_lease_secs` (300 s by default, `0` turns it off), `POST
+/v1/claims` answers `503 lease_stale` and creates nothing, since nothing would bind the claim.
