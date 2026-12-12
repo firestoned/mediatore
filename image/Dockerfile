@@ -35,13 +35,13 @@ ARG TPM_PLUGIN_AGENT_SHA=ffb7e266c7a10a7b1bdb349409d6c2ded8090715770287813055431
 # nsjail is in no Debian archive: built from source at a pinned commit (the 3.6 tag).
 ARG NSJAIL_COMMIT=f78475530b46d0186111a9096b30725f816b55fe
 # The compile stage's toolchain image (BINARY_FROM=container alone uses it; CI and the
-# release copy dist/mediatore). A moving tag until it carries a digest: pin it here as
-# <tag>@sha256:<digest>, from `crane digest docker.io/library/rust:1-slim`.
-ARG RUST_IMG=rust:1-slim
+# release copy dist/mediatore). Pinned by digest (`make base-pin-check`); Dependabot's
+# docker updates move it, or `crane digest docker.io/library/rust:1-slim` by hand.
+ARG RUST_IMG=rust:1-slim@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578
 # The image nsjail is compiled in; its binary is copied into the rootfs, so this is a
-# build input of the published image. A moving tag until it carries a digest: pin it here,
-# from `crane digest docker.io/library/debian:13-slim`.
-ARG NSJAIL_BUILD_IMG=debian:13-slim
+# build input of the published image. Pinned by digest (`make base-pin-check`); Dependabot's
+# docker updates move it, or `crane digest docker.io/library/debian:13-slim` by hand.
+ARG NSJAIL_BUILD_IMG=debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
 FROM ${RUST_IMG} AS build-container
 RUN rustup target add x86_64-unknown-linux-musl && apt-get update && apt-get install -y --no-install-recommends musl-tools && rm -rf /var/lib/apt/lists/*

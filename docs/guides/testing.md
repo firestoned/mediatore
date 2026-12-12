@@ -315,8 +315,8 @@ rather than skips anywhere else:
 cargo test -p mediatore --test jail_exec_live -- --include-ignored
 ```
 
-Run it on the build host whenever `confine.rs` or `jail.rs` changes. The kind tiers run the
-guest with `--dev-skip-setup` and start no jail.
+CI runs it with the others in `make jail-live-test` (below), which lists the changes that also
+need it run on the build host. The kind tiers run the guest with `--dev-skip-setup` and start no jail.
 
 ### Tripwires: by hand, on the build host
 
@@ -379,6 +379,7 @@ and that `nft list tables` on the host is unchanged.
 | `teardown_after_a_trip_keeps_the_tmpfs_read_only_under_quarantine` | the hold: after a trip under the hold the teardown kills every process of the uid and keeps the cut, and the claim's tmpfs stays mounted `ro,nosuid,nodev,noexec` with the file the workload wrote |
 | `each_use_names_the_executable_that_took_the_bait` | attribution, under `shadow` with `traps.attribution`: each use of a drawn port names its executable from the kernel: `nc` of the image in the jail, a copy under `/work` (`writable`), a binary removed after its exec (`deleted`), a non-dumpable process, a client of the proxy's port (the `route` path through `peer_port`), `python3` of the sandbox uid outside the jail (`outside`, `jail: false`), and a connect-and-close (`gone`), each with the SHA-256 of the file where it finished in time |
 | `attribution_never_moves_containment` | attribution, under `enforce`: the attribution runs beside the cut and the kill and names the executable before the kill; `containment_ms` with it stays within the figure without it (the test fails past 50 ms more) |
+| `no_unix_socket_under_run_is_reachable_from_the_jail` | the VM's `/run` and `/var/run` are not in the jail: neither lists, and a listening unix socket under `/run`, open to every uid and reached by the same `nc -U` outside, is neither present nor reachable from the jail, nor is the SPIRE agent's socket path |
 
 The run of 2026-11-27 on the merged tree (kernel 6.12, nftables 1.1.3, a debug build): 9 passed; `containment_ms=54`,
 every process of the uid gone 242 ms after the verdict, 256 ms with the broker unreachable. An earlier run of the same
@@ -404,6 +405,28 @@ both tables load, each class's counter moves for its case and not for honest tra
 gateway's reader under its unit's exact `[Service]` lines holds `CAP_NET_ADMIN` alone, opens netlink alone and writes
 nowhere but its directory. On every platform, `make host-table-test` and `make gateway-render-check`
 (`image/gateway/table-test.sh`) pin both renders and require every verdict unchanged.
+
+### The jail's kernel controls, all at once: `make jail-live-test`
+
+`make jail-live-test` (`scripts/jail-live-test.sh`) runs every ignored test of the three sections above in one go:
+all of `jail_exec_live.rs`, then the ignored tests of `mediatore-guest`'s `net::`, `sandboxfs::` and `supervise::`, as
+root inside throwaway network and mount namespaces, a fresh pair for each `jail_exec_live.rs` test so no socket or
+table an earlier test left is in the next one's view (`sudo unshare --net --mount`, loopback up, a tmpfs for
+`MEDIATORE_LIVE_ROOT`, `MEDIATORE_NFT` and `MEDIATORE_SUDO` set for root). It builds nsjail from the commit
+`image/Dockerfile` pins (`NSJAIL_COMMIT`) unless `NSJAIL` names one, so the jail under test is the source the sandbox
+image carries. It needs Linux with Landlock, `sudo`, `nft`, `useradd`, `ip`, `nc` (with `-U`) and `python3`, and
+nsjail's build dependencies; a missing one fails the run.
+
+The E2E workflow runs it on every pull request and every push to `main` (the `jail-live` job, on a GitHub-hosted
+runner's kernel). Run it on the build host as well, and state the result in the pull request, when a change touches:
+
+- `crates/mediatore-guest/src/` `jail.rs`, `confine.rs`, `seccomp.rs`, `net.rs`, `sandboxfs.rs` or `supervise.rs`;
+- `image/Dockerfile`'s nsjail pin (`NSJAIL_COMMIT`, `NSJAIL_BUILD_IMG`) or `image/sysctl/`;
+- the `nono` or `seccompiler` dependency, a bump included.
+
+```sh
+make jail-live-test                 # or NSJAIL=/path/to/nsjail make jail-live-test
+```
 
 ### The egress proxy: in `make check`
 

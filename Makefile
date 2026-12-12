@@ -4,11 +4,28 @@
 # All CI logic lives here (rules/github-workflows.md): workflows install tools
 # and call these targets, and every target runs identically locally.
 
-.PHONY: all help fmt fmt-check lint test deny audit openapi adr-numbers adr-numbers-test pqc-check pqc-check-test spire-pq-check spire-pq-check-test check ci-preempt sbom dist dist-e2e dist-chmod image base-image guest-image guest-image-check crds e2e live-admission-test release-assets release-assets-test dist-darwin set-version set-version-test \
+.PHONY: all help fmt fmt-check lint test deny audit openapi adr-numbers adr-numbers-test pqc-check pqc-check-test spire-pq-check spire-pq-check-test release-cache-check release-cache-check-test base-pin-check base-pin-check-test release-tag-test set-version-from-tag release-assets-from-tag static-base-verify image-scan jail-live-test workflow-checks check ci-preempt sbom dist dist-e2e dist-chmod image base-image guest-image guest-image-check crds e2e live-admission-test release-assets release-assets-test dist-darwin set-version set-version-test \
         kind-install kind-create kind-delete kind-down kind-spire kind-deploy kind-up \
         kind-images kind-dex kind-openbao kind-broker kind-banlieue-crds kind-e2e-entries kind-e2e-mtls kind-e2e-watcher kind-e2e-sandbox \
         kind-e2e-dex kind-e2e kind-e2e-ci kind-e2e-logs \
         kind-spire-render kind-vtpm kind-e2e-tpm kind-e2e-x509pop kind-rehearse-migration calm-validate calm-diagrams docs docs-serve docs-clean clean manifests dist-tpm-plugin
+
+# VERSION is substituted into the text of the set-version and release-assets recipes, so it
+# may hold only digits, letters, '.' and '-'. Checked here on its unexpanded text, before any
+# recipe line or $(shell) expands it. A release takes it from its tag through
+# set-version-from-tag and release-assets-from-tag (scripts/release-tag.sh), never from the
+# command line; RELEASE_TAG itself is read from the environment alone.
+ifneq ($(filter set-version release-assets,$(MAKECMDGOALS)),)
+_version_raw  := $(value VERSION)
+_version_rest := $(_version_raw)
+$(foreach c,0 1 2 3 4 5 6 7 8 9 a b c d e f g h i j k l m n o p q r s t u v w x y z A B C D E F G H I J K L M N O P Q R S T U V W X Y Z . -,$(eval _version_rest := $$(subst $(c),,$$(_version_rest))))
+ifneq ($(strip $(_version_rest))$(filter-out 0 1,$(words $(_version_raw))),)
+$(error VERSION may hold only digits, letters, '.' and '-')
+endif
+endif
+ifeq ($(origin RELEASE_TAG),command line)
+$(error RELEASE_TAG is read from the environment alone: RELEASE_TAG=vX.Y.Z make <target>)
+endif
 
 # kind: a throwaway cluster with SPIRE for the live tests (docs/guides/testing.md).
 KIND_VERSION       ?= 0.33.0
@@ -98,8 +115,10 @@ fmt-check: ## Check formatting without writing
 lint: ## Clippy, warnings are errors (pedantic is on via workspace lints)
 	cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-test: ## Run the whole test suite (unit + dev-mode e2e)
+test: ## Run the whole test suite (unit + dev-mode e2e), then the binary's unit tests without the dev feature
 	cargo test --workspace --all-features
+	@# The binary as it ships (no `dev`): the tests that pin what the feature adds run both ways.
+	cargo test -p mediatore --bin mediatore
 
 deny: ## License / advisory / source checks
 	cargo deny check
@@ -111,7 +130,7 @@ audit: ## cargo-audit advisory scan (CI uses the security-scan composite action)
 openapi: ## Regenerate docs/api/openapi.json from the code (the test fails when the file is stale)
 	UPDATE_OPENAPI=1 cargo test -p mediatore-api --lib openapi::tests::the_committed_file_is_the_generated_document
 
-check: fmt lint test deny adr-numbers pqc-check spire-pq-check ## The pre-commit gate: fmt + clippy + test + deny + one file per ADR number + no unregistered classical crypto + SPIRE's require_pq_kem in step
+check: fmt lint test deny adr-numbers pqc-check spire-pq-check workflow-checks ## The pre-commit gate: fmt + clippy + test + deny + one file per ADR number + no unregistered classical crypto + SPIRE's require_pq_kem in step + the release and base-image checks
 
 adr-numbers: ## Refuse an ADR number used by two files in docs/adr (two pairs grandfathered by name)
 	./scripts/check-adr-numbers.sh docs/adr
@@ -137,6 +156,23 @@ spire-pq-check: ## Refuse drift in SPIRE's require_pq_kem between deploy/spire-p
 
 spire-pq-check-test: ## Prove spire-pq-check passes the tree and refuses a source set to false, unset, set twice or missing
 	./scripts/spire-pq-check-test.sh
+
+workflow-checks: release-cache-check release-cache-check-test base-pin-check base-pin-check-test release-tag-test ## The supply-chain checks of the workflows and Dockerfiles, and their self-tests (seconds, no network)
+
+release-cache-check: ## Refuse a cache restored on the release path: no cargo cache, actions/cache or cache-from in a job that runs on release
+	python3 -I ./scripts/release-cache-check.py
+
+release-cache-check-test: ## Prove release-cache-check passes the tree and refuses each way a release could restore a cache
+	./scripts/release-cache-check-test.sh
+
+base-pin-check: ## Refuse a container base taken by a moving tag: every FROM and base ARG of a tracked Dockerfile pinned by digest
+	python3 -I ./scripts/base-pin-check.py
+
+base-pin-check-test: ## Prove base-pin-check passes the tree and refuses a FROM or a base ARG by tag, an undeclared ARG and a stale allowance
+	./scripts/base-pin-check-test.sh
+
+release-tag-test: ## Prove a release tag reaches no shell: release-tag.sh takes vX.Y.Z[-rc.N] alone, set-version refuses any other VERSION before a recipe runs
+	./scripts/release-tag-test.sh
 
 ci-preempt: ## Cancel the CI runs CI_PREEMPT_EVENT supersedes (push: the runs of the PR that GITHUB_SHA merged; release: main's runs); needs gh and GH_REPO
 	./scripts/ci-preempt.sh $(CI_PREEMPT_EVENT)
@@ -219,6 +255,32 @@ guest-image: $(VM_BASE_DEP) ## Build the sandbox VM image, an overlay on VM_BASE
 
 guest-image-check: host-table-test bundle-fetch-test ## Check the built VM image carries what ADR-0023 says, and no listener
 	CONTAINER_CLI=$(CONTAINER_CLI) ./image/check.sh $(GUEST_IMAGE)
+
+# The server image's runtime base (Dockerfile STATIC_BASE, pinned by digest) is verified
+# against its publisher's keyless Sigstore signature before CI builds on it.
+STATIC_BASE_IDENTITY ?= https://github.com/chainguard-images/images/.github/workflows/release.yaml@refs/heads/main
+STATIC_BASE_ISSUER   ?= https://token.actions.githubusercontent.com
+static-base-verify: ## Verify the Sigstore signature of the server image's pinned runtime base (cosign on PATH)
+	@ref=$$(sed -n 's/^ARG STATIC_BASE=//p' Dockerfile); \
+	  echo "$$ref" | grep -Eq '@sha256:[0-9a-f]{64}$$' || { echo "Dockerfile: STATIC_BASE is not pinned by digest: '$$ref'"; exit 1; }; \
+	  cosign verify --certificate-identity "$(STATIC_BASE_IDENTITY)" --certificate-oidc-issuer "$(STATIC_BASE_ISSUER)" "$$ref" >/dev/null && \
+	  echo "static-base-verify: $$ref signed by $(STATIC_BASE_IDENTITY)"
+
+# grype over a built image: fails on a finding of SCAN_FAIL_ON or worse that has a fix, with
+# every OpenVEX statement in .vex/ applied (none yet: release-prep's VEX loop is not ported).
+# SCAN_FAIL_ON empty reports and never fails. SCAN_IMAGE takes grype's schemes, e.g.
+# registry:<ref>@sha256:<digest> for a pushed image. The scanner's image is pinned by digest.
+GRYPE_IMG     ?= docker.io/anchore/grype:v0.104.0@sha256:e4e8ddb34f01da61a7b25155dcd71a1851802077a564b624c61f2f534d9c9c0b
+SCAN_FAIL_ON  ?= high
+SCAN_IMAGE    ?=
+image-scan: ## Scan SCAN_IMAGE with grype: fail on SCAN_FAIL_ON (default high) or worse with a fix available, .vex/ applied; SCAN_FAIL_ON= reports only
+	@test -n "$(SCAN_IMAGE)" || { echo "set SCAN_IMAGE to an image reference"; exit 1; }
+	@vex=""; for f in .vex/*.json; do [ -f "$$f" ] && vex="$$vex$${vex:+,}/src/$$f"; done; \
+	  $(CONTAINER_CLI) run --rm -v "$(CURDIR)":/src:ro $(if $(filter docker,$(CONTAINER_CLI)),-v /var/run/docker.sock:/var/run/docker.sock) \
+	    $(GRYPE_IMG) "$(SCAN_IMAGE)" --only-fixed $(if $(SCAN_FAIL_ON),--fail-on "$(SCAN_FAIL_ON)") $${vex:+--vex "$$vex"}
+
+jail-live-test: ## The jail's kernel controls on this host, as root in throwaway namespaces: every ignored jail, Landlock, seccomp, nft, tmpfs and teardown test (Linux; scripts/jail-live-test.sh)
+	./scripts/jail-live-test.sh
 
 bundle-fetch-test: ## Pin the pool VM's boot-time bundle fetch (ADR-0037): the exact curl against the gateway's bundle leg, the atomic write, what it refuses
 	@./image/spire-bundle-fetch-test.sh
@@ -420,6 +482,9 @@ release-assets: ## Gather RELEASE_DIR for VERSION: the linux and darwin binaries
 	@cd "$(RELEASE_DIR)" && rm -f checksums.sha256 && shasum -a 256 ./* > checksums.sha256
 	@echo "✓ $(RELEASE_DIR): $$(ls "$(RELEASE_DIR)" | wc -l | tr -d ' ') files; $(RELEASE_IMAGE)@$(IMAGE_DIGEST); $(RELEASE_GUEST)@$(GUEST_DIGEST); $(RELEASE_GATEWAY)@$(GATEWAY_DIGEST)"
 
+release-assets-from-tag: ## release-assets for the release tag in RELEASE_TAG, read from the environment alone (scripts/release-tag.sh); the digests as for release-assets
+	@v=$$(./scripts/release-tag.sh) && VERSION="$$v" $(MAKE) --no-print-directory release-assets
+
 release-assets-test: ## Prove release-assets pins the three images by digest, keeps every kind the install needs, and checksums every file
 	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 	  printf '#!/bin/sh\necho "mediatore 0.0.0-test"\n' > "$$tmp/mediatore" && chmod +x "$$tmp/mediatore"; cp "$$tmp/mediatore" "$$tmp/mediatore-darwin"; \
@@ -447,6 +512,9 @@ set-version: ## Set [workspace.package] version in VERSION_FILE to VERSION; fail
 	@# those entries, and only those, to the new version. A copy elsewhere (VERSION_FILE) has
 	@# no lock beside it to move.
 	@if [ "$(VERSION_FILE)" = "Cargo.toml" ]; then cargo update --workspace --quiet && echo "Cargo.lock: workspace crates at $(VERSION)"; fi
+
+set-version-from-tag: ## set-version to the version of the release tag in RELEASE_TAG, read from the environment alone (scripts/release-tag.sh: vX.Y.Z or vX.Y.Z-rc.N)
+	@v=$$(./scripts/release-tag.sh) && VERSION="$$v" $(MAKE) --no-print-directory set-version
 
 set-version-test: ## Prove set-version changes the workspace version, and only it, and the workspace still resolves
 	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
@@ -802,7 +870,7 @@ GITLEAKS_PLATFORM := $(shell uname -s | tr '[:upper:]' '[:lower:]')_$(patsubst x
 GITLEAKS          ?= $(GITLEAKS_DIR)/gitleaks-$(GITLEAKS_VERSION)
 GITLEAKS_FLAGS    ?= --no-banner --redact --verbose --config .gitleaks.toml --gitleaks-ignore-path .gitleaksignore
 
-.PHONY: gitleaks gitleaks-install gitleaks-staged install-git-hooks
+.PHONY: gitleaks gitleaks-install gitleaks-staged gitleaks-config-test install-git-hooks
 
 gitleaks-install: ## Install gitleaks GITLEAKS_VERSION into GITLEAKS_DIR, checked against its pinned SHA-256
 	@[ -x "$(GITLEAKS)" ] || { \
@@ -823,6 +891,9 @@ gitleaks: gitleaks-install ## Scan the whole git history for secrets (.gitleaks.
 
 gitleaks-staged: gitleaks-install ## Scan only the staged changes for secrets (what the pre-commit hook runs)
 	@$(GITLEAKS) git $(GITLEAKS_FLAGS) --pre-commit --staged .
+
+gitleaks-config-test: gitleaks-install ## Prove the configuration allows no path wholesale: a key planted under .cargo/ and under a crate's tests/ is found, committed and staged
+	@GITLEAKS="$(GITLEAKS)" ./scripts/gitleaks-config-test.sh
 
 install-git-hooks: ## Install the pre-commit hook that runs gitleaks on the staged changes
 	@hooks=$$(git rev-parse --git-path hooks); \

@@ -48,14 +48,16 @@ updates:
       # select a kube version for it.
       - dependency-name: "banlieue-api"
 
-  # Container base images (Dockerfile FROM lines): the server image, the VM base image
-  # (the Kairos pin, ADR-0067) and its two overlays, the sandbox and gateway VM images.
+  # Container base images, every one pinned by digest (`make base-pin-check`): the server
+  # image, the VM base image (the Kairos pin, ADR-0067), its two overlays, the sandbox and
+  # gateway VM images, and the kind tiers' test image.
   - package-ecosystem: "docker"
     directories:
       - "/"
       - "/image"
       - "/image/base"
       - "/image/gateway"
+      - "/dev/kind"
     schedule:
       interval: "weekly"
     cooldown:

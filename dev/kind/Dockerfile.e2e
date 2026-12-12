@@ -6,7 +6,7 @@
 # the user's browser and drives `mediatore login` and `mediatore sandbox create` from inside
 # the cluster, and gateway-probe, which plays the jailed workload driving the real egress
 # proxy beside it and the TLS destination behind the gateway. Built from `dist/`; never
-# published.
-FROM cgr.dev/chainguard/static:latest
+# published. The base is the server image's, by the same digest.
+FROM cgr.dev/chainguard/static:latest@sha256:9616212efb30553fb3426d2ce6dc82ff0c0199b209052683a76401331b654b80
 COPY dist/mediatore dist/dex-driver dist/gateway-probe /usr/bin/
 USER 65532:65532

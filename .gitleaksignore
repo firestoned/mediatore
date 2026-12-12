@@ -38,3 +38,15 @@ f589b2bdd4c62f989421ecf9d1f3e3a1ac014d3d:crates/mediatore-sts/src/lib.rs:private
 f589b2bdd4c62f989421ecf9d1f3e3a1ac014d3d:crates/mediatore-sts/src/lib.rs:private-key:1100
 f589b2bdd4c62f989421ecf9d1f3e3a1ac014d3d:crates/mediatore-sts/src/lib.rs:private-key:1105
 f589b2bdd4c62f989421ecf9d1f3e3a1ac014d3d:crates/mediatore-sts/src/lib.rs:private-key:1124
+
+# The integration tests' and the test kit's throwaway private keys (openssl genpkey, test
+# material only), each where it was committed. No path is allowed wholesale: a new key in a
+# test file is a finding to review and add here.
+3da4f23ef92cf97eb33f0222158ee373a1cd6033:crates/mediatore-testkit/src/lib.rs:private-key:20
+3da4f23ef92cf97eb33f0222158ee373a1cd6033:crates/mediatore/tests/e2e_dev.rs:private-key:26
+2a2451cf988de072ab0b8ac4df401591ade8a178:crates/mediatore/tests/e2e_mtls.rs:private-key:32
+f3a0823315d79e6d74c8f04580e0583571dd35a5:crates/mediatore/tests/e2e_mtls.rs:private-key:32
+580ef6ebea0c6e4a33e03f56598890032a014a7b:crates/mediatore/tests/e2e_session.rs:private-key:29
+fd5704f1beba3270387add8c087452759e70469b:crates/mediatore/tests/e2e_egress.rs:private-key:35
+3b7d37f899b060b7d84830d84fe32864e79c226b:crates/mediatore/tests/e2e_gateway.rs:private-key:29
+13f4284d6049010156d8c05263b4496a23d2de8e:crates/mediatore/tests/e2e_forward.rs:private-key:42

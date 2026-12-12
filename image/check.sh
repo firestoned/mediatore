@@ -127,4 +127,11 @@ if [ "$(printf '%s\n' "$rc" | grep -E '^(nameserver|search|domain)')" = "nameser
 else echo "✗ the image's /etc/resolv.conf names resolved's stub alone, never the public resolvers the Kairos base's named, until Kairos links it at boot"
   printf '  the layers hold:\n%s\n' "$(printf '%s\n' "${rc:-(nothing)}" | sed 's/^/    | /')"; fail=1; fi
 
+# setuid and setgid files, and world-writable paths: exactly the base's, so a package or a layer that adds one fails
+# here. The list is what the Kairos Debian base and its shadow, util-linux, fuse3, sudo, dbus and polkit packages install
+# (checked 2026-12-11); a change to it is a reviewed edit of this line. A world-writable directory is one of the three
+# sticky temporary ones.
+check "no setuid or setgid file beyond the base's, no world-writable path but the sticky temporary directories" \
+  'want="/usr/bin/chage /usr/bin/chfn /usr/bin/chsh /usr/bin/expiry /usr/bin/fusermount3 /usr/bin/gpasswd /usr/bin/mount /usr/bin/newgrp /usr/bin/passwd /usr/bin/su /usr/bin/sudo /usr/bin/umount /usr/lib/dbus-1.0/dbus-daemon-launch-helper /usr/lib/polkit-1/polkit-agent-helper-1 /usr/sbin/unix_chkpwd" && got=$(find / -xdev \( -perm -4000 -o -perm -2000 \) -type f 2>/dev/null | sort | tr "\n" " " | sed "s/ $//") && test "$got" = "$want" && ww=$(find / -xdev -perm -0002 ! -type l ! -type c ! -type s 2>/dev/null | sort | tr "\n" " " | sed "s/ $//") && test "$ww" = "/run/lock /tmp /var/tmp" && for d in /run/lock /tmp /var/tmp; do test -d $d -a -k $d || exit 1; done'
+
 [ "$fail" -eq 0 ] && echo "image ok" || { echo "image check failed"; exit 1; }

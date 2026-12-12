@@ -8,9 +8,14 @@
 # images in jobs that hold contents: read and never log in to a registry.
 #
 # Mirrors banlieue's build.yaml at mediatore's scale. Deliberately not ported yet:
-# the grype/VEX triage loop and the SLSA generator (they depend on banlieue-vex
-# tooling); revisit at the first release. All logic lives in Makefile targets
-# (.claude/rules/github-workflows.md); jobs only install tools and call make.
+# the VEX triage loop and the SLSA generator (they depend on banlieue-vex tooling). grype
+# gates the server image and reports on the two VM images (`make image-scan`).
+#
+# A release builds cold: no job of a release run restores a cargo cache or a buildx
+# cache another ref wrote (`make release-cache-check`, in the format job and `make check`).
+#
+# All logic lives in Makefile targets (.claude/rules/github-workflows.md); jobs only
+# install tools and call make.
 #
 # NOTE: no `paths:` filter — a required check that never triggers blocks the PR
 # forever (banlieue roadmap 16 #1). This repo is small enough to always build.
@@ -148,6 +153,11 @@ jobs:
       - name: Check post-quantum allowlist
         run: make pqc-check pqc-check-test spire-pq-check spire-pq-check-test
 
+      # `make check` runs these too: no cache restored on the release path, every container
+      # base pinned by digest, and a release tag that reaches no shell.
+      - name: Check the release path and the container bases
+        run: make workflow-checks
+
   clippy:
     name: 📎 Clippy
     runs-on: ubuntu-latest
@@ -161,7 +171,9 @@ jobs:
         with:
           components: clippy
 
+      # Never on release: no job of a release run restores a cache (make release-cache-check).
       - name: Cache cargo dependencies
+        if: github.event_name != 'release'
         uses: firestoned/github-actions/rust/cache-cargo@f52366c4f57f0110012035ac1bcd0bee4075b3e9 # v1.4.0
 
       - name: Run clippy
@@ -181,7 +193,9 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (moving ref — re-pin quarterly)
 
+      # Never on release: no job of a release run restores a cache (make release-cache-check).
       - name: Cache cargo dependencies
+        if: github.event_name != 'release'
         uses: firestoned/github-actions/rust/cache-cargo@f52366c4f57f0110012035ac1bcd0bee4075b3e9 # v1.4.0
 
       - name: Run tests
@@ -234,12 +248,14 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The binary reports the release's version; fails if Cargo.toml then disagrees.
+      # The binary reports the release's version; fails if Cargo.toml then disagrees. The tag
+      # goes through the environment alone and must be vX.Y.Z or vX.Y.Z-rc.N
+      # (scripts/release-tag.sh) before any recipe sees it.
       - name: Set the workspace version (release)
         if: github.event_name == 'release'
         env:
-          TAG: ${{ github.event.release.tag_name }}
-        run: make set-version VERSION="${TAG#v}"
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: make set-version-from-tag
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (moving ref — re-pin quarterly)
@@ -249,7 +265,10 @@ jobs:
       - name: Install musl tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
 
+      # Never on release: a release compiles cold from Cargo.lock, from no cache another ref
+      # wrote (make release-cache-check).
       - name: Cache cargo dependencies
+        if: github.event_name != 'release'
         uses: firestoned/github-actions/rust/cache-cargo@f52366c4f57f0110012035ac1bcd0bee4075b3e9 # v1.4.0
 
       - name: Build the binary
@@ -292,17 +311,21 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The binary reports the release's version; fails if Cargo.toml then disagrees.
+      # The binary reports the release's version; fails if Cargo.toml then disagrees. The tag
+      # goes through the environment alone and must be vX.Y.Z or vX.Y.Z-rc.N
+      # (scripts/release-tag.sh) before any recipe sees it.
       - name: Set the workspace version (release)
         if: github.event_name == 'release'
         env:
-          TAG: ${{ github.event.release.tag_name }}
-        run: make set-version VERSION="${TAG#v}"
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: make set-version-from-tag
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (moving ref: re-pin quarterly)
 
+      # Never on release, as in dist.
       - name: Cache cargo dependencies
+        if: github.event_name != 'release'
         uses: firestoned/github-actions/rust/cache-cargo@f52366c4f57f0110012035ac1bcd0bee4075b3e9 # v1.4.0
 
       - name: Build the binary
@@ -347,6 +370,14 @@ jobs:
 
       - name: Restore the executable bit (artifacts drop it)
         run: make dist-chmod
+
+      # The runtime base is pinned by digest; its publisher's signature is checked before
+      # anything is built on it.
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Verify the runtime base's signature
+        run: make static-base-verify
 
       # Buildx alone, at the commit firestoned/github-actions' docker/setup-docker pins:
       # that composite always logs in to GHCR, and a pull request must not. Back to the
@@ -406,6 +437,14 @@ jobs:
       - name: Restore the executable bit (artifacts drop it)
         run: make dist-chmod
 
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      # The runtime base is pinned by digest; its publisher's signature is checked before
+      # anything is built on it.
+      - name: Verify the runtime base's signature
+        run: make static-base-verify
+
       - name: Set up Docker (login + buildx)
         uses: firestoned/github-actions/docker/setup-docker@f52366c4f57f0110012035ac1bcd0bee4075b3e9 # v1.4.0
         with:
@@ -439,15 +478,18 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: BINARY_FROM=host
-          cache-from: type=gha
+          # Not on release: a release builds from the pinned bases alone, no layer another ref
+          # wrote (make release-cache-check).
+          cache-from: ${{ github.event_name != 'release' && 'type=gha' || '' }}
           # Written by main alone: a PR reads main's cache and spends none of the quota.
           cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max' || '' }}
           sbom: true
           provenance: true
 
-      - name: Install Cosign
-        if: github.event_name != 'pull_request'
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      # Before the signature: an image with a High or Critical finding that has a fix is left
+      # unsigned, and the attestation and the release assets, which need this job, never run.
+      - name: Scan the image (grype)
+        run: make image-scan SCAN_IMAGE="registry:ghcr.io/${{ github.repository }}@${{ steps.docker_build.outputs.digest }}"
 
       - name: Cosign sign (keyless, by digest)
         if: github.event_name != 'pull_request'
@@ -517,7 +559,8 @@ jobs:
           push: true
           tags: ${{ steps.base_meta.outputs.tags }}
           labels: ${{ steps.base_meta.outputs.labels }}
-          cache-from: type=gha,scope=vm-base
+          # Not on release, as for the server image.
+          cache-from: ${{ github.event_name != 'release' && 'type=gha,scope=vm-base' || '' }}
           cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=vm-base' || '' }}
           sbom: true
           provenance: true
@@ -631,7 +674,8 @@ jobs:
           build-args: |
             BINARY_FROM=host
             VM_BASE=ghcr.io/${{ github.repository }}-vm-base@${{ needs.vm-base-image.outputs.digest }}
-          cache-from: type=gha,scope=guest
+          # Not on release, as for the server image.
+          cache-from: ${{ github.event_name != 'release' && 'type=gha,scope=guest' || '' }}
           # Written by main alone: a PR reads main's cache and spends none of the quota.
           cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=guest' || '' }}
           sbom: ${{ github.event_name != 'pull_request' }}
@@ -640,6 +684,12 @@ jobs:
       - name: Install Cosign
         if: github.event_name != 'pull_request'
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      # Reported, not yet a gate: the VM images carry the Kairos base's packages and kernel,
+      # whose findings wait on the VEX triage loop (.claude/rules/release-prep.md) and a base
+      # bump. SCAN_FAIL_ON empty prints the findings and never fails.
+      - name: Scan the image (grype, report only)
+        run: make image-scan SCAN_FAIL_ON= SCAN_IMAGE="registry:ghcr.io/${{ github.repository }}-guest@${{ steps.guest_build.outputs.digest }}"
 
       - name: Cosign sign (keyless, by digest)
         if: github.event_name != 'pull_request'
@@ -766,7 +816,8 @@ jobs:
           build-args: |
             BINARY_FROM=host
             VM_BASE=ghcr.io/${{ github.repository }}-vm-base@${{ needs.vm-base-image.outputs.digest }}
-          cache-from: type=gha,scope=gateway
+          # Not on release, as for the server image.
+          cache-from: ${{ github.event_name != 'release' && 'type=gha,scope=gateway' || '' }}
           # Written by main alone: a PR reads main's cache and spends none of the quota.
           cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=gateway' || '' }}
           sbom: ${{ github.event_name != 'pull_request' }}
@@ -775,6 +826,12 @@ jobs:
       - name: Install Cosign
         if: github.event_name != 'pull_request'
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      # Reported, not yet a gate: the VM images carry the Kairos base's packages and kernel,
+      # whose findings wait on the VEX triage loop (.claude/rules/release-prep.md) and a base
+      # bump. SCAN_FAIL_ON empty prints the findings and never fails.
+      - name: Scan the image (grype, report only)
+        run: make image-scan SCAN_FAIL_ON= SCAN_IMAGE="registry:ghcr.io/${{ github.repository }}-gateway@${{ steps.gateway_build.outputs.digest }}"
 
       - name: Cosign sign (keyless, by digest)
         if: github.event_name != 'pull_request'
@@ -871,10 +928,15 @@ jobs:
       - name: Stage them where make release-assets looks
         run: mkdir -p dist && cp artifacts/mediatore-linux-amd64-musl/* artifacts/mediatore-darwin-arm64/* artifacts/docker-sbom/* artifacts/guest-image-sbom/* artifacts/gateway-image-sbom/* dist/ && chmod +x dist/mediatore dist/mediatore-darwin-arm64
 
+      # The tag and the digests through the environment, none of them in the shell line; the
+      # tag checked as in dist, the digests by release-assets itself.
       - name: Gather the assets
         env:
-          TAG: ${{ github.event.release.tag_name }}
-        run: make release-assets VERSION="${TAG#v}" IMAGE_DIGEST=${{ needs.docker.outputs.digest }} GUEST_DIGEST=${{ needs.guest-image.outputs.digest }} GATEWAY_DIGEST=${{ needs.gateway-image.outputs.digest }} RELEASE_DIR=release
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          IMAGE_DIGEST: ${{ needs.docker.outputs.digest }}
+          GUEST_DIGEST: ${{ needs.guest-image.outputs.digest }}
+          GATEWAY_DIGEST: ${{ needs.gateway-image.outputs.digest }}
+        run: make release-assets-from-tag RELEASE_DIR=release
 
       - name: Attest build provenance (every asset)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
