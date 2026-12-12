@@ -22,3 +22,4 @@ resources:
   - admission/clusterspiffeid.yaml
   - admission/agentsandbox-subject.yaml
   - admission/agentsandbox-status.yaml
+  - admission/configmap-guard.yaml

@@ -41,9 +41,19 @@ pub enum Verdict {
     Held(String),
 }
 
+/// How far ahead of this replica's clock a holder's renew time may be and still count as
+/// a renewal. Replicas' clocks differ by less; a renew time further ahead is no renewal.
+pub const MAX_CLOCK_SKEW_SECS: i64 = 30;
+
 /// Decide from the Lease's spec, never from local state.
+///
+/// The spec is judged against this replica's own `duration` too, so that a Lease written
+/// by hand cannot hold the election forever: a holder's `leaseDurationSeconds` counts up
+/// to `duration` and no further, and a `renewTime` more than [`MAX_CLOCK_SKEW_SECS`] ahead
+/// of `now` is treated as expired. Every replica runs with the same duration, so an honest
+/// holder is judged exactly as before.
 #[must_use]
-pub fn judge(spec: Option<&LeaseSpec>, me: &str, now: Timestamp) -> Verdict {
+pub fn judge(spec: Option<&LeaseSpec>, me: &str, now: Timestamp, duration: Duration) -> Verdict {
     let Some(spec) = spec else {
         return Verdict::Acquire;
     };
@@ -51,12 +61,15 @@ pub fn judge(spec: Option<&LeaseSpec>, me: &str, now: Timestamp) -> Verdict {
         None | Some("") => Verdict::Acquire,
         Some(holder) if holder == me => Verdict::Renew,
         Some(holder) => {
-            let valid_for =
-                SignedDuration::from_secs(i64::from(spec.lease_duration_seconds.unwrap_or(0)));
-            let expired = spec
-                .renew_time
-                .as_ref()
-                .is_none_or(|t| now.duration_since(t.0) >= valid_for);
+            let ours = i64::try_from(duration.as_secs()).unwrap_or(i64::MAX);
+            let valid_for = SignedDuration::from_secs(
+                i64::from(spec.lease_duration_seconds.unwrap_or(0)).min(ours),
+            );
+            let skew = SignedDuration::from_secs(MAX_CLOCK_SKEW_SECS);
+            let expired = spec.renew_time.as_ref().is_none_or(|t| {
+                let since = now.duration_since(t.0);
+                since >= valid_for || since < -skew
+            });
             if expired {
                 Verdict::Acquire
             } else {
@@ -112,7 +125,7 @@ async fn try_hold(api: &Api<Lease>, cfg: &LeaseConfig) -> anyhow::Result<Verdict
             Ok(verdict)
         }
         Some(mut lease) => {
-            let verdict = judge(lease.spec.as_ref(), &cfg.holder, now);
+            let verdict = judge(lease.spec.as_ref(), &cfg.holder, now, cfg.duration);
             if let Verdict::Held(_) = verdict {
                 return Ok(verdict);
             }
@@ -192,6 +205,9 @@ where
 mod tests {
     use super::*;
 
+    /// The configured lease duration of these tests.
+    const D: Duration = Duration::from_secs(15);
+
     fn at(secs: i64) -> Timestamp {
         Timestamp::from_second(1_700_000_000 + secs).unwrap()
     }
@@ -207,35 +223,77 @@ mod tests {
 
     #[test]
     fn an_absent_or_empty_lease_is_acquired() {
-        assert_eq!(judge(None, "a", at(0)), Verdict::Acquire);
+        assert_eq!(judge(None, "a", at(0), D), Verdict::Acquire);
         assert_eq!(
-            judge(Some(&LeaseSpec::default()), "a", at(0)),
+            judge(Some(&LeaseSpec::default()), "a", at(0), D),
             Verdict::Acquire
         );
         let empty = LeaseSpec {
             holder_identity: Some(String::new()),
             ..LeaseSpec::default()
         };
-        assert_eq!(judge(Some(&empty), "a", at(0)), Verdict::Acquire);
+        assert_eq!(judge(Some(&empty), "a", at(0), D), Verdict::Acquire);
     }
 
     #[test]
     fn our_own_lease_is_renewed_and_a_current_one_is_held() {
         let spec = held_by("a", 0, 15);
-        assert_eq!(judge(Some(&spec), "a", at(10)), Verdict::Renew);
-        assert_eq!(judge(Some(&spec), "b", at(10)), Verdict::Held("a".into()));
+        assert_eq!(judge(Some(&spec), "a", at(10), D), Verdict::Renew);
+        assert_eq!(
+            judge(Some(&spec), "b", at(10), D),
+            Verdict::Held("a".into())
+        );
     }
 
     #[test]
     fn an_expired_lease_is_taken_over_exactly_at_expiry() {
         let spec = held_by("a", 0, 15);
-        assert_eq!(judge(Some(&spec), "b", at(14)), Verdict::Held("a".into()));
-        assert_eq!(judge(Some(&spec), "b", at(15)), Verdict::Acquire);
+        assert_eq!(
+            judge(Some(&spec), "b", at(14), D),
+            Verdict::Held("a".into())
+        );
+        assert_eq!(judge(Some(&spec), "b", at(15), D), Verdict::Acquire);
         let never_renewed = LeaseSpec {
             holder_identity: Some("a".into()),
             ..LeaseSpec::default()
         };
-        assert_eq!(judge(Some(&never_renewed), "b", at(0)), Verdict::Acquire);
+        assert_eq!(judge(Some(&never_renewed), "b", at(0), D), Verdict::Acquire);
+    }
+
+    #[test]
+    fn a_renewal_from_the_future_is_not_taken_at_its_word() {
+        // A clock a little ahead is tolerated: held until its renewal plus the duration.
+        let ahead = held_by("a", MAX_CLOCK_SKEW_SECS, 15);
+        assert_eq!(
+            judge(Some(&ahead), "b", at(0), D),
+            Verdict::Held("a".into())
+        );
+        assert_eq!(
+            judge(Some(&ahead), "b", at(MAX_CLOCK_SKEW_SECS + 15), D),
+            Verdict::Acquire
+        );
+        // A renewal further ahead than any clock skew is no renewal: taken over at once.
+        let far = held_by("a", MAX_CLOCK_SKEW_SECS + 1, 15);
+        assert_eq!(judge(Some(&far), "b", at(0), D), Verdict::Acquire);
+        // 2099: the same.
+        let year_2099 = LeaseSpec {
+            renew_time: Some(MicroTime(Timestamp::from_second(4_070_908_800).unwrap())),
+            ..held_by("a", 0, 15)
+        };
+        assert_eq!(judge(Some(&year_2099), "b", at(0), D), Verdict::Acquire);
+    }
+
+    #[test]
+    fn a_duration_longer_than_ours_is_judged_with_ours() {
+        let forever = held_by("a", 0, i32::MAX);
+        assert_eq!(
+            judge(Some(&forever), "b", at(14), D),
+            Verdict::Held("a".into())
+        );
+        assert_eq!(judge(Some(&forever), "b", at(15), D), Verdict::Acquire);
+        // A shorter one is the holder's own and kept.
+        let short = held_by("a", 0, 5);
+        assert_eq!(judge(Some(&short), "b", at(5), D), Verdict::Acquire);
     }
 
     #[test]

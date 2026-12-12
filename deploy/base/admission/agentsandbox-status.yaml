@@ -36,6 +36,16 @@
 # the failure to look for. Without the ConfigMap, or without the key, every
 # status write is refused (parameterNotFoundAction: Deny, failurePolicy: Fail).
 #
+# The broker proves at start, and again at each resync, that this policy is
+# bound and can read its parameter (ADR-0095 decision 1): it asks for a
+# server-side dry-run create of an AgentSandbox carrying the annotation
+# mediatore.io/selfcheck, which the second validation refuses from anyone. A
+# status write cannot be dry-run without a sandbox to write it to, so the probe
+# is a create, and the policy matches creates for that one purpose: a create
+# without the annotation passes it untouched. With the binding gone, or its
+# parameter, the probe is admitted or refused by something else, and the broker
+# does not start (crates/mediatore-claims/src/sandbox.rs, KubeSandboxes).
+#
 # Requires Kubernetes 1.30+ (ValidatingAdmissionPolicy GA).
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -55,7 +65,9 @@ spec:
   #
   # The subresource is named on its own: a rule on `agentsandboxes` does not
   # match `agentsandboxes/status`. UPDATE covers update, patch and apply; a
-  # status subresource has no CREATE or DELETE.
+  # status subresource has no CREATE or DELETE. The second rule is the
+  # self-check's (header): creates of the resource itself, judged by the second
+  # validation alone.
   matchConstraints:
     matchPolicy: Equivalent
     resourceRules:
@@ -63,15 +75,31 @@ spec:
         apiVersions: ["v1alpha1", "v1beta1"]
         operations: ["UPDATE"]
         resources: ["agentsandboxes/status"]
-  # No matchConditions: every write of the subresource is checked.
+      - apiGroups: ["mediatore.io"]
+        apiVersions: ["v1alpha1", "v1beta1"]
+        operations: ["CREATE"]
+        resources: ["agentsandboxes"]
+  # No matchConditions: every write of the subresource is checked. The request's
+  # subResource is absent, not empty, on a write of the resource itself, hence has().
   validations:
-    - expression: "request.userInfo.username == params.data.broker.trim()"
+    - expression: >-
+        !(has(request.subResource) && request.subResource == 'status')
+        || request.userInfo.username == params.data.broker.trim()
       messageExpression: >-
         'the status of an AgentSandbox is written by mediatore alone (it'
         + ' carries the claim record), and you are authenticated as '
         + request.userInfo.username
         + '. Nothing in it is yours to set: delete the AgentSandbox to'
         + ' release it, or make a new one.'
+      reason: Forbidden
+    # The self-check's probe (ADR-0095 decision 1), refused from anyone, the
+    # broker included. Read by the broker as proof that this policy is in
+    # force (STATUS_POLICY_MESSAGE, crates/mediatore-claims/src/sandbox.rs):
+    # change both or neither.
+    - expression: >-
+        (has(request.subResource) && request.subResource == 'status')
+        || !object.metadata.?annotations[?'mediatore.io/selfcheck'].hasValue()
+      message: "the annotation mediatore.io/selfcheck marks the broker's probe of the status admission policy, and no AgentSandbox is admitted with it"
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

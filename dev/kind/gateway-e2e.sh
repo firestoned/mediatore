@@ -575,10 +575,14 @@ say "the broker's entries (ADR-0056 decision 4): the entries policy claims an en
 # broker: before ADR-0056 decision 4 the policy did not match what it sent at all.
 ENTRIES_POLICY_DENIAL="ValidatingAdmissionPolicy 'mediatore-clusterstaticentry' with binding 'mediatore-clusterstaticentry' denied request"
 NOT_THE_BROKER="is the broker's alone to declare"
-dry_own() { # <admin|broker> <name> <labels, a YAML flow map> <path after the trust domain> <parent path after the trust domain> <selectors, a YAML flow list> [<className>]
-  local who=$1 name=$2 labels=$3 path=$4 parent=$5 selectors=$6 class=${7:-spire-server-spire}
+dry_own() { # <admin|broker> <name> <labels, a YAML flow map> <path after the trust domain> <parent path after the trust domain> <selectors, a YAML flow list> [<className>] [<x509SVIDTTL, or none>]
+  local who=$1 name=$2 labels=$3 path=$4 parent=$5 selectors=$6 class=${7:-spire-server-spire} ttl=${8:-}
   local -a kc=("${K[@]}")
   [ "$who" = broker ] && kc=("${KSA[@]}")
+  # A claim entry carries its own bound, as the broker's always do (ADR-0095 decision 4).
+  if [ -z "$ttl" ]; then case $path in /banlieue/claim/*) ttl=15m ;; *) ttl=none ;; esac; fi
+  local ttl_line=""
+  [ "$ttl" != none ] && ttl_line="x509SVIDTTL: $ttl"
   "${kc[@]}" create --dry-run=server -o name -f - 2>&1 <<YAML || true
 apiVersion: spire.spiffe.io/v1alpha1
 kind: ClusterStaticEntry
@@ -590,6 +594,7 @@ spec:
   spiffeID: spiffe://$TD$path
   parentID: spiffe://$TD$parent
   selectors: $selectors
+  $ttl_line
 YAML
 }
 own_admitted() { # <dry_own arguments>
@@ -628,6 +633,13 @@ own_admitted broker mediatore-own-probe-claim "$OWN" "$CLAIM_ID" "$AGENT" "$CLAI
 own_admitted broker mediatore-own-probe-node "$OWN" "/banlieue/node/$ZEROS" "$AGENT" "$NODE_SELECTORS"
 own_refused "named mediatore-*" broker own-probe-i "$OWN" "$CLAIM_ID" "$AGENT" "$CLAIM_SELECTORS"
 own_refused "parentID must be a tpm agent ID" broker mediatore-own-probe-j "$OWN" "$CLAIM_ID" /spire/server "$CLAIM_SELECTORS"
+# ADR-0095 decision 4: a claim entry without its own X.509 bound is refused, and no entry
+# carries the broker's own identity, /mediatore, from anyone (it comes from the broker's
+# ClusterSPIFFEID, never from an entry).
+own_refused "a claim entry must carry x509SVIDTTL" broker mediatore-own-probe-nottl "$OWN" "$CLAIM_ID" "$AGENT" "$CLAIM_SELECTORS" spire-server-spire none
+own_refused "$NOT_THE_BROKER" admin own-probe-broker-id '{}' /mediatore "$AGENT" '["unix:uid:0"]'
+own_refused "$NOT_THE_BROKER" admin own-probe-broker-sub '{}' /mediatore/other "$AGENT" '["unix:uid:0"]'
+own_refused "spiffeID must be spiffe://<td>/banlieue/node/" broker mediatore-own-probe-broker-id "$OWN" /mediatore "$AGENT" '["unix:uid:0"]'
 # ADR-0049 decision 11: a second parent shape, the x509pop agent of a guest with no vTPM,
 # exactly spire/agent/x509pop/<issuer CN>/<subject CN>. A node entry under one is admitted
 # whatever its 64 hex key (CEL has no hash to hold it to its parent with), and so is a claim
@@ -677,10 +689,11 @@ grep -qF -- "$ENTRIES_POLICY_DENIAL: spiffeID and parentID must be in the same t
 selfcheck=$(dry_own broker mediatore-selfcheck-e2e "$OWN" /banlieue/selfcheck/refused /spire/server '["unix:user:mediatore-selfcheck"]' mediatore-selfcheck-never-rendered)
 grep -qF "(Forbidden)" <<<"$selfcheck" || fail "the self-check's entry was not refused as Forbidden: $selfcheck"
 grep -qF -- "$ENTRIES_POLICY_DENIAL: spiffeID must be spiffe://<td>/banlieue/node/" <<<"$selfcheck" || fail "the self-check's entry was not refused by the entries policy's spiffeID rule: $selfcheck"
-# An update that leaves spec as it was is not a declaration: a principal that is not the
-# broker gets past the sender validation and is judged on the shape alone. A real object
-# for once (an update needs one), of a class no controller manager renders, labelled into
-# the policy's reach in a dry run and refused for its name, not for its sender.
+# An update that leaves spec as it was is not a declaration, but one that changes the
+# labels is the broker's alone (ADR-0095 decision 4): the label is what the broker lists
+# its entries by, so a relabel could hide one from it. A real object for once (an update
+# needs one), of a class no controller manager renders, labelled into the policy's reach
+# in a dry run by a principal that is not the broker, and refused for its sender.
 "${K[@]}" delete clusterstaticentry own-probe-update --ignore-not-found --wait=true >/dev/null
 "${K[@]}" create -f - >/dev/null <<YAML
 apiVersion: spire.spiffe.io/v1alpha1
@@ -695,8 +708,8 @@ spec:
 YAML
 relabel=$("${K[@]}" label clusterstaticentry own-probe-update app.kubernetes.io/managed-by=mediatore --dry-run=server 2>&1 || true)
 "${K[@]}" delete clusterstaticentry own-probe-update --ignore-not-found --wait=false >/dev/null 2>&1 || true
-grep -qF -- "$ENTRIES_POLICY_DENIAL: mediatore may only declare entries named mediatore-*" <<<"$relabel" || fail "a relabel that leaves spec as it was should pass the sender validation and be refused for the name: $relabel"
-echo "refused from an administrator: an entry that is the broker's by its name, its label or its path, in a permitted shape or not, a gateway ID among them; admitted from the broker's ServiceAccount: its claim and node shapes, under a tpm agent and under an x509pop one; refused from it: another name, a parent that is neither (the server, another attestor, an x509pop ID with one segment, three, a bad character, a dot segment in either place, an empty segment or one of 65 characters; an x509pop parent of another trust domain), a tpm node entry whose key is not its parent's, the self-check's entry (Forbidden, the policy named); an update that leaves spec alone is judged on the shape, not the sender"
+{ grep -qF -- "$ENTRIES_POLICY_DENIAL" <<<"$relabel" && grep -qF -- "$NOT_THE_BROKER" <<<"$relabel"; } || fail "a relabel by a principal that is not the broker should be refused by the sender validation: $relabel"
+echo "refused from an administrator: an entry that is the broker's by its name, its label or its path, in a permitted shape or not, a gateway ID among them; admitted from the broker's ServiceAccount: its claim and node shapes, under a tpm agent and under an x509pop one; refused from it: another name, a parent that is neither (the server, another attestor, an x509pop ID with one segment, three, a bad character, a dot segment in either place, an empty segment or one of 65 characters; an x509pop parent of another trust domain), a tpm node entry whose key is not its parent's, a claim entry without x509SVIDTTL, the self-check's entry (Forbidden, the policy named); an entry for /mediatore from anyone; a relabel from anyone but the broker"
 
 say "fixtures: a clean slate, then the node pod registering the fixture EK, a sandbox bound to it"
 cleanup

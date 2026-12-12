@@ -35,8 +35,8 @@ EXPECTED_KINDS = {
     "NetworkPolicy": 1,
     "ClusterSPIFFEID": 1,
     "ConfigMap": 1,
-    "ValidatingAdmissionPolicy": 5,
-    "ValidatingAdmissionPolicyBinding": 5,
+    "ValidatingAdmissionPolicy": 6,
+    "ValidatingAdmissionPolicyBinding": 6,
 }
 
 

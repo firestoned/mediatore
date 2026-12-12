@@ -785,6 +785,13 @@ mod tripped {
         async fn list_sandboxes(&self) -> Result<Vec<AgentSandbox>, WatchError> {
             Ok(self.sandboxes.all())
         }
+
+        // The API server this suite models enforces the policies on AgentSandbox.
+        async fn prove_sandbox_admission(
+            &self,
+        ) -> Result<(), mediatore_claims::sandbox::SandboxAdmissionError> {
+            Ok(())
+        }
     }
 
     /// The sandbox listener for one verified peer: what `mediatore_tls::serve` attaches to
