@@ -235,6 +235,13 @@ alone, with no audience in it.
    written after the first gate run recorded under "What was proven" and passed in the next
    (`make check`, 1010 tests).*
 
+   *Amended 2026-12-11: `Unbound` is removed. A record with neither field is `Foreign`: it
+   reads as absent, `put_claim` on its sandbox is a `Conflict`, and the reconciler fails the
+   sandbox with `record_not_own` (`a_record_without_a_sandbox_uid_is_not_read`,
+   `crates/mediatore-claims/src/kubestore.rs`; `half_a_binding_or_none_is_a_foreign_record_too`,
+   `crates/mediatore-claims/src/sandbox.rs`). Every record written before this ADR ended at
+   most one `max_ttl_seconds` after the upgrade that shipped it.*
+
 8. **A MAC over the record's identity: designed here, and recommended for deferral.**
 
    *Deferred 2026-11-19, not built. Nothing below exists in the tree: no `SealPurpose::Record`,
@@ -350,6 +357,13 @@ alone, with no audience in it.
     like [the Kubernetes store](0034-the-kubernetes-api-as-the-brokers-store.md)'s cutover; from then on a `1` is `Rejected`.
     Files: `crates/mediatore-store/src/seal.rs` (`Sealed`),
     `crates/mediatore-claims/src/kubestore.rs` (`envelope_data`, `envelope_of`, `session_secret`).
+
+    *Amended 2026-12-11: reading `1` is removed. `unseal_session` answers a format 1 envelope
+    `RetiredFormat` before any key is used, locally and at transit
+    (`a_format_1_envelope_no_longer_opens_and_a_relabelled_one_does_not_either`,
+    `crates/mediatore-store/src/seal.rs` and `crates/mediatore/tests/transit_sealer.rs`); the
+    clear expiry a format 1 delegation kept is no longer read. Output batches still carry the
+    absent marker, whose context never depended on it.*
 
     *Amended 2026-11-19 at implementation: on a Secret the marker is the data key `format`,
     `"2"` for the new context and absent for format 1. One thing this decision did not see: a

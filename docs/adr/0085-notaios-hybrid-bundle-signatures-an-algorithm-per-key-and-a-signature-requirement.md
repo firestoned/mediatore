@@ -70,6 +70,17 @@ half still verifies: the ML-DSA-65 half protects nothing until a consumer requir
    reflector is built: a downgrade to `any` in code is visible at its call site, not implied by
    a signature that takes either.
 
+*Amended 2026-12-11 (hardening, no change to the defaults).* A trusted key may name the
+`pair` it belongs to. When any key names one, every key must, each pair holds at most one key
+of each algorithm, and under `hybrid` each pair holds one of each; anything else stops the
+start. Under `hybrid` with pairs named, a bundle the keys verify is admitted only if it also
+verifies under one pair's keys alone, so a retired key still listed during a rotation cannot
+complete the current pair's hybrid: `Unpaired` otherwise
+(`hybrid_halves_from_two_pairs_are_refused_when_pairs_are_named`,
+`crates/mediatore-policy/src/lib.rs`). Without a `pair` anywhere, the verdicts are as before.
+The check runs notaio's verifier once more per pair over the same envelope; nothing here
+verifies a signature itself.
+
 ## Post-quantum posture
 
 This closes the broker's half of roadmap 19 row S-7 once a deployment sets `signatures:

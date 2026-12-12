@@ -362,3 +362,12 @@ ServiceAccount is refused the Secret. The Secret there is written by the test wi
 notaio's wire form, so the tier needs no notaio release. Not proven: a Secret that notaio itself
 published, read by a running broker (notaio's `e2e_traps` proves the publishing half), and the
 live run, which need a notaio release carrying ADR-0033 on the cluster.
+
+## Amended 2026-12-11: no slice past the catalogue's `notAfter`
+
+A refused re-read keeps the last good catalogue (decision 2), and until now its slices were
+handed out past the signed `notAfter`, where a policy or audience bundle is dropped. The held
+catalogue now keeps the bundle's `notAfter`, and past it `slice` refuses: `GET /v1/me` carries
+no `traps.catalogue`, the guest keeps its built-in traps, and the broker warns at each such
+ask (`a_catalogue_past_its_not_after_yields_no_slice`, `crates/mediatore-api/src/trapslice.rs`).
+A newer bundle read again is sliced again. The `file` source has no `notAfter` and is unchanged.

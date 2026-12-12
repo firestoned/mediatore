@@ -313,7 +313,12 @@ Constraints that shape the decision:
       either ID, and every ask under the plain one is a `warn` line naming the peer, the route
       and the claim UID, so the operator can see which gateway has not moved. The key is removed
       in the following release; the configuration refuses unknown fields, so a broker still
-      carrying it then refuses to start instead of ignoring it.
+      carrying it then refuses to start instead of ignoring it. *(Amended 2026-12-11: removed.
+      The key is an unknown field, `true` or `false`
+      (`the_removed_plain_gateway_identity_switch_is_refused_as_an_unknown_field`,
+      `crates/mediatore/src/config.rs`); the handshake and the two routes answer the
+      authorizer's ID alone; a broker configuration that still carries the line has it
+      deleted before the upgrade.)*
    2. *The entries and the image, one gateway VM at a time.* The platform team replaces that
       VM's `gateway-NN-mediatore-gateway` entry with `gateway-NN-authorizer` (a replacement, not
       an addition: the old image takes whichever SVID the agent hands it first, so a user
@@ -680,8 +685,8 @@ first is asserted in the built image by `image/gateway/check.sh`).
    is to delay the fix. If the maintainer prefers no switch, decision 7 loses the key and
    step 4, and the release notes carry the order (entries and image per VM, then the broker)
    with the outage stated. (Answered 2026-11-19 by the implementation: the switch,
-   `accept_plain_gateway_identity`, default off, a `warn` at start and at each use. Its removal
-   in the following release is still to do.)
+   `accept_plain_gateway_identity`, default off, a `warn` at start and at each use. Removed
+   2026-12-11, decision 7.)
 4. **Default policy of the output chain: `accept` or `drop`?** The pool VM's table is
    default-drop ([the image pull on a routeless segment](0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md)). On the gateway that would mean enumerating every system user that
    opens a connection (the resolver, the clock, the log forwarder, the upgrade path), none of

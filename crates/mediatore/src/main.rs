@@ -235,8 +235,6 @@ async fn serve(path: &std::path::Path, slot: &LayerSlot) -> anyhow::Result<()> {
         logs: cfg.log_limits(),
         log_limiter: mediatore_api::Limiter::per_second(2),
         log_wakes: mediatore_api::LogWakes::default(),
-        // The transition switch of ADR-0053 decision 7: off unless the config says otherwise.
-        accept_plain_gateway_identity: cfg.accept_plain_gateway_identity,
         store,
         spire,
         naming: naming.clone(),
@@ -286,16 +284,10 @@ async fn serve(path: &std::path::Path, slot: &LayerSlot) -> anyhow::Result<()> {
         let bundles = reflector.as_ref().map(|r| r.cache());
         let policy_client = client.clone();
         let audience_client = client.clone();
-        let p = async {
-            policy_reflector(policy_client, reflector)
-                .await
-                .map_err(std::io::Error::other)
-        };
-        let aud = async {
-            run_audience_definitions(audience_client, audiences)
-                .await
-                .map_err(std::io::Error::other)
-        };
+        // The reflectors run as their own tasks, not inside the join below with the accept
+        // loops: verifying a delivery never holds up accepting a connection.
+        let p = own_task(policy_reflector(policy_client, reflector));
+        let aud = own_task(run_audience_definitions(audience_client, audiences));
         let machines_client = client.clone();
         let w = async {
             claim_watcher(&cfg, client, &state, bundles)
@@ -318,6 +310,17 @@ async fn serve(path: &std::path::Path, slot: &LayerSlot) -> anyhow::Result<()> {
         until_drained(async { tokio::try_join!(u, s) }).await?;
     }
     Ok(())
+}
+
+/// Run `work` as a task of its own and wait for it, its error (or its panic) as an I/O error
+/// for the join it is part of.
+async fn own_task(
+    work: impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+) -> std::io::Result<()> {
+    tokio::spawn(work)
+        .await
+        .map_err(std::io::Error::other)?
+        .map_err(std::io::Error::other)
 }
 
 /// What the broker serves a policy's direct egress from (ADR-0030): the reflector's cache
@@ -681,9 +684,8 @@ const BROKER_WORKLOAD_API_WAIT: std::time::Duration = std::time::Duration::from_
 /// The broker's own SVID from the Workload API, and the sandbox listener's rotating TLS
 /// config over it (ADR-0007 decisions 1 and 2). Fails closed: no socket, no SVID, or an
 /// SVID that is not `spiffe://<td>/mediatore` (a wrong `ClusterSPIFFEID`) and the process
-/// does not start. The listener admits nodes, claims and the gateways' authorizer; the
-/// gateways' listener identity only while `accept_plain_gateway_identity` is on (ADR-0053
-/// decisions 3 and 7). A handshake it refuses under a valid SVID of the trust domain is
+/// does not start. The listener admits nodes, claims and the gateways' authorizer, and never
+/// the gateways' listener identity (ADR-0053 decisions 3 and 7). A handshake it refuses under a valid SVID of the trust domain is
 /// counted on the state's fold as `identity_shape` (ADR-0070 decision 3).
 async fn broker_identity(
     workload_api_socket: &str,
@@ -697,11 +699,7 @@ async fn broker_identity(
     };
     let configs = mediatore_tls::TlsConfigs::spawn(
         source,
-        mediatore_api::sandbox_authorizer_classified(
-            naming.clone(),
-            state.accept_plain_gateway_identity,
-            state.tripwires.fold.clone(),
-        ),
+        mediatore_api::sandbox_authorizer_classified(naming.clone(), state.tripwires.fold.clone()),
     )?;
     Ok(configs)
 }
@@ -1004,6 +1002,15 @@ fn sts(cfg: &Config) -> anyhow::Result<Option<Sts>> {
     // ADR-0071: `sub` carries each issuer's `subject_prefix`. The set `Config::parse` accepted
     // is checked again here, so an STS is never built over issuers that could share a `sub`.
     let sts = sts.with_subject_prefixes(cfg.subject_prefixes()?);
+    // A rotation: the keys signed with before stay published until their tokens expire.
+    let sts = match &s.previous_jwks_file {
+        Some(path) => {
+            let sts = sts.with_previous_keys(&std::fs::read(path)?)?;
+            tracing::info!(published = ?sts.jwks()["keys"].as_array().map(|k| k.iter().map(|k| k["kid"].clone()).collect::<Vec<_>>()), "sts: previous keys published beside the current one, never signed with");
+            sts
+        }
+        None => sts,
+    };
     Ok(Some(cfg.audiences.iter().fold(sts, |sts, a| {
         sts.with_audience_max_ttl(&a.name, jiff::SignedDuration::from_secs(a.max_ttl))
     })))
@@ -1027,8 +1034,17 @@ async fn sealer(cfg: &Config) -> anyhow::Result<Option<Arc<dyn Sealer>>> {
     let Some(key_file) = &sealing.key_file else {
         anyhow::bail!("store.sealing needs key_file or transit");
     };
-    let sealer = LocalKeySealer::from_file(key_file)?;
-    tracing::info!(key_id = sealer.key_id(), "sealing: local key loaded");
+    let previous = sealing
+        .previous_key_files
+        .iter()
+        .map(|p| LocalKeySealer::from_file(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    let sealer = LocalKeySealer::from_file(key_file)?.with_previous(previous)?;
+    tracing::info!(
+        key_id = sealer.key_id(),
+        previous = ?sealer.previous_key_ids(),
+        "sealing: local key loaded; the previous keys open what they sealed and seal nothing"
+    );
     Ok(Some(Arc::new(sealer)))
 }
 

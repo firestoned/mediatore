@@ -120,6 +120,19 @@ pub enum Error {
 /// How long before its lease ends a token is exchanged again.
 const TOKEN_RENEW_MARGIN: Duration = Duration::from_secs(60);
 
+/// The longest a login's token is cached, whatever `lease_duration` `OpenBao` answers: its own
+/// default maximum TTL (768 h). A longer lease is cached for this long, then the client logs
+/// in again.
+const MAX_TOKEN_LEASE: Duration = Duration::from_hours(768);
+
+/// When a token leased for `lease` seconds at `now` is to be renewed: `lease` capped at
+/// [`MAX_TOKEN_LEASE`], so no answer from `OpenBao` can overflow the clock.
+fn lease_expiry(now: Instant, lease: u64) -> Instant {
+    let lease = Duration::from_secs(lease).min(MAX_TOKEN_LEASE);
+    // `now` plus 32 days fits any clock; `now` if it did not, so the token is renewed at once.
+    now.checked_add(lease).unwrap_or(now)
+}
+
 /// How long a connection to `OpenBao` may take to open. One that does not open is an outage
 /// ([`Error::Unavailable`]), never a call that waits for ever.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -265,7 +278,7 @@ impl Client {
             .unwrap_or(0);
         Ok(Token {
             value,
-            expires_at: Instant::now() + Duration::from_secs(lease),
+            expires_at: lease_expiry(Instant::now(), lease),
         })
     }
 
@@ -370,6 +383,16 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lease_of_any_length_is_capped_and_never_overflows() {
+        let now = Instant::now();
+        assert_eq!(lease_expiry(now, 0), now);
+        assert_eq!(lease_expiry(now, 3600), now + Duration::from_secs(3600));
+        for lease in [u64::MAX, u64::MAX / 2, MAX_TOKEN_LEASE.as_secs() + 1] {
+            assert_eq!(lease_expiry(now, lease), now + MAX_TOKEN_LEASE, "{lease}");
+        }
+    }
 
     #[test]
     fn the_transit_config_defaults_to_the_transit_mount_and_the_projected_token() {

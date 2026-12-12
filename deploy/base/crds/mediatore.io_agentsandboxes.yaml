@@ -422,8 +422,9 @@ spec:
                     description: |-
                       The `metadata.uid` of the sandbox the record was written for (ADR-0057 decision 7),
                       set when the record is created and compared with the object on every read: a record
-                      that names another object is not this object's record. Absent on a record written
-                      before the ADR, which is read until its claim ends.
+                      that names another object is not this object's record. A record without it (written
+                      before the ADR, whose claim has long ended) is not read as any object's record
+                      (decision 10's removal).
                     nullable: true
                     type: string
                   tripped:
@@ -1016,8 +1017,9 @@ spec:
                     description: |-
                       The `metadata.uid` of the sandbox the record was written for (ADR-0057 decision 7),
                       set when the record is created and compared with the object on every read: a record
-                      that names another object is not this object's record. Absent on a record written
-                      before the ADR, which is read until its claim ends.
+                      that names another object is not this object's record. A record without it (written
+                      before the ADR, whose claim has long ended) is not read as any object's record
+                      (decision 10's removal).
                     nullable: true
                     type: string
                   tripped:

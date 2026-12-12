@@ -47,7 +47,7 @@ use mediatore_proto::{
     error_code,
 };
 use mediatore_spire::{EntryManager, Naming, NodeAttestation, NodeIdentity};
-use mediatore_store::seal::{FORMAT_BARE_UID, SealError, Sealed, Sealer, Slot};
+use mediatore_store::seal::{SealError, Sealed, Sealer, Slot};
 use mediatore_store::{
     ClaimRecord, ClaimStore, DelegatedSession, LogLimits, Modified, NodeRecord, SessionRecord,
     StoreError, modify_claim,
@@ -196,11 +196,6 @@ pub struct AppState {
     /// What wakes the followers of a claim's output when a batch for it is stored (ADR-0045
     /// decision 9, amended 2026-11-20). Starts empty: [`LogWakes::default`].
     pub log_wakes: LogWakes,
-    /// `accept_plain_gateway_identity` (ADR-0053 decision 7): for one release, the two gateway
-    /// routes also answer a peer presenting the listeners' ID, `spiffe://<td>/gateway`, each
-    /// ask a `warn` line. `false` everywhere but an environment in the middle of moving its
-    /// gateways' entries; with it on, the compartment of ADR-0053 is not in force.
-    pub accept_plain_gateway_identity: bool,
     /// Tripwires (ADR-0069, ADR-0070): the mode, what each class does, the limiter of
     /// `POST /v1/me/trip` and the two bounded tables. [`Tripwires::default`] is `off` with
     /// every class at `report`: the trip route answers `501` and `GET /v1/me` carries no traps.
@@ -980,50 +975,28 @@ fn peer_spiffe_id(
 /// authorizer's identity, `spiffe://<td>/gateway/authorizer` (ADR-0053 decision 3, amending
 /// ADR-0028 decision 4 and ADR-0007 decision 2), and nothing else, not even another broker.
 /// The listeners' identity, `spiffe://<td>/gateway`, is a name the sandboxes verify and no
-/// peer of the broker: it is admitted only while `accept_plain_gateway_identity` is on
-/// (ADR-0053 decision 7). Which routes each may use is the handlers' business: the
-/// authorizer reaches its own two routes and nothing a node or a claim reaches.
-pub fn sandbox_authorizer(
-    naming: Naming,
-    accept_plain_gateway_identity: bool,
-) -> mediatore_tls::Authorizer {
+/// peer of the broker: it is never admitted (the transition switch of ADR-0053 decision 7 is
+/// removed). Which routes each may use is the handlers' business: the authorizer reaches its
+/// own two routes and nothing a node or a claim reaches.
+pub fn sandbox_authorizer(naming: Naming) -> mediatore_tls::Authorizer {
     Arc::new(move |id: &mediatore_tls::SpiffeId| {
         let id = id.to_string();
         naming.node_ek_from(&id).is_some()
             || naming.claim_uid_from(&id).is_some()
             || naming.is_gateway_authorizer(&id)
-            || (accept_plain_gateway_identity && naming.is_gateway(&id))
     })
 }
 
 /// The guard of the two gateway routes (ADR-0053 decision 3): the peer must be the gateway
 /// authorizer's identity, exactly. Anything else, the listeners' `spiffe://<td>/gateway`
 /// included, is `403 forbidden`, and the caller runs this before it parses or looks up the
-/// claim, so a refusal says nothing about whether a claim exists. With
-/// `accept_plain_gateway_identity` on (decision 7) the listeners' ID is answered too, and
-/// every such ask is a `warn` line naming the peer, the route and the claim UID asked about,
-/// when the path named one.
+/// claim, so a refusal says nothing about whether a claim exists.
 fn require_gateway_authorizer(
     st: &Shared,
     peer: &str,
     route: &'static str,
-    claim_uid: &str,
 ) -> Result<(), ApiError> {
     if st.naming.is_gateway_authorizer(peer) {
-        return Ok(());
-    }
-    if st.accept_plain_gateway_identity && st.naming.is_gateway(peer) {
-        // The uid is a segment of the request's path: named only when it is one (ADR-0069
-        // decision 12, no line carries what a peer put in a path).
-        let claim_uid = Uuid::parse_str(claim_uid)
-            .map(|u| u.to_string())
-            .unwrap_or_default();
-        tracing::warn!(
-            %peer,
-            route,
-            claim_uid,
-            "a gateway asked under the listeners' identity, accepted because accept_plain_gateway_identity is on: move this gateway's authorizer entry to the authorizer's ID (ADR-0053 decision 7)"
-        );
         return Ok(());
     }
     // ADR-0070: a node or a claim on a gateway route. The answer below is the same either way.
@@ -1707,7 +1680,9 @@ async fn create_sandbox(
         FRONT_DOOR_API.to_owned(),
     )]));
     let created = front.create(sandbox).await?;
-    tracing::info!(subject = %validated.subject.id, pool = %pool_of(req), strategy = %strategy_of(req), sandbox = %name, %namespace, "sandbox created");
+    // The policy the sandbox is under, so an audit reads which policy a member named.
+    let policy = req.policy_ref.as_deref().unwrap_or("-");
+    tracing::info!(subject = %validated.subject.id, pool = %pool_of(req), strategy = %strategy_of(req), sandbox = %name, %namespace, policy = %policy, "sandbox created");
     // ADR-0013 decision 2: the session is parked under the sandbox's UID, sealed with it,
     // before the caller hears back; a failure here undoes the resource. ADR-0035: each
     // delegation the same way, one Secret per audience.
@@ -3377,7 +3352,7 @@ async fn claim_egress(
     Path(uid): Path<String>,
 ) -> Result<Json<ClaimEgress>, ApiError> {
     let peer = peer_spiffe_id(&st, peer.as_ref().map(|e| &e.0), &headers)?;
-    require_gateway_authorizer(&st, &peer, route::GATEWAY_CLAIM, &uid)?;
+    require_gateway_authorizer(&st, &peer, route::GATEWAY_CLAIM)?;
     let uid = Uuid::parse_str(&uid)
         .map_err(|_| ApiError::bad_request("invalid_claim_uid", "claim uid must be a UUID"))?;
     let unknown = || ApiError::not_found("no live claim with this uid");
@@ -3436,7 +3411,7 @@ async fn gateway_decisions(
     Json(batch): Json<GatewayDecisions>,
 ) -> Result<Response, ApiError> {
     let peer = peer_spiffe_id(&st, peer.as_ref().map(|e| &e.0), &headers)?;
-    require_gateway_authorizer(&st, &peer, route::GATEWAY_DECISIONS, "")?;
+    require_gateway_authorizer(&st, &peer, route::GATEWAY_DECISIONS)?;
     batch
         .check()
         .map_err(|why| ApiError::bad_request("invalid_decisions", why))?;
@@ -4083,23 +4058,13 @@ async fn delegated_token(
     let plain: DelegationPlain = serde_json::from_slice(&plain)
         .map_err(|_| ApiError::internal("the delegation envelope is not what was sealed"))?;
     // The expiry that bounds the credential (decision 11): the one sealed with it. No clear
-    // value is read for a format 2 envelope, and one that carries no expiry inside is not
-    // what this broker seals: refused. A format 1 envelope has none inside and keeps the
-    // clear value, as it was issued from before, until its claim ends.
-    let stored_expiry = if held.envelope.format == FORMAT_BARE_UID {
-        held.expires_at
-    } else {
-        Some(
-            plain
-                .expires_at
-                .ok_or_else(|| ApiError::internal("the delegation envelope carries no expiry"))?,
-        )
-    };
+    // value is read, and an envelope that carries no expiry inside is not what this broker
+    // seals: refused. A format 1 envelope, which had none inside, no longer opens.
+    let stored_expiry = plain
+        .expires_at
+        .ok_or_else(|| ApiError::internal("the delegation envelope carries no expiry"))?;
     let now = Timestamp::now();
-    let mut expires_at = now + d.ttl;
-    if let Some(e) = stored_expiry {
-        expires_at = expires_at.min(e);
-    }
+    let mut expires_at = (now + d.ttl).min(stored_expiry);
     if let Some(e) = rec.expires_at {
         expires_at = expires_at.min(e);
     }
@@ -4185,7 +4150,7 @@ async fn gateway_credential(
     Json(req): Json<GatewayCredentialRequest>,
 ) -> Result<Json<GatewayCredential>, ApiError> {
     let peer = peer_spiffe_id(&st, peer.as_ref().map(|e| &e.0), &headers)?;
-    require_gateway_authorizer(&st, &peer, route::GATEWAY_CREDENTIAL, &uid)?;
+    require_gateway_authorizer(&st, &peer, route::GATEWAY_CREDENTIAL)?;
     let claim_uid = Uuid::parse_str(&uid)
         .map_err(|_| ApiError::bad_request("invalid_claim_uid", "claim uid must be a UUID"))?;
     let unknown = || ApiError::not_found("no live claim with this uid");
@@ -4508,7 +4473,6 @@ mod tests {
             logs: None,
             log_limiter: Limiter::per_second(2),
             log_wakes: LogWakes::default(),
-            accept_plain_gateway_identity: false,
             scopes: std::collections::BTreeMap::new(),
         }
     }
@@ -5136,7 +5100,7 @@ mod tests {
         // ADR-0053 decision 3, the outer refusal: the handshake's list.
         let n = naming();
         let id = |s: &str| mediatore_tls::SpiffeId::new(s).expect("a SPIFFE ID");
-        let strict = sandbox_authorizer(n.clone(), false);
+        let strict = sandbox_authorizer(n.clone());
         assert!(strict(&id(&n.gateway_authorizer_id())));
         assert!(strict(&id(&n.node_id("ekhash"))));
         assert!(strict(&id(&n.claim_id(Uuid::new_v4()))));
@@ -5149,57 +5113,6 @@ mod tests {
         ] {
             assert!(!strict(&id(&stranger)), "{stranger}");
         }
-        // Decision 7: the switch widens the list by the listeners' ID and by nothing else.
-        let lenient = sandbox_authorizer(n.clone(), true);
-        assert!(lenient(&id(&n.gateway_id())));
-        assert!(lenient(&id(&n.gateway_authorizer_id())));
-        assert!(!lenient(&id(&n.broker_id())));
-        assert!(!lenient(&id(&format!("spiffe://{TD}/gateway/extra"))));
-    }
-
-    #[tokio::test]
-    async fn the_transition_switch_is_off_by_default_and_when_on_admits_the_plain_identity_with_a_warning()
-     {
-        capture_logs();
-        assert!(
-            !placed_state().accept_plain_gateway_identity,
-            "off unless a test turns it on"
-        );
-        let mut st = placed_state();
-        st.accept_plain_gateway_identity = true;
-        let st: Shared = Arc::new(st);
-        let rec = stored(&st, claim(&["anthropic"], None)).await;
-        let plain = naming().gateway_id();
-        let (status, _, text) = ask_egress(&st, rec.uid, &plain).await;
-        assert_eq!(status, StatusCode::OK, "egress under the switch: {text}");
-        let (status, _, _) = ask(&st, rec.uid, Some(&plain), "anthropic").await;
-        assert_eq!(status, StatusCode::OK, "credential under the switch");
-        let logs = captured();
-        let warned: Vec<&str> = logs
-            .lines()
-            .filter(|l| l.contains("WARN") && l.contains("accept_plain_gateway_identity"))
-            .collect();
-        assert_eq!(warned.len(), 2, "one warning per ask: {logs}");
-        let uid_text = rec.uid.to_string();
-        for (line, route) in warned.iter().zip([
-            "GET /v1/gateway/claims/{uid}",
-            "POST /v1/gateway/claims/{uid}/credential",
-        ]) {
-            for needle in [plain.as_str(), route, uid_text.as_str()] {
-                assert!(line.contains(needle), "{needle} in {line}");
-            }
-        }
-        assert!(!logs.contains(SECRET_VALUE), "no credential in a log line");
-        // The authorizer's own asks are not warnings, and the switch admits nothing else.
-        capture_logs();
-        let (status, _, _) = ask_egress(&st, rec.uid, &gateway_peer()).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(
-            !captured().contains("accept_plain_gateway_identity"),
-            "the authorizer's ask is no warning"
-        );
-        let (status, _, _) = ask_egress(&st, rec.uid, &naming().claim_id(rec.uid)).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "a claim is still no gateway");
     }
 
     #[tokio::test]
@@ -7572,6 +7485,32 @@ mod tests {
                 assert_eq!(b.front.all().len(), 1, "inside both bounds");
             }
         }
+    }
+
+    /// The line a create writes names the policy the sandbox is under, and `-` for none.
+    #[tokio::test]
+    async fn the_sandbox_created_line_names_the_policy() {
+        use mediatore_claims::policy::EgressMode;
+        let conformance = mediatore_testkit::policy::fresh_bundle(Timestamp::now(), 1).payload;
+        let policy = conformance.content.policy.name.clone();
+        let (pe, _) = bundle_for(&[], EgressMode::Shadow).await;
+        let mut b = broker(Namespaces::Single("sandboxes".into()), false).await;
+        Arc::get_mut(&mut b.st)
+            .expect("the state is not shared yet")
+            .policy_egress = Some(PolicyEgress {
+            audiences: EgressMode::Enforce,
+            ..pe
+        });
+        capture_logs();
+        let ttl = conformance.content.lease.max_duration_seconds.min(60);
+        let (status, _, text) = create_for(&b, ttl, Some(&policy)).await;
+        assert_eq!(status, StatusCode::CREATED, "{text}");
+        let logs = captured();
+        let line = logs
+            .lines()
+            .find(|l| l.contains("sandbox created"))
+            .unwrap_or_else(|| panic!("no sandbox created line: {logs}"));
+        assert!(line.contains(&format!("policy={policy}")), "{line}");
     }
 
     #[tokio::test]

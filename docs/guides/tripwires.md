@@ -419,7 +419,7 @@ start.
 
 | Class | Kind | Scope | May trip | Default | Means | Look at |
 | --- | --- | --- | --- | --- | --- | --- |
-| `identity_shape` | `protocol` | none | no | `report` | a valid SVID of the trust domain in none of the shapes the sandbox listener admits was presented at the handshake (the listeners' `spiffe://<td>/gateway` included, while `accept_plain_gateway_identity` is off) | the peer's SPIFFE ID in the line; the SPIRE entries that could issue it |
+| `identity_shape` | `protocol` | none | no | `report` | a valid SVID of the trust domain in none of the shapes the sandbox listener admits was presented at the handshake (the listeners' `spiffe://<td>/gateway` included) | the peer's SPIFFE ID in the line; the SPIRE entries that could issue it |
 | `foreign_route` | `protocol` | claim, node or authorizer | yes | `report` | an admitted identity called a route of another kind: a claim on a node or gateway route, a node on `POST /v1/token` or a gateway route, the authorizer on anything but its own | the peer and the route template; for a claim, which process holds its SVID |
 | `unknown_route` | `protocol` | claim, node or authorizer | yes | `report` | a request on the sandbox listener for a path the router does not serve | first, version skew: a guest newer than the broker |
 | `no_record` | `protocol` | none | no | `report` | a claim identity whose uid has no record at all, or a node whose EK hash is not registered, on any route but `POST /v1/nodes` | the runbook below: it has honest sources |

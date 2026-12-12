@@ -231,6 +231,24 @@ Delete the local files afterwards. With the transit sealer ([the store](the-stor
 the sealing Secret is not needed; with Entra ([the Entra path](the-entra-path.md)) a
 third Secret holds the client credential.
 
+**Rotating the two keys.** Neither rotation is an outage when done in this order.
+
+- *The STS key.* Save the JWKS the broker serves now (`curl -s https://<broker>/.well-known/jwks.json > previous.json`),
+  add `previous.json` to the `mediatore-sts` Secret beside a new `sts.pem`, give `sts.kid` a new
+  value and set `sts.previous_jwks_file` to the mounted `previous.json`, then roll the broker.
+  Every replica then publishes the new key first and the old one after it, and signs with the new
+  one alone, so a token minted under the old key verifies until it expires and replicas that roll
+  one at a time publish a set that covers both. Remove `previous_jwks_file` after the longest
+  audience `max_ttl` has passed. The file holds public keys only: a key with private members
+  stops the start.
+- *The local sealing key.* Add the new key to the `mediatore-sealing` Secret under another file
+  name, point `store.sealing.key_file` at it and list the old file under
+  `store.sealing.previous_key_files`, then roll the broker. What the old key sealed still opens;
+  everything sealed from then on is under the new key. Remove the old file after the longest
+  claim lifetime. The local sealer is the homelab shape: one static key, held in the broker's own
+  namespace beside the envelopes it seals. Where the store holds many claims for long, use the
+  transit sealer, whose key OpenBao derives per claim and rotates by version.
+
 An audience served from a credential you hold (`via: secret`, [more details here](../adr/0032-operator-held-credentials-as-an-audience-backend.md):
 an API key the upstream issued you, Anthropic's for Claude from inside the sandbox) is one
 more Secret, one key per file, mounted read-only where `audiences[].secret_file` points,
@@ -1263,12 +1281,11 @@ ID. The broker, the entries and the image cannot change at one instant, so the o
 
 1. *The broker.* The release that carries the authorizer's own identity answers the authorizer's ID alone. Where
    the entries are changed in the same window as the broker, go to step 2 and accept that
-   tunnels are refused for the minutes in between. Where they are another team's change on
-   another day, set `accept_plain_gateway_identity: true` in the broker's config first: the
-   handshake and the two gateway routes then accept either ID, the broker says so at start,
-   and every ask under the old one is a `warn` line naming the peer, the route and the claim
-   UID. With the key on, the separation between a gateway's listeners and its authorizer is
-   not in force.
+   tunnels are refused for the minutes in between. The transition key
+   `accept_plain_gateway_identity` that let the broker answer either ID for one release is
+   removed: a broker configuration that still carries it, `true` or `false`, refuses the start
+   as an unknown field, so delete the line before the upgrade, and move every gateway's entry
+   before the broker.
 2. *The entries and the image, one gateway VM at a time.* Replace that VM's
    `gateway-NN-mediatore-gateway` entry with `gateway-NN-authorizer` (delete the old object:
    the old image takes whichever SVID the agent hands it first, so never leave a user with

@@ -311,7 +311,6 @@ impl Harness {
             logs,
             log_limiter: Limiter::per_second(2),
             log_wakes: mediatore_api::LogWakes::default(),
-            accept_plain_gateway_identity: false,
             scopes,
             store: MemoryStore::shared(),
             spire: entries.clone(),

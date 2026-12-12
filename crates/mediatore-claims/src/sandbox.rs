@@ -1599,8 +1599,8 @@ impl Watcher {
     /// pass, so the refusal is made here, before anything is consumed: no record is written,
     /// the parked session is not taken, the owned claim is deleted if there is one, and the
     /// sandbox is `Failed`. Settled after that: a pass that finds no claim deletes nothing
-    /// and patches nothing. A record from before the ADR (neither field) and the sandbox's
-    /// own are not refused.
+    /// and patches nothing. The sandbox's own record is not refused; one that names nothing
+    /// (written before the ADR) is.
     async fn refuse_foreign_record(
         &self,
         sb: &AgentSandbox,
@@ -3572,10 +3572,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn half_a_binding_is_a_foreign_record_too() {
-        // The sandbox's own UID with no namespace, and its own namespace with no UID: a
-        // missing field is never a match.
-        for (sandbox_uid, namespace) in [(Some(SB_UID), None), (None, Some("sandboxes"))] {
+    async fn half_a_binding_or_none_is_a_foreign_record_too() {
+        // The sandbox's own UID with no namespace, its own namespace with no UID, and neither
+        // (a record from before the binding, no longer read): a missing field is never a
+        // match.
+        for (sandbox_uid, namespace) in [
+            (Some(SB_UID), None),
+            (None, Some("sandboxes")),
+            (None, None),
+        ] {
             let r = rig(cfg());
             r.store.put_session(parked_session()).await.unwrap();
             let sb = sandbox_carrying(record_naming(Uuid::new_v4(), sandbox_uid, namespace));
@@ -3591,9 +3596,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_record_from_before_the_binding_and_the_sandboxes_own_reconcile_as_before() {
-        // The sandbox's own record, then one written before the ADR: neither field.
-        for (sandbox_uid, namespace) in [(Some(SB_UID), Some("sandboxes")), (None, None)] {
+    async fn the_sandboxes_own_record_reconciles_as_before() {
+        // The sandbox's own record: both fields name it.
+        {
+            let (sandbox_uid, namespace) = (Some(SB_UID), Some("sandboxes"));
             let r = rig(cfg());
             r.store.put_session(parked_session()).await.unwrap();
             let bare = sandbox(true, false);
