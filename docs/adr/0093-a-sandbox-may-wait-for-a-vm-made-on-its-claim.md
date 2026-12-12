@@ -105,6 +105,10 @@ mediatore; banlieue's decision answers its own.
 
 ## Open questions
 
+Questions 1 and 2 are answered by [ADR-0100](0100-bounds-on-what-one-caller-can-make-the-broker-do.md):
+a claim `Pending` past its pool's timeout is released (decision 10), and a subject's live
+sandboxes are capped in mediatore's admission (decision 9).
+
 1. Does anything on the claim path time out on `Pending` or on the guest's attach (the watcher,
    the x509pop node entry, the guest's registration) in a way a sub-two-second boot or a slower
    cold boot would break? To be read from the code and tested before this ADR is Accepted.

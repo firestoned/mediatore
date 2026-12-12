@@ -127,7 +127,13 @@ pub(crate) async fn end_claim_traced(
         }
     };
     let release = span.child("mediatore.trip.release");
-    if let Err(e) = reconciler(st).release(claim_uid).await {
+    if let Err(e) = reconciler(st)
+        .release(
+            claim_uid,
+            mediatore_claims::Release::new("tripped", "guest"),
+        )
+        .await
+    {
         release.failed();
         tracing::error!(%claim_uid, error = %e, "release after a trip failed; the claim is not released");
         return Err(ApiError::internal("the claim could not be released"));

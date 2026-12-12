@@ -16,6 +16,7 @@ use mediatore_proto::{
 use mediatore_store::LogLimits;
 use mediatore_store::seal::TransitConfig;
 use mediatore_sts::{SubjectPrefixError, SubjectPrefixes};
+use mediatore_telemetry::{PostureControl, PostureMode};
 use serde::Deserialize;
 
 /// What an audience is for (ADR-0063 decision 2).
@@ -598,6 +599,22 @@ pub struct SandboxesSection {
     /// or more ([`Config::declarative_issuers`]). `[]` closes the declarative path.
     #[serde(default)]
     pub declarative_issuers: Option<Vec<String>>,
+    /// The live sandboxes (`Pending` and `Bound`) one issuer-qualified subject may hold at once,
+    /// counted in every namespace, through either front door (ADR-0100). Positive. Default
+    /// `10`. A namespace may set its own value, and one for `ServiceAccount` subjects
+    /// ([`NamespaceEntry`]). A soft cap: see ADR-0100 for the overshoot.
+    #[serde(default = "default_max_live_per_subject")]
+    pub max_live_per_subject: u32,
+    /// How long a claim may stay `Pending`, in seconds from its creation, before the broker
+    /// releases it and fails its sandbox with `PendingTimeout` (ADR-0100). Positive and below
+    /// `max_ttl_seconds`. Default `600`. A pool may set its own (`pools`). A claim never waits
+    /// longer than its own `ttlSeconds`, whichever value applies.
+    #[serde(default = "default_pending_timeout_secs")]
+    pub pending_timeout_secs: u32,
+    /// Per pool, as `<namespace>/<pool>`: what a pool sets for itself (ADR-0100). A claim that
+    /// selects its pool by label takes the default until a pool is chosen.
+    #[serde(default)]
+    pub pools: Option<std::collections::BTreeMap<String, PoolEntry>>,
 }
 
 impl Default for SandboxesSection {
@@ -607,8 +624,28 @@ impl Default for SandboxesSection {
             namespaces: None,
             max_ttl_seconds: default_max_ttl_seconds(),
             declarative_issuers: None,
+            max_live_per_subject: default_max_live_per_subject(),
+            pending_timeout_secs: default_pending_timeout_secs(),
+            pools: None,
         }
     }
+}
+
+fn default_max_live_per_subject() -> u32 {
+    mediatore_claims::limits::DEFAULT_MAX_LIVE_PER_SUBJECT
+}
+
+fn default_pending_timeout_secs() -> u32 {
+    mediatore_claims::limits::DEFAULT_PENDING_TIMEOUT_SECS
+}
+
+/// One pool of `sandboxes.pools` (ADR-0100). A typo in the field is a start error.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoolEntry {
+    /// This pool's `pending_timeout_secs`: a pool that boots in a second may set `60`, one that
+    /// clones a VM in minutes more than the default. Positive and below `max_ttl_seconds`.
+    pub pending_timeout_secs: u32,
 }
 
 fn default_max_ttl_seconds() -> u32 {
@@ -628,6 +665,15 @@ pub struct NamespaceEntry {
     /// optional and read as that issuer.
     #[serde(default)]
     pub issuers: Option<Vec<String>>,
+    /// This namespace's `sandboxes.max_live_per_subject` for a person (ADR-0100). Not written:
+    /// the section's value. Positive.
+    #[serde(default)]
+    pub max_live_per_subject: Option<u32>,
+    /// This namespace's cap for a `ServiceAccount` subject (`system:serviceaccount:...`), such as
+    /// one CI identity creating sandboxes for a team (ADR-0100). Not written: the namespace's
+    /// `max_live_per_subject`, then the section's. Positive.
+    #[serde(default)]
+    pub max_live_per_service_account: Option<u32>,
 }
 
 fn default_sandbox_namespace() -> String {
@@ -731,6 +777,95 @@ impl SandboxesSection {
     /// ADR-0008 decision 9 (amended 2026-11-26), which zero would turn into "no claim at all";
     /// the issuers of each entry (ADR-0074) and the declarative issuers (ADR-0072), against
     /// the configured `issuers[].url`.
+    /// ADR-0100: the per-subject caps are positive, and every pending timeout is positive and
+    /// below `max_ttl_seconds`, the longest deadline a claim may have; a pool key is
+    /// `<namespace>/<pool>`.
+    fn validate_load_bounds(&self) -> anyhow::Result<()> {
+        if self.max_live_per_subject == 0 {
+            anyhow::bail!(
+                "sandboxes.max_live_per_subject must be positive: the live sandboxes one subject may hold (default {}, ADR-0100)",
+                default_max_live_per_subject()
+            );
+        }
+        for (ns, entry) in self.namespaces.iter().flatten() {
+            for (key, value) in [
+                ("max_live_per_subject", entry.max_live_per_subject),
+                (
+                    "max_live_per_service_account",
+                    entry.max_live_per_service_account,
+                ),
+            ] {
+                if value == Some(0) {
+                    anyhow::bail!(
+                        "sandboxes.namespaces.{ns}.{key} must be positive; leave it out for the section's value (ADR-0100)"
+                    );
+                }
+            }
+        }
+        let max = self.max_ttl_seconds;
+        let check = |at: &str, secs: u32| {
+            if secs == 0 || secs >= max {
+                anyhow::bail!(
+                    "{at} is {secs}: a pending timeout must be positive and below sandboxes.max_ttl_seconds ({max}), the longest deadline a claim may have (ADR-0100)"
+                );
+            }
+            Ok(())
+        };
+        check("sandboxes.pending_timeout_secs", self.pending_timeout_secs)?;
+        for (key, pool) in self.pools.iter().flatten() {
+            let well_formed = key.split_once('/').is_some_and(|(ns, name)| {
+                mediatore_proto::is_dns_label(ns) && mediatore_proto::is_dns_label(name)
+            });
+            if !well_formed {
+                anyhow::bail!(
+                    "sandboxes.pools: key {key:?} is not <namespace>/<pool>, each an RFC 1123 label (ADR-0100)"
+                );
+            }
+            check(
+                &format!("sandboxes.pools.{key}.pending_timeout_secs"),
+                pool.pending_timeout_secs,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The per-subject caps as the reconciler applies them (ADR-0100).
+    #[must_use]
+    pub fn subject_caps(&self) -> mediatore_claims::limits::SubjectCaps {
+        mediatore_claims::limits::SubjectCaps {
+            default: self.max_live_per_subject,
+            namespaces: self
+                .namespaces
+                .iter()
+                .flatten()
+                .map(|(ns, e)| {
+                    (
+                        ns.clone(),
+                        mediatore_claims::limits::NamespaceCaps {
+                            per_subject: e.max_live_per_subject,
+                            per_service_account: e.max_live_per_service_account,
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// The pending timeouts as the reconciler applies them (ADR-0100).
+    #[must_use]
+    pub fn pending_timeouts(&self) -> mediatore_claims::limits::PendingTimeouts {
+        let secs = |s: u32| std::time::Duration::from_secs(u64::from(s));
+        mediatore_claims::limits::PendingTimeouts {
+            default: secs(self.pending_timeout_secs),
+            pools: self
+                .pools
+                .iter()
+                .flatten()
+                .map(|(k, p)| (k.clone(), secs(p.pending_timeout_secs)))
+                .collect(),
+        }
+    }
+
     fn validate(&self, issuers: &[String]) -> anyhow::Result<()> {
         self.validate_declarative_issuers(issuers)?;
         if self.max_ttl_seconds == 0 {
@@ -739,6 +874,7 @@ impl SandboxesSection {
                 default_max_ttl_seconds()
             );
         }
+        self.validate_load_bounds()?;
         let Some(map) = &self.namespaces else {
             if self.single_namespace().trim().is_empty() {
                 anyhow::bail!("sandboxes.namespace must not be empty");
@@ -783,6 +919,53 @@ impl SandboxesSection {
         }
         Ok(())
     }
+}
+
+/// One switch that weakens a control (ADR-0100 decision 7): its name in this file, its value
+/// (or the issuer or audience it is set on), and what is not in force because of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Weakening {
+    /// The setting, as this file spells it.
+    pub switch: &'static str,
+    /// Its value, or the issuer or audience it is set on.
+    pub value: String,
+    /// What is not in force.
+    pub effect: &'static str,
+}
+
+impl Weakening {
+    fn new(switch: &'static str, value: impl Into<String>, effect: &'static str) -> Self {
+        Self {
+            switch,
+            value: value.into(),
+            effect,
+        }
+    }
+}
+
+/// One `warn` line per weakening switch, the same fields every time so that a log query can
+/// alert on any of them (ADR-0100 decision 7).
+pub fn log_weakened(weakened: &[Weakening]) {
+    for w in weakened {
+        tracing::warn!(
+            switch = w.switch,
+            value = %w.value,
+            effect = w.effect,
+            "posture: a control is weakened by configuration"
+        );
+    }
+}
+
+/// The posture once, at start (ADR-0100, amending ADR-0086): one `info` line,
+/// `posture at start`, with one field per control and its mode, the same pairs the
+/// `mediatore.posture` gauge exports.
+pub fn log_posture(posture: &[(PostureControl, PostureMode)]) {
+    let pairs = posture
+        .iter()
+        .map(|(c, m)| format!("{}={}", c.as_str(), m.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    tracing::info!(posture = %pairs, "posture at start");
 }
 
 /// notaio's policy bundles, read, verified and compared with each sandbox in shadow
@@ -2495,6 +2678,153 @@ impl Config {
         Ok(())
     }
 
+    /// Every switch of this configuration that turns a control off, or leaves it recording
+    /// without acting (ADR-0100 decision 7), in a fixed order. Empty when every control this
+    /// file governs is in force.
+    #[must_use]
+    pub fn weakened(&self) -> Vec<Weakening> {
+        use mediatore_claims::policy::EgressMode;
+        let mut out = Vec::new();
+        if self.dev_mode {
+            out.push(Weakening::new(
+                "dev_mode",
+                "true",
+                "the peer identity is read from a header and the store is in memory",
+            ));
+        }
+        for issuer in self.issuers.iter().filter(|i| i.allow_any_authenticated) {
+            out.push(Weakening::new(
+                "issuers[].allow_any_authenticated",
+                issuer.url.as_str(),
+                "any person this issuer authenticates may request a sandbox, whatever their groups",
+            ));
+        }
+        if let Some(p) = &self.policy {
+            if p.signatures == mediatore_policy::SignatureRequirement::Any {
+                out.push(Weakening::new(
+                    "policy.signatures",
+                    "any",
+                    "one valid signature admits a bundle; hybrid requires both (ADR-0085)",
+                ));
+            }
+            for (switch, mode, what) in [
+                (
+                    "policy.egress",
+                    p.egress,
+                    "a bundle's direct egress is logged, not served (ADR-0030)",
+                ),
+                (
+                    "policy.audiences",
+                    p.audiences,
+                    "a claim outside its bundle's grant is logged, not refused (ADR-0053)",
+                ),
+                (
+                    "policy.follow",
+                    p.follow,
+                    "a running claim outside a newer bundle is recorded, not refused (ADR-0061)",
+                ),
+            ] {
+                if mode != EgressMode::Enforce {
+                    out.push(Weakening::new(switch, mode.as_str(), what));
+                }
+            }
+            if p.traps != TrapsMode::Enforce {
+                out.push(Weakening::new(
+                    "policy.traps",
+                    p.traps.as_str(),
+                    "a trap that is used ends nothing (ADR-0069)",
+                ));
+            }
+        }
+        for a in self
+            .audiences
+            .iter()
+            .filter(|a| a.traps_body == TrapsBody::Skip)
+        {
+            out.push(Weakening::new(
+                "audiences[].traps_body",
+                a.name.as_str(),
+                "request bodies to this audience are not matched against traps",
+            ));
+        }
+        out
+    }
+
+    /// The mode of every control the `mediatore.posture` gauge reports (ADR-0100, amending
+    /// ADR-0086), in [`PostureControl::ALL`]'s order: what [`Self::weakened`] names one switch at
+    /// a time, as one closed pair per control. Without a `policy` section the `policy.*` controls
+    /// and the traps are `off`.
+    #[must_use]
+    pub fn posture(&self) -> Vec<(PostureControl, PostureMode)> {
+        use mediatore_claims::policy::EgressMode;
+        let of_egress = |m: EgressMode| match m {
+            EgressMode::Shadow => PostureMode::Shadow,
+            EgressMode::Enforce => PostureMode::Enforce,
+        };
+        let policy = self.policy.as_ref();
+        let on_off = |weak: bool| {
+            if weak {
+                PostureMode::Off
+            } else {
+                PostureMode::Enforce
+            }
+        };
+        let hybrid_only = self
+            .issuers
+            .iter()
+            .map(|i| i.key_exchange)
+            .chain(self.audiences.iter().map(|a| a.key_exchange))
+            .all(|k| k == mediatore_proto::tls::KeyExchange::HybridOnly);
+        PostureControl::ALL
+            .into_iter()
+            .map(|control| {
+                let mode = match control {
+                    PostureControl::PolicyEgress => {
+                        policy.map_or(PostureMode::Off, |p| of_egress(p.egress))
+                    }
+                    PostureControl::PolicyAudiences => {
+                        policy.map_or(PostureMode::Off, |p| of_egress(p.audiences))
+                    }
+                    PostureControl::PolicyFollow => {
+                        policy.map_or(PostureMode::Off, |p| of_egress(p.follow))
+                    }
+                    PostureControl::PolicySignatures => policy.map_or(PostureMode::Off, |p| {
+                        if p.signatures == mediatore_policy::SignatureRequirement::Any {
+                            PostureMode::Enforce
+                        } else {
+                            PostureMode::Hybrid
+                        }
+                    }),
+                    PostureControl::Traps => policy.map_or(PostureMode::Off, |p| match p.traps {
+                        TrapsMode::Off => PostureMode::Off,
+                        TrapsMode::Shadow => PostureMode::Shadow,
+                        TrapsMode::Enforce => PostureMode::Enforce,
+                    }),
+                    PostureControl::TrapsBody => on_off(
+                        self.audiences
+                            .iter()
+                            .any(|a| a.traps_body == TrapsBody::Skip),
+                    ),
+                    PostureControl::KeyExchange => {
+                        if hybrid_only {
+                            PostureMode::Enforce
+                        } else {
+                            PostureMode::Hybrid
+                        }
+                    }
+                    // ADR-0053 decision 7: the transition switch is gone, so the
+                    // authorizer's compartment is always in force.
+                    PostureControl::GatewayCompartment => PostureMode::Enforce,
+                    PostureControl::GroupGate => {
+                        on_off(self.issuers.iter().any(|i| i.allow_any_authenticated))
+                    }
+                    PostureControl::PeerIdentity => on_off(self.dev_mode),
+                };
+                (control, mode)
+            })
+            .collect()
+    }
+
     /// The startup lines (ADR-0046 decisions 14 and 18): one per issuer with its gate form,
     /// and the namespaces in force with their group values. Values are configuration, never a
     /// token.
@@ -2577,6 +2907,11 @@ impl Config {
         self.log_declarative_issuers();
         self.log_policy_sources();
         self.log_tripwires();
+        // ADR-0100 decision 7: the posture once, as the gauge reports it, then each switch that
+        // weakens a control as a `warn` line, last, and again every hour while the broker runs
+        // (`log_weakened`).
+        log_posture(&self.posture());
+        log_weakened(&self.weakened());
     }
 
     /// ADR-0072 decision 6: what an `AgentSandbox` created through the Kubernetes API may name
@@ -4137,6 +4472,155 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
         )
     }
 
+    /// ADR-0100 decision 7: every weakening switch is named, one entry each, and a
+    /// configuration with every control in force names none.
+    #[test]
+    fn each_weakening_switch_is_named_and_a_configuration_in_force_names_none() {
+        use mediatore_claims::policy::EgressMode;
+        let (ed, ml) = hybrid_conformance_keys();
+        let keys = format!(
+            "[{{ id: \"notaio:v1\", public_key: \"{ed}\" }}, {{ id: \"notaio-mldsa:v1\", algorithm: ml-dsa-65, public_key: \"{ml}\" }}]"
+        );
+        let mut cfg = with_policy(&format!(
+            "policy: {{ trusted_keys: {keys}, egress: enforce, audiences: enforce, follow: enforce }}\n"
+        ))
+        .unwrap();
+        cfg.dev_mode = false;
+        cfg.policy.as_mut().unwrap().traps = TrapsMode::Enforce;
+        assert_eq!(cfg.weakened(), vec![], "every control in force");
+
+        let switches = |c: &Config| c.weakened().iter().map(|w| w.switch).collect::<Vec<_>>();
+        let mut c = cfg.clone();
+        c.dev_mode = true;
+        assert_eq!(switches(&c), ["dev_mode"]);
+        let mut c = cfg.clone();
+        c.policy.as_mut().unwrap().signatures = mediatore_policy::SignatureRequirement::Any;
+        assert_eq!(switches(&c), ["policy.signatures"]);
+        for (i, name) in ["policy.egress", "policy.audiences", "policy.follow"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut c = cfg.clone();
+            let p = c.policy.as_mut().unwrap();
+            *[&mut p.egress, &mut p.audiences, &mut p.follow][i] = EgressMode::Shadow;
+            let named = c.weakened();
+            assert_eq!(named.len(), 1);
+            assert_eq!((named[0].switch, named[0].value.as_str()), (name, "shadow"));
+        }
+        for mode in [TrapsMode::Off, TrapsMode::Shadow] {
+            let mut c = cfg.clone();
+            c.policy.as_mut().unwrap().traps = mode;
+            assert_eq!(switches(&c), ["policy.traps"]);
+        }
+
+        // An issuer with no group gate, and an audience whose bodies are not matched.
+        let gateless = Config::parse(&issuer_cfg("    allow_any_authenticated: true\n")).unwrap();
+        let named = gateless.weakened();
+        assert!(
+            named
+                .iter()
+                .any(|w| w.switch == "issuers[].allow_any_authenticated"
+                    && w.value == "https://idp.example.com"),
+            "{named:?}"
+        );
+        let skip = Config::parse(
+            "trust_domain: sandbox.test\nissuers: []\nlisten: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }\ndev_mode: true\naudiences:\n  - { name: model, via: none, egress: [\"model.example:443\"], traps_body: skip }\n",
+        )
+        .unwrap();
+        assert!(
+            skip.weakened()
+                .iter()
+                .any(|w| w.switch == "audiences[].traps_body" && w.value == "model")
+        );
+    }
+
+    /// ADR-0100, amending ADR-0086: one mode per control, every control once, read off the
+    /// same switches as the weakening lines; and the posture said once at start.
+    #[test]
+    fn the_posture_names_every_control_once_with_the_mode_its_switch_sets() {
+        use mediatore_claims::policy::EgressMode;
+        let (ed, ml) = hybrid_conformance_keys();
+        let keys = format!(
+            "[{{ id: \"notaio:v1\", public_key: \"{ed}\" }}, {{ id: \"notaio-mldsa:v1\", algorithm: ml-dsa-65, public_key: \"{ml}\" }}]"
+        );
+        let mut cfg = with_policy(&format!(
+            "policy: {{ trusted_keys: {keys}, egress: enforce, audiences: shadow, follow: enforce }}\n"
+        ))
+        .unwrap();
+        cfg.dev_mode = false;
+        cfg.policy.as_mut().unwrap().traps = TrapsMode::Shadow;
+        let posture = cfg.posture();
+        let controls: Vec<_> = posture.iter().map(|(c, _)| *c).collect();
+        assert_eq!(
+            controls,
+            PostureControl::ALL.to_vec(),
+            "every control, once"
+        );
+        let mode = |p: &[(PostureControl, PostureMode)], c| {
+            p.iter().find(|(x, _)| *x == c).map(|(_, m)| *m).unwrap()
+        };
+        assert_eq!(
+            mode(&posture, PostureControl::PolicyEgress),
+            PostureMode::Enforce
+        );
+        assert_eq!(
+            mode(&posture, PostureControl::PolicyAudiences),
+            PostureMode::Shadow
+        );
+        assert_eq!(mode(&posture, PostureControl::Traps), PostureMode::Shadow);
+        assert_eq!(
+            mode(&posture, PostureControl::PolicySignatures),
+            PostureMode::Hybrid
+        );
+        assert_eq!(
+            mode(&posture, PostureControl::PeerIdentity),
+            PostureMode::Enforce
+        );
+        assert_eq!(
+            mode(&posture, PostureControl::GatewayCompartment),
+            PostureMode::Enforce
+        );
+        let mut weak = cfg.clone();
+        weak.dev_mode = true;
+        weak.policy.as_mut().unwrap().signatures = mediatore_policy::SignatureRequirement::Any;
+        weak.policy.as_mut().unwrap().follow = EgressMode::Shadow;
+        let p = weak.posture();
+        assert_eq!(mode(&p, PostureControl::PeerIdentity), PostureMode::Off);
+        assert_eq!(
+            mode(&p, PostureControl::GatewayCompartment),
+            PostureMode::Enforce
+        );
+        assert_eq!(
+            mode(&p, PostureControl::PolicySignatures),
+            PostureMode::Enforce
+        );
+        assert_eq!(mode(&p, PostureControl::PolicyFollow), PostureMode::Shadow);
+        let mut none = cfg.clone();
+        none.policy = None;
+        let p = none.posture();
+        for c in [
+            PostureControl::PolicyEgress,
+            PostureControl::PolicyAudiences,
+            PostureControl::PolicyFollow,
+            PostureControl::PolicySignatures,
+            PostureControl::Traps,
+        ] {
+            assert_eq!(
+                mode(&p, c),
+                PostureMode::Off,
+                "{c:?} without a policy section"
+            );
+        }
+        // Said once at start, the same pairs.
+        let logs = startup_log(&cfg);
+        let lines: Vec<&str> = logs
+            .lines()
+            .filter(|l| l.contains("posture at start"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{logs}");
+        assert!(lines[0].contains("policy_audiences=shadow") && lines[0].contains("traps=shadow"));
+    }
+
     /// ADR-0085: an algorithm per key (Ed25519 when left out) and `signatures`, `hybrid` by
     /// default since notaio v0.13.0 made `Hybrid` its own default.
     #[test]
@@ -4597,6 +5081,54 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
         assert_eq!(m.len(), 2);
         assert_eq!(m["team-a"].groups, ["APP_EXAMPLE_TEAM_A_USER"]);
         assert_eq!(m["infra"].groups.len(), 2);
+    }
+
+    /// ADR-0100: the per-subject cap and the pending timeout, their defaults, a namespace's and
+    /// a pool's own values, and the refusals at start.
+    #[test]
+    fn the_subject_cap_and_the_pending_timeout_have_defaults_overrides_and_bounds() {
+        let cfg = with("").unwrap();
+        assert_eq!(cfg.sandboxes.max_live_per_subject, 10);
+        assert_eq!(cfg.sandboxes.pending_timeout_secs, 600);
+        assert_eq!(cfg.sandboxes.pending_timeouts().default.as_secs(), 600);
+
+        let cfg = with("sandboxes:\n  pending_timeout_secs: 300\n  pools:\n    team-a/fast: { pending_timeout_secs: 60 }\n  namespaces:\n    team-a: { groups: [TEAM_A] }\n    ci: { groups: [CI], max_live_per_subject: 3, max_live_per_service_account: 200 }\n").unwrap();
+        let caps = cfg.sandboxes.subject_caps();
+        assert_eq!(caps.cap_for("ci", "system:serviceaccount:ci:builder"), 200);
+        assert_eq!(caps.cap_for("ci", "octocat"), 3);
+        assert_eq!(caps.cap_for("team-a", "octocat"), 10);
+        let t = cfg.sandboxes.pending_timeouts();
+        assert_eq!(t.for_pool("team-a", Some("fast")).as_secs(), 60);
+        assert_eq!(t.for_pool("team-a", Some("slow")).as_secs(), 300);
+
+        // A timeout at or past the claim's longest deadline, or zero, is refused.
+        let err = refused("sandboxes: { max_ttl_seconds: 600, pending_timeout_secs: 600 }\n");
+        assert!(
+            err.contains("sandboxes.pending_timeout_secs") && err.contains("max_ttl_seconds (600)"),
+            "{err}"
+        );
+        let err = refused("sandboxes: { pending_timeout_secs: 0 }\n");
+        assert!(err.contains("must be positive"), "{err}");
+        let err = refused(
+            "sandboxes:\n  max_ttl_seconds: 900\n  pools:\n    team-a/slow: { pending_timeout_secs: 1200 }\n",
+        );
+        assert!(
+            err.contains("sandboxes.pools.team-a/slow.pending_timeout_secs"),
+            "{err}"
+        );
+        let err = refused("sandboxes:\n  pools:\n    fast: { pending_timeout_secs: 60 }\n");
+        assert!(err.contains("<namespace>/<pool>"), "{err}");
+        let err = refused("sandboxes:\n  pools:\n    team-a/fast: { pending_timeout: 60 }\n");
+        assert!(err.contains("pending_timeout"), "a typo is refused: {err}");
+        let err = refused("sandboxes: { max_live_per_subject: 0 }\n");
+        assert!(err.contains("sandboxes.max_live_per_subject"), "{err}");
+        let err = refused(
+            "sandboxes:\n  namespaces:\n    ci: { groups: [CI], max_live_per_service_account: 0 }\n",
+        );
+        assert!(
+            err.contains("sandboxes.namespaces.ci.max_live_per_service_account"),
+            "{err}"
+        );
     }
 
     #[test]

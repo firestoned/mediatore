@@ -1326,6 +1326,16 @@
             },
             "description": "A field is not acceptable (for example ttl_exceeds_maximum or an unknown issuer)."
           },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The caller asked for more sandboxes a minute than one subject may (rate_limited), or already holds as many live sandboxes as one subject may in that namespace (too_many_sandboxes; the sandbox reconciler applies the same cap to sandboxes created through the Kubernetes API)."
+          },
           "501": {
             "content": {
               "application/json": {
@@ -1587,6 +1597,16 @@
               }
             },
             "description": "No such sandbox, or one the caller may not read."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "A follow past the followers one sandbox's output, or the broker, holds at once."
           },
           "501": {
             "content": {

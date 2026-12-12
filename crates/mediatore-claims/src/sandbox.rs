@@ -45,6 +45,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::Release;
 use crate::policy::{BundleCache, EgressMode, POLICY_NOT_RESOLVED, Resolution, not_resolved};
 use crate::shadow;
 use crate::watch::{WatchError, Watcher, claim_uid_of, phase_of};
@@ -849,6 +850,15 @@ fn hold_condition(
     out
 }
 
+/// Whether `status` says the sandbox's claim was released for its pending timeout (ADR-0100).
+fn ended_pending(status: &AgentSandboxStatus) -> bool {
+    status.phase == SandboxPhase::Failed
+        && status
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with(crate::limits::PENDING_TIMEOUT))
+}
+
 /// `status.reason` of a sandbox whose claim ran to its deadline, once `deadline` has passed:
 /// `deadline_reached`, the code leading as in `delegation_required`. `None` before it.
 fn deadline_reason(deadline: Timestamp) -> Option<String> {
@@ -1478,6 +1488,14 @@ impl Watcher {
             return Ok(refused);
         }
         let claim = match self.claims.get_claim(&namespace, &name).await? {
+            // ADR-0100: a claim released for its pending timeout goes, and the sandbox keeps the
+            // status that said why, whatever the claim's phase while banlieue removes it.
+            Some(claim) if owned_by(&claim, sb) && ended_pending(&current) => {
+                if claim.metadata.deletion_timestamp.is_none() {
+                    self.claims.delete_claim(&namespace, &name).await?;
+                }
+                return Ok(Action::await_change());
+            }
             Some(claim) if owned_by(&claim, sb) => claim,
             Some(_) => {
                 let reason = format!("claim {name} exists and is not owned by this sandbox");
@@ -1537,6 +1555,16 @@ impl Watcher {
             status.ready = false;
             status.reason = Some(reason);
         }
+        // ADR-0100: a claim still `Pending` past its pool's timeout, counted from its
+        // creation, is released and the sandbox failed; one not yet past it is looked at again
+        // when it will be.
+        let pending = self.pending_due(sb, &claim, &namespace, status.phase);
+        if let Some((timeout, None)) = pending {
+            return self
+                .fail_pending(sb, &claim, &record, status, timeout)
+                .await;
+        }
+        let pending_left = pending.and_then(|(_, left)| left);
         // The entry is set (on Bound) or retracted (on Releasing / Failed) by the claim
         // watcher and recorded in the store, which raises no event here: poll until the
         // status agrees with the record, or until the watcher fails the claim.
@@ -1548,9 +1576,108 @@ impl Watcher {
         self.mirror(sb, status).await?;
         if settling {
             Ok(Action::requeue(self.cfg.requeue))
+        } else if let Some(left) = pending_left {
+            // A second past the deadline, so the pass that wakes finds it passed.
+            Ok(Action::requeue(left + std::time::Duration::from_secs(1)))
         } else {
             Ok(Action::await_change())
         }
+    }
+
+    /// ADR-0100: for a `Pending` claim with a creation time, its timeout and what is left of
+    /// it (`None` once it has passed). `None` for any other claim.
+    fn pending_due(
+        &self,
+        sb: &AgentSandbox,
+        claim: &VirtualMachineClaim,
+        namespace: &str,
+        phase: SandboxPhase,
+    ) -> Option<(std::time::Duration, Option<std::time::Duration>)> {
+        if phase != SandboxPhase::Pending {
+            return None;
+        }
+        let timeout = self.cfg.pending.for_claim(
+            namespace,
+            crate::limits::pool_of(sb, claim).as_deref(),
+            claim.spec.ttl_seconds,
+        );
+        let at = crate::limits::pending_deadline(claim, timeout)?;
+        let now = Timestamp::now();
+        let left = (at > now).then(|| {
+            std::time::Duration::try_from(at.duration_since(now))
+                .unwrap_or(std::time::Duration::ZERO)
+        });
+        Some((timeout, left))
+    }
+
+    /// ADR-0100: a claim `Pending` past its timeout. The record is released, the claim deleted
+    /// so that banlieue frees whatever it was making for it, and the sandbox is `Failed` with
+    /// `PendingTimeout` and banlieue's last reason beside it. Never recreated: the next pass
+    /// keeps this status ([`ended_pending`]) and, once the claim is gone, `fail_gone` does.
+    async fn fail_pending(
+        &self,
+        sb: &AgentSandbox,
+        claim: &VirtualMachineClaim,
+        record: &ClaimRecord,
+        mirrored: AgentSandboxStatus,
+        timeout: std::time::Duration,
+    ) -> Result<Action, WatchError> {
+        let name = sb.name_any();
+        let namespace = sb.namespace().unwrap_or_default();
+        let last = crate::limits::last_claim_reason(claim);
+        tracing::warn!(
+            sandbox = %name,
+            %namespace,
+            claim_uid = %record.uid,
+            timeout_secs = timeout.as_secs(),
+            last_claim_reason = last.as_deref().unwrap_or("-"),
+            "claim pending past its timeout: released, sandbox failed (ADR-0100)"
+        );
+        self.reconciler
+            .release(record.uid, Release::new("pending_timeout", "reconciler"))
+            .await?;
+        self.claims.delete_claim(&namespace, &name).await?;
+        let mut status = mirrored;
+        status.phase = SandboxPhase::Failed;
+        status.entry_set = false;
+        status.ready = false;
+        status.reason = Some(crate::limits::pending_timeout_reason(
+            timeout,
+            last.as_deref(),
+        ));
+        self.mirror(sb, status).await?;
+        Ok(Action::await_change())
+    }
+
+    /// ADR-0100: whether the sandbox would be past its subject's cap with one more live
+    /// sandbox, and then the reason it is refused with. Counted from the controller's cache
+    /// once it has listed; until then, and in a test, from a list.
+    async fn over_subject_cap(
+        &self,
+        sb: &AgentSandbox,
+        namespace: &str,
+    ) -> Result<Option<String>, WatchError> {
+        use futures::FutureExt as _;
+        let subject = &sb.spec.subject.id;
+        let cap = self.cfg.subject_caps.cap_for(namespace, subject);
+        let cached = self.seen.get().filter(|store| {
+            store
+                .wait_until_ready()
+                .now_or_never()
+                .is_some_and(|ready| ready.is_ok())
+        });
+        let live = if let Some(store) = cached {
+            let all = store.state();
+            crate::limits::live_of_subject(sb, all.iter().map(AsRef::as_ref))
+        } else {
+            let all = self.claims.list_sandboxes().await?;
+            crate::limits::live_of_subject(sb, all.iter())
+        };
+        if live < usize::try_from(cap).unwrap_or(usize::MAX) {
+            return Ok(None);
+        }
+        tracing::warn!(sandbox = %sb.name_any(), %namespace, %subject, issuer = %sb.spec.subject.issuer, live, cap, "sandbox refused: its subject holds its cap of live sandboxes (ADR-0100)");
+        Ok(Some(crate::limits::too_many_reason(live, cap)))
     }
 
     /// The refusals that come before the claim is looked at: a record that is not the
@@ -1594,6 +1721,11 @@ impl Watcher {
             )
             .await?
             .map(|b| subject_blocked_reason(&b)),
+        };
+        // ADR-0100: the subject's cap, after what the spec alone refuses.
+        let reason = match reason {
+            Some(reason) => Some(reason),
+            None => self.over_subject_cap(sb, &namespace).await?,
         };
         let Some(reason) = reason else {
             return self.refuse_unresolved_policy(sb, current).await;
@@ -2078,7 +2210,9 @@ impl Watcher {
             "delegation_required: no delegated credential for {audience} reached the record (parked for over an hour before the claim could bind, or never sent)"
         );
         tracing::warn!(sandbox = %name, %namespace, claim_uid = %record.uid, %audience, "sandbox refused: its delegated credential is gone; claim deleted");
-        self.reconciler.release(record.uid).await?;
+        self.reconciler
+            .release(record.uid, Release::new("delegation_missing", "reconciler"))
+            .await?;
         self.claims.delete_claim(&namespace, &name).await?;
         let mut status = mirror_status(sb, claim, record);
         status.phase = SandboxPhase::Failed;
@@ -2175,7 +2309,9 @@ impl Watcher {
                 "sandbox tripped: its record is released and its claim deleted, never recreated (ADR-0069 decision 9)"
             );
         }
-        self.reconciler.release(record.uid).await?;
+        self.reconciler
+            .release(record.uid, Release::new("tripped", "reconciler"))
+            .await?;
         // ADR-0079: the claim's end above never waits on the hold; the hold only delays the
         // deletion of the claim, decided here, after the release.
         let now = Timestamp::now();
@@ -2515,7 +2651,9 @@ impl Watcher {
         match self.claims.get_claim(&namespace, &name).await? {
             Some(claim) if owned_by(&claim, sb) => {
                 if let Some(uid) = claim_uid_of(&claim) {
-                    self.reconciler.release(uid).await?;
+                    self.reconciler
+                        .release(uid, Release::new("sandbox_deleted", "reconciler"))
+                        .await?;
                     // As in `fail_tripped`: a hold is read, and ended, as written.
                     let fresh = self.as_written(sb).await?;
                     let sb = fresh.as_ref().unwrap_or(sb);
@@ -2553,7 +2691,9 @@ impl Watcher {
                     let own = sandbox_uid_of(sb);
                     match self.reconciler.store.get_claim(uid).await {
                         Ok(rec) if own.is_some() && rec.sandbox_uid == own => {
-                            self.reconciler.release(uid).await?;
+                            self.reconciler
+                                .release(uid, Release::new("sandbox_deleted", "reconciler"))
+                                .await?;
                         }
                         Ok(_) => {
                             tracing::warn!(sandbox = %name, %namespace, claim_uid = %uid, "sandbox status names a claim whose record is another sandbox's; not released");
@@ -2616,6 +2756,10 @@ pub trait SandboxFrontDoor: Send + Sync + 'static {
     fn refuse_new_claims(&self) -> Option<String> {
         None
     }
+    /// How many sandboxes of `issuer` and `subject` hold or wait for a claim, in every
+    /// namespace (ADR-0100 decision 9), from a cache: no request to the API server. `None`
+    /// while the cache has not listed once; the reconciler's own count then decides alone.
+    fn live_of(&self, issuer: &str, subject: &str) -> Option<usize>;
 }
 
 /// The real thing, as the broker `ServiceAccount`.
@@ -2624,6 +2768,8 @@ pub struct KubeSandboxes {
     /// What this replica last read of the watcher's Lease, and how long it may go unrenewed
     /// before new claims are refused (ADR-0099 decision 3). `None`: never refused.
     stale_lease: Option<(Arc<crate::lease::LeaseObserved>, std::time::Duration)>,
+    /// The live sandboxes per subject (ADR-0100), when this replica runs the index.
+    subjects: Option<Arc<crate::subjectindex::SubjectIndex>>,
 }
 
 impl KubeSandboxes {
@@ -2632,6 +2778,7 @@ impl KubeSandboxes {
         Self {
             client,
             stale_lease: None,
+            subjects: None,
         }
     }
 
@@ -2644,6 +2791,15 @@ impl KubeSandboxes {
         after: std::time::Duration,
     ) -> Self {
         self.stale_lease = Some((observed, after));
+        self
+    }
+
+    /// Counting a subject's live sandboxes from `index` (ADR-0100), which the caller runs
+    /// ([`crate::subjectindex::run`]). Without it, [`SandboxFrontDoor::live_of`] answers
+    /// `None`.
+    #[must_use]
+    pub fn with_subject_index(mut self, index: Arc<crate::subjectindex::SubjectIndex>) -> Self {
+        self.subjects = Some(index);
         self
     }
 
@@ -2993,6 +3149,10 @@ impl SandboxFrontDoor for KubeSandboxes {
         let (observed, after) = self.stale_lease.as_ref()?;
         stale_lease_refusal(observed, *after, jiff::Timestamp::now())
     }
+
+    fn live_of(&self, issuer: &str, subject: &str) -> Option<usize> {
+        self.subjects.as_ref()?.live_of(issuer, subject)
+    }
 }
 
 /// The `status.reason` of a sandbox refused because its subject is blocked (ADR-0099 decision 4).
@@ -3113,6 +3273,19 @@ mod tests {
             sb.metadata.deletion_timestamp = Some(Time(k8s_openapi::jiff::Timestamp::UNIX_EPOCH));
         }
         sb
+    }
+
+    /// A pass with nothing to do now: it waits for a change, or, for a `Pending` claim, for its
+    /// pending timeout (ADR-0100), a wake minutes away and never the short settling requeue.
+    fn waits(action: &Action) -> bool {
+        if *action == Action::await_change() {
+            return true;
+        }
+        format!("{action:?}")
+            .strip_prefix("Action { requeue_after: Some(")
+            .and_then(|rest| rest.split('s').next())
+            .and_then(|secs| secs.parse::<f64>().ok())
+            .is_some_and(|secs| secs > 60.0)
     }
 
     /// Drive the sandbox through the fake until it is stable: the finalizer pass, then the
@@ -5952,6 +6125,280 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
         }
     }
 
+    // ----- ADR-0100: the pending timeout and the per-subject cap -----
+
+    /// `sb-1`'s claim, made `age` old, with banlieue's condition saying why it waits.
+    fn age_claim(r: &Rig, age: std::time::Duration, reason: Option<&str>) {
+        let mut claim = r.claims.claim("sandboxes", "sb-1").expect("a claim");
+        let created = Timestamp::now() - jiff::SignedDuration::try_from(age).unwrap();
+        claim.metadata.creation_timestamp = Some(Time(created));
+        if let Some(reason) = reason {
+            let status = claim.status.get_or_insert_with(Default::default);
+            status.conditions = vec![
+                Condition {
+                    type_: "Bound".into(),
+                    status: "False".into(),
+                    reason: "Waiting".into(),
+                    message: String::new(),
+                    last_transition_time: Time(created),
+                    observed_generation: None,
+                },
+                Condition {
+                    type_: "Bound".into(),
+                    status: "False".into(),
+                    reason: reason.into(),
+                    message: "no Ready member in pool".into(),
+                    last_transition_time: Time(Timestamp::now()),
+                    observed_generation: None,
+                },
+            ];
+        }
+        r.claims.put_claim(claim);
+    }
+
+    #[tokio::test]
+    async fn a_claim_pending_past_its_timeout_is_released_and_the_sandbox_failed_with_banlieues_reason()
+     {
+        let r = rig(WatcherConfig {
+            pending: crate::limits::PendingTimeouts {
+                default: Duration::from_secs(600),
+                pools: BTreeMap::from([("sandboxes/pool".to_owned(), Duration::from_secs(60))]),
+            },
+            ..cfg()
+        });
+        let sb = settle(&r, &sandbox(true, false)).await;
+        assert_eq!(sb.status.as_ref().unwrap().phase, SandboxPhase::Pending);
+        let uid = claim_uid_of(&r.claims.claim("sandboxes", "sb-1").unwrap()).unwrap();
+
+        // Inside the pool's 60 s: kept, and looked at again when the timeout ends.
+        age_claim(&r, Duration::from_secs(30), None);
+        let action = r.watcher.reconcile_sandbox(&sb).await.unwrap();
+        assert_ne!(action, Action::await_change(), "woken at the timeout");
+        assert!(r.claims.claim("sandboxes", "sb-1").is_some());
+
+        // Past it: the record released, the claim deleted, the sandbox Failed.
+        age_claim(&r, Duration::from_secs(61), Some("NoMemberAvailable"));
+        r.watcher.reconcile_sandbox(&sb).await.unwrap();
+        assert!(
+            r.claims.claim("sandboxes", "sb-1").is_none(),
+            "claim deleted"
+        );
+        assert!(r.store.get_claim(uid).await.unwrap().revoked_at.is_some());
+        let st = r
+            .claims
+            .sandbox("sandboxes", "sb-1")
+            .unwrap()
+            .status
+            .unwrap();
+        assert_eq!(st.phase, SandboxPhase::Failed);
+        let reason = st.reason.clone().unwrap();
+        assert!(reason.starts_with("PendingTimeout:"), "{reason}");
+        assert!(reason.contains("60s"), "the pool's timeout: {reason}");
+        assert!(
+            reason.ends_with("NoMemberAvailable: no Ready member in pool"),
+            "banlieue's last reason beside it: {reason}"
+        );
+
+        // The next pass finds the claim gone: Failed with the same reason, never recreated.
+        let cur = r.claims.sandbox("sandboxes", "sb-1").unwrap();
+        r.watcher.reconcile_sandbox(&cur).await.unwrap();
+        let after = r
+            .claims
+            .sandbox("sandboxes", "sb-1")
+            .unwrap()
+            .status
+            .unwrap();
+        assert_eq!(
+            (after.phase, after.reason),
+            (SandboxPhase::Failed, Some(reason))
+        );
+        assert!(
+            r.claims.claim("sandboxes", "sb-1").is_none(),
+            "never a second claim"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bound_claim_is_never_timed_out_and_another_pool_takes_the_default() {
+        let r = rig(WatcherConfig {
+            pending: crate::limits::PendingTimeouts {
+                default: Duration::from_secs(600),
+                pools: BTreeMap::from([("sandboxes/fast".to_owned(), Duration::from_secs(1))]),
+            },
+            ..cfg()
+        });
+        let sb = settle(&r, &sandbox(true, false)).await;
+        // `pool`, not `fast`: the default 600 s applies to a claim 120 s old.
+        age_claim(&r, Duration::from_secs(120), Some("NoMemberAvailable"));
+        r.watcher.reconcile_sandbox(&sb).await.unwrap();
+        assert!(r.claims.claim("sandboxes", "sb-1").is_some());
+        // Bound, an hour after its creation: not a pending claim, nothing ends it here.
+        age_claim(&r, Duration::from_secs(3600), None);
+        let uid = claim_uid_of(&r.claims.claim("sandboxes", "sb-1").unwrap()).unwrap();
+        r.claims
+            .patch_claim_status("sandboxes", "sb-1", &json!({ "phase": "Bound" }));
+        r.watcher.reconcile_sandbox(&sb).await.unwrap();
+        assert!(r.claims.claim("sandboxes", "sb-1").is_some());
+        assert!(r.store.get_claim(uid).await.unwrap().revoked_at.is_none());
+    }
+
+    /// ADR-0100 decision 10: a claim never waits for a VM longer than its own TTL. A claim of
+    /// 30 seconds on a pool whose timeout is 600 is released 30 seconds after its creation,
+    /// and the reason names the timeout that applied.
+    #[tokio::test]
+    async fn a_claim_shorter_than_its_pools_timeout_waits_no_longer_than_its_own_ttl() {
+        let r = rig(WatcherConfig {
+            pending: crate::limits::PendingTimeouts {
+                default: Duration::from_secs(600),
+                pools: BTreeMap::new(),
+            },
+            ..cfg()
+        });
+        let mut short = sandbox(true, false);
+        short.spec.ttl_seconds = 30;
+        let sb = settle(&r, &short).await;
+        assert_eq!(sb.status.as_ref().unwrap().phase, SandboxPhase::Pending);
+        let uid = claim_uid_of(&r.claims.claim("sandboxes", "sb-1").unwrap()).unwrap();
+
+        age_claim(&r, Duration::from_secs(20), None);
+        r.watcher.reconcile_sandbox(&sb).await.unwrap();
+        assert!(
+            r.claims.claim("sandboxes", "sb-1").is_some(),
+            "inside its TTL"
+        );
+
+        age_claim(&r, Duration::from_secs(31), Some("NoMemberAvailable"));
+        r.watcher.reconcile_sandbox(&sb).await.unwrap();
+        assert!(
+            r.claims.claim("sandboxes", "sb-1").is_none(),
+            "claim deleted"
+        );
+        assert!(r.store.get_claim(uid).await.unwrap().revoked_at.is_some());
+        let st = r
+            .claims
+            .sandbox("sandboxes", "sb-1")
+            .unwrap()
+            .status
+            .unwrap();
+        assert_eq!(st.phase, SandboxPhase::Failed);
+        let reason = st.reason.unwrap();
+        assert!(
+            reason.starts_with("PendingTimeout:") && reason.contains("30s"),
+            "{reason}"
+        );
+    }
+
+    /// A second sandbox `sb-2` of `subject`, finalized, in `namespace`.
+    fn another(subject: &str, namespace: &str) -> AgentSandbox {
+        let mut sb = sandbox(true, false);
+        sb.metadata.name = Some("sb-2".into());
+        sb.metadata.namespace = Some(namespace.into());
+        sb.metadata.uid = Some(Uuid::new_v4().to_string());
+        sb.spec.subject.id = subject.into();
+        sb
+    }
+
+    #[tokio::test]
+    async fn a_subject_at_its_cap_has_its_next_sandbox_failed_before_a_claim_and_another_subject_does_not()
+     {
+        let r = rig(WatcherConfig {
+            subject_caps: crate::limits::SubjectCaps {
+                default: 1,
+                namespaces: BTreeMap::from([(
+                    "ci".to_owned(),
+                    crate::limits::NamespaceCaps {
+                        per_subject: None,
+                        per_service_account: Some(5),
+                    },
+                )]),
+            },
+            ..cfg()
+        });
+        // octocat holds one live (Pending) sandbox: its cap.
+        let first = settle(&r, &sandbox(true, false)).await;
+        assert!(crate::limits::is_live(&first));
+
+        let second = another("octocat", "sandboxes");
+        r.claims.put_sandbox(second.clone());
+        r.watcher.reconcile_sandbox(&second).await.unwrap();
+        let st = r
+            .claims
+            .sandbox("sandboxes", "sb-2")
+            .unwrap()
+            .status
+            .unwrap();
+        assert_eq!(st.phase, SandboxPhase::Failed);
+        assert!(
+            st.reason
+                .as_deref()
+                .unwrap()
+                .starts_with("too_many_sandboxes:"),
+            "{:?}",
+            st.reason
+        );
+        assert!(r.claims.claim("sandboxes", "sb-2").is_none(), "no claim");
+
+        // Another person is not counted against octocat.
+        let other = another("hexley", "team-b");
+        r.claims.put_sandbox(other.clone());
+        r.watcher.reconcile_sandbox(&other).await.unwrap();
+        assert!(
+            r.claims.claim("team-b", "sb-2").is_some(),
+            "hexley's claim created"
+        );
+
+        // A ServiceAccount in `ci` takes that namespace's own value.
+        let sa = "system:serviceaccount:ci:builder";
+        let r = rig(WatcherConfig {
+            subject_caps: crate::limits::SubjectCaps {
+                default: 1,
+                namespaces: BTreeMap::from([(
+                    "ci".to_owned(),
+                    crate::limits::NamespaceCaps {
+                        per_subject: None,
+                        per_service_account: Some(5),
+                    },
+                )]),
+            },
+            ..cfg()
+        });
+        let mut held = sandbox(true, false);
+        held.spec.subject.id = sa.into();
+        let held = settle(&r, &held).await;
+        assert!(crate::limits::is_live(&held));
+        let next = another(sa, "ci");
+        r.claims.put_sandbox(next.clone());
+        r.watcher.reconcile_sandbox(&next).await.unwrap();
+        assert!(
+            r.claims.claim("ci", "sb-2").is_some(),
+            "the CI identity's own cap"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_released_sandbox_does_not_count_against_its_subject() {
+        let r = rig(WatcherConfig {
+            subject_caps: crate::limits::SubjectCaps {
+                default: 1,
+                namespaces: BTreeMap::new(),
+            },
+            ..cfg()
+        });
+        let mut done = sandbox(true, false);
+        done.status = Some(AgentSandboxStatus {
+            phase: SandboxPhase::Failed,
+            claim_ref: Some(LocalObjectReference {
+                name: "sb-1".into(),
+            }),
+            ..AgentSandboxStatus::default()
+        });
+        r.claims.put_sandbox(done);
+        let next = another("octocat", "sandboxes");
+        r.claims.put_sandbox(next.clone());
+        r.watcher.reconcile_sandbox(&next).await.unwrap();
+        assert!(r.claims.claim("sandboxes", "sb-2").is_some());
+    }
+
     #[tokio::test]
     async fn a_new_sandbox_gets_a_finalizer_then_its_claim_and_record() {
         let r = rig(cfg());
@@ -5999,10 +6446,7 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
         assert_eq!(status.observed_generation, Some(1));
         // Stable: a repeated pass creates nothing and patches nothing.
         let before = r.claims.patches();
-        assert_eq!(
-            r.watcher.reconcile_sandbox(&sb).await.unwrap(),
-            Action::await_change()
-        );
+        assert!(waits(&r.watcher.reconcile_sandbox(&sb).await.unwrap()));
         assert_eq!(r.claims.patches(), before);
         assert_eq!(r.store.list_claims().await.unwrap().len(), 1);
     }
@@ -6623,10 +7067,9 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
         });
         changed.claims.put_sandbox(sb.clone());
         changed.claims.put_claim(claim);
-        assert_eq!(
-            changed.watcher.reconcile_sandbox(&sb).await.unwrap(),
-            Action::await_change()
-        );
+        assert!(waits(
+            &changed.watcher.reconcile_sandbox(&sb).await.unwrap()
+        ));
         let st = changed
             .claims
             .sandbox("sandboxes", "sb-1")
@@ -7136,10 +7579,7 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
         let namespace = sb.namespace().unwrap();
         let r = rig_with(cfg_with_git(), Some(a.cache()));
         r.claims.put_sandbox(sb.clone());
-        assert_eq!(
-            r.watcher.reconcile_sandbox(&sb).await.unwrap(),
-            Action::await_change()
-        );
+        assert!(waits(&r.watcher.reconcile_sandbox(&sb).await.unwrap()));
         let claim = r.claims.claim(&namespace, "sb-1").expect("claim created");
         let rec = r
             .store
@@ -7639,10 +8079,7 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
             "conformance",
             &std::collections::HashSet::from([format!("{}-bundle", a.payload.content.policy.name)]),
         );
-        assert_eq!(
-            r.watcher.reconcile_sandbox(&held).await.unwrap(),
-            Action::await_change()
-        );
+        assert!(waits(&r.watcher.reconcile_sandbox(&held).await.unwrap()));
         let claim = r.claims.claim("conformance", "sb-1").expect("claim");
         let rec = r
             .store
@@ -7791,9 +8228,8 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
             sb.spec.policy_ref = None;
             let r = rig_with(enforcing(), Some(cache));
             r.claims.put_sandbox(sb.clone());
-            assert_eq!(
-                r.watcher.reconcile_sandbox(&sb).await.unwrap(),
-                Action::await_change(),
+            assert!(
+                waits(&r.watcher.reconcile_sandbox(&sb).await.unwrap()),
                 "{what}"
             );
             let st = status_of(&r, "conformance");
@@ -8435,7 +8871,11 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
         })
         .await
         .unwrap();
-        r.watcher.reconciler.release(uid).await.unwrap();
+        r.watcher
+            .reconciler
+            .release(uid, Release::new("deleted", "subject"))
+            .await
+            .unwrap();
     }
 
     /// A sandbox settled, its claim bound by the EK and its entry set: ready.
@@ -8863,7 +9303,11 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
         })
         .await
         .unwrap();
-        r.watcher.reconciler.release(uid).await.unwrap();
+        r.watcher
+            .reconciler
+            .release(uid, Release::new("deleted", "subject"))
+            .await
+            .unwrap();
     }
 
     fn quarantined_of(status: &AgentSandboxStatus) -> Option<&Condition> {

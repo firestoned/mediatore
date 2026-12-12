@@ -30,11 +30,14 @@ pub(crate) mod fakes;
 pub mod follow;
 pub mod kubestore;
 pub mod lease;
+pub mod limits;
 pub mod machines;
 pub mod nodegc;
+pub mod nodeindex;
 pub mod policy;
 pub mod sandbox;
 pub mod shadow;
+pub mod subjectindex;
 pub mod watch;
 
 /// Decision for one observed claim.
@@ -135,14 +138,15 @@ impl Reconciler {
         }
     }
 
-    /// Handle a release: the record first, then the entry.
+    /// Handle a release: the record first, then the entry. `why` is on the line that says the
+    /// claim was released (ADR-0100 decision 6).
     ///
     /// The record is revoked before the entry is retracted, so the broker stops issuing for
     /// the claim even when the entries API refuses the delete (an upgrade, a webhook timing
     /// out, RBAC drift). That case is an error, so the caller retries the release; the entry
     /// stays declared until a retry or the orphan sweep ([`Self::sweep_orphans`]) retracts
     /// it, and the claim SVID it keeps renewing is refused everywhere a record is read.
-    pub async fn release(&self, claim_uid: Uuid) -> anyhow::Result<()> {
+    pub async fn release(&self, claim_uid: Uuid, why: Release) -> anyhow::Result<()> {
         let rec = match self.store.get_claim(claim_uid).await {
             Ok(r) => r,
             Err(StoreError::NotFound(_)) => return Ok(()),
@@ -157,14 +161,14 @@ impl Reconciler {
         // finalizer, the claim watcher): said by the call that revoked the record, once.
         match (rec.revoked_at.is_none(), retracted) {
             (true, Ok(())) => {
-                tracing::info!(%claim_uid, "claim released: entry retracted, tokens cut off");
+                tracing::info!(%claim_uid, reason = why.reason, actor = why.actor, "claim released: entry retracted, tokens cut off");
             }
             (false, Ok(())) => {
-                tracing::debug!(%claim_uid, "claim already released; entry and record checked again");
+                tracing::debug!(%claim_uid, reason = why.reason, actor = why.actor, "claim already released; entry and record checked again");
             }
             (first, Err(e)) => {
                 if first {
-                    tracing::info!(%claim_uid, "claim released: tokens cut off");
+                    tracing::info!(%claim_uid, reason = why.reason, actor = why.actor, "claim released: tokens cut off");
                 }
                 tracing::warn!(%claim_uid, error = %e, "claim released but its entry is not retracted yet; retrying");
                 return Err(e.into());
@@ -198,6 +202,25 @@ impl Reconciler {
             }
         }
         Ok(retracted)
+    }
+}
+
+/// Why a claim is released and who asked, for its audit line (ADR-0100 decision 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Release {
+    /// What ended it: `deleted`, `workload_exited`, `tripped`, `session_refused`,
+    /// `claim_ended`, `claim_failed`, `claim_gone`, `sandbox_deleted`, `delegation_missing`,
+    /// `pending_timeout`, `node_banned`.
+    pub reason: &'static str,
+    /// Who asked: `subject`, `guest`, `broker`, `reconciler`, `watcher`.
+    pub actor: &'static str,
+}
+
+impl Release {
+    /// `reason`, asked by `actor`.
+    #[must_use]
+    pub const fn new(reason: &'static str, actor: &'static str) -> Self {
+        Self { reason, actor }
     }
 }
 
@@ -512,11 +535,17 @@ mod tests {
         let uid = Uuid::new_v4();
         store.put_claim(record(uid)).await.unwrap();
         r.bind(uid, &node()).await.unwrap();
-        r.release(uid).await.unwrap();
+        r.release(uid, Release::new("deleted", "subject"))
+            .await
+            .unwrap();
         assert_eq!(entries.names(), Vec::<String>::new());
         assert!(store.get_claim(uid).await.unwrap().revoked_at.is_some());
-        r.release(uid).await.unwrap(); // idempotent
-        r.release(Uuid::new_v4()).await.unwrap(); // unknown claim is fine
+        r.release(uid, Release::new("deleted", "subject"))
+            .await
+            .unwrap(); // idempotent
+        r.release(Uuid::new_v4(), Release::new("deleted", "subject"))
+            .await
+            .unwrap(); // unknown claim is fine
     }
 
     /// The entries API refusing deletes (RBAC drift, a webhook timing out, an upgrade) must not
@@ -530,7 +559,9 @@ mod tests {
         r.bind(uid, &node()).await.unwrap();
         entries.refuse_deletes_with(Some("clusterstaticentries: forbidden"));
         assert!(
-            r.release(uid).await.is_err(),
+            r.release(uid, Release::new("deleted", "subject"))
+                .await
+                .is_err(),
             "a refused delete is an error, so the caller retries it"
         );
         let rec = store.get_claim(uid).await.unwrap();
@@ -546,7 +577,9 @@ mod tests {
         );
         // Deletes work again: the retry retracts the entry, and the sweep would have too.
         entries.refuse_deletes_with(None);
-        r.release(uid).await.unwrap();
+        r.release(uid, Release::new("deleted", "subject"))
+            .await
+            .unwrap();
         assert_eq!(entries.names(), Vec::<String>::new());
     }
 
@@ -561,7 +594,9 @@ mod tests {
         store.put_claim(record(uid)).await.unwrap();
         r.bind(uid, &node()).await.unwrap();
         for _ in 0..3 {
-            r.release(uid).await.unwrap();
+            r.release(uid, Release::new("deleted", "subject"))
+                .await
+                .unwrap();
         }
         assert_eq!(
             crate::eligibility::test_logs::lines_with("claim released: entry retracted").len(),
