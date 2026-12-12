@@ -43,9 +43,10 @@ const MAX_HANDSHAKES_PER_SOURCE: usize = 256;
 /// A node or a claim holds a handful (a held `GET /v1/me`, a batch, a token); past this one
 /// more is closed after its handshake.
 const MAX_CONNECTIONS_PER_PEER: usize = 256;
-/// The same for a peer the caller names as shared by many hosts ([`WidePeers`]): the gateway
-/// authorizer, whose one ID every gateway presents and which opens a connection per ask. Half
-/// the listener, so the fleet's gateways cannot take the places of the nodes.
+/// The same for a peer the caller names as shared by many hosts ([`WidePeers`]): the shared
+/// gateway authorizer ID, which every gateway still on it presents and which opens a
+/// connection per ask (ADR-0103). Half the listener, so the fleet's gateways cannot take the
+/// places of the nodes.
 const MAX_CONNECTIONS_PER_WIDE_PEER: usize = 2048;
 /// How long a verified connection may go with nothing read or written before it is closed
 /// (ADR-0100 decision 8). Above the longest silence a served request keeps (a held `GET

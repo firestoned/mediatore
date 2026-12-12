@@ -103,9 +103,12 @@ URL, your CIDRs. Edit:
   lifetime a claim may ask for, `86400` (one day) unless you write another: a request above
   it is refused (`400 ttl_exceeds_maximum`, or a declarative `AgentSandbox` marked `Failed`
   with the reason), with or without a policy, and a policy's lease only narrows it. It
-  must be positive, the start log names it (`longest lifetime a claim may ask for`), and
-  its default is the gateways' `TUNNEL_MAX_SECS` default (`image/gateway/env.example`):
-  no tunnel outlives that cap, so raise the two together. Lowering it does not release a
+  must be positive, and the start log names it (`longest lifetime a claim may ask for`).
+  The gateways' `TUNNEL_MAX_SECS` (`image/gateway/env.example`, 900 seconds by default)
+  bounds one tunnel, not a claim: a client opens a new tunnel past it, which is checked
+  again. A released claim's tunnels are cut at the gateway within one sweep (ten seconds)
+  of the release, and the cap is the backstop when that cannot happen (see
+  "Long streams and the tunnel cap" below). Lowering it does not release a
   claim that is already bound; that claim runs to the TTL it was admitted with
   ([more details here](../adr/0008-agentsandbox-crd-owned-by-mediatore.md), amended
   2026-11-26). **Upgrading:** before this key existed a claim without a policy could ask
@@ -379,11 +382,12 @@ the same pairs the `mediatore.posture` gauge exports when telemetry is on
 ([observability](observability.md)).
 
 **What one caller can make a replica do** is bounded, each replica on its own: twenty calls
-a second per node on the node routes with a burst of forty, five hundred a second for the
-gateway authorizer on the gateway routes with a burst of three thousand, thirty sandbox
-requests a minute per subject, ten followers of one sandbox's output and 1,024 in all, 256
-handshakes at once per source address and 256 connections per SPIFFE ID on the sandbox
-listener (2,048 for the gateway authorizer, whose one ID every gateway presents), which also
+a second per node on the node routes with a burst of forty, two hundred a second for each
+gateway's authorizer on the gateway routes with a burst of 1,200 (five hundred with a burst of
+three thousand for the shared authorizer ID while `accept_shared_gateway_authorizer` is on),
+thirty sandbox requests a minute per subject, ten followers of one sandbox's output and 1,024
+in all, 256 handshakes at once per source address and 256 connections per SPIFFE ID on the
+sandbox listener (2,048 for the shared authorizer ID, which every gateway still on it presents), which also
 closes a connection idle for five minutes. Past a bound the answer is `429`, and a token
 refused for an ended, tripped or rate-limited claim is one `info` line, `token request
 refused`, with the claim's UID, the route and the reason.
@@ -1164,7 +1168,7 @@ With the pool attesting, the environment's egress goes through the three gateway
 the egress gateway design (more details [here](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md)):
 Envoy with the identity `spiffe://<td>/gateway`, authorizing every tunnel on the caller's
 claim against the broker through the authorizer beside it, which holds an identity of its
-own, `spiffe://<td>/gateway/authorizer` (more details [here](../adr/0053-the-gateways-authorizer-has-an-identity-of-its-own.md)), and beside
+own, `spiffe://<td>/gateway/authorizer/<name>`, one per gateway (more details [here](../adr/0053-the-gateways-authorizer-has-an-identity-of-its-own.md) and [here](../adr/0103-each-gateways-authorizer-has-an-identity-of-its-own.md)), and beside
 those the control relay
 (more details [here](../adr/0027-control-plane-relay-on-the-egress-gateway.md)), through which a pool
 VM reaches the SPIRE server and the broker at all (the segment has no route and no
@@ -1221,16 +1225,24 @@ a conjunction, and two identities between them:
 | --- | --- | --- | --- |
 | `gateway-NN-envoy` | `spiffe://<td>/gateway` | `unix:user:envoy` | the data plane, over SDS |
 | `gateway-NN-envoy-inject` | `spiffe://<td>/gateway` | `unix:user:envoy-inject` | the inject listener, where an audience is gateway-placed |
-| `gateway-NN-authorizer` | `spiffe://<td>/gateway/authorizer` | `unix:user:mediatore-gateway` | the authorizer, as a client of the broker |
+| `gateway-NN-authorizer` | `spiffe://<td>/gateway/authorizer/gateway-NN` | `unix:user:mediatore-gateway` | the authorizer, as a client of the broker |
 
 `spiffe://<td>/gateway` is the name every sandbox's forwarder verifies and no peer of the
-broker: the broker's sandbox listener refuses it at the handshake and its two gateway
-routes answer the authorizer's ID alone. The authorizer asks the agent for its own SVID by
-ID and does not start without it (Envoy then refuses every tunnel), so never give its user
-the listeners' ID, nor a listener's user the authorizer's. You apply the entries, not the
-broker, and `deploy/base/admission/clusterstaticentry-gateway.yaml` pins their shape for
-whoever does: these two IDs, each with its own users' selector, one selector per entry, and
-nothing else under `/gateway`. The relay gets no entry. The data plane refuses
+broker: the broker's sandbox listener refuses it at the handshake and its gateway routes
+answer an authorizer's ID alone. Each gateway's authorizer has its own,
+`spiffe://<td>/gateway/authorizer/<name>`, where `<name>` is the gateway's name (an RFC 1123
+label: lower-case letters, digits and `-`) and the entry's object name is `<name>-authorizer`
+(more details [here](../adr/0103-each-gateways-authorizer-has-an-identity-of-its-own.md)).
+The broker takes the gateway's name from that identity: the decision lines, the probes, the
+credential issue line and a confirmed tunnel cut all carry it, and one gateway is withdrawn
+alone by deleting its entry. The authorizer asks the agent for its own SVID by ID and does not
+start without it (Envoy then refuses every tunnel), so never give its user the listeners'
+ID, nor a listener's user an authorizer's. You apply the entries, not the broker, and
+`deploy/base/admission/clusterstaticentry-gateway.yaml` pins their shape for whoever does:
+the listeners' ID and one authorizer ID per gateway, each with its own users' selector, one
+selector per entry, the authorizer's object named for its gateway (so no two entries can
+hold one name), and nothing else under `/gateway`, the shared `/gateway/authorizer` of
+earlier releases included. The relay gets no entry. The data plane refuses
 every peer that is not a claim of the trust domain before any check runs, so a sandbox
 cannot reach the relay's upstreams through it, and the authorizer asks the broker over
 `GET /v1/gateway/claims/{uid}` with its own SVID, on the egress side. The agent ID is
@@ -1252,7 +1264,7 @@ first, so each rule is about a new connection.
 | `mediatore-gateway` (the authorizer) | `BROKER_ADDRESS` at `BROKER_PORT`, nothing else |
 | `envoy-relay` | its four upstreams (`SPIRE_SERVER_*`, `BROKER_*`, `SPIRE_BUNDLE_*`, `REGISTRY_*`), each by address and port, nothing else |
 | `spire` (the agent) | `SPIRE_SERVER_ADDRESS` at `SPIRE_SERVER_PORT`, nothing else |
-| `envoy`, `envoy-inject` | any IPv4 destination that is not loopback or one of the VM's own addresses, link-local (`169.254.0.0/16`), one of the four control-plane addresses of the env file, or an entry of `EGRESS_DENY_ELEMENTS`; no IPv6. No loopback exception by default: the tunnel Envoy asks the authorizer on a unix socket. It has one, the authorizer's check port, only where you keep the check on loopback TCP on purpose (below) |
+| `envoy`, `envoy-inject` | any IPv4 destination that is not loopback or one of the VM's own addresses, link-local (`169.254.0.0/16`), one of the four control-plane addresses of the env file, an entry of `EGRESS_DENY_ELEMENTS`, or internal address space (private ranges, `100.64.0.0/10`, loopback) not listed in `EGRESS_ALLOW_INTERNAL_ELEMENTS`; no IPv6. No loopback exception by default: the tunnel Envoy asks the authorizer on a unix socket. It has one, the authorizer's check port, only where you keep the check on loopback TCP on purpose (below) |
 | every other user, root included | as before, except `BROKER_ADDRESS`, on any port |
 
 No user opens a new connection by the sandbox interface. Three consequences for your env
@@ -1263,14 +1275,25 @@ differ. The agent's `server_address` and `server_port` in `/etc/spire/agent.conf
 a name resolved to, at connect time: a claim's allowed name that resolves to the gateway's
 loopback, to the segment or to the broker is a `503` for that tunnel and a counted,
 logged drop on the gateway (`nft list table inet mediatore_gateway`; the log prefixes begin
-`mediatore-gateway out`). Three keys are optional, each rendering a safe default when your
+`mediatore-gateway out`). These keys are optional, each rendering a safe default when your
 env file predates them:
 
 - `EGRESS_DENY_ELEMENTS` (default empty): more addresses and ranges neither Envoy may dial,
   as `, 10.0.0.0/8, 198.51.100.40`. Put your Kubernetes API, secrets store and identity
-  provider here at least; a blanket refusal of private space is yours to choose, since an
-  audience may be an on-premises host. Until you fill it those addresses are your datacenter
-  firewall's to refuse on the three egress addresses.
+  provider here at least, whatever the next two keys say: this list wins over them.
+- `EGRESS_INTERNAL_ELEMENTS` (default `, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8,
+  172.16.0.0/12, 192.168.0.0/16`, after `0.0.0.0/8`): internal address space neither Envoy
+  may dial, so a name an audience allows that resolves into a cluster or a datacenter is
+  refused at the gateway (`mediatore-gateway out internal:`, counted as
+  `gateway_output_internal`). Set it only to narrow the list.
+- `EGRESS_ALLOW_INTERNAL_ELEMENTS` (default empty): internal addresses where an upstream of
+  yours lives (an on-premises registry mirror, a git server), as
+  `elements = { 192.0.2.30, 198.51.100.0/28 }`. **Upgrading:** a gateway that reached an
+  upstream on a private address before 2026-12-11 refuses it after the upgrade until you list
+  it here.
+- `DATA_CAP` (default `256`): connections one sandbox address may hold to the data port at
+  once, as `RELAY_CAP` does for the relay; `GATEWAY_MAX_CONNECTIONS` (default `16384`): the
+  data plane's Envoy's limit on downstream connections from every source.
 - `CHECK_TCP_ELEMENTS` (default empty): the tunnel Envoy's one loopback port, only for a
   gateway that keeps the authorizer's check on loopback TCP (next paragraph). Empty, there
   is no loopback exception at all.
@@ -1344,7 +1367,68 @@ reached banlieue v0.6.1. A gateway with no UUID falls back to its host name, whi
 `MEDIATORE_GATEWAY_NAME` (1 to 63 of `a-z`, `0-9`, `-` and `.`) in the VM's `vm.env`, its
 `userData`, which is per VM: it wins over the UUID, and a value the broker would refuse stops
 the authorizer at start. The authorizer's journal says which it used
-(`reporting decisions to the broker under this name`, with `from=`).
+(`reporting decisions to the broker under this name`, with `from=`). All of this applies only
+while a gateway holds the shared authorizer identity: under its own, the name is the
+identity's (`reporting decisions to the broker under the name in this authorizer's
+identity`), and a `MEDIATORE_GATEWAY_NAME` that differs stops the authorizer at start.
+
+**Moving the authorizers to an identity per gateway** (more details [here](../adr/0103-each-gateways-authorizer-has-an-identity-of-its-own.md)).
+Before it every gateway's authorizer held one shared ID, `spiffe://<td>/gateway/authorizer`,
+and a broker of this release refuses that ID by default. An install whose gateways hold it
+moves in this order, each step reversible until the last:
+
+1. *The broker, with the switch on.* Set `accept_shared_gateway_authorizer: true` in the
+   broker's config before you roll the broker of this release. The handshake and the gateway
+   routes then accept the shared ID beside the per-gateway ones, the broker says so at start,
+   and every ask under the shared ID is a `warn` line naming the peer, the route and the claim
+   UID (`accepted because accept_shared_gateway_authorizer is on`). A batch of decisions under
+   the shared ID still names its gateway in its body. Rolling the broker without the switch
+   refuses every gateway that still holds the shared ID, and every tunnel through it: the fix
+   is the switch, not a rollback.
+2. *The gateway image.* Boot each gateway on the image of this release. Its authorizer asks
+   the agent for its gateway's own ID first and takes the shared one only when it has no
+   other, with a `warn` (`the authorizer holds the shared identity`), so it runs before and
+   after step 3 unchanged. An older image refuses a per-gateway ID at start, which is why the
+   image comes before the entries.
+3. *The entries.* Change each `gateway-NN-authorizer` entry's `spiffeID` in place to
+   `spiffe://<td>/gateway/authorizer/gateway-NN`, the object name less `-authorizer`, and apply
+   the file (`kubectl apply -f`, the object names unchanged; never a second entry for the same
+   user, or the agent hands the authorizer two IDs and it refuses both as ambiguous). The
+   admission policy admits the update, since it judges the new object, and refuses a new entry
+   of the shared shape. The agent hands the authorizer its new SVID at the entry's next sync;
+   the authorizer follows it at the next rotation and sends each batch under the new name, and
+   restarting its unit (`systemctl restart mediatore-gateway`) takes the new ID at once. If the
+   VM's `vm.env` sets `MEDIATORE_GATEWAY_NAME`, it must be the same name, or remove it.
+4. *The switch back to `false`*, once no `accept_shared_gateway_authorizer` `warn` line has
+   appeared for an hour (the authorizer SVID's lifetime) and `spire-server entry show` lists
+   no entry for the shared ID. The key is removed two minor releases after this one, and a
+   config still carrying it then refuses to start.
+
+A new install skips all of it: apply `deploy/gateway/clusterstaticentries.yaml` with your
+names, and leave the switch out.
+
+**Long streams and the tunnel cap** (more details [here](../adr/0102-a-released-claims-established-tunnels-are-ended-at-the-gateway.md)).
+A tunnel is authorized once, when it opens. When the broker says its claim is gone (released
+by its owner, past its deadline, or ended by a trap), the authorizer hands the tunnels it
+admitted for that claim to `mediatore-gateway-cut.service`, which adds each one's source
+address and port to the host table's `released_flows` set: the tunnel stops in both
+directions within one sweep, ten seconds, of the release. The journal says
+`released claims' established tunnels cut at the host table`, and the broker records the
+confirmation on a tripped claim (`a gateway confirmed the tripped claim's established tunnels
+cut`). In an environment with gateways a tripped VM is held for its operator
+(`tripwires.quarantine`) only once a gateway confirmed the cut, waited for at most 30
+seconds; with none by then the claim is deleted as without a hold.
+
+`TUNNEL_MAX_SECS` stays the backstop for a gateway that cannot reach the broker or whose cut
+failed: no tunnel outlives it, 900 seconds (the claim SVID's lifetime) unless the gateway's
+env file says otherwise. It is per gateway, read from that VM's
+`/etc/mediatore-gateway/env` by both the data plane's bootstrap and the authorizer, and
+optional. A gateway that carries long streams (a model's streamed answer, a large download,
+a long-polling or WebSocket client, an image layer over a slow link) may raise it, at most
+86400; past the cap one connection is closed and a well-behaved client opens a new tunnel,
+which is checked again. Raising it widens only the backstop: a released claim's tunnels are
+still cut within the sweep. A lower value (say 300) narrows the backstop at the cost of more
+reconnects.
 
 **Moving gateways that predate the authorizer's own identity.** Before it, the authorizer held the listeners'
 ID. The broker, the entries and the image cannot change at one instant, so the order is:
@@ -1533,10 +1617,10 @@ The broker refuses at start an audience with `inject: gateway` that has no `gate
 
 Identity decides it, not an address or a header the sandbox sends. The pool VM's workload has no credential for a placed audience and no way to name one; what it has is a claim SVID, and everything below keys on that.
 
-1. **One identity per claim.** SPIRE gives each sandbox claim its own SPIFFE identity, through the registration entries the `spire.entries` class reconciles (more details [here](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md)). The gateway's three processes have identities too: `envoy-inject` takes the gateway SVID from its own SPIRE entry (`unix:user:envoy-inject`), and the authorizer has its own, `spiffe://<trust_domain>/gateway/authorizer`.
+1. **One identity per claim.** SPIRE gives each sandbox claim its own SPIFFE identity, through the registration entries the `spire.entries` class reconciles (more details [here](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md)). The gateway's three processes have identities too: `envoy-inject` takes the gateway SVID from its own SPIRE entry (`unix:user:envoy-inject`), and each gateway's authorizer has its own, `spiffe://<trust_domain>/gateway/authorizer/<name>`.
 2. **Mutual TLS carries the claim to the gateway.** The proxy on the pool VM sends the request, with no credential, to the gateway's inject port over mutual TLS 1.3 using the claim SVID. `envoy-inject` accepts only a peer whose SAN has the claim prefix (more details [here](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md)). No SVID, no connection. Retracting a claim's SVID makes the listener refuse that claim at once.
 3. **The identity is read from the connection.** Envoy hands the authorizer `source.principal` (the verified peer), the method, the host and the path of the request. The authorizer never reads the claim from anything the client sent. It looks up the claim's gateway-placed routes (`GET /v1/gateway/claims/{uid}`, answered only to the gateway), requires the request's authority to equal an entry of that audience's own `egress` and a rule to match the method and the path without its query, and refuses `CONNECT`.
-4. **The broker issues the credential to the authorizer only.** The authorizer calls `POST /v1/gateway/claims/{uid}/credential` with the audience. The broker accepts that call only from the peer `spiffe://<trust_domain>/gateway/authorizer` (any other peer is `403`), and checks in order that the claim is live, that the claim names the audience, that the audience is gateway-placed, that the claim's policy bundle admits it (under `policy.egress: enforce`, no verified bundle is `403`) and that the per-claim rate limit allows it. It opens the credential sealed for that claim (the delegated envelope, which only that claim's uid can open) and answers with a credential that expires within 300 seconds. Nothing is stored, and every issue is one log line (`gateway credential issued`) with the claim, audience and subject, never the credential.
+4. **The broker issues the credential to the authorizer only.** The authorizer calls `POST /v1/gateway/claims/{uid}/credential` with the audience. The broker accepts that call only from a gateway's authorizer, `spiffe://<trust_domain>/gateway/authorizer/<name>` (any other peer is `403`), and checks in order that the claim is live, that the claim names the audience, that the audience is gateway-placed, that the claim's policy bundle admits it (under `policy.egress: enforce`, no verified bundle is `403`) and that the per-claim rate limit allows it. It opens the credential sealed for that claim (the delegated envelope, which only that claim's uid can open) and answers with a credential that expires within 300 seconds. Nothing is stored, and every issue is one log line (`gateway credential issued`) with the claim, audience, subject and the gateway that asked, never the credential.
 5. **The authorizer alone writes the header.** The response sets the credential header and removes any other credential-bearing header the client sent, so a sandbox cannot smuggle its own. `envoy-inject` then originates TLS to the audience's fixed host. The pool VM's own SVID cannot fetch the credential: `POST /v1/token` for a placed audience is `403 placed_at_gateway`.
 
 An example, with placeholders. A person creates a sandbox with `--delegate gitserver=prompt` for the `gitserver` audience above, and the claim has the UID `<claim-uid>`:

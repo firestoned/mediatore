@@ -421,6 +421,13 @@ runs in the kind gateway tier, not the entries tier.
 | The chain cuts something the VM needs (the resolver, the agent's server, the clock) and the gateway serves nothing | D | Fail closed by construction; found only by booting the image, which is why the live run below is a condition of acceptance *(not proven)* |
 | Root on the gateway rewrites the table | E | Not controlled: accepted, as R-20 and R-27 already accept root on a gateway VM |
 
+
+*Amended 2026-12-12 by [ADR-0103](0103-each-gateways-authorizer-has-an-identity-of-its-own.md):
+decision 1's one authorizer ID for every gateway becomes one per gateway,
+`spiffe://<td>/gateway/authorizer/<name>`, the entry named `<name>-authorizer`; the shared
+`spiffe://<td>/gateway/authorizer` is accepted only while `accept_shared_gateway_authorizer`
+is on, and the entry admission policy no longer admits it.*
+
 ## Consequences
 
 - **The compartment has two enforcers that do not depend on each other.** A listener's process

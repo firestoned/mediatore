@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 
 use jiff::{SignedDuration, Timestamp};
 use mediatore_proto::trip::{
-    TripEffect, TripEntry, TripKind, TripSource, TripSummary, TripTarget, Tripped,
+    GatewayCut, TripEffect, TripEntry, TripKind, TripSource, TripSummary, TripTarget, Tripped,
 };
 use mediatore_proto::{Subject, Workload};
 use uuid::Uuid;
@@ -91,6 +91,7 @@ macro_rules! shared_trip_suite {
             a_fold_on_a_released_claim_is_kept,
             the_last_claim_of_a_node_is_found_after_its_release,
             a_fold_for_an_unknown_claim_is_not_found,
+            a_confirmed_cut_lands_once_on_a_tripped_record_even_a_released_one,
         );
     };
 }
@@ -629,6 +630,7 @@ fn tripped_at(secs: i64) -> Tripped {
         source: TripSource::Workload,
         contained: false,
         process: None,
+        gateway_cut: None,
     }
 }
 
@@ -671,6 +673,56 @@ pub async fn tripped_round_trips_on_the_record(f: &dyn Fixture) {
         released.revoked_at.is_some() && released.tripped == Some(tripped),
         "the release keeps the trip"
     );
+}
+
+/// ADR-0102 decision 2: a gateway's confirmation that a tripped claim's tunnels are cut is
+/// the one field a record takes after its release, and only once; a record no trap ended
+/// takes none, and an unknown claim is not found.
+pub async fn a_confirmed_cut_lands_once_on_a_tripped_record_even_a_released_one(f: &dyn Fixture) {
+    let s = f.store();
+    let cut = |gateway: &str, secs: i64| GatewayCut {
+        gateway: gateway.into(),
+        at: at(secs),
+    };
+    let (uid, _) = stored(f, record(Uuid::new_v4())).await;
+    assert!(
+        !s.confirm_gateway_cut(uid, cut("gateway-01", 5))
+            .await
+            .unwrap(),
+        "a record no trap ended takes no confirmation"
+    );
+    assert!(s.get_claim(uid).await.unwrap().tripped.is_none());
+    let mut rec = s.get_claim(uid).await.unwrap();
+    rec.tripped = Some(tripped_at(10));
+    s.update_claim(rec).await.unwrap();
+    s.revoke_claim(uid, at(12)).await.unwrap();
+    assert!(
+        s.confirm_gateway_cut(uid, cut("gateway-01", 13))
+            .await
+            .unwrap(),
+        "a released, tripped record takes the first"
+    );
+    assert!(
+        !s.confirm_gateway_cut(uid, cut("gateway-02", 14))
+            .await
+            .unwrap(),
+        "and no second"
+    );
+    let read = s.get_claim(uid).await.unwrap();
+    let tripped = read.tripped.expect("still tripped");
+    assert!(
+        tripped.gateway_cut == Some(cut("gateway-01", 13)),
+        "{tripped:?}"
+    );
+    assert!(
+        read.revoked_at == Some(at(12)) && tripped.kind == TripKind::Credential,
+        "nothing else of the record moves"
+    );
+    assert!(matches!(
+        s.confirm_gateway_cut(Uuid::new_v4(), cut("gateway-01", 15))
+            .await,
+        Err(StoreError::NotFound(_))
+    ));
 }
 
 /// ADR-0069 decision 9: the summary is apart from the record. A fold lands on a live claim

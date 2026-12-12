@@ -131,6 +131,10 @@ static_resources:
                             timeout: 0s
                             idle_timeout: @INJECT_STREAM_IDLE_SECS@s
                             max_stream_duration: { max_stream_duration: @INJECT_MAX_STREAM_SECS@s }
+                          # The authorizer's refusal marker is the gateway's alone: removed from what the upstream
+                          # answers, so an upstream cannot make its answer read as the gateway's refusal. The route's
+                          # list applies to the upstream's response, not to ext_authz's own denial (checked on 1.40.2).
+                          response_headers_to_remove: ["x-mediatore-refusal"]
                 http_filters:
                   - name: envoy.filters.http.ext_authz
                     typed_config:

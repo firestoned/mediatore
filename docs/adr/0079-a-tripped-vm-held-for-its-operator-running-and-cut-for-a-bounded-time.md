@@ -218,6 +218,13 @@ workload. A quarantine that kept such a VM would keep a live workload.
     the docs say plainly that the operator holds the VM, and with it the workload's files, until
     then. The owner's data is held longer than they asked; they are told.
 
+
+*Amended 2026-12-12 by [ADR-0102](0102-a-released-claims-established-tunnels-are-ended-at-the-gateway.md)
+decision 2: in an environment with gateways, decision 3's condition also requires a gateway's
+confirmation that the claim's established tunnels are cut (`tripped.gateway_cut`), waited for
+at most 30 seconds after the trip is recorded (`GATEWAY_CUT_WAIT`); with none, no hold and
+the claim is deleted. A sandbox deleted while that wait runs is not held.*
+
 ## Security analysis
 
 | Boundary | Threat | STRIDE | Control |

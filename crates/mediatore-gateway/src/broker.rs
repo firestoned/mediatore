@@ -3,9 +3,11 @@
 
 //! Where a claim's allowlist comes from: the broker's gateway-only route (ADR-0028
 //! decision 4), `GET /v1/gateway/claims/{uid}`, asked over SPIFFE mTLS with the authorizer's
-//! own SVID, `spiffe://<td>/gateway/authorizer`, from the local Workload API (ADR-0053
-//! decisions 1 and 2). The gateway's listeners hold `spiffe://<td>/gateway`; the authorizer
-//! never asks under that name and does not start when its own is not to be had.
+//! own SVID from the local Workload API (ADR-0053 decisions 1 and 2): since ADR-0103 its
+//! gateway's own, `spiffe://<td>/gateway/authorizer/<name>`, and the shared
+//! `spiffe://<td>/gateway/authorizer` only where the agent hands it no other. The gateway's
+//! listeners hold `spiffe://<td>/gateway`; the authorizer never asks under that name and does
+//! not start when neither of its own is to be had.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,24 +21,45 @@ use uuid::Uuid;
 #[cfg(feature = "dev")]
 const DEV_PEER_HEADER: &str = "x-mediatore-peer-spiffe-id";
 
-/// The path of the authorizer's SPIFFE ID, `spiffe://<td>/gateway/authorizer` (ADR-0053
-/// decision 1; `Naming::gateway_authorizer_id`, which a test holds this to). The SVID asked
-/// of the Workload API is the one with exactly this path, never the agent's default.
-pub const AUTHORIZER_PATH: &str = "/gateway/authorizer";
+/// The path of the shared authorizer ID, `spiffe://<td>/gateway/authorizer` (ADR-0053
+/// decision 1; `Naming::gateway_authorizer_id`, which a test holds this to), and the parent
+/// of each gateway's own (ADR-0103 decision 1). The SVID asked of the Workload API is one
+/// with this path or one label under it, never the agent's default.
+pub const AUTHORIZER_PATH: &str = mediatore_spire::SHARED_AUTHORIZER_PATH;
 
-/// Refuse any identity but the authorizer's own (ADR-0053 decision 2): exactly
-/// `spiffe://<td>/gateway/authorizer` in `own`'s trust domain. The listeners'
-/// `spiffe://<td>/gateway` is refused like any other name.
-pub fn ensure_authorizer(own: &SpiffeId) -> anyhow::Result<()> {
+/// How the authorizer ranks the SVIDs the agent hands it (ADR-0103 decision 2): its
+/// gateway's own ID first, the shared one second, nothing else.
+#[must_use]
+pub fn authorizer_rank() -> mediatore_tls::PathRank {
+    Arc::new(|path: &str| {
+        if path == AUTHORIZER_PATH {
+            return Some(1);
+        }
+        path.strip_prefix(AUTHORIZER_PATH)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .filter(|label| mediatore_spire::authorizer_label_ok(label))
+            .map(|_| 0)
+    })
+}
+
+/// The gateway's name in the authorizer's own identity, `None` under the shared one
+/// (ADR-0103 decision 2). Any other identity is refused (ADR-0053 decision 2): the
+/// listeners' `spiffe://<td>/gateway` like any other name.
+pub fn ensure_authorizer(own: &SpiffeId) -> anyhow::Result<Option<String>> {
     let naming = Naming {
         trust_domain: own.trust_domain().to_string(),
     };
+    let id = own.to_string();
+    if let Some(name) = naming.gateway_authorizer_name(&id) {
+        return Ok(Some(name.to_owned()));
+    }
     anyhow::ensure!(
-        naming.is_gateway_authorizer(&own.to_string()),
-        "the authorizer's identity must be {}, got {own}: it does not start under another name",
-        naming.gateway_authorizer_id()
+        naming.is_shared_gateway_authorizer(&id),
+        "the authorizer's identity must be spiffe://{}{AUTHORIZER_PATH}/<name>, got {own}: it does not start under another name",
+        naming.trust_domain
     );
-    Ok(())
+    tracing::warn!(spiffe_id = %own, "the authorizer holds the shared identity: give this gateway's entry its own ID, spiffe://<td>/gateway/authorizer/<name>, before the broker's accept_shared_gateway_authorizer is turned off (ADR-0103)");
+    Ok(None)
 }
 
 /// How long the authorizer waits for its first SVID before it fails closed. The gateway's
@@ -60,7 +83,8 @@ pub enum Answer {
 /// Why the broker gave no answer.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum AskError {
-    /// No connection, no SVID, a timeout, a `5xx`: the broker is unreachable for this ask.
+    /// No connection, no SVID, a timeout, an unreadable answer, and on the report and
+    /// credential routes any status they do not name: the broker is unreachable for this ask.
     /// A cached answer may stand in, within its bound.
     #[error("broker unreachable: {0}")]
     Unreachable(String),
@@ -68,6 +92,11 @@ pub enum AskError {
     /// in its eyes. Nothing cached stands in for that.
     #[error("broker refused the gateway: {0}")]
     Refused(u16),
+    /// The broker answered the allowlist ask with a status that is no answer (a `5xx`, a
+    /// `429`, anything but `200`, `404`, `401` and `403`): it is up and could not say whether
+    /// the claim is live. A cached answer stands in for a shorter bound than an outage's.
+    #[error("broker answered status {0}")]
+    Failed(u16),
 }
 
 /// A source of allowlists, by claim UID.
@@ -146,9 +175,14 @@ impl Broker {
     /// decision 2). Fails closed: no Workload API or no such SVID, no authorizer.
     pub async fn connect(mediatore_url: &str, workload_api_socket: &str) -> anyhow::Result<Self> {
         let endpoint = mediatore_tls::endpoint(workload_api_socket);
-        let source = WorkloadApiSource::connect_as(&endpoint, AUTHORIZER_PATH, WORKLOAD_API_WAIT)
-            .await
-            .map_err(|e| anyhow::anyhow!("Workload API at {endpoint}: {e}"))?;
+        let source = WorkloadApiSource::connect_ranked(
+            &endpoint,
+            "spiffe://<td>/gateway/authorizer/<name> or spiffe://<td>/gateway/authorizer",
+            authorizer_rank(),
+            WORKLOAD_API_WAIT,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("Workload API at {endpoint}: {e}"))?;
         let own = source.current()?;
         ensure_authorizer(&own.spiffe_id)?;
         tracing::info!(spiffe_id = %own.spiffe_id, "the authorizer's SVID from the Workload API");
@@ -181,6 +215,21 @@ impl Broker {
             base: base_of(mediatore_url),
             transport: Transport::DevHeader(spiffe_id.to_owned()),
         }
+    }
+
+    /// The gateway's name in the identity this client asks under now, `None` under the shared
+    /// one (ADR-0103 decision 2). Read at each call: an entry moved while the authorizer runs
+    /// is followed at the next rotation.
+    pub fn own_name(&self) -> Option<String> {
+        let id = match &self.transport {
+            Transport::Mtls { source, .. } => source.current().ok()?.spiffe_id.to_string(),
+            #[cfg(feature = "dev")]
+            Transport::DevHeader(id) => id.clone(),
+        };
+        let td = SpiffeId::new(&id).ok()?.trust_domain().to_string();
+        Naming { trust_domain: td }
+            .gateway_authorizer_name(&id)
+            .map(ToOwned::to_owned)
     }
 
     /// The trust domain this client speaks for.
@@ -239,7 +288,7 @@ impl Allowlists for Broker {
                 .map_err(|e| AskError::Unreachable(format!("unreadable answer: {e}"))),
             404 => Ok(Answer::Gone),
             s @ (401 | 403) => Err(AskError::Refused(s)),
-            s => Err(AskError::Unreachable(format!("status {s}"))),
+            s => Err(AskError::Failed(s)),
         }
     }
 }
@@ -247,6 +296,19 @@ impl Allowlists for Broker {
 #[async_trait::async_trait]
 impl crate::report::Reports for Broker {
     async fn report(&self, batch: &GatewayDecisions) -> Result<(), AskError> {
+        // ADR-0103 decision 2: the broker takes the gateway's name from the certificate, so the
+        // batch carries the name of the identity it is sent under.
+        let renamed;
+        let batch = match self.own_name() {
+            Some(name) if name != batch.gateway => {
+                renamed = GatewayDecisions {
+                    gateway: name,
+                    ..batch.clone()
+                };
+                &renamed
+            }
+            _ => batch,
+        };
         let req = self
             .client()?
             .post(format!("{}/v1/gateway/decisions", self.base))
@@ -312,9 +374,10 @@ mod tests {
     const AUTHORIZER: &str = "spiffe://sandbox.test/gateway/authorizer";
 
     #[test]
-    fn the_authorizer_asks_as_the_authorizer_identity_and_does_not_start_on_the_listeners() {
-        // ADR-0053 decisions 1 and 2. The path asked of the Workload API is the one `Naming`
-        // gives the authorizer, so the two cannot drift apart.
+    fn the_authorizer_asks_as_its_gateways_identity_or_the_shared_one_and_does_not_start_on_the_listeners()
+     {
+        // ADR-0053 decisions 1 and 2, ADR-0103 decisions 1 and 2. The path asked of the
+        // Workload API is the one `Naming` gives the authorizer, so the two cannot drift apart.
         let naming = Naming {
             trust_domain: "sandbox.test".into(),
         };
@@ -324,13 +387,23 @@ mod tests {
             naming.gateway_authorizer_id()
         );
         let id = |s: &str| SpiffeId::new(s).expect("a SPIFFE ID");
-        ensure_authorizer(&id(AUTHORIZER)).expect("its own identity");
+        assert_eq!(
+            ensure_authorizer(&id("spiffe://sandbox.test/gateway/authorizer/gateway-01")).unwrap(),
+            Some("gateway-01".to_owned()),
+            "its gateway's own identity names the gateway"
+        );
+        assert_eq!(
+            ensure_authorizer(&id(AUTHORIZER)).unwrap(),
+            None,
+            "the shared one names none"
+        );
         ensure_authorizer(&id("spiffe://other.test/gateway/authorizer"))
             .expect("its own identity, whatever trust domain the agent serves");
         // The listeners' name first of all, then everything near either name.
         for other in [
             naming.gateway_id(),
-            "spiffe://sandbox.test/gateway/authorizer/extra".to_owned(),
+            "spiffe://sandbox.test/gateway/authorizer/Extra".to_owned(),
+            "spiffe://sandbox.test/gateway/authorizer/a/b".to_owned(),
             "spiffe://sandbox.test/gateway/authorizerx".to_owned(),
             "spiffe://sandbox.test/gateway/1".to_owned(),
             "spiffe://sandbox.test/authorizer".to_owned(),
@@ -339,9 +412,22 @@ mod tests {
         ] {
             let err = ensure_authorizer(&id(&other)).expect_err(&other);
             assert!(
-                err.to_string().contains(AUTHORIZER) && err.to_string().contains(&other),
+                err.to_string().contains("/gateway/authorizer/<name>")
+                    && err.to_string().contains(&other),
                 "the refusal names both identities: {err}"
             );
+        }
+        // The rank the Workload API source picks by: its own first, the shared one second.
+        let rank = authorizer_rank();
+        assert_eq!(rank("/gateway/authorizer/gateway-01"), Some(0));
+        assert_eq!(rank("/gateway/authorizer"), Some(1));
+        for never in [
+            "/gateway",
+            "/gateway/authorizer/",
+            "/gateway/authorizer/a/b",
+            "/gateway/authorizer/A",
+        ] {
+            assert_eq!(rank(never), None, "{never}");
         }
     }
 
@@ -539,6 +625,29 @@ mod tests {
             let dead = Broker::dev_header("http://127.0.0.1:1", AUTHORIZER);
             assert!(matches!(
                 dead.credential(Uuid::new_v4(), "anthropic").await,
+                Err(AskError::Unreachable(_))
+            ));
+        }
+
+        #[tokio::test]
+        async fn an_allowlist_ask_answered_with_an_error_status_is_failed_not_unreachable() {
+            provider();
+            for (status, want) in [
+                ("500 Internal Server Error", 500u16),
+                ("503 Service Unavailable", 503),
+                ("429 Too Many Requests", 429),
+            ] {
+                let (base, server) = serve_once(http(status, "{}"), |_| {}).await;
+                let broker = Broker::dev_header(&base, AUTHORIZER);
+                assert!(matches!(
+                    broker.ask(Uuid::new_v4()).await,
+                    Err(AskError::Failed(s)) if s == want
+                ));
+                server.await.unwrap();
+            }
+            let dead = Broker::dev_header("http://127.0.0.1:1", AUTHORIZER);
+            assert!(matches!(
+                dead.ask(Uuid::new_v4()).await,
                 Err(AskError::Unreachable(_))
             ));
         }

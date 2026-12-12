@@ -120,6 +120,16 @@ This ADR is how the broker reads it.
    bundle says elsewhere. A platform audience must come from `platform_namespace` and nowhere
    else.
 
+   *Amended 2026-12-11: a team audience may not name a cluster-internal host as an endpoint (a
+   single label, `localhost`, or a name under `.localhost`, `.svc` or `.cluster.local`); such a
+   definition is not taken (`L017`, "a cluster-internal name"), with one `warn` line as above.
+   `policy.audience_definitions.team_internal_endpoints: true` lets one in, for a test cluster
+   whose upstreams are Services (the kind tier sets it). A platform audience is the operator's
+   and is not refused on that account (`audience_of_with`, `crates/mediatore-claims/src/audience.rs`;
+   `a_team_audience_naming_a_cluster_internal_host_is_refused_unless_the_platform_allows_it`).
+   The gateways refuse internal address space to both Envoys by default as well, whatever a name
+   resolved to (`image/gateway/nftables.conf.in`).*
+
    *Amended 2026-11-28 (notaio v0.9.1, its [the registry pull credentials](0022-registry-pull-credentials-from-the-broker.md)): a definition's `role` is read. A
    `role: registry` definition must name at least one endpoint and have at least one rule, every
    one `GET` or `HEAD` under `/v2/` (notaio's `L037`), or it is not taken (`L037`); taken, it is

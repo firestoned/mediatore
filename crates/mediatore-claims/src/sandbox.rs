@@ -797,6 +797,18 @@ pub fn quarantined_condition(
 }
 
 /// Whether `conditions` say a hold is in force (`Quarantined=True`).
+/// What the reconciler decides of a tripped sandbox's hold at one pass (ADR-0079, ADR-0102).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Hold {
+    /// Held, until the status's `until`.
+    Held(QuarantineStatus),
+    /// Not yet decided: a gateway may still confirm the cut. The claim is kept and the pass
+    /// comes back after this long.
+    Waiting(std::time::Duration),
+    /// No hold: the claim is deleted now.
+    No,
+}
+
 fn held_now(conditions: &[Condition]) -> bool {
     conditions
         .iter()
@@ -2315,10 +2327,14 @@ impl Watcher {
         // ADR-0079: the claim's end above never waits on the hold; the hold only delays the
         // deletion of the claim, decided here, after the release.
         let now = Timestamp::now();
-        let held = self.held(sb, claim, record, current, now).await?;
+        let (held, waiting) = match self.held(sb, claim, record, current, now).await? {
+            Hold::Held(q) => (Some(q), None),
+            Hold::Waiting(wait) => (None, Some(wait)),
+            Hold::No => (None, None),
+        };
         // A hold in force that this pass ends: said once the status says so.
-        let ending = held.is_none() && held_now(&current.conditions);
-        if held.is_none() {
+        let ending = held.is_none() && waiting.is_none() && held_now(&current.conditions);
+        if held.is_none() && waiting.is_none() {
             // One held by banlieue's finalizer is already going: deleted once.
             if claim.metadata.deletion_timestamp.is_none() {
                 self.claims.delete_claim(&namespace, &name).await?;
@@ -2350,14 +2366,17 @@ impl Watcher {
         if let Some(q) = &ended {
             Self::hold_ended(sb, q);
         }
-        match held {
-            Some(q) => self.keep_held(record, &q, now).await,
-            None => Ok(Action::await_change()),
+        match (held, waiting) {
+            (Some(q), _) => self.keep_held(record, &q, now).await,
+            // ADR-0102 decision 2: the claim is kept while a gateway may still confirm the cut.
+            (None, Some(wait)) => Ok(Action::requeue(wait)),
+            (None, None) => Ok(Action::await_change()),
         }
     }
 
-    /// ADR-0079 decisions 3, 5 and 6: the hold in force for a tripped sandbox at `now`, or
-    /// `None` when its claim is to be deleted now. A hold already on the status stands until
+    /// ADR-0079 decisions 3, 5 and 6: the hold in force for a tripped sandbox at `now`,
+    /// [`Hold::Waiting`] while a gateway may still confirm its tunnels cut (ADR-0102 decision
+    /// 2), or [`Hold::No`] when its claim is to be deleted now. A hold already on the status stands until
     /// its `until`. A new one is decided only for a trip the VM contained, with the hold on,
     /// a claim not already going, a deadline the claim states and not yet reached, and fewer
     /// than `max_held` sandboxes held; it is written to the status here, under the lock, so
@@ -2371,33 +2390,61 @@ impl Watcher {
         record: &ClaimRecord,
         current: &AgentSandboxStatus,
         now: Timestamp,
-    ) -> Result<Option<QuarantineStatus>, WatchError> {
+    ) -> Result<Hold, WatchError> {
         let name = sb.name_any();
         let namespace = sb.namespace().unwrap_or_default();
         if claim.metadata.deletion_timestamp.is_some() {
-            return Ok(None);
+            return Ok(Hold::No);
         }
         if let Some(q) = &current.quarantine {
             if !q.is_bounded(now) {
                 tracing::warn!(sandbox = %name, %namespace, claim_uid = %record.uid, since = %q.since, until = %q.until, "status.quarantine is longer than any hold this broker writes: not honoured, the claim is deleted (ADR-0079 decision 1)");
-                return Ok(None);
+                return Ok(Hold::No);
             }
-            return Ok((now < q.until).then(|| q.clone()));
+            return Ok(if now < q.until {
+                Hold::Held(q.clone())
+            } else {
+                Hold::No
+            });
         }
         if held_now(&current.conditions) {
             tracing::warn!(sandbox = %name, %namespace, claim_uid = %record.uid, "Quarantined=True with no status.quarantine this build reads: the hold fails towards destruction, the claim is deleted (ADR-0079 decision 5)");
-            return Ok(None);
+            return Ok(Hold::No);
         }
         let hold = self.cfg.quarantine;
         let Some(tripped) = record.tripped.as_ref().filter(|t| t.contained) else {
-            return Ok(None);
+            return Ok(Hold::No);
         };
         if !hold.is_on() {
-            return Ok(None);
+            return Ok(Hold::No);
+        }
+        // ADR-0102 decision 2: with gateways, the VM is held only once a gateway confirmed its
+        // established tunnels cut; until then the claim is kept for at most GATEWAY_CUT_WAIT
+        // after the trip, and with none by then it is deleted.
+        if self.cfg.require_gateway_cut && tripped.gateway_cut.is_none() {
+            let give_up = jiff::SignedDuration::try_from(crate::watch::GATEWAY_CUT_WAIT)
+                .ok()
+                .and_then(|d| tripped.recorded_at.checked_add(d).ok())
+                .unwrap_or(tripped.recorded_at);
+            if now < give_up {
+                tracing::info!(sandbox = %name, %namespace, claim_uid = %record.uid, until = %give_up, "a contained trip waits for a gateway to confirm its tunnels cut before it is held (ADR-0102 decision 2)");
+                let wait = now
+                    .duration_until(give_up)
+                    .try_into()
+                    .unwrap_or(std::time::Duration::ZERO);
+                // A second past the instant, so the pass that comes finds it reached; sooner
+                // when the record moves (a confirmation is a write to it).
+                return Ok(Hold::Waiting(
+                    std::cmp::min(wait, std::time::Duration::from_secs(5))
+                        + std::time::Duration::from_secs(1),
+                ));
+            }
+            tracing::warn!(sandbox = %name, %namespace, claim_uid = %record.uid, "no gateway confirmed the tripped claim's tunnels cut: not held, the claim is deleted (ADR-0102 decision 2)");
+            return Ok(Hold::No);
         }
         let Some(deadline) = claim_deadline(claim) else {
             tracing::warn!(sandbox = %name, %namespace, claim_uid = %record.uid, "the claim states no deadline: not held, the claim is deleted (ADR-0079 decision 5)");
-            return Ok(None);
+            return Ok(Hold::No);
         };
         let until = jiff::SignedDuration::try_from(hold.hold)
             .ok()
@@ -2405,7 +2452,7 @@ impl Watcher {
             .map_or(deadline, |u| u.min(deadline));
         if until <= now {
             tracing::info!(sandbox = %name, %namespace, claim_uid = %record.uid, %until, "the hold would end before it starts: not held, the claim is deleted (ADR-0079 decision 5)");
-            return Ok(None);
+            return Ok(Hold::No);
         }
         let _one_at_a_time = self.quarantine_lock.lock().await;
         let held_now = match self.claims.list_sandboxes().await {
@@ -2427,12 +2474,12 @@ impl Watcher {
                 .count(),
             Err(e) => {
                 tracing::warn!(sandbox = %name, %namespace, claim_uid = %record.uid, error = %e, "the held sandboxes could not be counted: not held, the claim is deleted (ADR-0079 decision 6)");
-                return Ok(None);
+                return Ok(Hold::No);
             }
         };
         if held_now >= usize::try_from(hold.max_held).unwrap_or(usize::MAX) {
             tracing::warn!(sandbox = %name, %namespace, claim_uid = %record.uid, held = held_now, max_held = hold.max_held, "quarantine refused: max_held reached; the claim is deleted (ADR-0079 decision 6)");
-            return Ok(None);
+            return Ok(Hold::No);
         }
         let q = QuarantineStatus { since: now, until };
         let mut status = current.clone();
@@ -2448,7 +2495,7 @@ impl Watcher {
             until = %q.until,
             "quarantine started: the tripped VM is held for the operator, running and cut, its claim kept until then (ADR-0079)"
         );
-        Ok(Some(q))
+        Ok(Hold::Held(q))
     }
 
     /// Said once, by the pass whose status write turned `Quarantined` from `True` to `False`:
@@ -2595,7 +2642,9 @@ impl Watcher {
         };
         let current = sb.status.clone().unwrap_or_default();
         let now = Timestamp::now();
-        let Some(q) = self.held(sb, claim, &record, &current, now).await? else {
+        // A hold still waiting for a gateway's confirmed cut (ADR-0102 decision 2) is no hold:
+        // a sandbox being deleted then goes, towards destruction.
+        let Hold::Held(q) = self.held(sb, claim, &record, &current, now).await? else {
             if let Some(q) = current
                 .quarantine
                 .as_ref()
@@ -5406,6 +5455,72 @@ mod tests {
         assert_eq!(
             gateway[0]["spec"]["matchConditions"][0]["expression"],
             "has(object.spec.spiffeID) && object.spec.spiffeID.matches('^spiffe://[^/]+/gateway(/.*)?$')"
+        );
+    }
+
+    #[test]
+    fn the_gateway_entry_policy_admits_one_authorizer_id_per_gateway_named_as_its_object() {
+        // ADR-0103 decision 1 and question 1: the shape the policy admits, read from the file
+        // and evaluated as CEL's `matches` does (an RE2 search), holds the label rule the
+        // broker holds, and no longer the shared ID.
+        let docs = admission_docs("clusterstaticentry-gateway.yaml");
+        let policy = &docs[0]["spec"];
+        let td = policy["variables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == "td")
+            .unwrap()["expression"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let validations = policy["validations"].as_array().unwrap();
+        let shape = cel_literals(validations[0]["expression"].as_str().unwrap()).concat();
+        let re = regex::Regex::new(&format!("{}{shape}", cel_literals(&td).concat())).unwrap();
+        for admitted in [
+            "spiffe://sandbox.test/gateway",
+            "spiffe://sandbox.test/gateway/authorizer/gateway-01",
+            "spiffe://sandbox.test/gateway/authorizer/a",
+        ] {
+            assert!(re.is_match(admitted), "{admitted}");
+        }
+        for refused in [
+            "spiffe://sandbox.test/gateway/authorizer",
+            "spiffe://sandbox.test/gateway/authorizer/",
+            "spiffe://sandbox.test/gateway/authorizer/Gateway-01",
+            "spiffe://sandbox.test/gateway/authorizer/-gw",
+            "spiffe://sandbox.test/gateway/authorizer/gw-",
+            "spiffe://sandbox.test/gateway/authorizer/gw.01",
+            "spiffe://sandbox.test/gateway/authorizer/gw/x",
+            "spiffe://sandbox.test/gateway/other",
+        ] {
+            assert!(!re.is_match(refused), "{refused}");
+        }
+        // The same labels as the broker's own test, both ways.
+        let naming = mediatore_spire::Naming {
+            trust_domain: "sandbox.test".into(),
+        };
+        for label in [
+            "gw",
+            "gateway-01",
+            "Gw",
+            "-g",
+            "g-",
+            "g.1",
+            &"a".repeat(63),
+            &"a".repeat(64),
+        ] {
+            let id = format!("spiffe://sandbox.test/gateway/authorizer/{label}");
+            assert_eq!(
+                re.is_match(&id),
+                naming.is_gateway_authorizer(&id),
+                "{label}: the policy and the broker agree"
+            );
+        }
+        let named = validations[1]["expression"].as_str().unwrap();
+        assert!(
+            named.contains("object.metadata.name ==") && named.contains("'-authorizer'"),
+            "{named}"
         );
     }
 
@@ -8858,6 +8973,7 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
             source: TripSource::Workload,
             contained: false,
             process: None,
+            gateway_cut: None,
         }
     }
 
@@ -9399,6 +9515,80 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
             assert!(r.claims.claim("sandboxes", "sb-1").is_none());
         }
         assert_eq!(r.claims.deleted().len(), 1);
+    }
+
+    /// ADR-0102 decision 2: in an environment with gateways a contained trip is held only once
+    /// a gateway confirmed its tunnels cut. Before that the claim is kept, no hold is written,
+    /// and the pass comes back; with the confirmation the hold starts as before.
+    #[tokio::test]
+    async fn with_gateways_a_contained_trip_waits_for_the_gateways_confirmed_cut_then_is_held() {
+        let r = rig(WatcherConfig {
+            require_gateway_cut: true,
+            ..held_cfg(HOUR, 2)
+        });
+        let (sb, uid) =
+            bound_until(&r, Timestamp::now() + jiff::SignedDuration::from_hours(8)).await;
+        trip_contained(&r, uid, Timestamp::now(), true).await;
+        let action = r.watcher.reconcile_sandbox(&sb).await.unwrap();
+        assert_ne!(
+            action,
+            Action::await_change(),
+            "it comes back for the confirmation"
+        );
+        assert_eq!(
+            r.claims.deleted(),
+            Vec::<(String, String)>::new(),
+            "kept while it waits"
+        );
+        let status = current(&r).status.unwrap();
+        assert_eq!(status.phase, SandboxPhase::Failed);
+        assert!(
+            status.quarantine.is_none(),
+            "not held before the confirmation"
+        );
+        assert!(quarantined_of(&status).is_none());
+
+        assert!(
+            r.store
+                .confirm_gateway_cut(
+                    uid,
+                    mediatore_proto::trip::GatewayCut {
+                        gateway: "gateway-01".into(),
+                        at: Timestamp::now(),
+                    },
+                )
+                .await
+                .unwrap()
+        );
+        r.watcher.reconcile_sandbox(&current(&r)).await.unwrap();
+        let status = current(&r).status.unwrap();
+        assert!(status.quarantine.is_some(), "held once a gateway confirmed");
+        assert_eq!(r.claims.deleted(), Vec::<(String, String)>::new());
+    }
+
+    #[tokio::test]
+    async fn with_gateways_a_contained_trip_no_gateway_confirmed_in_time_is_not_held_and_its_claim_goes()
+     {
+        let r = rig(WatcherConfig {
+            require_gateway_cut: true,
+            ..held_cfg(HOUR, 2)
+        });
+        let (sb, uid) =
+            bound_until(&r, Timestamp::now() + jiff::SignedDuration::from_hours(8)).await;
+        let long_ago = Timestamp::now()
+            - jiff::SignedDuration::try_from(crate::watch::GATEWAY_CUT_WAIT).unwrap()
+            - jiff::SignedDuration::from_secs(1);
+        trip_contained(&r, uid, long_ago, true).await;
+        assert_eq!(
+            r.watcher.reconcile_sandbox(&sb).await.unwrap(),
+            Action::await_change()
+        );
+        assert_eq!(
+            r.claims.deleted(),
+            vec![("sandboxes".to_owned(), "sb-1".to_owned())],
+            "no confirmation within the wait: deleted, as without a hold"
+        );
+        assert!(current(&r).status.unwrap().quarantine.is_none());
     }
 
     /// The controller's cache can hand a pass the object as it was before the reconciler's own

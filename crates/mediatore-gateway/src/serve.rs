@@ -102,12 +102,17 @@ pub struct GatewayArgs {
     /// Seconds past that an allowlist still stands in while the broker is unreachable
     #[arg(long, default_value_t = 300)]
     pub stale_secs: u64,
+    /// Seconds past fresh an allowlist still stands in while the broker answers an error
+    /// status (it is up and could not say); never more than --stale-secs
+    #[arg(long, default_value_t = 30)]
+    pub stale_on_error_secs: u64,
     /// Claims the cache holds; past it, the least recently used goes
     #[arg(long, default_value_t = 4096)]
     pub max_claims: usize,
-    /// This gateway's name in the decisions it reports to the broker (ADR-0062); default: the
-    /// VM's SMBIOS UUID (`--machine-uuid-file`, then sysfs), else the host name. Attribution,
-    /// not authentication: every gateway has the one authorizer identity
+    /// This gateway's name in the decisions it reports to the broker (ADR-0062). Under its own
+    /// identity, `spiffe://<td>/gateway/authorizer/<name>`, the name is the identity's and a
+    /// different one here refuses the start (ADR-0103 decision 2); under the shared identity,
+    /// default: the VM's SMBIOS UUID (`--machine-uuid-file`, then sysfs), else the host name
     #[arg(long, env = "MEDIATORE_GATEWAY_NAME")]
     pub name: Option<String>,
     /// A copy of the VM's SMBIOS UUID that this user can read (sysfs keeps it to root); the
@@ -119,6 +124,16 @@ pub struct GatewayArgs {
     /// off the gateway image, and then no probe is reported
     #[arg(long, value_name = "DIR", default_value = crate::probes::PROBES_DIR)]
     pub probes_dir: PathBuf,
+    /// The tunnel cap, `TUNNEL_MAX_SECS` from the gateway's env file, as the data plane's
+    /// bootstrap reads it: no tunnel outlives it, so an admitted tunnel's flow is kept this long
+    /// to be cut when its claim is released (ADR-0102)
+    #[arg(long, env = "TUNNEL_MAX_SECS", default_value_t = 900, value_parser = clap::value_parser!(u64).range(1..=crate::cut::MAX_CUT_SECS))]
+    pub tunnel_max_secs: u64,
+    /// Where a released claim's tunnels are handed to `mediatore gateway-cut` (ADR-0102); the
+    /// confirmations are read from `--probes-dir`. Absent off the gateway image: the tunnel cap
+    /// then ends a released claim's tunnels
+    #[arg(long, value_name = "DIR", default_value = crate::cut::CUT_DIR)]
+    pub cut_dir: PathBuf,
     /// Dev only: send this SPIFFE ID, which must be `spiffe://<td>/gateway/authorizer`, as a
     /// header instead of mTLS (loopback `dev_mode` broker)
     #[cfg(feature = "dev")]
@@ -353,9 +368,40 @@ impl Checks {
         }
     }
 
+    /// The downstream connection's address as Envoy saw it (`source.address`): what the
+    /// authorizer keeps of an admitted tunnel, so that a released claim's tunnel can be cut
+    /// (ADR-0102 decision 1). `None` when Envoy sent none, or no IP address and port.
+    fn source_of(request: &CheckRequest) -> Option<SocketAddr> {
+        use envoy_types::pb::envoy::config::core::v3::address::Address as Kind;
+        use envoy_types::pb::envoy::config::core::v3::socket_address::PortSpecifier;
+        let address = request
+            .attributes
+            .as_ref()?
+            .source
+            .as_ref()?
+            .address
+            .as_ref()?
+            .address
+            .as_ref()?;
+        let Kind::SocketAddress(sa) = address else {
+            return None;
+        };
+        let Some(PortSpecifier::PortValue(port)) = sa.port_specifier else {
+            return None;
+        };
+        Some(SocketAddr::new(
+            sa.address.parse().ok()?,
+            u16::try_from(port).ok()?,
+        ))
+    }
+
     async fn answer_tunnel(&self, request: CheckRequest) -> CheckResponse {
+        let source = Self::source_of(&request);
         let (peer, method, authority) = Self::fields(request);
-        let d = self.authorizer.authorize(&peer, &method, &authority).await;
+        let d = self
+            .authorizer
+            .authorize_from(&peer, &method, &authority, source)
+            .await;
         let served = match d.served {
             Served::Cache => "cache",
             Served::Broker => "broker",
@@ -539,11 +585,57 @@ async fn broker_for(args: &GatewayArgs) -> anyhow::Result<Broker> {
     #[cfg(feature = "dev")]
     {
         if let Some(id) = &args.dev_spiffe_id {
-            crate::broker::ensure_authorizer(&mediatore_tls::SpiffeId::new(id)?)?;
+            let _ = crate::broker::ensure_authorizer(&mediatore_tls::SpiffeId::new(id)?)?;
             return Ok(Broker::dev_header(&args.mediatore_url, id));
         }
     }
     Broker::connect(&args.mediatore_url, &args.workload_api_socket).await
+}
+
+/// The cache's bounds and the tunnel cap, as the arguments give them.
+fn cache_config(args: &GatewayArgs) -> CacheConfig {
+    CacheConfig {
+        fresh_for: std::time::Duration::from_secs(args.fresh_secs),
+        stale_for: std::time::Duration::from_secs(args.stale_secs),
+        stale_on_error_for: std::time::Duration::from_secs(args.stale_on_error_secs),
+        max_claims: args.max_claims,
+        tunnel_max: std::time::Duration::from_secs(args.tunnel_max_secs),
+        ..CacheConfig::default()
+    }
+}
+
+/// Where a released claim's tunnels are handed to be cut (ADR-0102 decision 1), said once at
+/// start either way.
+fn outbox_for(args: &GatewayArgs) -> Option<Arc<crate::cut::Outbox>> {
+    let outbox = crate::cut::Outbox::open(&args.cut_dir, &args.probes_dir).map(Arc::new);
+    if outbox.is_some() {
+        tracing::info!(dir = %args.cut_dir.display(), tunnel_max_secs = args.tunnel_max_secs, "a released claim's established tunnels are cut at the host table (ADR-0102)");
+    } else {
+        tracing::warn!(dir = %args.cut_dir.display(), tunnel_max_secs = args.tunnel_max_secs, "no tunnel cut directory: a released claim's established tunnels end at the tunnel cap (ADR-0102)");
+    }
+    outbox
+}
+
+/// The name this gateway reports under: its identity's (ADR-0103 decision 2), which a `--name`
+/// that differs cannot override (the start is refused), or under the shared identity ADR-0062
+/// decision 3's derivation.
+fn reported_name(args: &GatewayArgs, own: Option<String>) -> anyhow::Result<String> {
+    match own {
+        Some(own) => {
+            if let Some(given) = args.name.as_deref() {
+                anyhow::ensure!(
+                    given == own,
+                    "--name (MEDIATORE_GATEWAY_NAME) is {given} but this authorizer's identity names the gateway {own}: the broker takes the name from the identity (ADR-0103 decision 2); fix one of the two"
+                );
+            }
+            tracing::info!(
+                gateway = own,
+                "reporting decisions to the broker under the name in this authorizer's identity (ADR-0103)"
+            );
+            Ok(own)
+        }
+        None => gateway_name(args),
+    }
 }
 
 /// The name this gateway reports under (ADR-0062 decision 3), logged with where it came from.
@@ -610,29 +702,31 @@ pub async fn run(args: GatewayArgs) -> anyhow::Result<()> {
         .transpose()?;
     let broker = broker_for(&args).await?;
     let trust_domain = broker.trust_domain()?;
-    let cfg = CacheConfig {
-        fresh_for: std::time::Duration::from_secs(args.fresh_secs),
-        stale_for: std::time::Duration::from_secs(args.stale_secs),
-        max_claims: args.max_claims,
-        ..CacheConfig::default()
-    };
-    let name = gateway_name(&args)?;
+    let cfg = cache_config(&args);
+    let name = reported_name(&args, broker.own_name())?;
     let broker = Arc::new(broker);
-    let (reporter, _reporting) = crate::report::Reporter::spawn(
+    let outbox = outbox_for(&args);
+    let (reporter, _reporting) = crate::report::Reporter::spawn_with(
         name.clone(),
         broker.clone(),
         crate::report::EVERY,
         Some(crate::probes::Inbox::open(&args.probes_dir)),
+        outbox.clone(),
     );
     let mut authorizer =
         Authorizer::new(&trust_domain, broker.clone(), cfg).with_reporter(reporter);
     if inject_socket.is_some() {
         authorizer = authorizer.with_credentials(broker);
     }
+    let sweeping = outbox.is_some() || inject_socket.is_some();
+    if let Some(outbox) = outbox {
+        authorizer = authorizer.with_outbox(outbox);
+    }
     let authorizer = Arc::new(authorizer);
-    // A gateway-placed credential lives for its claim and not past it: the sweep notices a release without a request
-    // for the claim, so the credential leaves memory within `sweep_every` of it (ADR-0040 decision 5).
-    let sweeper = inject_socket.is_some().then(|| authorizer.spawn_sweeper());
+    // A gateway-placed credential lives for its claim and not past it, and a released claim's tunnels are cut:
+    // the sweep notices a release without a request for the claim, within `sweep_every` of it (ADR-0040
+    // decision 5, ADR-0102 decision 1).
+    let sweeper = sweeping.then(|| authorizer.spawn_sweeper());
     let tunnel = async {
         if let Some(s) = &check_socket {
             let listener = s.bind()?;
@@ -645,6 +739,7 @@ pub async fn run(args: GatewayArgs) -> anyhow::Result<()> {
                 trust_domain,
                 fresh_secs = args.fresh_secs,
                 stale_secs = args.stale_secs,
+                stale_on_error_secs = args.stale_on_error_secs,
                 max_claims = args.max_claims,
                 "gateway authorizer listening"
             );
@@ -697,6 +792,45 @@ mod tests {
             Checks::fields(CheckRequest::default()),
             (String::new(), String::new(), String::new())
         );
+    }
+
+    #[test]
+    fn the_tunnels_source_is_read_from_the_downstream_address_and_anything_else_is_none() {
+        use envoy_types::pb::envoy::config::core::v3::address::Address as Kind;
+        use envoy_types::pb::envoy::config::core::v3::socket_address::PortSpecifier;
+        use envoy_types::pb::envoy::config::core::v3::{Address, Pipe, SocketAddress};
+        // envoy-types 0.8 marks its messages `#[non_exhaustive]`: built from defaults.
+        let with = |address: Option<Kind>| {
+            let mut outer = Address::default();
+            outer.address = address;
+            let mut source = Peer::default();
+            source.address = Some(outer);
+            let mut attributes = AttributeContext::default();
+            attributes.source = Some(source);
+            let mut req = CheckRequest::default();
+            req.attributes = Some(attributes);
+            req
+        };
+        let socket = |ip: &str, port: Option<u32>| {
+            let mut s = SocketAddress::default();
+            s.address = ip.into();
+            s.port_specifier = port.map(PortSpecifier::PortValue);
+            Kind::SocketAddress(s)
+        };
+        assert_eq!(
+            Checks::source_of(&with(Some(socket("192.0.2.5", Some(40_000))))),
+            Some(SocketAddr::from(([192, 0, 2, 5], 40_000)))
+        );
+        for none in [
+            with(None),
+            with(Some(socket("192.0.2.5", None))),
+            with(Some(socket("192.0.2.5", Some(70_000)))),
+            with(Some(socket("not-an-address", Some(1)))),
+            with(Some(Kind::Pipe(Pipe::default()))),
+            CheckRequest::default(),
+        ] {
+            assert_eq!(Checks::source_of(&none), None);
+        }
     }
 
     // ----- inject checks and the unix sockets (ADR-0040 decisions 4 and 6) -------------------------------------

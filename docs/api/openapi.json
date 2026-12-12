@@ -346,6 +346,25 @@
           }
         ]
       },
+      "GatewayCut": {
+        "description": "A gateway's confirmation that a tripped claim's established tunnels are cut: the flows are in its host table's `released_flows` set.",
+        "properties": {
+          "at": {
+            "description": "The broker's clock when the confirmation was recorded.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "gateway": {
+            "description": "The gateway's name: its certificate's, or under the shared\nidentity the name its batch gave.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "gateway",
+          "at"
+        ],
+        "type": "object"
+      },
       "GuestExit": {
         "description": "How the workload ended when its restart policy ended the claim:\nthe guest's `POST /v1/me/exit`, kept on the record until it is swept.",
         "properties": {
@@ -1053,6 +1072,17 @@
           "contained": {
             "description": "The VM contained this trip itself: a node's report of kind\n`port`, `route`, `credential` or `denied` whose event carried `containment_ms`, the\nguest's cut confirmed. Only such a trip may be held for the operator. Absent reads as\n`false`: a record written before the hold existed, a `protocol` or `segment` trip, and a cut\nthat was not confirmed are never held.",
             "type": "boolean"
+          },
+          "gateway_cut": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GatewayCut",
+                "description": "The first gateway that confirmed the claim's established tunnels cut: its name, from its certificate, and the broker's clock when it was\nrecorded. In an environment with gateways a hold is granted only with it. Absent until\na gateway confirms, and from a broker that predates the confirmation."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "id": {
             "description": "The event's id: a second report naming it changes nothing.",

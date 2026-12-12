@@ -604,6 +604,14 @@ What already exists and shapes the answer:
    - *A mode mismatch ends the claim either way: a report that says `shadow` to a broker at
      `enforce` ends it too. `enforce` is followed wherever either side says it, logged at
      `warn`.*
+     *Amended 2026-12-11: the broker's own `policy.traps` decides, never the report's `mode`.
+     A report that says `enforce` to a broker at `shadow` is recorded `would_trip` and ends
+     nothing, so no `tripped` is written and no hold
+     ([the tripped VM hold](0079-a-tripped-vm-held-for-its-operator-running-and-cut-for-a-bounded-time.md))
+     can be decided on it; a report that says `shadow` to a broker at `enforce` still ends the
+     claim. The mismatch is still logged at `warn`. The report's `mode` is the guest's word,
+     and the broker grants nothing on it (`trip::record`, `crates/mediatore-api/src/trip.rs`;
+     `a_report_under_another_mode_than_the_brokers_follows_the_brokers_mode`).*
    - *A `denied` event follows the broker's switch at the time it arrives, and under `shadow`
      a `denied` event whose class is at `report` is recorded `reported`, not `would_trip`.*
    - *A late event for a claim that ended for another reason is folded as `reported`;

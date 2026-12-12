@@ -197,12 +197,14 @@ impl TestCa {
         self.svid(&format!("spiffe://{}/gateway", self.trust_domain))
     }
 
-    /// The SVID of a gateway's authorizer, `spiffe://<td>/gateway/authorizer` (ADR-0053
-    /// decision 1): the one gateway identity the broker's sandbox listener and its two
-    /// gateway routes accept, and one no forwarder accepts as a gateway.
+    /// The SVID of the authorizer of the gateway `gateway-02`,
+    /// `spiffe://<td>/gateway/authorizer/gateway-02` (ADR-0053 decision 1, ADR-0103 decision
+    /// 1): a gateway identity the broker's sandbox listener and its gateway routes accept, and
+    /// one no forwarder accepts as a gateway. The shared `spiffe://<td>/gateway/authorizer` is
+    /// [`Self::svid`] of that name, accepted only under the broker's transition switch.
     pub fn gateway_authorizer_svid(&self) -> Material {
         self.svid(&format!(
-            "spiffe://{}/gateway/authorizer",
+            "spiffe://{}/gateway/authorizer/gateway-02",
             self.trust_domain
         ))
     }

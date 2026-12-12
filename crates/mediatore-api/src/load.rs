@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! What one caller can make the broker do (ADR-0100): a bucket per node on the node routes, a
-//! bucket for the gateway authorizer on the gateway routes, a bucket per subject on
+//! bucket per gateway authorizer on the gateway routes (ADR-0103), a bucket per subject on
 //! `POST /v1/claims`, a cap on the followers of one claim's output and of the replica, and the
 //! line a refused token request leaves. In process memory, per replica, as the per-claim
 //! [`Limiter`] is: a caller spread over replicas gets each replica's share.
@@ -25,15 +25,25 @@ pub const NODE_CALLS_PER_SECOND: u32 = 20;
 /// The node bucket's burst (ADR-0100 decision 3): at attach a guest asks `GET /v1/me`, then a
 /// token per audience and the registry credential back to back.
 pub const NODE_BURST: u32 = 40;
-/// Calls a second the gateway authorizer may make on the gateway routes, sustained, per
-/// replica (ADR-0100 decision 3). Every gateway's authorizer presents the one ID
-/// `spiffe://<td>/gateway/authorizer`, so this is the fleet's budget on one replica: at 3,000
-/// sandboxes an allowlist fresh for 30 s is about 100 asks a second, the credentials and the
-/// decision batches a few tens more; this leaves room for three times that.
-pub const GATEWAY_CALLS_PER_SECOND: u32 = 500;
-/// The gateway bucket's burst: one ask for every claim of a 3,000-sandbox fleet, what a
-/// gateway whose cache is empty (a restart) asks within its first seconds.
-pub const GATEWAY_BURST: u32 = 3000;
+/// Calls a second one gateway's authorizer may make on the gateway routes, sustained, per
+/// replica (ADR-0100 decision 3, ADR-0103 decision 3). Each gateway presents its own ID,
+/// `spiffe://<td>/gateway/authorizer/<name>`, and holds a bucket of its own sized for one
+/// gateway: a gateway that serves 1,200 sandboxes, its allowlists fresh for 30 s, asks about
+/// 40 a second, the credentials and its decision batches a few tens more; this leaves room
+/// for more than twice that.
+pub const GATEWAY_CALLS_PER_SECOND: u32 = 200;
+/// One gateway's burst: one ask for every claim of the 1,200 it serves, what a gateway whose
+/// cache is empty (a restart) asks within its first seconds.
+pub const GATEWAY_BURST: u32 = 1200;
+/// Calls a second under the shared authorizer ID, `spiffe://<td>/gateway/authorizer`, per
+/// replica (ADR-0100 decision 3). It is accepted only while `accept_shared_gateway_authorizer`
+/// is on (ADR-0103 decision 1), and every gateway still on it presents it, so it keeps the
+/// fleet's budget: at 3,000 sandboxes an allowlist fresh for 30 s is about 100 asks a second,
+/// the credentials and the decision batches a few tens more; this leaves room for three
+/// times that.
+pub const SHARED_GATEWAY_CALLS_PER_SECOND: u32 = 500;
+/// The shared ID's burst: one ask for every claim of a 3,000-sandbox fleet.
+pub const SHARED_GATEWAY_BURST: u32 = 3000;
 /// `POST /v1/claims` a minute per subject, the burst the same (ADR-0100 decision 5).
 pub const CREATES_PER_MINUTE: u32 = 30;
 /// Followers of one claim's output held at once on a replica (ADR-0100 decision 4).
@@ -48,8 +58,11 @@ const REFUSAL_LINES_PER_MINUTE: u32 = 6;
 pub struct Load {
     /// Per node, keyed by the node key ([`key_of`]).
     pub(crate) node: Limiter,
-    /// Per gateway identity on the gateway routes, keyed by the peer's SPIFFE ID ([`key_of`]).
+    /// Per gateway authorizer ID on the gateway routes, keyed by the peer's SPIFFE ID
+    /// ([`key_of`]).
     pub(crate) gateway: Limiter,
+    /// The shared authorizer ID's, on the same routes, while it is accepted.
+    pub(crate) shared_gateway: Limiter,
     /// Per subject, keyed by issuer and subject id ([`key_of`]).
     pub(crate) creates: Limiter,
     /// The followers of `GET /v1/claims/{name}/logs?follow=true`.
@@ -66,6 +79,10 @@ impl Default for Load {
         Self {
             node: Limiter::with_burst(NODE_CALLS_PER_SECOND, NODE_BURST),
             gateway: Limiter::with_burst(GATEWAY_CALLS_PER_SECOND, GATEWAY_BURST),
+            shared_gateway: Limiter::with_burst(
+                SHARED_GATEWAY_CALLS_PER_SECOND,
+                SHARED_GATEWAY_BURST,
+            ),
             creates: Limiter::new(CREATES_PER_MINUTE),
             follows: Follows::new(MAX_FOLLOWERS_PER_CLAIM, MAX_FOLLOWERS),
             refusal_lines: Limiter::new(REFUSAL_LINES_PER_MINUTE),
@@ -87,11 +104,12 @@ impl Load {
         }
     }
 
-    /// Bounds with the gateway bucket given, for a test.
+    /// Bounds with every gateway bucket given, the per-gateway and the shared ones, for a test.
     #[must_use]
     pub fn with_gateway_rate(per_second: u32, burst: u32) -> Self {
         Self {
             gateway: Limiter::with_burst(per_second, burst),
+            shared_gateway: Limiter::with_burst(per_second, burst),
             ..Self::default()
         }
     }
@@ -301,6 +319,7 @@ mod tests {
             source: mediatore_proto::trip::TripSource::Drawn,
             contained: false,
             process: None,
+            gateway_cut: None,
         });
         assert_eq!(Refusal::of(&rec, now), Some(Refusal::Tripped));
     }

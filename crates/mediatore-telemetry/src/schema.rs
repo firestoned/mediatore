@@ -273,8 +273,8 @@ pub enum PostureControl {
     TrapsBody,
     /// The key exchange of the issuers and audiences of the file (roadmap 19).
     KeyExchange,
-    /// The gateway authorizer's compartment (ADR-0053); since its transition switch is gone,
-    /// always `enforce`.
+    /// The gateway authorizers' compartment (ADR-0053, ADR-0103):
+    /// `accept_shared_gateway_authorizer`.
     GatewayCompartment,
     /// Every issuer's group gate, `allow_any_authenticated` (ADR-0046).
     GroupGate,

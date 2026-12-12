@@ -15,6 +15,7 @@
 #   dev/kind/spire/spire.yaml                    the rendered agent.conf and server.conf
 #   image/spire/*.conf                           the guest image's agent configurations
 #   image/cloud-config-deployment*.example.yaml  the agent.conf the deployment layer writes
+#   image/*/cloud-config-deployment*.example.yaml  the same for another image (the gateway VM)
 #
 # A source that does not set the key, sets it more than once, sets it in a commented-out
 # line only, or is missing altogether is an error: fail closed.
@@ -117,6 +118,14 @@ for f in image/cloud-config-deployment*.example.yaml; do
     add "$f" "$(hcl_value "$f")"
 done
 [ $found -eq 1 ] || add "image/cloud-config-deployment*.example.yaml" "missing"
+# The other images' deployment examples (the gateway VM's agent talks to the server directly).
+found=0
+for f in image/*/cloud-config-deployment*.example.yaml; do
+    [ -f "$f" ] || continue
+    found=1
+    add "$f" "$(hcl_value "$f")"
+done
+[ $found -eq 1 ] || add "image/*/cloud-config-deployment*.example.yaml" "missing"
 
 # The fragment is the reference, and the reference is the hybrid.
 want=true

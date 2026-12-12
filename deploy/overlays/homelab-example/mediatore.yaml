@@ -71,8 +71,8 @@ sandboxes:
   # Where `POST /v1/claims` creates AgentSandbox resources; the pool must live there.
   namespace: sandboxes
   # The longest lifetime a claim may ask for, in seconds, with or without a policy (a
-  # policy's lease only narrows it). The default is one day, the gateways' TUNNEL_MAX_SECS
-  # default: raise the two together. Above it: `400 ttl_exceeds_maximum`.
+  # policy's lease only narrows it). The default is one day. Above it: `400
+  # ttl_exceeds_maximum`. The gateways' TUNNEL_MAX_SECS (900 s) bounds one tunnel, not a claim.
   # max_ttl_seconds: 86400
   # The live sandboxes (Pending and Bound) one subject may hold at once, in every
   # namespace (ADR-0100). Past it POST /v1/claims answers 429 too_many_sandboxes, and a

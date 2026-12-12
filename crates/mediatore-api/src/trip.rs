@@ -395,8 +395,8 @@ fn audit(
 /// other report from it is dropped, `204`, as a late exit is.
 ///
 /// A report whose mode is not the broker's (`policy.traps` changed during the claim) is
-/// followed where either says `enforce`: the VM has cut and killed already when the report
-/// says so, and the operator wants claims ended when the broker does.
+/// logged and followed under the broker's own mode: the report's `mode` is the guest's word,
+/// so it neither ends a claim nor earns a hold (ADR-0079) on a broker at `shadow`.
 pub(crate) async fn trip(
     State(st): State<Shared>,
     headers: HeaderMap,
@@ -551,7 +551,9 @@ async fn record(
     let rec = &claim.rec;
     span.claim(rec.uid);
     span.subject(&rec.subject.id);
-    let enforcing = configured == TripMode::Enforce || report.mode == TripMode::Enforce;
+    // The broker's own mode decides, never the report's: a guest saying `enforce` to a
+    // broker at `shadow` ends nothing and earns no hold (ADR-0069 decision 9, amended).
+    let enforcing = configured == TripMode::Enforce;
     // A segment report always says shadow: it ends nothing, by design, so under enforce it is
     // no sign that policy.traps changed during the claim.
     if report.mode != configured && !report.is_segment_only() {
@@ -560,7 +562,7 @@ async fn record(
             node = %node.node_id,
             reported = report.mode.as_str(),
             configured = configured.as_str(),
-            "a trip report was made under another mode than the broker's (policy.traps changed during the claim); enforce is followed where either says it"
+            "a trip report was made under another mode than the broker's (policy.traps changed during the claim); the broker's mode is followed"
         );
     }
     let mut entries = Vec::new();
@@ -1786,6 +1788,7 @@ pub(crate) mod tests {
             source: TripSource::Drawn,
             contained: false,
             process: None,
+            gateway_cut: None,
         });
         r.store.inner.update_claim(held).await.unwrap();
         assert!(r.held().await.revoked_at.is_none(), "not released yet");
@@ -2115,16 +2118,22 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_report_under_another_mode_than_the_brokers_follows_enforce_wherever_it_is_said() {
-        // The broker moved to shadow during the claim; the VM has cut and killed already.
+    async fn a_report_under_another_mode_than_the_brokers_follows_the_brokers_mode() {
+        // The report says enforce to a broker at shadow, with a containment figure: the
+        // broker's own mode decides, so nothing ends, nothing is `tripped` (no record a hold
+        // could be decided on) and the entry is `would_trip`.
         capture_logs();
         let r = rig(TrapsMode::Shadow).await;
-        let (status, ..) = r
-            .post(report("enforce", &[port_event(Uuid::new_v4())]))
-            .await;
+        let mut contained = port_event(Uuid::new_v4());
+        contained["containment_ms"] = 1.into();
+        let (status, ..) = r.post(report("enforce", &[contained])).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
         let held = r.held().await;
-        assert!(held.tripped.is_some() && held.revoked_at.is_some());
+        assert!(held.tripped.is_none() && held.revoked_at.is_none());
+        assert_eq!(
+            r.summary().await.expect("a summary").entries[0].effect,
+            TripEffect::WouldTrip
+        );
         assert!(captured().contains("another mode than the broker's"));
         // The broker moved to enforce during the claim; the guest was armed under shadow.
         let r = rig(TrapsMode::Enforce).await;
@@ -2192,6 +2201,7 @@ pub(crate) mod tests {
             source: TripSource::Drawn,
             contained: false,
             process: None,
+            gateway_cut: None,
         }
     }
 
@@ -2475,6 +2485,7 @@ pub(crate) mod tests {
             source: TripSource::Peer,
             contained: false,
             process: None,
+            gateway_cut: None,
         };
         let ended = end_claim(&r.st, r.rec.uid, tripped.clone()).await.unwrap();
         assert_eq!(ended, Ended::Tripped);

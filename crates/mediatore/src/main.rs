@@ -76,6 +76,8 @@ enum Cmd {
     Gateway(mediatore_gateway::serve::GatewayArgs),
     /// On an egress gateway VM, a oneshot under a timer: read the host table's drop counters for the authorizer's next batch (ADR-0070).
     GatewayProbes(mediatore_gateway::probes::ProbeArgs),
+    /// On an egress gateway VM, a oneshot started when the authorizer hands it a released claim's tunnels: add them to the host table's released set (ADR-0102).
+    GatewayCut(mediatore_gateway::cut::CutArgs),
     /// The user's tools: `login`, `sandbox create|get|delete`, `session`.
     #[command(flatten)]
     User(mediatore_client::cli::UserCmd),
@@ -162,6 +164,7 @@ async fn main() -> anyhow::Result<()> {
         Cmd::EgressProxy(args) => mediatore_guest::egress::run(args).await,
         Cmd::Gateway(args) => mediatore_gateway::serve::run(args).await,
         Cmd::GatewayProbes(args) => mediatore_gateway::probes::run(args).await,
+        Cmd::GatewayCut(args) => mediatore_gateway::cut::run(args).await,
         Cmd::JailExec(args) => {
             // Returns only when the workload did not run; on success this process is the workload.
             let err = mediatore_guest::confine::run(&args);
@@ -263,6 +266,8 @@ async fn serve(path: &std::path::Path, slot: &LayerSlot) -> anyhow::Result<()> {
         log_wakes: mediatore_api::LogWakes::default(),
         // ADR-0100: the per-subject caps, which the API answers at the request in every mode.
         load: mediatore_api::Load::with_subject_caps(cfg.sandboxes.subject_caps()),
+        // The transition switch of ADR-0103 decision 1: off unless the config says otherwise.
+        accept_shared_gateway_authorizer: cfg.accept_shared_gateway_authorizer,
         store,
         spire,
         naming: naming.clone(),
@@ -320,11 +325,12 @@ async fn serve(path: &std::path::Path, slot: &LayerSlot) -> anyhow::Result<()> {
         );
         let u = axum::serve(user, user_router)
             .with_graceful_shutdown(close_follows_at_shutdown(state.clone()));
-        // ADR-0100 decision 8: the gateway authorizer's one ID is every gateway's, so it is
-        // held to the larger per-peer cap of connections.
+        // ADR-0100 decision 8, ADR-0103: the shared authorizer ID, while it is accepted, is
+        // every gateway still on it, so it is held to the larger per-peer cap of connections.
+        // A gateway's own authorizer ID is one host, held to the common cap.
         let wide_naming = state.naming.clone();
         let wide: mediatore_tls::WidePeers =
-            Arc::new(move |id: &str| wide_naming.is_gateway_authorizer(id));
+            Arc::new(move |id: &str| wide_naming.is_shared_gateway_authorizer(id));
         let s = mediatore_tls::serve_with_wide_peers(
             sandbox,
             configs,
@@ -490,12 +496,18 @@ async fn audience_definitions(
         return Ok(None);
     }
     let trust = mediatore_policy::trust(&policy.trusted_keys, policy.signatures)?;
+    if defs.team_internal_endpoints {
+        tracing::warn!(
+            "policy.audience_definitions.team_internal_endpoints: a team audience may name a cluster-internal host"
+        );
+    }
     let reflector = AudienceReflector::new(
         store.clone(),
         trust,
         defs.platform_namespace.clone(),
         namespaces,
-    );
+    )
+    .with_team_internal_endpoints(defs.team_internal_endpoints);
     let reflector = if mode == config::AudienceMode::Shadow {
         reflector.with_shadow(file_shapes(cfg)?)
     } else {
@@ -727,6 +739,8 @@ async fn claim_watcher(
             // ADR-0100: what one subject may hold, and how long a claim may wait for a VM.
             subject_caps: cfg.sandboxes.subject_caps(),
             pending: cfg.sandboxes.pending_timeouts(),
+            // ADR-0102 decision 2: with gateways, a hold waits for one to confirm the cut.
+            require_gateway_cut: !cfg.gateways.is_empty(),
             ..WatcherConfig::default()
         },
     );
@@ -781,7 +795,13 @@ async fn broker_identity(
     };
     let configs = mediatore_tls::TlsConfigs::spawn(
         source,
-        mediatore_api::sandbox_authorizer_classified(naming.clone(), state.tripwires.fold.clone()),
+        mediatore_api::sandbox_authorizer_classified(
+            naming.clone(),
+            mediatore_api::GatewaySwitches {
+                shared: state.accept_shared_gateway_authorizer,
+            },
+            state.tripwires.fold.clone(),
+        ),
     )?;
     Ok(configs)
 }

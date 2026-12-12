@@ -129,20 +129,72 @@ impl Naming {
         spiffe_id == self.gateway_id()
     }
 
-    /// `spiffe://<td>/gateway/authorizer`: the identity of a gateway's authorizer
-    /// (`mediatore gateway`), as a client of the broker (ADR-0053 decision 1). The
-    /// listeners keep [`Self::gateway_id`]; the two never stand in for each other.
+    /// `spiffe://<td>/gateway/authorizer`: the identity every gateway's authorizer shared
+    /// before ADR-0103 (ADR-0053 decision 1). Admitted by the broker only while
+    /// `accept_shared_gateway_authorizer` is on; [`Self::gateway_authorizer_id_for`] is the
+    /// identity of one gateway's authorizer. The listeners keep [`Self::gateway_id`]; none of
+    /// them stands in for another.
     #[must_use]
     pub fn gateway_authorizer_id(&self) -> String {
-        format!("spiffe://{}/gateway/authorizer", self.trust_domain)
+        format!("spiffe://{}{SHARED_AUTHORIZER_PATH}", self.trust_domain)
     }
 
-    /// Whether a peer SPIFFE ID is the gateway authorizer's: exactly it, never a prefix,
-    /// so it is disjoint from [`Self::is_gateway`] by construction.
+    /// Whether a peer SPIFFE ID is the shared authorizer identity: exactly it, never a
+    /// prefix, so it is disjoint from [`Self::is_gateway`] and from every per-gateway ID.
     #[must_use]
-    pub fn is_gateway_authorizer(&self, spiffe_id: &str) -> bool {
+    pub fn is_shared_gateway_authorizer(&self, spiffe_id: &str) -> bool {
         spiffe_id == self.gateway_authorizer_id()
     }
+
+    /// `spiffe://<td>/gateway/authorizer/<name>`: the identity of the authorizer of the
+    /// gateway called `name` (ADR-0103 decision 1); `None` when `name` is not an RFC 1123
+    /// label ([`authorizer_label_ok`]).
+    #[must_use]
+    pub fn gateway_authorizer_id_for(&self, name: &str) -> Option<String> {
+        authorizer_label_ok(name).then(|| {
+            format!(
+                "spiffe://{}{SHARED_AUTHORIZER_PATH}/{name}",
+                self.trust_domain
+            )
+        })
+    }
+
+    /// The gateway's name in a per-gateway authorizer ID: exactly
+    /// `spiffe://<td>/gateway/authorizer/` and one RFC 1123 label, nothing after it. `None`
+    /// for anything else, the shared ID and the listeners' included (ADR-0103 decision 1).
+    #[must_use]
+    pub fn gateway_authorizer_name<'a>(&self, spiffe_id: &'a str) -> Option<&'a str> {
+        let rest = spiffe_id
+            .strip_prefix("spiffe://")?
+            .strip_prefix(self.trust_domain.as_str())?
+            .strip_prefix(SHARED_AUTHORIZER_PATH)?
+            .strip_prefix('/')?;
+        authorizer_label_ok(rest).then_some(rest)
+    }
+
+    /// Whether a peer SPIFFE ID is one gateway's authorizer identity
+    /// ([`Self::gateway_authorizer_name`]). The shared ID is not: whether it is admitted is
+    /// the broker's switch, never this test's.
+    #[must_use]
+    pub fn is_gateway_authorizer(&self, spiffe_id: &str) -> bool {
+        self.gateway_authorizer_name(spiffe_id).is_some()
+    }
+}
+
+/// The path of the shared authorizer identity, and the parent of every per-gateway one.
+pub const SHARED_AUTHORIZER_PATH: &str = "/gateway/authorizer";
+
+/// An RFC 1123 label: 1 to 63 bytes of lower-case letters, digits and `-`, neither first nor
+/// last a `-`. The shape of a gateway's name in its authorizer's ID (ADR-0103 decision 1),
+/// which the entry admission policy also holds.
+#[must_use]
+pub fn authorizer_label_ok(s: &str) -> bool {
+    let b = s.as_bytes();
+    (1..=63).contains(&b.len())
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+        && b.first() != Some(&b'-')
+        && b.last() != Some(&b'-')
 }
 
 /// Name prefix of a node entry; the node key follows it.
@@ -675,17 +727,17 @@ mod tests {
     }
 
     #[test]
-    fn the_authorizer_identity_is_exactly_one_id_and_is_not_the_gateway_identity() {
+    fn the_shared_authorizer_identity_is_exactly_one_id_and_is_not_the_gateway_identity() {
         // ADR-0053 decision 1: two exact names, disjoint in both directions. No matcher
         // is a prefix test, so `/gateway` does not take in what sits under it.
         let n = Naming {
             trust_domain: "sandbox.test".into(),
         };
-        let authorizer = n.gateway_authorizer_id();
-        assert_eq!(authorizer, "spiffe://sandbox.test/gateway/authorizer");
-        assert!(n.is_gateway_authorizer(&authorizer));
-        assert!(!n.is_gateway(&authorizer));
-        assert!(!n.is_gateway_authorizer(&n.gateway_id()));
+        let shared = n.gateway_authorizer_id();
+        assert_eq!(shared, "spiffe://sandbox.test/gateway/authorizer");
+        assert!(n.is_shared_gateway_authorizer(&shared));
+        assert!(!n.is_gateway(&shared));
+        assert!(!n.is_shared_gateway_authorizer(&n.gateway_id()));
         assert!(n.is_gateway(&n.gateway_id()));
         for near in [
             "spiffe://sandbox.test/gateway/authorizer/",
@@ -696,12 +748,54 @@ mod tests {
             "spiffe://sandbox.test/authorizer",
             "spiffe://other.test/gateway/authorizer",
         ] {
-            assert!(!n.is_gateway_authorizer(near), "{near}");
+            assert!(!n.is_shared_gateway_authorizer(near), "{near}");
             assert!(!n.is_gateway(near), "{near}");
         }
-        assert!(!n.is_gateway_authorizer(&n.broker_id()));
-        assert!(n.claim_uid_from(&authorizer).is_none());
-        assert!(n.node_ek_from(&authorizer).is_none());
+        assert!(!n.is_shared_gateway_authorizer(&n.broker_id()));
+        assert!(n.claim_uid_from(&shared).is_none());
+        assert!(n.node_ek_from(&shared).is_none());
+    }
+
+    #[test]
+    fn a_gateways_authorizer_identity_is_the_shared_path_and_exactly_one_label() {
+        // ADR-0103 decision 1: one ID per gateway, named by an RFC 1123 label, never a
+        // bare prefix match; the shared ID is not one of them.
+        let n = Naming {
+            trust_domain: "sandbox.test".into(),
+        };
+        let id = n.gateway_authorizer_id_for("gateway-01").expect("a label");
+        assert_eq!(id, "spiffe://sandbox.test/gateway/authorizer/gateway-01");
+        assert_eq!(n.gateway_authorizer_name(&id), Some("gateway-01"));
+        assert!(n.is_gateway_authorizer(&id));
+        assert!(!n.is_shared_gateway_authorizer(&id));
+        assert!(!n.is_gateway(&id));
+        assert!(n.claim_uid_from(&id).is_none());
+        assert!(n.node_ek_from(&id).is_none());
+        assert!(n.is_gateway_authorizer("spiffe://sandbox.test/gateway/authorizer/1"));
+        for not_one in [
+            "spiffe://sandbox.test/gateway/authorizer",
+            "spiffe://sandbox.test/gateway/authorizer/",
+            "spiffe://sandbox.test/gateway/authorizer/gateway-01/x",
+            "spiffe://sandbox.test/gateway/authorizer/gateway-01/",
+            "spiffe://sandbox.test/gateway/authorizer/Gateway-01",
+            "spiffe://sandbox.test/gateway/authorizer/-gw",
+            "spiffe://sandbox.test/gateway/authorizer/gw-",
+            "spiffe://sandbox.test/gateway/authorizer/gw.01",
+            "spiffe://sandbox.test/gateway/authorizer/..",
+            "spiffe://sandbox.test/gateway/authorizerx/gw",
+            "spiffe://sandbox.test/gateway/gw",
+            "spiffe://other.test/gateway/authorizer/gw",
+            "spiffe://sandbox.testx/gateway/authorizer/gw",
+            "spiffe://sandbox.test/banlieue/claim/gw",
+        ] {
+            assert!(!n.is_gateway_authorizer(not_one), "{not_one}");
+            assert_eq!(n.gateway_authorizer_name(not_one), None, "{not_one}");
+        }
+        let long = "a".repeat(64);
+        assert!(n.gateway_authorizer_id_for(&long).is_none());
+        assert!(n.gateway_authorizer_id_for(&"a".repeat(63)).is_some());
+        assert!(n.gateway_authorizer_id_for("gw/1").is_none());
+        assert!(n.gateway_authorizer_id_for("").is_none());
     }
 
     #[test]
