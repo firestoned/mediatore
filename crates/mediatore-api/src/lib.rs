@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{FromRequest as _, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -59,6 +59,7 @@ use uuid::Uuid;
 mod audiences;
 mod classify;
 mod follow;
+pub mod front;
 mod load;
 pub mod openapi;
 mod telemetry;
@@ -1228,10 +1229,34 @@ async fn refuse_while_stale_or_blocked(st: &Shared, validated: &Validated) -> Re
 async fn create_claim(
     State(st): State<Shared>,
     headers: HeaderMap,
-    Json(req): Json<ClaimRequest>,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    // Who is asking, before a byte of the body is read: an unauthenticated caller costs a
+    // header parse and a token check, never a buffered and parsed body.
+    let bearer_token = match bearer(&headers) {
+        Ok(token) => token.to_owned(),
+        Err(e) => return e.into_response(),
+    };
+    let validated = match caller(&st, &headers).await {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    let req = match Json::<ClaimRequest>::from_request(request, &()).await {
+        Ok(Json(req)) => req,
+        Err(rejection) => return rejection.into_response(),
+    };
+    create_claim_for(st, bearer_token, validated, req)
+        .await
+        .into_response()
+}
+
+/// `POST /v1/claims` once the caller is known and the body read.
+async fn create_claim_for(
+    st: Shared,
+    bearer_token: String,
+    validated: Validated,
+    req: ClaimRequest,
 ) -> Result<(StatusCode, Json<ClaimResponse>), ApiError> {
-    let bearer_token = bearer(&headers)?.to_owned();
-    let validated = caller(&st, &headers).await?;
     // ADR-0100 decision 5: a bucket per subject before anything else is read or written.
     let subject_key = load::key_of(&[&validated.subject.issuer, &validated.subject.id]);
     if !st.load.creates.allow(subject_key) {
@@ -1763,7 +1788,15 @@ fn delegations_for(
                 ),
             ));
         }
-        out.push(d.clone());
+        // A refresh token beside the bearer has no reader: nothing renews a delegated bearer
+        // yet (ADR-0035 decision 5). It is dropped here, so it is never sealed or stored, and a
+        // client that still sends one (Claude Code's, before the CLI stopped reading it) is not
+        // refused for it.
+        let mut kept = d.clone();
+        if kept.refresh_token.take().is_some() {
+            tracing::debug!(audience = %d.audience, "delegated refresh token dropped: nothing reads it");
+        }
+        out.push(kept);
     }
     if let Some(missing) = req
         .audiences
@@ -2173,7 +2206,14 @@ pub fn user_router(state: Shared) -> Router {
         .route("/.well-known/jwks.json", get(jwks))
         .route("/v1/claims", post(create_claim))
         .route("/v1/claims/{name}", get(get_claim).delete(delete_claim))
-        .route("/v1/claims/{name}/logs", get(read_logs));
+        .route("/v1/claims/{name}/logs", get(read_logs))
+        // The listener's bounds (`front`): a body no larger than a claim request needs, and a
+        // request that does not finish in time is answered `408`.
+        .layer(axum::extract::DefaultBodyLimit::max(front::USER_BODY_LIMIT))
+        .layer(tower_http::timeout::TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            front::USER_REQUEST_TIMEOUT,
+        ));
     let telemetry = state.telemetry.clone();
     telemetry::observed(router, &telemetry, mediatore_telemetry::Api::User)
         .layer(request_trace())
@@ -5005,6 +5045,8 @@ mod tests {
             entra: None,
             groups_claim: None,
             subject_prefix: None,
+            subject_qualifier: None,
+            single_account_system: false,
         }
     }
 
@@ -7406,6 +7448,8 @@ mod tests {
             entra: None,
             groups_claim: None,
             subject_prefix: None,
+            subject_qualifier: None,
+            single_account_system: false,
         };
         st.validator = Validator::new(vec![issuer(&b.idp.issuer), issuer(&second.issuer)]);
         st.namespaces = with_issuers(st.namespaces.clone(), SECOND_ISSUER, &second.issuer);
@@ -7479,6 +7523,8 @@ mod tests {
             entra: None,
             groups_claim: None,
             subject_prefix: None,
+            subject_qualifier: None,
+            single_account_system: false,
         }]);
         st.namespaces = with_issuers(namespaces, FIXTURE_ISSUER, &idp.issuer);
         st.dev_mode = dev_mode;
@@ -8032,6 +8078,8 @@ mod tests {
                 entra: None,
                 groups_claim: None,
                 subject_prefix: None,
+                subject_qualifier: None,
+                single_account_system: false,
             }]);
         }
         let mut body = request(Some("team-a"));
@@ -8137,6 +8185,8 @@ mod tests {
                 entra: None,
                 groups_claim: None,
                 subject_prefix: None,
+                subject_qualifier: None,
+                single_account_system: false,
             }]);
         }
         let mut body = request(None);
@@ -9658,6 +9708,8 @@ mod tests {
                     entra: None,
                     groups_claim: None,
                     subject_prefix: Some(prefix.to_owned()),
+                    subject_qualifier: None,
+                    single_account_system: false,
                 };
                 st.validator = Validator::new(vec![
                     issuer(&b.idp.issuer, "dex:"),
@@ -10189,6 +10241,38 @@ mod tests {
             },
         );
         rec
+    }
+
+    #[tokio::test]
+    async fn a_delegated_refresh_token_is_dropped_before_the_delegation_is_sealed() {
+        let st = placed_state();
+        let mut req: ClaimRequest =
+            serde_json::from_value(request_for_pool(None, Some("pool-a"), None)).unwrap();
+        req.audiences = vec!["claude".into()];
+        req.delegations = vec![Delegation {
+            audience: "claude".into(),
+            token: Some(Secret(SESSION_TOKEN.into())),
+            refresh_token: Some(Secret("refresh-material-placeholder".into())),
+            expires_at: None,
+            pending: false,
+        }];
+        let kept = delegations_for(&st, &req, "sandboxes").unwrap();
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].refresh_token.is_none(), "dropped, never kept");
+        assert_eq!(kept[0].token.as_ref().unwrap().0, SESSION_TOKEN);
+
+        let sealer = mediatore_store::seal::LocalKeySealer::new([7; 32]);
+        let binding = Uuid::new_v4();
+        let until = Timestamp::now() + SignedDuration::from_hours(1);
+        let envelope = seal_delegation(&sealer, binding, &kept[0], until)
+            .await
+            .unwrap();
+        let plain = sealer
+            .unseal_session(Slot::Delegation("claude"), binding, &envelope)
+            .await
+            .unwrap();
+        let plain: DelegationPlain = serde_json::from_slice(&plain).unwrap();
+        assert!(plain.refresh_token.is_none(), "nothing of it is sealed");
     }
 
     #[tokio::test]

@@ -299,6 +299,9 @@ async fn serve(path: &std::path::Path, slot: &LayerSlot) -> anyhow::Result<()> {
     let sandbox = tokio::net::TcpListener::bind(&cfg.listen.sandbox).await?;
     tracing::info!(user = %cfg.listen.user, sandbox = %cfg.listen.sandbox, "listening");
 
+    // At most `USER_MAX_CONNECTIONS` at once, as the sandbox listener bounds its own.
+    let user =
+        mediatore_api::front::CappedListener::new(user, mediatore_api::front::USER_MAX_CONNECTIONS);
     let sandbox_router = mediatore_api::sandbox_router(state.clone());
     if let (Some(spire), Some(client)) = (
         (!cfg.dev_mode).then_some(cfg.spire.as_ref()).flatten(),

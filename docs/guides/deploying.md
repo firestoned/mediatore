@@ -261,7 +261,10 @@ read -rs ANTHROPIC_KEY && kubectl -n mediatore-system create secret generic medi
 ```
 
 The broker reads each file once at start and refuses to start on an empty one; it never
-writes the value anywhere. Rotate by editing the Secret and restarting the broker: every
+writes the value anywhere. Placed by the proxy (the default), the key reaches the pool VM, so
+the audience also says `allow_long_lived_on_vm: true`, or it is placed at the gateway
+(`inject: gateway`, below); without either the broker does not start
+([ADR-0098](../adr/0098-a-long-lived-credential-reaches-a-pool-vm-only-when-the-operator-says-so.md)). Rotate by editing the Secret and restarting the broker: every
 proxy holds the old value for at most that audience's `max_ttl`.
 
 ### The deployment's trap catalogue

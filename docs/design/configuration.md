@@ -17,8 +17,8 @@ Every value in the example is a placeholder.
 | `trust_domain` | the SPIFFE trust domain of the deployment | the identity scheme, the mTLS verifiers ([Identity and mTLS](identity-and-mtls.md)) |
 | `listen` | `user`, `sandbox`: the two listener addresses | [Broker API](broker-api.md) |
 | `spire` | `workload_api_socket`; `entries.class_name` (the SPIRE Controller Manager's class) | [Identity and mTLS](identity-and-mtls.md) |
-| `issuers[]` | `url`, `backend`, `client_id`, `subject_claim`, `required_group`, `required_groups`, `allow_any_authenticated`, `groups_claim`, `session`, `entra`, `ca_file`, `subject_prefix`, `key_exchange` (as below) | [Issuers and audiences](issuers-and-audiences.md) |
-| `audiences[]` | `name`, `via`, `max_ttl`, `egress`, `rules`, `ca_file`, `secret_file`, `secret_header`, `secret_extra_headers`, `header`, `extra_headers`, `refresh`, `inject`, `credential`, `traps_body` (`match`, the default, or `skip`:), `key_exchange` (as below) | [Issuers and audiences](issuers-and-audiences.md) |
+| `issuers[]` | `url`, `backend`, `client_id`, `subject_claim`, `required_group`, `required_groups`, `allow_any_authenticated`, `groups_claim`, `session`, `entra`, `ca_file`, `subject_prefix`, `subject_qualifier`, `single_account_system`, `key_exchange` (as below) | [Issuers and audiences](issuers-and-audiences.md) |
+| `audiences[]` | `name`, `via`, `max_ttl`, `egress`, `rules`, `ca_file`, `secret_file`, `secret_header`, `secret_extra_headers`, `header`, `extra_headers`, `refresh`, `inject`, `allow_long_lived_on_vm`, `credential`, `traps_body` (`match`, the default, or `skip`:), `key_exchange` (as below) | [Issuers and audiences](issuers-and-audiences.md) |
 | `sts` | `issuer`, `kid`, `signing_key_file` | the token service |
 | `registries[]` | `host`, `username`, `password_file`, `reach` (`segment` or `relay`) | the pull ([The guest](guest.md)) |
 | `gateways`, `gateway_inject_port` | each gateway's sandbox address and data-plane port; the inject listener's own port | [The gateway](gateway.md), [Broker API](broker-api.md) |
@@ -46,6 +46,7 @@ issuers:
     backend: sts
     client_id: mediatore
     subject_claim: preferred_username
+    subject_qualifier: federated_claims.connector_id   # id <connector>/<name>, or single_account_system: true (ADR-0097)
     required_group: org:sandbox-users
     ca_file: /etc/mediatore-ca/root.pem
     session: { client_id: mediatore }       # claims from this issuer delegate a refresh token
@@ -111,6 +112,7 @@ issuers:
     backend: sts
     client_id: mediatore
     subject_claim: preferred_username
+    subject_qualifier: federated_claims.connector_id
     # Exactly one of required_group, required_groups, allow_any_authenticated: true.
     # Any-of, exact and case-sensitive: list both spellings of a group when both are wanted.
     required_groups: ["example-org:APP_EXAMPLE_ADMIN", APP_EXAMPLE_ADMIN, APP_EXAMPLE_TEAM_A_USER]
@@ -239,6 +241,12 @@ These rules live in `Config::parse` and the section types, so a bad file never r
   and `hybrid-only`;
 - `inject: gateway` on an audience with no `gateways` and `gateway_inject_port`, no `egress` or `rules`, an IP-literal
   host, a `max_ttl` above 300, a gateway whose data-plane port is the inject port, or no credential to place;
+- a `via: secret` or `via: delegated` audience placed by the proxy (`inject: proxy`, the default) without
+  `allow_long_lived_on_vm: true`, and that key on any other audience; an audience `max_ttl` outside 1 to 3600 seconds
+  (more details [here](../adr/0098-a-long-lived-credential-reaches-a-pool-vm-only-when-the-operator-says-so.md));
+- an issuer whose `subject_claim` is a name (`preferred_username`, `name`, `nickname`, `given_name`) with neither
+  `subject_qualifier` nor `single_account_system: true`, or with both, and a `subject_qualifier` that is not a dotted
+  claim path (more details [here](../adr/0097-a-subject-is-keyed-on-an-id-one-upstream-account-system-keeps-unique.md));
 - `credential: basic` on an audience that is not `via: delegated`, `inject: gateway`, header `authorization` and without a
   `refresh`;
 - with `gateways` set, a registry with no `reach`, or one listed twice (Docker Hub and its API host are one host);

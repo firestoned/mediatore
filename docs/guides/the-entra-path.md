@@ -103,6 +103,7 @@ audiences:
   - { name: api.example.com, via: none, egress: ["api.example.com:443"], rules: [{ method: GET, path: "/repos/**" }] }
   - name: anthropic
     via: secret
+    allow_long_lived_on_vm: true    # the key itself reaches the pool VM (ADR-0098)
     secret_file: /etc/mediatore-audience-secrets/anthropic
     secret_header: x-api-key
     max_ttl: 900
@@ -127,7 +128,12 @@ header too, so a tool reading `ANTHROPIC_API_KEY` works unchanged. `secret_extra
 the credential. `max_ttl` is how long a proxy keeps its copy before asking again, so a
 rotated Secret (edit it, restart the broker) is everywhere within that bound. The upstream
 sees one key for every subject; who acted is in the broker's log, so use a key the upstream
-lets you scope and cap, and keep the `rules` to the calls the agent needs.
+lets you scope and cap, and keep the `rules` to the calls the agent needs. Placed by the
+proxy (`inject: proxy`, the default), the key itself is on the pool VM for as long as a claim
+holds it, and stays good until you rotate it, so the audience says `allow_long_lived_on_vm: true`
+or the broker does not start; `inject: gateway` keeps it off the VM (more details
+[here](../adr/0098-a-long-lived-credential-reaches-a-pool-vm-only-when-the-operator-says-so.md)).
+The same holds for `via: delegated` below.
 
 For an issuer with a `session` (or `entra`) block, every issue of a `secret` or `delegated`
 credential waits for the session to be refreshed and gated again, as an STS issue does; a check
@@ -172,6 +178,7 @@ bind it to.
 audiences:
   - name: anthropic
     via: delegated
+    allow_long_lived_on_vm: true    # the session itself reaches the pool VM (ADR-0098)
     max_ttl: 900
     egress: ["api.anthropic.com:443"]
     rules:

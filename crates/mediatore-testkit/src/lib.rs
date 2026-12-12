@@ -258,7 +258,10 @@ async fn authorize(State(st): State<Shared>, Query(q): Query<HashMap<String, Str
         // Google has no offline_access scope: the request is refused, not ignored, and
         // as the OAuth error flow has it the browser is sent back to the client with
         // the error, so a CLI waiting on its loopback listener hears about it.
-        if st.profile == Profile::Google && scopes.contains(&"offline_access") {
+        // `federated:id` is Dex's own scope; Google refuses a scope it does not know.
+        if st.profile == Profile::Google
+            && (scopes.contains(&"offline_access") || scopes.contains(&"federated:id"))
+        {
             let sep = if redirect_uri.contains('?') { '&' } else { '?' };
             let state = q
                 .get("state")
@@ -645,8 +648,28 @@ impl FakeIdp {
             .route(
                 "/.well-known/openid-configuration",
                 axum::routing::get(move || {
-                    let d = discovery.clone();
-                    discovery_seen.lock().unwrap().discovery_fetches += 1;
+                    let mut d = discovery.clone();
+                    let mut seen = discovery_seen.lock().unwrap();
+                    seen.discovery_fetches += 1;
+                    // Dex lists `federated_claims` among its claims (Dex v2.46.0 discovery),
+                    // which the CLI reads as "ask for federated:id" (ADR-0097).
+                    if seen.profile == Profile::Dex {
+                        d["claims_supported"] = serde_json::json!([
+                            "iss",
+                            "sub",
+                            "aud",
+                            "iat",
+                            "exp",
+                            "email",
+                            "email_verified",
+                            "locale",
+                            "name",
+                            "preferred_username",
+                            "at_hash",
+                            "groups",
+                            "federated_claims",
+                        ]);
+                    }
                     async move { axum::Json(d) }
                 }),
             )

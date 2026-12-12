@@ -290,8 +290,9 @@ kubectl -n mediatore-system logs deploy/mediatore | head -40
 ```
 
 The overlay's `mediatore.yaml` names the Dex of step 3 as the one issuer (`backend:
-sts`, `subject_claim: preferred_username`, a `session` block, `required_group` the
-GitHub team Dex reports), the audiences the STS mints for and the local sealer; the
+sts`, `subject_claim: preferred_username` with `subject_qualifier:
+federated_claims.connector_id` so the id is `github/<login>`, a `session` block,
+`required_group` the GitHub team Dex reports), the audiences the STS mints for and the local sealer; the
 store is the cluster itself ([the store](the-store.md)). The `NetworkPolicy` opens 8443 to the sandbox segment, 8080 to
 the Tailscale operator's namespace, and egress to DNS, the API server and `dex`.
 

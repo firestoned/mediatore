@@ -241,6 +241,31 @@ impl LoginOptions {
 struct Discovery {
     authorization_endpoint: String,
     token_endpoint: String,
+    /// The claims the issuer says it can put in a token. Dex lists `federated_claims`.
+    #[serde(default)]
+    claims_supported: Vec<String>,
+}
+
+/// Dex's scope for `federated_claims` (the connector and the user's id at it), which a broker
+/// issuer with `subject_qualifier: federated_claims.connector_id` needs (ADR-0097).
+const FEDERATED_ID_SCOPE: &str = "federated:id";
+
+/// The scopes a login asks for: `asked`, plus `federated:id` when the issuer advertises
+/// `federated_claims` (Dex) and the login asks for `openid` and not yet for `federated:id`.
+/// Only Dex knows the scope, and Dex accepts it from any client, so it is asked for whenever
+/// the issuer is a Dex and never elsewhere, where an unknown scope fails the login.
+fn login_scopes(asked: &[String], discovery: &Discovery) -> Vec<String> {
+    let mut scopes = asked.to_vec();
+    if discovery
+        .claims_supported
+        .iter()
+        .any(|c| c == "federated_claims")
+        && scopes.iter().any(|s| s == "openid")
+        && !scopes.iter().any(|s| s == FEDERATED_ID_SCOPE)
+    {
+        scopes.push(FEDERATED_ID_SCOPE.to_owned());
+    }
+    scopes
 }
 
 #[derive(Deserialize)]
@@ -359,10 +384,61 @@ const t = setInterval(() => {
 </body></html>
 "#;
 
-/// Accept one `GET /callback?code=...&state=...` on `listener`, answer it, and return the
-/// code and state.
-async fn accept_callback(listener: tokio::net::TcpListener) -> anyhow::Result<(String, String)> {
-    let (mut stream, _) = listener.accept().await?;
+/// How long a login waits for the issuer's redirect carrying its `state`. A callback with
+/// another `state` is answered and the wait goes on, so the wait itself is bounded here.
+const LOGIN_CALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// How long one connection to the loopback listener has to send its request line.
+const CALLBACK_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What one connection to the loopback listener said.
+enum Callback {
+    /// The issuer's redirect, with this login's `state`: its code, or `None` when it carried
+    /// none (the issuer refused).
+    Ours(Option<String>),
+    /// Anything else: another `state`, no `state`, nothing readable in time.
+    NotOurs,
+}
+
+/// Accept `GET /callback?code=...&state=...` on `listener` until one carries `state`, answer
+/// it, and return its code. A connection with another `state`, or none, is answered `400` and
+/// the listener keeps waiting: whoever else can reach a loopback port on this machine cannot
+/// end the login by connecting first.
+async fn accept_callback(listener: tokio::net::TcpListener, state: &str) -> anyhow::Result<String> {
+    loop {
+        let (mut stream, _) = listener.accept().await?;
+        let heard = tokio::time::timeout(CALLBACK_READ_TIMEOUT, read_callback(&mut stream, state))
+            .await
+            .unwrap_or(Ok(Callback::NotOurs))
+            .unwrap_or(Callback::NotOurs);
+        let (status, body) = match &heard {
+            Callback::Ours(Some(_)) => ("200 OK", LOGGED_IN_PAGE),
+            Callback::Ours(None) => ("400 Bad Request", "<p>No code in the callback.</p>"),
+            Callback::NotOurs => (
+                "400 Bad Request",
+                "<p>This is not the callback of the login in progress.</p>",
+            ),
+        };
+        let reply = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(reply.as_bytes()).await;
+        stream.shutdown().await.ok();
+        match heard {
+            Callback::Ours(code) => {
+                return code.ok_or_else(|| anyhow::anyhow!("the callback carried no code"));
+            }
+            Callback::NotOurs => {}
+        }
+    }
+}
+
+/// Read one request's head from `stream` and say whether it is this login's callback.
+async fn read_callback(
+    stream: &mut tokio::net::TcpStream,
+    expected: &str,
+) -> anyhow::Result<Callback> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
     loop {
@@ -389,26 +465,57 @@ async fn accept_callback(listener: tokio::net::TcpListener) -> anyhow::Result<(S
             _ => {}
         }
     }
-    let (status, body) = if code.is_some() {
-        ("200 OK", LOGGED_IN_PAGE)
-    } else {
-        ("400 Bad Request", "<p>No code in the callback.</p>")
-    };
-    let reply = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(reply.as_bytes()).await?;
-    stream.shutdown().await.ok();
-    Ok((
-        code.ok_or_else(|| anyhow::anyhow!("the callback carried no code"))?,
-        state.unwrap_or_default(),
-    ))
+    if state.as_deref() != Some(expected) {
+        return Ok(Callback::NotOurs);
+    }
+    Ok(Callback::Ours(code))
+}
+
+/// Whether `url`'s host is this machine: `localhost`, or a loopback address such as
+/// `127.0.0.1` or `[::1]`.
+fn is_loopback_host(url: &reqwest::Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    unbracketed.eq_ignore_ascii_case("localhost")
+        || unbracketed
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Refuse an issuer, or an endpoint its discovery document names, that is not `https`, unless
+/// it is `http` to this machine (a local run, the tests). The code exchange sends the PKCE
+/// verifier and gets the ID token and the refresh token back: never in the clear on a network.
+///
+/// # Errors
+/// Not a URL, or a scheme and host that are neither of those. The message names the scheme
+/// and the host only.
+fn checked_issuer_url(what: &str, url: &str) -> anyhow::Result<()> {
+    let parsed =
+        reqwest::Url::parse(url).map_err(|e| anyhow::anyhow!("the {what} is not a URL ({e})"))?;
+    let scheme = parsed.scheme();
+    if scheme != "https" && !(scheme == "http" && is_loopback_host(&parsed)) {
+        anyhow::bail!(
+            "the {what} {scheme}://{} is refused: a login is only made over https (plain http is accepted for localhost and loopback addresses only)",
+            parsed.host_str().unwrap_or_default()
+        );
+    }
+    Ok(())
 }
 
 /// Log in: discovery, PKCE, the loopback listener, the browser (through `open_url`, which
 /// gets the authorization URL), the code exchange. Returns the session, unsaved.
 pub async fn login(opts: &LoginOptions, open_url: impl FnOnce(&str)) -> anyhow::Result<Session> {
+    login_within(opts, open_url, LOGIN_CALLBACK_TIMEOUT).await
+}
+
+/// [`login`], waiting at most `wait` for the callback, so a test need not wait out the real
+/// deadline.
+async fn login_within(
+    opts: &LoginOptions,
+    open_url: impl FnOnce(&str),
+    wait: std::time::Duration,
+) -> anyhow::Result<Session> {
+    checked_issuer_url("issuer", &opts.issuer)?;
     let http = match &opts.ca_pem {
         Some(pem) => http_with_ca(pem)?,
         None => http()?,
@@ -423,6 +530,8 @@ pub async fn login(opts: &LoginOptions, open_url: impl FnOnce(&str)) -> anyhow::
         .error_for_status()?
         .json()
         .await?;
+    checked_issuer_url("authorization endpoint", &discovery.authorization_endpoint)?;
+    checked_issuer_url("token endpoint", &discovery.token_endpoint)?;
 
     let verifier = random_token()?;
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
@@ -434,7 +543,7 @@ pub async fn login(opts: &LoginOptions, open_url: impl FnOnce(&str)) -> anyhow::
         discovery.authorization_endpoint,
         encode(&opts.client_id),
         encode(&redirect_uri),
-        encode(&opts.scopes.join(" ")),
+        encode(&login_scopes(&opts.scopes, &discovery).join(" ")),
         encode(&state),
         encode(&challenge),
     );
@@ -447,13 +556,16 @@ pub async fn login(opts: &LoginOptions, open_url: impl FnOnce(&str)) -> anyhow::
             let _ = write!(url, "&{}={}", encode(k), encode(v));
         }
     }
-    let callback = tokio::spawn(accept_callback(listener));
+    let expected = state.clone();
+    let callback = tokio::spawn(async move { accept_callback(listener, &expected).await });
     open_url(&url);
-    let (code, returned_state) = callback.await??;
-    anyhow::ensure!(
-        returned_state == state,
-        "the callback's state does not match"
-    );
+    let code = match tokio::time::timeout(wait, callback).await {
+        Ok(joined) => joined??,
+        Err(_) => anyhow::bail!(
+            "no callback carrying this login's state arrived within {} s; run the login again",
+            wait.as_secs()
+        ),
+    };
 
     let mut form = vec![
         ("grant_type", "authorization_code"),
@@ -506,11 +618,7 @@ fn checked_base(base: &str) -> anyhow::Result<String> {
     let url = reqwest::Url::parse(base)
         .map_err(|e| anyhow::anyhow!("--mediatore is not a URL ({e}); expected https://<host>"))?;
     let host = url.host_str().unwrap_or_default();
-    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
-    let loopback = unbracketed.eq_ignore_ascii_case("localhost")
-        || unbracketed
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
+    let loopback = is_loopback_host(&url);
     let scheme = url.scheme();
     if scheme != "https" && !(scheme == "http" && loopback) {
         anyhow::bail!(
@@ -758,30 +866,97 @@ mod tests {
         }
     }
 
-    /// Send `request_line` to a fresh callback listener; return its parse and the raw reply.
-    async fn callback_reply(request_line: &str) -> (anyhow::Result<(String, String)>, String) {
+    /// Send `request_line` to a fresh callback listener expecting `state` `s1`; return its
+    /// parse and the raw reply.
+    async fn callback_reply(request_line: &str) -> (anyhow::Result<String>, String) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(accept_callback(listener));
-        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        stream
-            .write_all(format!("{request_line}\r\nHost: x\r\n\r\n").as_bytes())
+        let server = tokio::spawn(async move { accept_callback(listener, "s1").await });
+        let exchange = async {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(format!("{request_line}\r\nHost: x\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).await.unwrap();
+            (server.await.unwrap(), reply)
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), exchange)
             .await
-            .unwrap();
-        let mut reply = String::new();
-        stream.read_to_string(&mut reply).await.unwrap();
-        (server.await.unwrap(), reply)
+            .expect("the callback listener answered in time")
     }
 
     #[tokio::test]
     async fn the_success_page_counts_down_and_tries_to_close_the_tab() {
         let (parsed, reply) = callback_reply("GET /callback?code=c1&state=s1 HTTP/1.1").await;
-        assert_eq!(parsed.unwrap(), ("c1".to_owned(), "s1".to_owned()));
+        assert_eq!(parsed.unwrap(), "c1");
         assert!(reply.starts_with("HTTP/1.1 200 OK"));
         assert!(reply.contains("window.close()"));
         assert!(reply.contains("You can close this tab."));
         let (_, body) = reply.split_once("\r\n\r\n").unwrap();
         assert!(reply.contains(&format!("Content-Length: {}\r\n", body.len())));
+    }
+
+    #[tokio::test]
+    async fn a_callback_with_another_state_is_answered_400_and_the_login_keeps_waiting() {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { accept_callback(listener, "s1").await });
+            for line in [
+                "GET /callback?code=stolen&state=other HTTP/1.1",
+                "GET /callback?code=stolen HTTP/1.1",
+            ] {
+                let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                stream
+                    .write_all(format!("{line}\r\nHost: x\r\n\r\n").as_bytes())
+                    .await
+                    .unwrap();
+                let mut reply = String::new();
+                stream.read_to_string(&mut reply).await.unwrap();
+                assert!(reply.starts_with("HTTP/1.1 400 Bad Request"), "{reply}");
+                assert!(!reply.contains("window.close"));
+            }
+            // A connection that says nothing does not hold the listener either.
+            let silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+            assert!(
+                !server.is_finished(),
+                "still waiting for this login's callback"
+            );
+            drop(silent);
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(b"GET /callback?code=c1&state=s1 HTTP/1.1\r\nHost: x\r\n\r\n")
+                .await
+                .unwrap();
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).await.unwrap();
+            assert!(reply.starts_with("HTTP/1.1 200 OK"));
+            assert_eq!(server.await.unwrap().unwrap(), "c1");
+        })
+        .await
+        .expect("the exchange finished in time");
+    }
+
+    #[test]
+    fn an_issuer_is_https_or_http_on_this_machine() {
+        for ok in [
+            "https://dex.home.example",
+            "http://127.0.0.1:5556/dex",
+            "http://localhost:5556",
+            "http://[::1]:5556",
+        ] {
+            checked_issuer_url("issuer", ok).unwrap();
+        }
+        for bad in [
+            "http://dex.home.example",
+            "http://192.0.2.10:5556",
+            "ftp://x",
+        ] {
+            let err = checked_issuer_url("issuer", bad).unwrap_err().to_string();
+            assert!(err.contains("is refused"), "{bad}: {err}");
+        }
     }
 
     #[tokio::test]
@@ -811,6 +986,58 @@ mod tests {
         let claims = payload(&session.id_token).unwrap();
         assert_eq!(claims["aud"], "mediatore");
         assert!(idp.is_live(session.refresh_token.as_deref().unwrap()));
+    }
+
+    /// ADR-0097: at a Dex (its discovery lists `federated_claims`) the login asks for
+    /// `federated:id`, which carries the connector a qualified issuer keys on; at an issuer
+    /// that does not list it, the scopes are the ones asked for and nothing more.
+    #[tokio::test]
+    async fn the_login_asks_a_dex_for_federated_id_and_no_other_issuer() {
+        use mediatore_testkit::Profile;
+        async fn scope_sent(idp: &FakeIdp, scopes: Vec<String>) -> Vec<String> {
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let sink = seen.clone();
+            let opts = LoginOptions {
+                scopes,
+                ..opts(idp)
+            };
+            login(&opts, move |url: &str| {
+                sink.lock().unwrap().push_str(url);
+                browser(url);
+            })
+            .await
+            .unwrap();
+            let url = reqwest::Url::parse(&seen.lock().unwrap()).unwrap();
+            let scope = url
+                .query_pairs()
+                .find(|(k, _)| k == "scope")
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default();
+            scope.split(' ').map(ToOwned::to_owned).collect()
+        }
+        let dex = FakeIdp::start_as(Profile::Dex).await;
+        let sent = scope_sent(&dex, LoginOptions::default_scopes()).await;
+        assert!(sent.iter().any(|s| s == "federated:id"), "{sent:?}");
+        assert_eq!(
+            sent.iter().filter(|s| *s == "federated:id").count(),
+            1,
+            "asked once, also when the caller asked for it: {sent:?}"
+        );
+        let mut asked = LoginOptions::default_scopes();
+        asked.push("federated:id".into());
+        let sent = scope_sent(&dex, asked).await;
+        assert_eq!(
+            sent.iter().filter(|s| *s == "federated:id").count(),
+            1,
+            "{sent:?}"
+        );
+        let auth0 = FakeIdp::start_as(Profile::Auth0).await;
+        let sent = scope_sent(&auth0, LoginOptions::default_scopes()).await;
+        assert_eq!(
+            sent,
+            LoginOptions::default_scopes(),
+            "nothing added elsewhere"
+        );
     }
 
     #[tokio::test]
@@ -963,7 +1190,15 @@ mod tests {
                 reqwest::Client::new().get(forged).send().await.unwrap();
             });
         };
-        let err = login(&opts(&idp), tampered).await.unwrap_err();
+        // The forged callback is answered 400 and the login keeps waiting for its own, until
+        // its deadline: it never takes the forged one.
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            login_within(&opts(&idp), tampered, std::time::Duration::from_secs(2)),
+        )
+        .await
+        .expect("the login ends at its deadline")
+        .unwrap_err();
         assert!(err.to_string().contains("state"), "{err}");
     }
 

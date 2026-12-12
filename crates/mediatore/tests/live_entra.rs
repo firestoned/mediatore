@@ -56,6 +56,8 @@ async fn the_live_tenant_exchanges_refreshes_for_mediatore_and_refreshes_for_the
         entra: Some(entra.clone()),
         groups_claim: None,
         subject_prefix: None,
+        subject_qualifier: None,
+        single_account_system: false,
     };
     let assertion = ClientAssertion::build(&entra)
         .await

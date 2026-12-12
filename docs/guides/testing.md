@@ -190,7 +190,8 @@ behind it (`dev/kind/dex/glauth.yaml`, the users and groups in `dev/kind/dex/gla
 `octocat` in group `sandbox-users`, the service account Dex binds as). It also mints
 the broker's STS signing key into a Secret. The broker overlay's config
 names that Dex as a session issuer with `subject_claim: preferred_username`,
-`required_group: sandbox-users` and `ca_file` pointing at the CA the target put in a
+`subject_qualifier: federated_claims.connector_id` (the id is `ldap/octocat`, and `sub`
+`dex:ldap/octocat`; the CLI asks Dex for `federated:id`), `required_group: sandbox-users` and `ca_file` pointing at the CA the target put in a
 ConfigMap, so the broker verifies the issuer exactly as it would one on a private PKI.
 
 `make kind-e2e-dex` (`dev/kind/dex-e2e.sh`) runs the user's side from a pod: the
