@@ -263,6 +263,7 @@ async fn serve(path: &std::path::Path, slot: &LayerSlot) -> anyhow::Result<()> {
         // `None` and both routes fail closed with `501`.
         logs: cfg.log_limits(),
         log_limiter: mediatore_api::Limiter::per_second(2),
+        log_budget: mediatore_api::LogBudget::new(cfg.logs.max_total_bytes),
         log_wakes: mediatore_api::LogWakes::default(),
         // ADR-0100: the per-subject caps, which the API answers at the request in every mode.
         load: mediatore_api::Load::with_subject_caps(cfg.sandboxes.subject_caps()),
@@ -892,8 +893,14 @@ fn store(
     sealer: Option<Arc<dyn Sealer>>,
 ) -> anyhow::Result<StoreAndIndex> {
     if let Some(client) = client {
+        let home = client.default_namespace().to_owned();
         let index = Arc::new(NodeIndex::new());
         let mut store = KubeStore::new(client.clone()).with_node_index(index.clone());
+        // `store.namespace` (ADR-0096): the store's objects in a namespace of their own, so
+        // the Secret grant that follows them covers none of the keys mounted at home.
+        if let Some(namespace) = &cfg.store.namespace {
+            store = store.in_namespace(namespace.clone());
+        }
         // A workload's stored output is sealed per batch with the same sealer as the sessions
         // (ADR-0052); without one the store refuses to keep any.
         if let Some(sealer) = sealer {
@@ -901,9 +908,11 @@ fn store(
         }
         tracing::info!(
             namespace = store.namespace(),
+            home = %home,
             retention_secs = cfg.store.retention_secs,
             "store: the Kubernetes API (ADR-0034)"
         );
+        warn_store_beside_keys(&home, store.namespace(), &cfg.mounted_secret_files());
         return Ok((Arc::new(store), Some(index)));
     }
     anyhow::ensure!(
@@ -1271,6 +1280,28 @@ fn check_home_namespace(home: &str, claimable: &Namespaces) -> anyhow::Result<()
         );
     }
     Ok(())
+}
+
+/// ADR-0096: when the store's namespace is the broker's home and the configuration mounts a
+/// Secret there (a pod mounts only Secrets of its own namespace), the store's Role, which
+/// cannot be bounded by name, also reaches those keys through the API. This release warns, once
+/// per start, naming the configuration keys (never a file's content); the next one refuses.
+/// Returns the keys warned about.
+fn warn_store_beside_keys(
+    home: &str,
+    store: &str,
+    mounted: &[(String, std::path::PathBuf)],
+) -> Vec<String> {
+    if store != home || mounted.is_empty() {
+        return Vec::new();
+    }
+    let keys: Vec<String> = mounted.iter().map(|(key, _)| key.clone()).collect();
+    tracing::warn!(
+        namespace = %home,
+        keys = ?keys,
+        "the store's Secrets share the broker's home with the Secrets it mounts, so the store's Role reaches those keys through the API; set store.namespace to a namespace of its own (deploy/base: mediatore-store) and move the store (docs/guides/deploying.md). The next release refuses to start in this shape (ADR-0096)"
+    );
+    keys
 }
 
 /// The namespaces sandboxes may be claimed in (`sandboxes.namespace`, or the keys of
@@ -1657,7 +1688,7 @@ mod tests {
         assert!(matches!(
             parse(&["mediatore", "revoke", "lift", "https://dex.example.com", "octocat"]),
             Ok(Cmd::Revoke(revoke::RevokeArgs { cmd: Some(revoke::RevokeCmd::Lift { .. }), ref namespace, .. }))
-                if namespace == "mediatore-system"
+                if namespace == "mediatore-store"
         ));
         assert!(
             parse(&[
@@ -2044,6 +2075,36 @@ mod tests {
         assert!(said.contains("mediatore-system"), "{said}");
         check_home_namespace("mediatore-system", &elsewhere).unwrap();
         check_home_namespace("banlieue-system", &elsewhere).unwrap();
+    }
+
+    /// ADR-0096: the store at home beside a mounted Secret is warned about, naming the
+    /// configuration keys, and does not stop the start; the store apart, or nothing mounted,
+    /// is not.
+    #[test]
+    fn a_store_at_home_beside_a_mounted_secret_is_warned() {
+        let home = "mediatore-system";
+        let mounted = vec![
+            (
+                "sts.signing_key_file".to_owned(),
+                std::path::PathBuf::from("/etc/mediatore-sts/sts.pem"),
+            ),
+            (
+                "store.sealing.key_file".to_owned(),
+                std::path::PathBuf::from("/etc/mediatore-sealing/key"),
+            ),
+        ];
+        assert_eq!(
+            warn_store_beside_keys(home, home, &mounted),
+            ["sts.signing_key_file", "store.sealing.key_file"]
+        );
+        assert_eq!(
+            warn_store_beside_keys(home, "mediatore-store", &mounted),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            warn_store_beside_keys(home, home, &[]),
+            Vec::<String>::new()
+        );
     }
 
     /// ADR-0056 decision 6 and open question 6: sandboxes claimed in the broker's home are

@@ -17,13 +17,15 @@ import yaml
 
 # deploy/base, as kustomize renders it. The overlay (config, Secrets, ingress) is the
 # operator's and deliberately not in the manifest. Three CRDs since ADR-0034 (AgentSandbox,
-# SandboxNode, PolicyFloor) and a fourth since ADR-0099 (SubjectBlock); the broker's own Namespace and three Roles in it since ADR-0056
-# (the watcher Lease, the session Secrets, the store's two kinds); the one NetworkPolicy,
+# SandboxNode, PolicyFloor) and a fourth since ADR-0099 (SubjectBlock); the broker's own
+# Namespace and three Roles since ADR-0056 (the watcher Lease, the session Secrets, the store's
+# kinds), the last two in the store's own Namespace since ADR-0096; the one NetworkPolicy,
 # whose placeholder peers admit nothing until an overlay patches them. Five admission
 # policies, each with its binding: the subject, status and two entries policies, and the
-# ClusterSPIFFEID policy since ADR-0075.
+# ClusterSPIFFEID policy since ADR-0075. One PodDisruptionBudget, so a drain takes one
+# broker pod at a time.
 EXPECTED_KINDS = {
-    "Namespace": 1,
+    "Namespace": 2,
     "CustomResourceDefinition": 4,
     "ServiceAccount": 1,
     "ClusterRole": 1,
@@ -31,6 +33,7 @@ EXPECTED_KINDS = {
     "Role": 3,
     "RoleBinding": 3,
     "Deployment": 1,
+    "PodDisruptionBudget": 1,
     "Service": 2,
     "NetworkPolicy": 1,
     "ClusterSPIFFEID": 1,
@@ -82,17 +85,25 @@ def main() -> None:
     if text.count(server.split("@")[0] + ":") != 0:
         fail("a tag reference to the server image survived")
     # ADR-0056: every namespaced object is in the broker's own namespace, the one the
-    # manifest ships, and nothing in the manifest names banlieue's.
-    home = [d["metadata"]["name"] for d in docs if d["kind"] == "Namespace"]
-    if home != ["mediatore-system"]:
-        fail(f"expected the one Namespace mediatore-system, found {home}")
+    # manifest ships, and nothing in the manifest names banlieue's. ADR-0096: the store's two
+    # Roles and their bindings, and nothing else, are in the store's namespace, also shipped.
+    home, store = "mediatore-system", "mediatore-store"
+    namespaces = sorted(d["metadata"]["name"] for d in docs if d["kind"] == "Namespace")
+    if namespaces != sorted([home, store]):
+        fail(f"expected the Namespaces {home} and {store}, found {namespaces}")
+    in_store = sorted(
+        f'{d["kind"]}/{d["metadata"]["name"]}' for d in docs if d["metadata"].get("namespace") == store
+    )
+    expected_in_store = sorted(f"{k}/mediatore-{n}" for k in ("Role", "RoleBinding") for n in ("sessions", "store"))
+    if in_store != expected_in_store:
+        fail(f"expected {expected_in_store} in {store}, found {in_store}")
     elsewhere = sorted(
         f'{d["kind"]}/{d["metadata"]["name"]}'
         for d in docs
-        if d["metadata"].get("namespace", home[0]) != home[0]
+        if d["metadata"].get("namespace", home) not in (home, store)
     )
     if elsewhere:
-        fail(f"namespaced objects outside {home[0]}: {elsewhere}")
+        fail(f"namespaced objects outside {home} and {store}: {elsewhere}")
     if "banlieue-system" in text:
         fail("the install manifest names banlieue-system (ADR-0056: the broker has its own namespace)")
 

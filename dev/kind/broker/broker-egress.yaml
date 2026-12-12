@@ -1,0 +1,72 @@
+# Copyright (c) 2026 Erick Bourgeois, mediatore
+# SPDX-License-Identifier: Apache-2.0
+#
+# The values of deploy/components/broker-egress in kind. `egress` is a list without a merge
+# key, so each patch restates its whole rule.
+#
+# The API server: kind's node takes its address from the container network of the run
+# (docker and podman pick the subnet), so any address stands in for the control plane
+# here, on the API server's two ports only. An install names its addresses.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mediatore-egress-apiserver
+spec:
+  egress:
+    - to:
+        - ipBlock: { cidr: 0.0.0.0/0 }
+      ports:
+        - { port: 443, protocol: TCP }
+        - { port: 6443, protocol: TCP }
+---
+# The kind Dex (`make kind-dex`), the issuer the dex tier logs in at and refreshes.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mediatore-egress-issuers
+spec:
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: mediatore-system }
+          podSelector:
+            matchLabels: { app.kubernetes.io/name: mediatore-dex }
+      ports:
+        - { port: 5556, protocol: TCP }
+---
+# The kind OpenBao (`make kind-openbao`): transit for the sealing key, KV for the platform
+# audience of the gateway-audience tier.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mediatore-egress-openbao
+spec:
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: mediatore-system }
+          podSelector:
+            matchLabels: { app.kubernetes.io/name: mediatore-openbao }
+      ports:
+        - { port: 8200, protocol: TCP }
+---
+# The Workload API is the CSI driver's socket.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mediatore-egress-spire
+$patch: delete
+---
+# No audience here sets `refresh`.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mediatore-egress-token-endpoints
+$patch: delete
+---
+# No `telemetry` section in kind.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mediatore-egress-telemetry
+$patch: delete

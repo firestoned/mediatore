@@ -1,0 +1,35 @@
+# Copyright (c) 2026 Erick Bourgeois, mediatore
+# SPDX-License-Identifier: Apache-2.0
+#
+# ADR-0007 decision 7, the reference values: what may reach the broker pods, nothing else.
+# A patch over deploy/base/networkpolicy.yaml; `ingress` is a list without a merge key, so
+# it is complete here. What the pods may reach is deploy/components/broker-egress, filled
+# in broker-egress.yaml. Every CIDR is a placeholder (RFC 5737): put your sandbox segment,
+# the gateways' addresses and the node CIDR in.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mediatore
+  labels: { app.kubernetes.io/name: mediatore }
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: mediatore }
+  policyTypes: [Ingress]
+  ingress:
+    # The sandbox listener: the gateways' sandbox addresses (the relay carries every
+    # session), over SPIFFE mTLS.
+    - from:
+        - ipBlock: { cidr: 192.0.2.0/24 }
+      ports:
+        - { port: 8443, protocol: TCP }
+    # The user API: the ingress controller's namespace only.
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: traefik }
+      ports:
+        - { port: 8080, protocol: TCP }
+    # The kubelet's readiness probe, for a CNI that does not exempt it: the node CIDR.
+    - from:
+        - ipBlock: { cidr: 198.51.100.0/24 }
+      ports:
+        - { port: 8080, protocol: TCP }

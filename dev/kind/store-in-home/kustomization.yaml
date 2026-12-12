@@ -1,0 +1,14 @@
+# Copyright (c) 2026 Erick Bourgeois, mediatore
+# SPDX-License-Identifier: Apache-2.0
+#
+# The kind broker (dev/kind/broker) with its store still in its home namespace, for the
+# migration rehearsal only (dev/kind/migration-rehearsal.sh): the shape of an install
+# that took ADR-0056's move and has not yet taken ADR-0096's. The store's Roles stay in
+# mediatore-system (deploy/components/store-in-home); the rehearsal removes
+# store.namespace from the config it applies here, then moves the store.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../broker
+components:
+  - ../../../deploy/components/store-in-home

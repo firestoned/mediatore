@@ -276,6 +276,7 @@ nav:
       - "ADR-0092: A guest waits for its claim on one held request, not by polling": adr/0092-a-guest-waits-for-its-claim-on-one-held-request.md
       - "ADR-0094: The guest says where a claim's setup time went, on the claim's own output": adr/0094-the-guest-says-where-a-claims-setup-time-went-on-the-claims-output.md
       - "ADR-0095: Admission holds what the broker reads back from a sandbox and its entries, and the broker proves it": adr/0095-admission-holds-what-the-broker-reads-back-from-a-sandbox-and-its-entries.md
+      - "ADR-0096: The store's Secrets in a namespace of their own": adr/0096-the-stores-secrets-in-a-namespace-of-their-own.md
       - "ADR-0097: A subject is keyed on an id one upstream account system keeps unique": adr/0097-a-subject-is-keyed-on-an-id-one-upstream-account-system-keeps-unique.md
       - "ADR-0098: A long-lived credential reaches a pool VM only when the operator says so": adr/0098-a-long-lived-credential-reaches-a-pool-vm-only-when-the-operator-says-so.md
       - "ADR-0099: Cutting a running claim without waiting for its deadline": adr/0099-cutting-a-running-claim-without-waiting-for-its-deadline.md

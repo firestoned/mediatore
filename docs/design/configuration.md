@@ -24,9 +24,9 @@ Every value in the example is a placeholder.
 | `gateways`, `gateway_inject_port` | each gateway's sandbox address and data-plane port; the inject listener's own port | [The gateway](gateway.md), [Broker API](broker-api.md) |
 | `sandboxes` | `namespace`: where `POST /v1/claims` creates `AgentSandbox` resources; or `namespaces`: a map from a namespace to the groups whose members may claim there, and the issuers those groups are read from (the two are exclusive); `max_ttl_seconds`: the longest lifetime a claim may ask for (default `86400`, one day; positive); `declarative_issuers`: the issuers an `AgentSandbox` created through the Kubernetes API may name (default the one issuer, or none with two or more); `max_live_per_subject`: the live sandboxes one subject may hold (default `10`; a `namespaces` entry may set its own, and `max_live_per_service_account` for a `ServiceAccount` subject); `pending_timeout_secs`: how long a claim may stay `Pending` (default `600`), and `pools`, a map from `<namespace>/<pool>` to a pool's own `pending_timeout_secs` | [Claims and reconcilers](claims-and-reconcilers.md) |
 | `watcher` | `resync_secs`, `resolve_timeout_secs`, `lease_duration_secs`; `x509pop_pools`: the pools, each as `<namespace>/<pool>`, whose machines attest with `x509pop` and never with a TPM (empty by default, every machine is `tpm`; an entry of another shape, or one listed twice, is a start error); `provider_namespace`: where a machine's `Provider` is read when the machine's own namespace holds none (decision 10; unset by default, read only for the machines of `x509pop_pools`). With `x509pop_pools` set, the Providers of every namespace are listed once per pass, two of them asserting different host CAs under one common name give neither's machines an entry, and every `Bound` claim is resolved through the machine its `status.virtualMachineRef` names; with it empty no machine and no Provider is read for a claim. The files of the SPIRE server's host CA bundle are checked with `mediatore x509pop-bundle check <file>...`, a subcommand of the same binary that needs no configuration | [Claims and reconcilers](claims-and-reconcilers.md), [the deploying guide](../guides/deploying.md#pools-whose-guests-have-no-vtpm-x509pop) |
-| `store` | `retention_secs` (at 900 or less the `no_record` tripwire class is not judged), `node_grace_secs`, `sealing` (`key_file` or `transit`; `transit.key_exchange`, as below) | [The store and the sealing](store-and-sealing.md) |
+| `store` | `namespace` (where the store's Secrets, `SandboxNode`s and `PolicyFloor`s live; unset, the broker's home, with a warning at start; required from the next release, [ADR-0096](../adr/0096-the-stores-secrets-in-a-namespace-of-their-own.md)), `retention_secs` (at 900 or less the `no_record` tripwire class is not judged), `node_grace_secs`, `sealing` (`key_file` or `transit`; `transit.key_exchange`, as below) | [The store and the sealing](store-and-sealing.md) |
 | `token` | `rate_per_minute`: the per-claim limit on `POST /v1/token` | [Broker API](broker-api.md) |
-| `logs` | `enabled` (default `false`), `max_bytes` (the newest output kept per claim, 64 KiB to 4 MiB, default 1 MiB), `retention_secs` (default `store.retention_secs`): the workload output ring, written only for a sandbox that opted in with `workload.logs` | [The store and the sealing](store-and-sealing.md), [the store guide](../guides/the-store.md#workload-output) |
+| `logs` | `enabled` (default `false`), `max_bytes` (the newest output kept per claim, 64 KiB to 4 MiB, default 1 MiB), `max_total_bytes` (every claim's output together, default 256 MiB, at least `max_bytes`; past it a batch is `429 log_storage_full`), `retention_secs` (default `store.retention_secs`): the workload output ring, written only for a sandbox that opted in with `workload.logs` | [The store and the sealing](store-and-sealing.md), [the store guide](../guides/the-store.md#workload-output) |
 | `policy` | `trusted_keys[]` (each with an `algorithm`, `ed25519` by default or `ml-dsa-65`, ADR-0085), `signatures` (`hybrid`, the default since notaio v0.13.0, or `any`), `namespaces[]`, `egress` (`shadow` or `enforce`); `traps` (`off`, the default, `shadow` or `enforce`) and `traps_denied` (`loopback_port`, `private_range`, `unknown_host`, each `report`, the default, or `trip`): tripwires on the VM; `eligibility` (`off`, the default, or `shadow`): whether each claim's requester holds one of the groups of the policy's signed v4 bundle, recorded in one log line and acted on nowhere (built in shadow only) | [Policy](policy.md), [Tripwires](../guides/tripwires.md), [The policy bundle](../guides/the-policy-bundle.md) |
 | `tripwires` | the twelve tripwire classes (`identity_shape`, `foreign_route`, `unknown_route`, `no_record`, `audience_outside_rendered`, `claim_never_issued`, `credential_outside_inject`, `deny_outside_rendered`, `gateway_port`, `gateway_output`, `pool_inbound`, `pool_output`), each `report` (the default) or `trip`; only `foreign_route`, `unknown_route` and `audience_outside_rendered` may be `trip` (`deny_outside_rendered` records only: the claim it names is the authorizer's word) | [Tripwires](../guides/tripwires.md#past-the-jail-the-twelve-classes) |
 | `dev_mode` | `true` for a local run only | everywhere a peer identity could be read from a header |
@@ -79,6 +79,7 @@ audiences:
 
 sandboxes: { namespace: sandboxes }       # or the `namespaces` map, below
 store:
+  namespace: mediatore-store              # deploy/base ships it (ADR-0096)
   retention_secs: 3600
   sealing:
     transit:
@@ -100,6 +101,7 @@ policy:
 logs:                                     # off unless enabled
   enabled: true
   max_bytes: 1048576
+  max_total_bytes: 268435456
 ```
 
 ## Who may claim where
@@ -258,6 +260,12 @@ These rules live in `Config::parse` and the section types, so a bad file never r
   with no Kubernetes front;
 - with two or more issuers, a namespace entry without `issuers`; on any entry an empty `issuers`, a value that is not an
   `issuers[].url` byte for byte, or one listed twice (more details [here](../adr/0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md));
+- a `store.namespace` that is not an RFC 1123 label, is `default` or a namespace of Kubernetes or of the platform
+  (`kube-system`, `kube-public`, `kube-node-lease`, `banlieue-system`, `notaio-system`, `spire-system`, `spire-server`,
+  `spire-mgmt`), or is a namespace the file names for another purpose (`sandboxes.namespace` or a key of
+  `sandboxes.namespaces`, `policy.namespaces`, `policy.audience_definitions.platform_namespace`,
+  `tripwires.catalogue.namespace`, `watcher.provider_namespace`, a namespace of `watcher.x509pop_pools`) (more details
+  [here](../adr/0096-the-stores-secrets-in-a-namespace-of-their-own.md));
 - a `sandboxes.declarative_issuers` value that is not an `issuers[].url` byte for byte, or one listed twice (more details [here](../adr/0072-a-hand-created-sandbox-names-only-an-issuer-its-creator-can-come-from.md));
 - a key the file spells wrongly at any level of `Config` and its sections, the top level included
   (`deny_unknown_fields`): a misspelt `sandboxes` is not silently the default;

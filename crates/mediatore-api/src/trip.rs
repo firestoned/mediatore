@@ -715,6 +715,10 @@ pub(crate) mod tests {
         async fn delete_logs(&self, claim_uid: Uuid) -> Result<(), StoreError> {
             self.inner.delete_logs(claim_uid).await
         }
+
+        async fn logs_total_bytes(&self) -> Result<u64, StoreError> {
+            self.inner.logs_total_bytes().await
+        }
         async fn sweep_logs(&self, before: Timestamp) -> Result<usize, StoreError> {
             self.inner.sweep_logs(before).await
         }

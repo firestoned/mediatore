@@ -442,12 +442,15 @@ manifests: ## Render deploy/base, the example overlay, the per-namespace bundle 
 	@command -v kubectl >/dev/null 2>&1 || { echo "Error: kubectl not found"; exit 1; }
 	kubectl kustomize deploy/base > /dev/null
 	kubectl kustomize deploy/overlays/homelab-example > /dev/null
+	kubectl kustomize deploy/overlays/reference-example > /dev/null
 	kubectl kustomize deploy/policy-bundles > /dev/null
 	kubectl kustomize deploy/trap-catalogue > /dev/null
 	kubectl kustomize deploy/gateway > /dev/null
 	kubectl kustomize dev/kind/broker > /dev/null
 	kubectl kustomize dev/kind/migration > /dev/null
-	@echo "✓ deploy/base, deploy/overlays/homelab-example, deploy/policy-bundles, deploy/trap-catalogue and deploy/gateway render"
+	kubectl kustomize dev/kind/store-in-home > /dev/null
+	@# deploy/components/broker-egress renders through the two overlays that take it, the reference example and dev/kind/broker.
+	@echo "✓ deploy/base, deploy/overlays/homelab-example, deploy/overlays/reference-example (with deploy/components/broker-egress), deploy/policy-bundles, deploy/trap-catalogue and deploy/gateway render"
 
 # ----- Release assets: what the release page carries beside the two images --------------
 #
@@ -633,8 +636,10 @@ kind-spire: kind-create kind-openbao ## Apply SPIRE (server, controller manager,
 
 kind-deploy: kind-create ## Apply the broker's CRD, ServiceAccount, RBAC and admission policies; mint its kubeconfig
 	@# The base's own Namespace (Pod Security restricted, ADR-0056), not a bare `create ns`.
-	$(KIND_KUBECTL) apply -f deploy/base/namespace.yaml
-	$(KIND_KUBECTL) apply -n mediatore-system -f deploy/base/crds -f deploy/base/serviceaccount.yaml -f deploy/base/rbac.yaml -f deploy/base/admission/clusterstaticentry-mediatore.yaml -f deploy/base/admission/clusterstaticentry-gateway.yaml -f deploy/base/admission/agentsandbox-subject.yaml -f deploy/base/admission/agentsandbox-status.yaml -f deploy/base/admission/clusterspiffeid.yaml
+	@# And the store's (ADR-0096): its two Roles are in it, so rbac.yaml is applied with the namespaces it names.
+	$(KIND_KUBECTL) apply -f deploy/base/namespace.yaml -f deploy/base/store-namespace.yaml
+	$(KIND_KUBECTL) apply -f deploy/base/rbac.yaml
+	$(KIND_KUBECTL) apply -n mediatore-system -f deploy/base/crds -f deploy/base/serviceaccount.yaml -f deploy/base/admission/clusterstaticentry-mediatore.yaml -f deploy/base/admission/clusterstaticentry-gateway.yaml -f deploy/base/admission/agentsandbox-subject.yaml -f deploy/base/admission/agentsandbox-status.yaml -f deploy/base/admission/clusterspiffeid.yaml
 	@# The ClusterSPIFFEID policy's binding as kind runs it: the tiers' fixtures excluded by name (ADR-0075 decision 7).
 	$(KIND_KUBECTL) apply -f dev/kind/broker/clusterspiffeid-fixtures.yaml
 	@./dev/kind/sa-kubeconfig.sh $(KIND_KUBECONFIG) $(KIND_SA_KUBECONFIG)
@@ -676,11 +681,19 @@ kind-openbao: kind-create ## OpenBao over TLS (ADR-0015, ADR-0031): minted certi
 	$(KIND_KUBECTL) -n mediatore-system rollout status deploy/mediatore-openbao --timeout=300s
 	./dev/kind/openbao-setup.sh $(KIND_KUBECONFIG) $(KIND_DIR)/openbao $(SPIRE_TRUST_DOMAIN)
 
-kind-broker: kind-up kind-images kind-dex kind-openbao ## deploy/base in kind on the CSI driver's socket, the kind Dex and OpenBao (dev/kind/broker overlay), rolled out
+kind-broker: kind-up kind-images kind-dex kind-openbao ## deploy/base in kind on the CSI driver's socket, the kind Dex and OpenBao (dev/kind/broker overlay), rolled out; its egress policies probed from its pod (ADR-0007) and its Secret reach checked (ADR-0096)
 	$(KIND_KUBECTL) apply -k dev/kind/broker
 	@# Same tag, new image: a restart is what makes the loaded image the running one.
 	$(KIND_KUBECTL) -n mediatore-system rollout restart deploy/mediatore
 	$(KIND_KUBECTL) -n mediatore-system rollout status deploy/mediatore --timeout=300s
+	@# ADR-0007 decision 7: the broker-egress component admits what the broker dials and nothing else.
+	./dev/kind/broker-egress-e2e.sh $(KIND_KUBECONFIG) $(KIND_E2E_IMAGE)
+	@# ADR-0096 decision 5: the keys mounted at home are out of the ServiceAccount's reach; the store's namespace is in it.
+	@[ "$$($(KIND_KUBECTL) auth can-i get secret/mediatore-sealing -n mediatore-system --as=system:serviceaccount:mediatore-system:mediatore)" = no ]
+	@[ "$$($(KIND_KUBECTL) auth can-i get secret/mediatore-sts -n mediatore-system --as=system:serviceaccount:mediatore-system:mediatore)" = no ]
+	@[ "$$($(KIND_KUBECTL) auth can-i list secrets -n mediatore-system --as=system:serviceaccount:mediatore-system:mediatore)" = no ]
+	@[ "$$($(KIND_KUBECTL) auth can-i create secrets -n mediatore-store --as=system:serviceaccount:mediatore-system:mediatore)" = yes ]
+	@echo "✓ the broker reads no Secret in mediatore-system through the API; the store's Secrets are in mediatore-store"
 
 kind-e2e-entries: kind-up ## Live entries round trip (ADR-0006) as the broker ServiceAccount against SPIRE in kind; the ClusterSPIFFEID policy's dry runs (ADR-0075)
 	MEDIATORE_LIVE_KUBECONFIG=$(CURDIR)/$(KIND_SA_KUBECONFIG) MEDIATORE_LIVE_IDENTITY=self \
@@ -763,8 +776,9 @@ kind-e2e-x509pop: kind-banlieue-crds kind-broker ## ADR-0049 live: an agent atte
 	UPSTREAM_ROOT=$(KIND_DIR)/openbao/upstream-root.pem ./dev/kind/x509pop-e2e.sh $(KIND_KUBECONFIG) $(SPIRE_TRUST_DOMAIN) $(KIND_DIR)/x509pop $(KIND_DIR)/ek.pem $(KIND_DIR)/ek.hash
 
 kind-e2e-trap-catalogue: kind-create ## ADR-0080 live: the broker's token reads the one Secret <name>-traps in notaio's namespace through deploy/trap-catalogue and admits it with its own reader, verifier and floor; another Secret, a list, a write and a policy bundle in its place refused; a tenant's ServiceAccount refused
-	$(KIND_KUBECTL) apply -f deploy/base/namespace.yaml
-	$(KIND_KUBECTL) apply -n mediatore-system -f deploy/base/serviceaccount.yaml -f deploy/base/rbac.yaml
+	$(KIND_KUBECTL) apply -f deploy/base/namespace.yaml -f deploy/base/store-namespace.yaml
+	$(KIND_KUBECTL) apply -n mediatore-system -f deploy/base/serviceaccount.yaml
+	$(KIND_KUBECTL) apply -f deploy/base/rbac.yaml
 	@for ns in notaio-system sandboxes; do $(KIND_KUBECTL) create namespace $$ns --dry-run=client -o yaml | $(KIND_KUBECTL) apply -f -; done
 	$(KIND_KUBECTL) apply -k deploy/trap-catalogue
 	@./dev/kind/sa-kubeconfig.sh $(KIND_KUBECONFIG) $(KIND_SA_KUBECONFIG)

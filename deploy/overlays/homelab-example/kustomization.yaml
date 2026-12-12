@@ -1,6 +1,11 @@
 # Copyright (c) 2026 Erick Bourgeois, mediatore
 # SPDX-License-Identifier: Apache-2.0
 #
+# For development only: the smallest install that runs, not a posture to deploy. It keeps
+# the defaults a production install turns off or up (the local sealer with its key in the
+# cluster, no gateways, no signed policy, traps off, placement in the proxy). Start a
+# production install from deploy/overlays/reference-example instead.
+#
 # An example overlay for a single-cluster homelab (roadmap 02, the ADR-0005 collapse):
 # deploy/base as shipped, one replica (the store is the cluster's API, ADR-0034), the local
 # sealer (ADR-0012 decision 3), the user API behind the Tailscale operator's ingress
@@ -11,7 +16,16 @@
 # to exist (mediatore-sts, mediatore-sealing) and never generates.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-namespace: mediatore-system
+transformers:
+  # The base's: objects without a namespace go home, the store's Roles keep theirs
+  # (ADR-0096). A plain `namespace:` here would fold mediatore-store into mediatore-system.
+  - |-
+    apiVersion: builtin
+    kind: NamespaceTransformer
+    metadata:
+      name: mediatore-home
+      namespace: mediatore-system
+    unsetOnly: true
 resources:
   - ../../base
   - ingress.yaml

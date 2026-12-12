@@ -1,0 +1,30 @@
+# Copyright (c) 2026 Erick Bourgeois, mediatore
+# SPDX-License-Identifier: Apache-2.0
+#
+# For an install whose store has not moved yet (ADR-0096): store.namespace unset in the
+# broker's config, so the session Secrets, SandboxNodes and PolicyFloors are still in the
+# broker's home namespace. It puts the base's two store Roles (mediatore-sessions,
+# mediatore-store) and their bindings back in mediatore-system and drops the
+# mediatore-store Namespace, which is the grant this release ships for the last time. The
+# broker warns at start while it runs in this shape, and the next release refuses it.
+#
+# Add it to an overlay as `components: [<path>/deploy/components/store-in-home]`, and
+# remove it when the store moves (docs/guides/deploying.md, "Moving the store to its own
+# namespace"). An overlay that renamed the broker's home patches the namespace below
+# to match.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - patch: |-
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: mediatore-store
+      $patch: delete
+  - target:
+      kind: (Role|RoleBinding)
+      name: mediatore-(sessions|store)
+    patch: |-
+      - op: replace
+        path: /metadata/namespace
+        value: mediatore-system

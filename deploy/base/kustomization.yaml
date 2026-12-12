@@ -1,11 +1,24 @@
 # Copyright (c) 2026 Erick Bourgeois, mediatore
 # SPDX-License-Identifier: Apache-2.0
 
+# Every object without a namespace goes into mediatore-system, the broker's home (ADR-0056
+# decision 1); the store's two Roles and their bindings keep mediatore-store, the store's
+# namespace (ADR-0096 decision 2). A plain `namespace:` would move them too, so the
+# transformer sets only what is unset. An overlay does the same: its own `namespace:` would
+# fold the two namespaces into one.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-namespace: mediatore-system
+transformers:
+  - |-
+    apiVersion: builtin
+    kind: NamespaceTransformer
+    metadata:
+      name: mediatore-home
+      namespace: mediatore-system
+    unsetOnly: true
 resources:
   - namespace.yaml
+  - store-namespace.yaml
   - crds/mediatore.io_agentsandboxes.yaml
   - crds/mediatore.io_sandboxnodes.yaml
   - crds/mediatore.io_policyfloors.yaml
@@ -13,6 +26,7 @@ resources:
   - serviceaccount.yaml
   - rbac.yaml
   - deployment.yaml
+  - poddisruptionbudget.yaml
   - service.yaml
   - service-sandbox.yaml
   - ingressroute.yaml

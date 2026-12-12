@@ -469,6 +469,11 @@ pub trait LogStore: Send + Sync + 'static {
     }
     /// Remove the claim's output; nothing stored is success.
     async fn delete_logs(&self, claim_uid: Uuid) -> Result<(), StoreError>;
+    /// The output stored for every claim together, in the bytes each claim's ring counts
+    /// against `limits.max_bytes` (ADR-0045 decision 4, amended 2026-12-11): what the broker's
+    /// `logs.max_total_bytes` is checked against before it takes a batch. Every replica reads
+    /// the same total, since it is read from what is stored.
+    async fn logs_total_bytes(&self) -> Result<u64, StoreError>;
     /// Remove the output of every claim whose record is gone or ended
     /// ([`ClaimRecord::ended_at`]) before `before` (ADR-0045 decision 7). Returns how many
     /// claims' output went.
@@ -851,6 +856,11 @@ impl LogStore for MemoryStore {
     async fn delete_logs(&self, claim_uid: Uuid) -> Result<(), StoreError> {
         self.logs.write().await.remove(&claim_uid);
         Ok(())
+    }
+
+    async fn logs_total_bytes(&self) -> Result<u64, StoreError> {
+        let total: usize = self.logs.read().await.values().map(|r| r.bytes).sum();
+        Ok(u64::try_from(total).unwrap_or(u64::MAX))
     }
 
     async fn sweep_logs(&self, before: Timestamp) -> Result<usize, StoreError> {

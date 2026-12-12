@@ -1,0 +1,28 @@
+# Copyright (c) 2026 Erick Bourgeois, mediatore
+# SPDX-License-Identifier: Apache-2.0
+#
+# The store's namespace (ADR-0096 decision 2). It holds what the store makes at run time
+# and nothing else: the session, delegation and output Secrets, the SandboxNode and
+# PolicyFloor resources. Its two Roles (rbac.yaml: mediatore-sessions, mediatore-store)
+# are bound to the broker's ServiceAccount in mediatore-system, and the broker's config
+# points at it with store.namespace. The Secrets the broker mounts (the STS signing key,
+# the local sealing key, the trap slice key) stay in mediatore-system, where no Role the
+# broker holds reaches them.
+#
+# Nothing runs here: Pod Security `restricted` is enforced so nothing privileged can.
+# Keep sandboxes, pools and every other workload out of it; the broker refuses a
+# store.namespace that is a sandbox namespace, one its config names for another purpose,
+# a platform namespace or `default`.
+#
+# An overlay may rename it: patch this object's name, the two Roles' and RoleBindings'
+# namespace, and store.namespace in the config, together. An overlay's kustomize
+# `namespace:` would fold this namespace into the broker's; overlays set the namespace
+# with an `unsetOnly` NamespaceTransformer, as deploy/base/kustomization.yaml does.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mediatore-store
+  labels:
+    app.kubernetes.io/name: mediatore
+    app.kubernetes.io/component: store
+    pod-security.kubernetes.io/enforce: restricted

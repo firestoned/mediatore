@@ -1,0 +1,102 @@
+# Copyright (c) 2026 Erick Bourgeois, mediatore
+# SPDX-License-Identifier: Apache-2.0
+#
+# The reference posture, end to end: what a production install starts from. Copy this
+# directory outside the repository, put your own values in place of the placeholders, and
+# keep it there. deploy/overlays/homelab-example is the smallest install that runs, for
+# development; this one is every control the broker has turned on:
+#
+# - machines attest with their TPM (no watcher.x509pop_pools; the SPIRE server carries
+#   deploy/spire-tpm);
+# - every upstream goes through the egress gateways, and credentials are placed there
+#   (`gateways`, and audiences signed with gateway placement);
+# - the sealing key stays in OpenBao (the transit sealer, ADR-0015), so no key that opens a
+#   session is in the cluster;
+# - audiences come from notaio's signed bundles (mode: bundles), and policy is enforced:
+#   egress, audiences and follow;
+# - tripwires on the VM enforce, with the deployment's trap catalogue, and the three classes
+#   past the jail that may end a claim do.
+#
+# Applied beside it, each in its own namespace (an overlay's `namespace:` would rewrite
+# theirs, so they are not resources here): deploy/policy-bundles and
+# deploy/audience-credentials in each sandbox namespace, deploy/trap-catalogue in notaio's,
+# deploy/spire-tpm over the SPIRE server. docs/guides/deploying.md walks through each, and
+# through the one Secret this overlay expects and never generates (mediatore-sts, the STS
+# signing key) and the second one under traps (mediatore-traps-slice).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+transformers:
+  # The base's: objects without a namespace go home, the store's Roles keep theirs
+  # (ADR-0096). A plain `namespace:` here would fold mediatore-store into mediatore-system.
+  - |-
+    apiVersion: builtin
+    kind: NamespaceTransformer
+    metadata:
+      name: mediatore-home
+      namespace: mediatore-system
+    unsetOnly: true
+resources:
+  - ../../base
+components:
+  # The broker's egress, one NetworkPolicy per destination (ADR-0007 decision 7);
+  # broker-egress.yaml below fills each with this install's peers.
+  - ../../components/broker-egress
+images:
+  # Pin what you deploy, by digest: the one a release's mediatore-<version>.yaml carries,
+  # verified as docs/guides/deploying.md shows. The zeros are a placeholder no registry
+  # serves, so an unedited copy of this overlay pulls nothing instead of whatever a moving
+  # tag points at.
+  - name: ghcr.io/firestoned/mediatore
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000 # placeholder: a release digest
+configMapGenerator:
+  - name: mediatore-config
+    files:
+      - mediatore.yaml
+generatorOptions:
+  disableNameSuffixHash: true
+patches:
+  # The ingress NetworkPolicy's values: the base ships the object with placeholder peers
+  # that admit nothing.
+  - path: networkpolicy.yaml
+  # The egress destinations of deploy/components/broker-egress: filled, or deleted where
+  # this install does not use them.
+  - path: broker-egress.yaml
+  # The user API's host name on the base's IngressRoute.
+  - patch: |-
+      apiVersion: traefik.io/v1alpha1
+      kind: IngressRoute
+      metadata:
+        name: mediatore
+      spec:
+        routes:
+          - match: Host(`mediatore.home.example`)
+            kind: Rule
+            services:
+              - { name: mediatore, port: user }
+  # The base's two replicas, rolled one at a time behind its PodDisruptionBudget. The STS
+  # signing key, the trap slice key and the CA of the identity provider and OpenBao are
+  # mounted read-only; the sealing key is not here at all (OpenBao transit).
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: mediatore
+      spec:
+        template:
+          spec:
+            # The container runs as uid 65532 (deploy/base); the Secrets below are mounted
+            # 0440, readable through the group alone, so the pod's fsGroup is that uid.
+            securityContext: { fsGroup: 65532 }
+            containers:
+              - name: mediatore
+                volumeMounts:
+                  - { name: sts, mountPath: /etc/mediatore-sts, readOnly: true }
+                  - { name: traps-slice, mountPath: /etc/mediatore-traps, readOnly: true }
+                  - { name: ca, mountPath: /etc/mediatore-ca, readOnly: true }
+            volumes:
+              - name: sts
+                secret: { secretName: mediatore-sts, defaultMode: 0440 }
+              - name: traps-slice
+                secret: { secretName: mediatore-traps-slice, defaultMode: 0440 }
+              - name: ca
+                configMap: { name: mediatore-ca }

@@ -80,6 +80,7 @@ macro_rules! suite {
                 a_read_since_a_cursor_returns_later_records_and_the_gap_right_before_them,
                 a_log_sweep_removes_gone_and_ended_claims_output_and_keeps_a_live_claims,
                 deleting_output_that_was_never_stored_is_fine,
+                the_output_total_counts_every_claims_ring,
             );
         }
     };
@@ -1370,4 +1371,25 @@ pub(crate) async fn deleting_output_that_was_never_stored_is_fine(s: &dyn ClaimS
     s.delete_logs(uid).await.unwrap();
     assert_eq!(s.read_logs(uid, None).await.unwrap().entries, Vec::new());
     s.delete_logs(uid).await.unwrap();
+}
+
+/// ADR-0045 decision 4, amended 2026-12-11: the total `logs.max_total_bytes` is checked
+/// against counts every claim's ring, at least its record text, and falls when a ring goes.
+pub(crate) async fn the_output_total_counts_every_claims_ring(s: &dyn ClaimStore) {
+    assert_eq!(s.logs_total_bytes().await.unwrap(), 0, "nothing stored");
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    for uid in [a, b] {
+        let rec = claim(uid);
+        s.put_claim(rec.clone()).await.unwrap();
+        s.append_logs(&rec, &batch(1, 4, "0123456789"), &ROOMY)
+            .await
+            .unwrap();
+    }
+    let both = s.logs_total_bytes().await.unwrap();
+    assert!(both >= 80, "two rings of 40 bytes of text each: {both}");
+    s.delete_logs(a).await.unwrap();
+    let one = s.logs_total_bytes().await.unwrap();
+    assert!(one >= 40 && one < both, "one ring left: {one} of {both}");
+    s.delete_logs(b).await.unwrap();
+    assert_eq!(s.logs_total_bytes().await.unwrap(), 0, "every ring gone");
 }

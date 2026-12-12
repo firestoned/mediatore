@@ -805,12 +805,25 @@ pub const LOG_SEGMENT_BYTES: usize = 64 * 1024;
 /// Seconds between the empty keepalive lines of a `follow` read (ADR-0045 decision 9).
 pub const LOG_KEEPALIVE_SECS: u64 = 15;
 
+/// Default of `logs.max_total_bytes`: the stored output of every claim together, past which
+/// the broker takes no new batch until the retention sweep or a claim's release frees room
+/// (ADR-0045 decision 4, amended 2026-12-11). 256 MiB: 256 claims at the default per-claim
+/// cap, well inside an etcd quota.
+pub const DEFAULT_LOG_MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Seconds a node waits before sending a batch again when the broker answered `429
+/// log_storage_full` (ADR-0045 decision 4, amended 2026-12-11): room comes back with the
+/// sweep or a release, not within a second, so the node is asked to wait longer than for the
+/// per-claim rate.
+pub const LOG_FULL_RETRY_AFTER_SECS: u64 = 30;
+
 // The limits nest: a record fits a segment, a segment fits the default cap, the default fits
 // the ceiling, and a batch fits the default cap. Checked at compile time.
 const _: () = assert!(MAX_LOG_RECORD_BYTES <= LOG_SEGMENT_BYTES);
 const _: () = assert!(LOG_SEGMENT_BYTES <= DEFAULT_LOG_MAX_BYTES);
 const _: () = assert!(DEFAULT_LOG_MAX_BYTES <= LOG_MAX_BYTES_CEILING);
 const _: () = assert!(MAX_LOG_BATCH_BYTES <= DEFAULT_LOG_MAX_BYTES);
+const _: () = assert!(LOG_MAX_BYTES_CEILING as u64 <= DEFAULT_LOG_MAX_TOTAL_BYTES);
 
 /// Seconds a node waits before its next batch when the broker answered `429` (ADR-0045
 /// decision 4, amended 2026-11-20): the `Retry-After` the broker sends. The limit is two

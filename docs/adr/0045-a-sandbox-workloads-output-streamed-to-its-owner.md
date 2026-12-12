@@ -3,7 +3,7 @@
 
 # ADR-0045: A sandbox workload's output, redacted in the VM and streamed to its owner
 
-**Status:** Accepted and implemented 2026-11-17, released in v0.4.0; decision 6's storage is amended by [ADR-0052](0052-a-sandbox-workloads-stored-output-sealed-per-batch-with-the-transit-key.md) (Accepted 2026-11-19: the segments are sealed per batch with the transit key) and so is R-39's reasoning; the rest stands (proposed the same day; amended at implementation: the capture is a per-sandbox opt-in, `workload.logs`, beside the broker's `logs.enabled`, and decisions 2, 9, 11 and 12 say what was built where it differs from the proposal; amended 2026-11-20 at decisions 1, 2, 3, 4, 6, 8 and 9 so that output reaches its owner as it is written: a leading-edge batcher, a record for a line that has not ended, a follower woken by the ingest; amended 2026-12-04 at decision 9: a broker that shuts down ends every follow stream at once with its end line, `client`) · **Date:** 2026-11-17
+**Status:** Accepted and implemented 2026-11-17, released in v0.4.0; decision 6's storage is amended by [ADR-0052](0052-a-sandbox-workloads-stored-output-sealed-per-batch-with-the-transit-key.md) (Accepted 2026-11-19: the segments are sealed per batch with the transit key) and so is R-39's reasoning; the rest stands (proposed the same day; amended at implementation: the capture is a per-sandbox opt-in, `workload.logs`, beside the broker's `logs.enabled`, and decisions 2, 9, 11 and 12 say what was built where it differs from the proposal; amended 2026-11-20 at decisions 1, 2, 3, 4, 6, 8 and 9 so that output reaches its owner as it is written: a leading-edge batcher, a record for a line that has not ended, a follower woken by the ingest; amended 2026-12-04 at decision 9: a broker that shuts down ends every follow stream at once with its end line, `client`; amended 2026-12-11 at decision 4: a bound on every claim's output together, `logs.max_total_bytes`) · **Date:** 2026-11-17
 
 Roadmap 06 (the guest) and roadmap 08 (the `AgentSandbox` CRD). Adds routes to both APIs
 beside `POST /v1/me/exit` ([ADR-0033](0033-a-one-shot-workload-the-restart-policy-and-the-claim-released-when-it-is-done.md))
@@ -190,6 +190,25 @@ leaves the VM.
    output, waits the second and is then taken, so it settles at about one batch a second, as
    before; nothing is lost that was not lost before. The sizes are unchanged, so the most a claim can make the broker write is
    doubled in count and not in bytes per batch.*
+   *Amended 2026-12-11: a bound on every claim's output together, `logs.max_total_bytes`
+   (default 256 MiB, at least `logs.max_bytes`, else refused at start). The per-claim cap
+   bounds one ring, but not how many rings there are: 3000 claims at the ceiling would be
+   12 GiB of Secrets in etcd. Before it takes a batch the broker checks the stored total
+   (`LogStore::logs_total_bytes`, the sum of the segments' size annotations, read from their
+   metadata alone; `LogBudget` in `crates/mediatore-api`) plus what that replica took since it
+   last read it, reading again at most every ten seconds while it admits and once more,
+   within a second, before a refusal stands. Past the bound the answer is `429
+   log_storage_full` with `Retry-After: 30`; the guest waits and sends the same batch again,
+   as for the rate, and counts what it cannot queue meanwhile, which reaches the owner as a
+   gap once room comes back (the sweep or a release frees it). Every replica reads the same
+   total from the store; between two reads each may take up to ten seconds of batches past
+   the bound, a small excess bounded by the rate. The deploying guide adds a `ResourceQuota`
+   on Secret count in the broker's namespace as the cluster's own backstop. Proof: the
+   conformance case `the_output_total_counts_every_claims_ring`, the Secret store's
+   `the_output_total_is_the_sum_of_the_segments_annotations`, the API's
+   `a_batch_past_the_bound_on_every_claims_output_is_told_to_wait_and_not_stored` and
+   `the_output_bound_reads_the_store_again_before_a_refusal_stands`, and the config's
+   `the_output_of_every_claim_together_is_bounded_and_holds_at_least_one_claims`.*
 
 5. **RBAC: only the claim's owner reads it (`crates/mediatore-api`).** The route
    `GET /v1/claims/{name}/logs` (decision 9) goes through the same check as
@@ -498,5 +517,8 @@ leaves the VM.
 - [x] Amendment of 2026-11-20 (the leading-edge batcher, partial records, the follower's
       wake, two batches a second): tests first, the guide, CALM descriptions, and a
       threat-model pass with no new ADR.
+- [x] Amendment of 2026-12-11 (the bound on every claim's output together): tests first,
+      the configuration reference and the deploying guide.
+- [ ] Threat-model pass for the amendment of 2026-12-11 (the TB-9 row on the Secret ring).
 - [ ] A live run with `--logs` on the core cluster (a release carrying the node routes), and
       the defaults measured against it.

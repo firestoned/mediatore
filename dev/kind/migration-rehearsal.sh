@@ -17,6 +17,12 @@
 # glauth and OpenBao stay where `make kind-broker` put them throughout: they stand for an
 # issuer and a transit engine outside the broker's namespace.
 #
+# Between the two halves the store moves too (ADR-0096): the broker arrives in its new
+# namespace with its store still at home (dev/kind/store-in-home, store.namespace unset),
+# and the store's Secrets, SandboxNodes and PolicyFloors are then copied to mediatore-store
+# with the steps docs/guides/deploying.md gives ("Moving the store to its own namespace").
+# The claim bound before both moves issues after them.
+#
 #   migration-rehearsal.sh <admin kubeconfig> <trust domain> <ek pem> <ek hash file> <state dir>
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -29,6 +35,7 @@ STATE=${5:?state dir}
 K=(kubectl --kubeconfig "$KUBECONFIG_PATH")
 OLD=banlieue-system
 NEW=mediatore-system
+STORE=mediatore-store
 DEX_STATE=$STATE/migration-claim
 TIMEOUT=${MEDIATORE_KIND_TIMEOUT:-180}
 
@@ -58,6 +65,20 @@ bao_role() { # <comma-separated namespaces>
 # docs/guides/deploying.md gives: change both or neither.
 copied() { # <new namespace>: a kubectl JSON list on stdin, the copies on stdout
   jq --arg ns "$1" '.items[] |= (del(.metadata.ownerReferences, .metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp, .metadata.managedFields, .metadata.annotations["kubectl.kubernetes.io/last-applied-configuration"], .status) | .metadata.namespace = $ns)' | jq '.items[]'
+}
+# The kind config with store.namespace taken out, applied in <namespace>: the broker of
+# before ADR-0096, its store at home (the overlays it runs under keep the Roles there).
+store_at_home() { # <namespace>
+  "${K[@]}" -n "$1" get configmap mediatore-config -o json \
+    | jq --arg line "  namespace: $STORE" '.data["mediatore.yaml"] |= (split("\n") | map(select(. != $line)) | join("\n"))' \
+    | jq 'del(.metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp, .metadata.managedFields, .metadata.annotations["kubectl.kubernetes.io/last-applied-configuration"])' \
+    | "${K[@]}" apply -f - >/dev/null
+  if "${K[@]}" -n "$1" get configmap mediatore-config -o jsonpath='{.data.mediatore\.yaml}' | grep -qx "  namespace: $STORE"; then
+    fail "store.namespace is still set in $1's config"
+  fi
+}
+store_log_in() { # <broker namespace> <store namespace>
+  broker_log "$1" | grep -F "store: the Kubernetes API" | tail -1 | grep -qF "namespace=\"$2\"" || fail "the broker in $1 keeps its store elsewhere than $2"
 }
 sha() { "${K[@]}" -n "$1" get secret "$2" -o json | jq -r '.data | to_entries | map(.key + "=" + .value) | join("\n")' | sha256sum | cut -c1-16; }
 
@@ -94,6 +115,8 @@ wait_no_pods "$NEW"
 # The new home starts empty of store objects, as a namespace just created is (earlier tiers left theirs).
 "${K[@]}" -n "$NEW" delete sandboxnodes,policyfloors --all --ignore-not-found >/dev/null
 "${K[@]}" -n "$NEW" delete secrets -l mediatore.io/sandbox-uid --ignore-not-found >/dev/null
+# Before ADR-0096 there was no store namespace: the one `make kind-broker` made goes, with its Roles and objects.
+"${K[@]}" delete namespace "$STORE" --ignore-not-found --wait=true --timeout=120s >/dev/null
 "${K[@]}" get namespace "$OLD" >/dev/null 2>&1 || "${K[@]}" create namespace "$OLD" >/dev/null
 # What the operator created there: the STS key and the two CA bundles the kind broker mounts.
 "${K[@]}" -n "$NEW" get secret mediatore-sts -o json | jq '{items: [.]}' | copied "$OLD" | "${K[@]}" apply -f - >/dev/null
@@ -102,10 +125,11 @@ for cm in mediatore-dex-ca mediatore-openbao-ca; do
 done
 bao_role "$OLD"
 apply_moving dev/kind/migration "step 1"
+store_at_home "$OLD"
 "${K[@]}" -n "$OLD" rollout restart deploy/mediatore >/dev/null
 "${K[@]}" -n "$OLD" rollout status deploy/mediatore --timeout=300s >/dev/null
 wait_log "$OLD" "claim watcher running"
-broker_log "$OLD" | grep -F "store: the Kubernetes API" | grep -qF "namespace=\"$OLD\"" || fail "the old broker's store is not in $OLD"
+store_log_in "$OLD" "$OLD"
 echo "broker in $OLD: its self-check passed under the parameter broker=$("${K[@]}" -n "$OLD" get configmap mediatore-agentsandbox-subject-policy -o jsonpath='{.data.broker}')"
 
 MEDIATORE_BROKER_NS=$OLD MEDIATORE_DEX_PHASE=until-first-token MEDIATORE_DEX_STATE=$DEX_STATE \
@@ -172,17 +196,50 @@ say "step 6 (claims not drained): the store's Secrets and the bound SandboxNodes
 "${K[@]}" -n "$NEW" get secret "mediatore-session-$SANDBOX_UID" -o json | jq -e '(.metadata.ownerReferences // []) == []' >/dev/null || fail "the copied session Secret carries an owner reference"
 echo "the copied session of $SANDBOX carries no owner reference"
 
-say "step 7: the base in $NEW, the parameter naming the new username"
-apply_moving dev/kind/broker "step 7"
+say "step 7: the base in $NEW, the parameter naming the new username (the store still at home: dev/kind/store-in-home)"
+apply_moving dev/kind/store-in-home "step 7"
+store_at_home "$NEW"
 "${K[@]}" -n "$NEW" scale deploy/mediatore --replicas=1 >/dev/null
 "${K[@]}" -n "$NEW" rollout restart deploy/mediatore >/dev/null
 "${K[@]}" -n "$NEW" rollout status deploy/mediatore --timeout=300s >/dev/null
 wait_log "$NEW" "claim watcher running"
-broker_log "$NEW" | grep -F "store: the Kubernetes API" | grep -qF "namespace=\"$NEW\"" || fail "the new broker's store is not in $NEW"
+store_log_in "$NEW" "$NEW"
 broker_log "$NEW" | grep -F "store: the Kubernetes API" | tail -1
+broker_log "$NEW" | grep -qF "The next release refuses to start in this shape (ADR-0096)" || fail "no ADR-0096 warning from the broker whose store shares its home with the STS key"
+echo "warned at start: the store shares $NEW with a mounted Secret (ADR-0096)"
 echo "parameter broker=$("${K[@]}" -n "$NEW" get configmap mediatore-agentsandbox-subject-policy -o jsonpath='{.data.broker}'); ClusterRoleBinding subject namespace=$("${K[@]}" get clusterrolebinding mediatore -o jsonpath='{.subjects[0].namespace}'); ClusterSPIFFEID selects $("${K[@]}" get clusterspiffeid mediatore -o jsonpath='{.spec.namespaceSelector.matchLabels.kubernetes\.io/metadata\.name}')"
 
-say "step 8: verify (the claim bound before the move issues after it, then a new login and claim), then clean $OLD"
+say "store step 1: the store's namespace (ADR-0096; docs/guides/deploying.md, Moving the store to its own namespace)"
+"${K[@]}" apply -f deploy/base/store-namespace.yaml >/dev/null
+"${K[@]}" get namespace "$STORE" -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}' | grep -qx restricted || fail "$STORE is not restricted"
+
+say "store step 2: the broker scaled to zero"
+"${K[@]}" -n "$NEW" scale deploy/mediatore --replicas=0 >/dev/null
+wait_no_pods "$NEW"
+
+say "store step 3: the store's Secrets, SandboxNodes and PolicyFloors copied to $STORE, with no ownerReferences, uid or resourceVersion"
+"${K[@]}" -n "$NEW" get secrets -l mediatore.io/sandbox-uid -o json | copied "$STORE" | "${K[@]}" apply -f - | sed 's/^/  /'
+"${K[@]}" -n "$NEW" get secrets -l mediatore.io/logs -o json | copied "$STORE" | "${K[@]}" apply -f - 2>/dev/null | sed 's/^/  /' || true
+"${K[@]}" -n "$NEW" get sandboxnodes -o json | copied "$STORE" | "${K[@]}" apply -f - | sed 's/^/  /'
+"${K[@]}" -n "$NEW" get policyfloors -o json | copied "$STORE" | "${K[@]}" apply -f - | sed 's/^/  /'
+"${K[@]}" -n "$STORE" get secret "mediatore-session-$SANDBOX_UID" -o json | jq -e '(.metadata.ownerReferences // []) == []' >/dev/null || fail "the session Secret copied to $STORE carries an owner reference"
+[ "$(spec_of "$STORE" policyfloor "$FLOOR")" = "$(spec_of "$NEW" policyfloor "$FLOOR")" ] || fail "the floor $FLOOR did not arrive in $STORE as it was in $NEW"
+[ "$(spec_of "$STORE" sandboxnode "$BANNED" | jq .banned)" = "true" ] || fail "the banned node did not arrive in $STORE banned"
+echo "in $STORE: the session of $SANDBOX (no owner reference), floor $FLOOR, node ${BANNED:0:12}... banned"
+
+say "store step 4: the base as shipped (store.namespace: $STORE, the store's Roles there), the Roles at home removed, the broker started"
+apply_moving dev/kind/broker "store step 4"
+"${K[@]}" -n "$NEW" delete rolebinding/mediatore-sessions rolebinding/mediatore-store role/mediatore-sessions role/mediatore-store --ignore-not-found >/dev/null
+[ "$("${K[@]}" auth can-i get secret/mediatore-sts -n "$NEW" --as="system:serviceaccount:$NEW:mediatore")" = no ] || fail "the broker can still read the STS key through the API"
+"${K[@]}" -n "$NEW" scale deploy/mediatore --replicas=1 >/dev/null
+"${K[@]}" -n "$NEW" rollout restart deploy/mediatore >/dev/null
+"${K[@]}" -n "$NEW" rollout status deploy/mediatore --timeout=300s >/dev/null
+wait_log "$NEW" "claim watcher running"
+store_log_in "$NEW" "$STORE"
+broker_log "$NEW" | grep -F "store: the Kubernetes API" | tail -1
+echo "the broker in $NEW keeps its store in $STORE and reads no Secret in $NEW through the API"
+
+say "step 8: verify (the claim bound before both moves issues after them, then a new login and claim), then clean $OLD and the store's copies left in $NEW"
 MEDIATORE_BROKER_NS=$NEW MEDIATORE_DEX_PHASE=from-second-token MEDIATORE_DEX_STATE=$DEX_STATE \
   ./dev/kind/dex-e2e.sh "$KUBECONFIG_PATH" "$TD" "$EK_PEM" "$EK_HASH_FILE"
 "${K[@]}" -n "$OLD" delete deployment/mediatore service/mediatore service/mediatore-sandbox configmap/mediatore-config \
@@ -194,10 +251,18 @@ MEDIATORE_BROKER_NS=$NEW MEDIATORE_DEX_PHASE=from-second-token MEDIATORE_DEX_STA
 "${K[@]}" -n "$OLD" delete sandboxnodes,policyfloors --all --ignore-not-found >/dev/null
 "${K[@]}" -n "$OLD" delete secret mediatore-sts --ignore-not-found >/dev/null
 bao_role "$NEW"
-"${K[@]}" -n "$NEW" delete policyfloor "$FLOOR" --ignore-not-found >/dev/null
-"${K[@]}" -n "$NEW" delete sandboxnode "$BANNED" --ignore-not-found >/dev/null
+# ADR-0096's last step: the store's copies left at home.
+"${K[@]}" -n "$NEW" delete secrets -l mediatore.io/sandbox-uid --ignore-not-found >/dev/null
+"${K[@]}" -n "$NEW" delete secrets -l mediatore.io/logs --ignore-not-found >/dev/null
+"${K[@]}" -n "$NEW" delete sandboxnodes,policyfloors --all --ignore-not-found >/dev/null
+"${K[@]}" -n "$STORE" delete policyfloor "$FLOOR" --ignore-not-found >/dev/null
+"${K[@]}" -n "$STORE" delete sandboxnode "$BANNED" --ignore-not-found >/dev/null
 left=$("${K[@]}" -n "$OLD" get secrets,serviceaccounts,roles,rolebindings,leases,sandboxnodes,policyfloors -o name 2>/dev/null | grep -c mediatore || true)
 [ "$left" -eq 0 ] || fail "$left object(s) of the broker's left in $OLD"
 echo "nothing of the broker's left in $OLD; the OpenBao role is bound to $NEW alone"
+left=$("${K[@]}" -n "$NEW" get secrets -l mediatore.io/sandbox-uid -o name 2>/dev/null | wc -l | tr -d ' ')
+[ "$left" -eq 0 ] || fail "$left store Secret(s) left in $NEW"
+[ -z "$("${K[@]}" -n "$NEW" get sandboxnodes,policyfloors -o name 2>/dev/null)" ] || fail "store objects left in $NEW"
+echo "no store object left in $NEW"
 
-say "PASS: ADR-0056 decision 7 by the copy path: claim $CLAIM_UID bound with the broker in $OLD, its token issued by the broker in $NEW"
+say "PASS: ADR-0056 decision 7 and ADR-0096 by the copy path: claim $CLAIM_UID bound with the broker in $OLD, its token issued by the broker in $NEW with its store in $STORE"

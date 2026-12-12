@@ -1,7 +1,8 @@
 # Copyright (c) 2026 Erick Bourgeois, mediatore
 # SPDX-License-Identifier: Apache-2.0
 #
-# The broker's config for the homelab overlay. Placeholders throughout: your trust
+# The broker's config for the homelab overlay, for development only: the reference posture
+# is deploy/overlays/reference-example/mediatore.yaml. Placeholders throughout: your trust
 # domain, your issuer (docs/guides/issuers.md has Dex with GitHub, Google, Auth0 and
 # Entra), your audiences. The store is the Kubernetes API (ADR-0034): nothing to point at.
 trust_domain: sandbox.home.example
@@ -133,6 +134,9 @@ logs:
   enabled: false
 store:
   # No URL since ADR-0034: the AgentSandbox status (in sandboxes.namespace) and the
-  # Secrets, SandboxNode and PolicyFloor resources in the broker's namespace are the store.
+  # Secrets, SandboxNode and PolicyFloor resources in the store's namespace are the store.
+  # deploy/base ships that namespace and its Roles (ADR-0096); the keys mounted in
+  # mediatore-system stay out of the store's reach.
+  namespace: mediatore-store
   sealing:
     key_file: /etc/mediatore-sealing/key

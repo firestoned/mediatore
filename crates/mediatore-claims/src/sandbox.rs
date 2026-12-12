@@ -4110,16 +4110,15 @@ mod tests {
              "verbs": ["update"]},
             {"apiGroups": ["banlieue.io"], "resources": ["virtualmachineclaims"],
              "verbs": ["get", "list", "watch", "create", "delete"]},
-            {"apiGroups": ["banlieue.io"], "resources": ["virtualmachineclaims/status"],
-             "verbs": ["get"]},
             {"apiGroups": ["banlieue.io"], "resources": ["virtualmachines"],
              "verbs": ["get", "list", "watch"]},
             // ADR-0049 decision 10: the host CA each Provider asserts inline, by one listing
             // per pass, and nothing more (no get: no path reads one Provider by name).
             {"apiGroups": ["banlieue.io"], "resources": ["providers"],
              "verbs": ["list"]},
+            // The informer lists and watches; no path reads one entry by name.
             {"apiGroups": ["spire.spiffe.io"], "resources": ["clusterstaticentries"],
-             "verbs": ["get", "list", "watch", "create", "delete"]},
+             "verbs": ["list", "watch", "create", "delete"]},
         ]);
         assert_eq!(
             roles[0]["rules"], expected,
@@ -4136,29 +4135,284 @@ mod tests {
 
     /// The broker's own namespace (ADR-0056 decision 1), as every test below spells it.
     const HOME: &str = "mediatore-system";
+    /// The store's namespace (ADR-0096 decision 2), as the base ships it.
+    const STORE: &str = "mediatore-store";
     /// The broker's username there, as the API server spells a `ServiceAccount`.
     const BROKER_USERNAME: &str = "system:serviceaccount:mediatore-system:mediatore";
 
-    /// ADR-0056 decisions 1 and 2: the base deploys into the broker's own namespace and
-    /// ships that `Namespace`, labelled for Pod Security `restricted`, listed first so it
-    /// exists before what goes in it.
+    /// The `unsetOnly` namespace transformer of a kustomization, as its inline YAML.
+    fn home_transformer(kustomization: &serde_json::Value) -> Option<serde_json::Value> {
+        kustomization["transformers"]
+            .as_array()?
+            .iter()
+            .filter_map(|t| t.as_str())
+            .filter_map(|t| serde_saphyr::from_str::<serde_json::Value>(t).ok())
+            .find(|t| t["kind"] == "NamespaceTransformer")
+    }
+
+    /// ADR-0056 decisions 1 and 2, ADR-0096 decision 2: the base deploys into the broker's
+    /// own namespace and ships that `Namespace` and the store's, both labelled for Pod
+    /// Security `restricted`, listed first so they exist before what goes in them. The
+    /// namespace is set on what has none, so the store's Roles keep theirs.
     #[test]
     fn the_base_deploys_into_mediatore_system_and_ships_the_namespace() {
         let kustomization = &deploy_docs("base/kustomization.yaml")[0];
-        assert_eq!(kustomization["namespace"], HOME);
+        assert!(
+            kustomization["namespace"].is_null(),
+            "a plain namespace: would move the store's Roles into the home namespace"
+        );
+        let transformer = home_transformer(kustomization).expect("the namespace transformer");
+        assert_eq!(transformer["metadata"]["namespace"], HOME);
+        assert_eq!(transformer["unsetOnly"], true);
         assert_eq!(
             kustomization["resources"][0], "namespace.yaml",
             "the Namespace is the first resource"
         );
-        let docs = deploy_docs("base/namespace.yaml");
-        assert_eq!(docs.len(), 1);
-        let namespace = &docs[0];
-        assert_eq!(namespace["kind"], "Namespace");
-        assert_eq!(namespace["metadata"]["name"], HOME);
+        assert_eq!(kustomization["resources"][1], "store-namespace.yaml");
+        for (file, name) in [
+            ("base/namespace.yaml", HOME),
+            ("base/store-namespace.yaml", STORE),
+        ] {
+            let docs = deploy_docs(file);
+            assert_eq!(docs.len(), 1, "{file}");
+            let namespace = &docs[0];
+            assert_eq!(namespace["kind"], "Namespace");
+            assert_eq!(namespace["metadata"]["name"], name);
+            assert_eq!(
+                namespace["metadata"]["labels"]["pod-security.kubernetes.io/enforce"], "restricted",
+                "{file}: the label is not left to memory"
+            );
+        }
+    }
+
+    /// ADR-0096 decision 2: an overlay of the base never sets a plain kustomize `namespace:`,
+    /// which would rename both of the base's namespaces into one (a conflict) or, with the
+    /// store's Namespace dropped, carry the store's Roles into the broker's home. It sets the
+    /// home with the same `unsetOnly` transformer as the base, or none.
+    #[test]
+    fn no_overlay_of_the_base_folds_the_stores_namespace() {
+        let root = format!("{}/../..", env!("CARGO_MANIFEST_DIR"));
+        for dir in [
+            "deploy/overlays/homelab-example",
+            "deploy/overlays/reference-example",
+            "dev/kind/broker",
+            "dev/kind/store-in-home",
+        ] {
+            let path = format!("{root}/{dir}/kustomization.yaml");
+            let kustomization: serde_json::Value =
+                serde_saphyr::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert!(kustomization["namespace"].is_null(), "{dir}");
+            if let Some(transformer) = home_transformer(&kustomization) {
+                assert_eq!(transformer["metadata"]["namespace"], HOME, "{dir}");
+                assert_eq!(transformer["unsetOnly"], true, "{dir}");
+            }
+        }
+    }
+
+    /// ADR-0096: the component an install uses while its store is still at home puts the two
+    /// store Roles back in the home namespace, drops the store's Namespace, and touches
+    /// nothing else (the Lease Role and the rules are the base's).
+    #[test]
+    fn the_store_in_home_component_moves_the_two_store_roles_alone() {
+        let component = &deploy_docs("components/store-in-home/kustomization.yaml")[0];
+        assert_eq!(component["kind"], "Component");
+        let patches = component["patches"].as_array().unwrap();
+        assert_eq!(patches.len(), 2);
+        let deleted: serde_json::Value =
+            serde_saphyr::from_str(patches[0]["patch"].as_str().unwrap()).unwrap();
+        assert_eq!(deleted["kind"], "Namespace");
+        assert_eq!(deleted["metadata"]["name"], STORE);
+        assert_eq!(deleted["$patch"], "delete");
         assert_eq!(
-            namespace["metadata"]["labels"]["pod-security.kubernetes.io/enforce"], "restricted",
-            "the broker's pod is written for restricted (ADR-0007); the label is not left to memory"
+            patches[1]["target"],
+            json!({"kind": "(Role|RoleBinding)", "name": "mediatore-(sessions|store)"})
         );
+        let ops: serde_json::Value =
+            serde_saphyr::from_str(patches[1]["patch"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            ops,
+            json!([{"op": "replace", "path": "/metadata/namespace", "value": HOME}])
+        );
+    }
+
+    /// The broker-egress component's objects (`deploy/components/broker-egress`): the
+    /// default deny first, then one object per destination, each with the ports it opens.
+    /// An overlay fills a destination by patching its object, or deletes the object when the
+    /// install does not use that destination.
+    const BROKER_EGRESS: &[(&str, &[(u16, &str)])] = &[
+        ("mediatore-egress", &[]),
+        ("mediatore-egress-dns", &[(53, "UDP"), (53, "TCP")]),
+        ("mediatore-egress-apiserver", &[(443, "TCP"), (6443, "TCP")]),
+        ("mediatore-egress-issuers", &[(443, "TCP")]),
+        ("mediatore-egress-openbao", &[(8200, "TCP")]),
+        ("mediatore-egress-spire", &[(8081, "TCP")]),
+        ("mediatore-egress-token-endpoints", &[(443, "TCP")]),
+        ("mediatore-egress-telemetry", &[(4318, "TCP")]),
+    ];
+
+    /// Destinations whose peers only the install knows: the component ships each with a
+    /// documentation address (RFC 5737) that admits nothing real.
+    const BROKER_EGRESS_PER_INSTALL: &[&str] = &[
+        "mediatore-egress-apiserver",
+        "mediatore-egress-issuers",
+        "mediatore-egress-openbao",
+        "mediatore-egress-spire",
+        "mediatore-egress-token-endpoints",
+        "mediatore-egress-telemetry",
+    ];
+
+    fn is_documentation_cidr(cidr: &str) -> bool {
+        ["192.0.2.", "198.51.100.", "203.0.113."]
+            .iter()
+            .any(|p| cidr.starts_with(p))
+    }
+
+    /// ADR-0007 decision 7, amended: the broker's egress is an opt-in component, not in the
+    /// base. It selects the broker's pods, denies every egress it does not name, and names
+    /// each destination the broker dials (DNS, the API server, the identity providers,
+    /// `OpenBao`, SPIRE over TCP, the delegated audiences' token endpoints, the telemetry
+    /// collector) in an object of its own; every per-install peer is a placeholder.
+    #[test]
+    fn the_broker_egress_component_names_each_destination() {
+        let component = &deploy_docs("components/broker-egress/kustomization.yaml")[0];
+        assert_eq!(component["kind"], "Component");
+        assert_eq!(component["resources"], json!(["networkpolicy.yaml"]));
+        let docs = deploy_docs("components/broker-egress/networkpolicy.yaml");
+        let names: Vec<&str> = docs
+            .iter()
+            .map(|d| d["metadata"]["name"].as_str().unwrap())
+            .collect();
+        let expected: Vec<&str> = BROKER_EGRESS.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, expected);
+        for (doc, (name, ports)) in docs.iter().zip(BROKER_EGRESS) {
+            assert_eq!(doc["kind"], "NetworkPolicy", "{name}");
+            assert!(
+                doc["metadata"]["namespace"].is_null(),
+                "{name}: the overlay's namespace"
+            );
+            assert_eq!(
+                doc["spec"]["podSelector"],
+                json!({"matchLabels": {"app.kubernetes.io/name": "mediatore"}}),
+                "{name}: the broker's pods, as the base's NetworkPolicy selects them"
+            );
+            assert_eq!(doc["spec"]["policyTypes"], json!(["Egress"]), "{name}");
+            let egress = doc["spec"]["egress"].as_array();
+            if ports.is_empty() {
+                assert!(
+                    egress.is_none_or(Vec::is_empty),
+                    "{name}: the deny admits nothing"
+                );
+                continue;
+            }
+            let egress = egress.unwrap_or_else(|| panic!("{name}: no egress rule"));
+            assert_eq!(egress.len(), 1, "{name}: one rule per destination");
+            let got: Vec<(u64, &str)> = egress[0]["ports"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| (p["port"].as_u64().unwrap(), p["protocol"].as_str().unwrap()))
+                .collect();
+            let want: Vec<(u64, &str)> = ports.iter().map(|(p, t)| (u64::from(*p), *t)).collect();
+            assert_eq!(got, want, "{name}");
+            let peers = egress[0]["to"].as_array().unwrap();
+            assert!(!peers.is_empty(), "{name}: an empty `to` admits everything");
+            if BROKER_EGRESS_PER_INSTALL.contains(name) {
+                for peer in peers {
+                    let cidr = peer["ipBlock"]["cidr"].as_str().unwrap_or_else(|| {
+                        panic!("{name}: a per-install peer is an ipBlock placeholder")
+                    });
+                    assert!(
+                        is_documentation_cidr(cidr),
+                        "{name}: {cidr} is not a placeholder"
+                    );
+                }
+            }
+        }
+        let dns = &docs[1]["spec"]["egress"][0]["to"][0];
+        assert_eq!(
+            dns["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"],
+            "kube-system"
+        );
+        assert_eq!(dns["podSelector"]["matchLabels"]["k8s-app"], "kube-dns");
+    }
+
+    /// The component is opt-in: the base neither lists it nor restricts egress itself, so
+    /// an install that has not filled the values keeps a broker that can start.
+    #[test]
+    fn the_base_does_not_restrict_the_brokers_egress() {
+        let kustomization = &deploy_docs("base/kustomization.yaml")[0];
+        assert!(kustomization["components"].is_null());
+        let policy = &deploy_docs("base/networkpolicy.yaml")[0];
+        assert_eq!(policy["spec"]["policyTypes"], json!(["Ingress"]));
+        assert!(policy["spec"]["egress"].is_null());
+    }
+
+    /// The names of the `NetworkPolicy` documents an overlay's `patches` carry, inline or by
+    /// file, each with whether it deletes the object.
+    fn overlay_policy_patches(dir: &str) -> Vec<(String, bool)> {
+        let root = format!("{}/../../{dir}", env!("CARGO_MANIFEST_DIR"));
+        let kustomization: serde_json::Value = serde_saphyr::from_str(
+            &std::fs::read_to_string(format!("{root}/kustomization.yaml")).unwrap(),
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        for patch in kustomization["patches"].as_array().into_iter().flatten() {
+            let text = match (patch["patch"].as_str(), patch["path"].as_str()) {
+                (Some(inline), _) => inline.to_owned(),
+                (None, Some(path)) => std::fs::read_to_string(format!("{root}/{path}")).unwrap(),
+                _ => continue,
+            };
+            let docs: Vec<serde_json::Value> =
+                serde_saphyr::from_multiple(&text).unwrap_or_default();
+            for doc in docs {
+                if doc["kind"] == "NetworkPolicy" {
+                    out.push((
+                        doc["metadata"]["name"].as_str().unwrap().to_owned(),
+                        doc["$patch"] == "delete",
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    /// Every overlay that takes the component fills or deletes each per-install
+    /// destination: a placeholder left in place admits nothing, so the broker would not
+    /// reach what it needs, and the overlay says which destinations it does not use.
+    #[test]
+    fn each_overlay_with_the_broker_egress_component_fills_every_destination() {
+        for dir in ["deploy/overlays/reference-example", "dev/kind/broker"] {
+            let root = format!("{}/../../{dir}", env!("CARGO_MANIFEST_DIR"));
+            let kustomization: serde_json::Value = serde_saphyr::from_str(
+                &std::fs::read_to_string(format!("{root}/kustomization.yaml")).unwrap(),
+            )
+            .unwrap();
+            let components: Vec<&str> = kustomization["components"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{dir}: no components"))
+                .iter()
+                .filter_map(|c| c.as_str())
+                .collect();
+            assert!(
+                components
+                    .iter()
+                    .any(|c| c.ends_with("components/broker-egress")),
+                "{dir}: takes the broker-egress component"
+            );
+            let patched = overlay_policy_patches(dir);
+            for name in BROKER_EGRESS_PER_INSTALL {
+                assert!(
+                    patched.iter().any(|(n, _)| n == name),
+                    "{dir}: {name} is neither filled nor deleted"
+                );
+            }
+            for (name, deleted) in &patched {
+                assert!(
+                    !(*deleted && (name == "mediatore-egress" || name == "mediatore-egress-dns")),
+                    "{dir}: {name} is not optional"
+                );
+            }
+        }
     }
 
     /// Every file under `dir`, recursively, as (path, text).
@@ -4217,12 +4471,14 @@ mod tests {
         (of("Role"), of("RoleBinding"))
     }
 
-    /// ADR-0056 decisions 1 and 3: everything the broker holds that is not in its
-    /// `ClusterRole` is a `Role` in its own namespace, bound to its own `ServiceAccount`
-    /// there, and there are exactly three: the session Secrets, the watcher's Lease and the
-    /// store's two kinds (open question 5). The Secret grant cannot be narrowed by name (a
-    /// Secret per sandbox, made at run time), so the namespace is its bound; a fourth
-    /// `Role`, a wider rule or a `Role` elsewhere is a trust-boundary change (TB-2, TB-9).
+    /// ADR-0056 decisions 1 and 3, ADR-0096 decisions 2 and 5: everything the broker holds
+    /// that is not in its `ClusterRole` is one of exactly three `Role`s, bound to its own
+    /// `ServiceAccount` in its home: the watcher's Lease in the home namespace, and the
+    /// session Secrets and the store's two kinds (open question 5) in the store's namespace.
+    /// No `Role` in the home namespace holds a verb on the core group, so none reaches the
+    /// keys mounted there. The Secret grant cannot be narrowed by name (a Secret per
+    /// sandbox, made at run time), so the store's namespace is its bound; a fourth `Role`, a
+    /// wider rule or a `Role` elsewhere is a trust-boundary change (TB-2, TB-9).
     #[test]
     fn the_secrets_role_is_namespaced_and_its_rules_are_pinned() {
         let (roles, bindings) = base_roles();
@@ -4245,9 +4501,13 @@ mod tests {
         );
         pinned.insert(
             "mediatore-store",
+            // The verbs the store calls on each kind (kubestore.rs), no more: a floor is
+            // never deleted or patched, so the broker cannot drop its own anti-rollback record.
             json!([
-                {"apiGroups": ["mediatore.io"], "resources": ["sandboxnodes", "policyfloors"],
-                 "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"]},
+                {"apiGroups": ["mediatore.io"], "resources": ["sandboxnodes"],
+                 "verbs": ["get", "list", "create", "patch", "delete"]},
+                {"apiGroups": ["mediatore.io"], "resources": ["policyfloors"],
+                 "verbs": ["get", "create", "update"]},
                 // ADR-0099 decision 4: the broker reads blocks and never writes one.
                 {"apiGroups": ["mediatore.io"], "resources": ["subjectblocks"],
                  "verbs": ["get", "list"]},
@@ -4262,15 +4522,39 @@ mod tests {
             pinned.keys().copied().collect(),
             "the base's Roles changed: a trust-boundary change (ADR-0056 decision 3)"
         );
+        let namespace_of = |name: &str| {
+            if name == "mediatore-watcher-lease" {
+                HOME
+            } else {
+                STORE
+            }
+        };
         for role in &roles {
             let name = role["metadata"]["name"].as_str().unwrap();
-            assert_eq!(role["metadata"]["namespace"], HOME, "{name}");
+            assert_eq!(role["metadata"]["namespace"], namespace_of(name), "{name}");
             assert_eq!(role["rules"], pinned[name], "{name}");
+        }
+        // Decision 5: nothing on the core group (Secrets above all) in the home namespace.
+        for role in roles.iter().filter(|r| r["metadata"]["namespace"] == HOME) {
+            for rule in role["rules"].as_array().unwrap() {
+                let groups = rule["apiGroups"].as_array().unwrap();
+                let resources = rule["resources"].as_array().unwrap();
+                assert!(
+                    !groups.iter().any(|g| g == "" || g == "*")
+                        && !resources.iter().any(|r| r == "secrets" || r == "*"),
+                    "{}: a core-group or Secret verb in the home namespace (ADR-0096)",
+                    role["metadata"]["name"]
+                );
+            }
         }
         assert_eq!(bindings.len(), roles.len());
         for binding in &bindings {
             let name = binding["metadata"]["name"].as_str().unwrap();
-            assert_eq!(binding["metadata"]["namespace"], HOME, "{name}");
+            assert_eq!(
+                binding["metadata"]["namespace"],
+                namespace_of(name),
+                "{name}"
+            );
             assert_eq!(
                 binding["roleRef"],
                 json!({"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": name}),
@@ -4366,7 +4650,8 @@ mod tests {
             json!([{"apiGroups": ["mediatore.io"], "resources": ["agentsandboxes"],
                     "verbs": ["get", "list", "delete"]}])
         );
-        assert_eq!(docs[1]["metadata"]["namespace"], HOME);
+        // Blocks and nodes are the store's (ADR-0096), so the Role is in its namespace.
+        assert_eq!(docs[1]["metadata"]["namespace"], STORE);
         assert_eq!(
             docs[1]["rules"],
             json!([
@@ -4402,6 +4687,181 @@ mod tests {
             "infra",
         );
         assert_eq!(KubeSandboxes::new(client).refuse_new_claims(), None);
+    }
+
+    /// The broker's pod as the base ships it: non-root, no privilege escalation, a read-only
+    /// root, every capability dropped, the runtime's seccomp profile, resources set and the
+    /// log level at `info`. An overlay that weakens one of them is caught below; a change here
+    /// is a change to the pod's posture (ADR-0007), not a quiet edit.
+    #[test]
+    fn the_brokers_pod_is_pinned() {
+        let docs = deploy_docs("base/deployment.yaml");
+        assert_eq!(docs.len(), 1);
+        let pod = &docs[0]["spec"]["template"]["spec"];
+        assert_eq!(
+            pod["securityContext"],
+            json!({"runAsNonRoot": true, "runAsUser": 65532,
+                   "seccompProfile": {"type": "RuntimeDefault"}}),
+        );
+        let containers = pod["containers"].as_array().unwrap();
+        assert_eq!(containers.len(), 1, "one container");
+        let c = &containers[0];
+        assert_eq!(
+            c["securityContext"],
+            json!({"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true,
+                   "capabilities": {"drop": ["ALL"]}}),
+        );
+        for key in ["cpu", "memory"] {
+            assert!(
+                c["resources"]["requests"][key].is_string(),
+                "requests.{key}"
+            );
+        }
+        assert!(
+            c["resources"]["limits"]["memory"].is_string(),
+            "limits.memory"
+        );
+        let log = c["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "RUST_LOG")
+            .expect("RUST_LOG");
+        assert_eq!(
+            log["value"], "info",
+            "debug is an overlay's, for the time it needs it"
+        );
+    }
+
+    /// The example overlays under `deploy/overlays`: each pins the broker's image by digest,
+    /// restricts egress as well as ingress (in its `NetworkPolicy` patch, or through
+    /// `deploy/components/broker-egress`), and weakens nothing of the pod's security context.
+    #[test]
+    fn the_example_overlays_pin_the_image_add_egress_and_weaken_nothing() {
+        let root = format!("{}/../../deploy/overlays", env!("CARGO_MANIFEST_DIR"));
+        let mut overlays: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        overlays.sort();
+        assert_eq!(overlays, ["homelab-example", "reference-example"]);
+        for overlay in &overlays {
+            let k = &deploy_docs(&format!("overlays/{overlay}/kustomization.yaml"))[0];
+            let image = k["images"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["name"] == "ghcr.io/firestoned/mediatore")
+                .unwrap_or_else(|| panic!("{overlay}: the image is not pinned"));
+            assert!(
+                image["digest"]
+                    .as_str()
+                    .is_some_and(|d| d.starts_with("sha256:")),
+                "{overlay}: pinned by digest"
+            );
+            assert!(image.get("newTag").is_none(), "{overlay}: a tag moves");
+            let np = &deploy_docs(&format!("overlays/{overlay}/networkpolicy.yaml"))[0];
+            let takes_component = k["components"].as_array().is_some_and(|c| {
+                c.iter().any(|c| {
+                    c.as_str()
+                        .is_some_and(|c| c.ends_with("components/broker-egress"))
+                })
+            });
+            if takes_component {
+                assert_eq!(np["spec"]["policyTypes"], json!(["Ingress"]), "{overlay}");
+                assert!(
+                    np["spec"]["egress"].is_null(),
+                    "{overlay}: egress is the component's"
+                );
+            } else {
+                assert_eq!(
+                    np["spec"]["policyTypes"],
+                    json!(["Ingress", "Egress"]),
+                    "{overlay}"
+                );
+                assert!(
+                    np["spec"]["egress"]
+                        .as_array()
+                        .is_some_and(|e| !e.is_empty()),
+                    "{overlay}: egress rules"
+                );
+            }
+            let mut files = Vec::new();
+            files_under(
+                std::path::Path::new(&format!("{root}/{overlay}")),
+                &mut files,
+            );
+            for (path, text) in &files {
+                for weak in [
+                    "runAsNonRoot: false",
+                    "allowPrivilegeEscalation: true",
+                    "readOnlyRootFilesystem: false",
+                    "privileged: true",
+                    "hostNetwork: true",
+                    "hostPID: true",
+                    "Unconfined",
+                ] {
+                    assert!(!text.contains(weak), "{path}: {weak}");
+                }
+                assert!(
+                    !text.contains("capabilities"),
+                    "{path}: capabilities are the base's"
+                );
+            }
+        }
+    }
+
+    /// ADR-0007 decision 7: the base's `NetworkPolicy` selects the broker's pods for ingress and
+    /// admits the two listeners' ports and no other. Egress is the overlay's (its peers are
+    /// addresses only the deployment has), and both example overlays add it (above), the
+    /// reference one through `deploy/components/broker-egress`.
+    #[test]
+    fn the_brokers_network_policy_is_pinned() {
+        let docs = deploy_docs("base/networkpolicy.yaml");
+        assert_eq!(docs.len(), 1);
+        let spec = &docs[0]["spec"];
+        assert_eq!(
+            spec["podSelector"],
+            json!({"matchLabels": {"app.kubernetes.io/name": "mediatore"}}),
+        );
+        assert_eq!(spec["policyTypes"], json!(["Ingress"]));
+        let ports: Vec<serde_json::Value> = spec["ingress"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|r| r["ports"].as_array().unwrap().clone())
+            .collect();
+        assert_eq!(
+            ports,
+            vec![
+                json!({"port": 8443, "protocol": "TCP"}),
+                json!({"port": 8080, "protocol": "TCP"}),
+            ],
+        );
+    }
+
+    /// A drain takes one broker pod at a time: the base ships a `PodDisruptionBudget` over the
+    /// Deployment's pods, listed in its kustomization.
+    #[test]
+    fn the_brokers_disruption_budget_ships_in_the_base() {
+        let kustomization = &deploy_docs("base/kustomization.yaml")[0];
+        assert!(
+            kustomization["resources"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("poddisruptionbudget.yaml")),
+            "listed in the base"
+        );
+        let docs = deploy_docs("base/poddisruptionbudget.yaml");
+        assert_eq!(docs.len(), 1);
+        let pdb = &docs[0];
+        assert_eq!(pdb["kind"], "PodDisruptionBudget");
+        assert_eq!(pdb["spec"]["maxUnavailable"], 1);
+        let deployment = &deploy_docs("base/deployment.yaml")[0];
+        assert_eq!(
+            pdb["spec"]["selector"], deployment["spec"]["selector"],
+            "the budget covers the broker's pods"
+        );
     }
 
     #[test]

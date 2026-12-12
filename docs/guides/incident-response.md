@@ -11,7 +11,8 @@ one early, how long each takes to reach the workload, and what it does not reach
 route is called and the broker grants nothing, so what you may do is what RBAC lets you do.
 Apply `deploy/responder` once and bind it to your responders' group
 ([deploying](deploying.md#the-responders-grants)). Every command takes `--namespace`, the
-broker's namespace, `mediatore-system` by default.
+store's namespace (`store.namespace`), `mediatore-store` by default; pass the broker's home
+namespace where the store is kept there.
 
 ## The cuts
 

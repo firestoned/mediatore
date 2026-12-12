@@ -59,7 +59,13 @@
       "unique-id": "data-asset-claim-store",
       "node-type": "data-asset",
       "name": "Claim Store (the Kubernetes API)",
-      "description": "What the broker remembers, in the Kubernetes API (ADR-0034, superseding the database of ADR-0012): the claim record on the AgentSandbox status (status.record, the store's alone: the SPIRE entry id, the node, the bind deadline, the revocation, the policy incarnation and bundle version, the guest's report, the workload's exit, and since ADR-0061 what the guest was handed at its first GET /v1/me (bundle version and digest, routes and rules, egress) and the follow rule's last refusal; the claim UID and the node as labels), the sealed refresh envelope in a Secret owned by the sandbox (key id, nonce, AES-256-GCM ciphertext bound to the sandbox UID; parked by the API, claimed by the reconciler, rotated at every mint, emptied on revocation), attested nodes as SandboxNode resources (EK hash, agent SPIFFE ID, DMI UUID, banned), removed by the watcher once no VM publishes their EK hash (ADR-0039), notaio's version floors as PolicyFloor resources moved by compare-and-set on resourceVersion. The Secrets, the SandboxNode and PolicyFloor resources and the watcher's Lease live in the broker's own namespace, mediatore-system (ADR-0056), each under a Role there (mediatore-sessions, mediatore-store, mediatore-watcher-lease); the ClusterRole holds no verb on the core group and none on the store's two kinds. An envelope is bound to the sandbox's UID and its slot and to no namespace, so a session Secret re-created in another home, without an owner reference, opens for its sandbox (the migration of ADR-0056 decision 7). Since ADR-0057 an update of a claim's record is conditional on the resourceVersion it was read at, a release carries no precondition, the status is written before the Secrets, and the record names its sandbox (sandboxUid, namespace). An ended claim is held by its finalizer for store.retention_secs and then swept, the audit line in the log. In memory under dev_mode only. ADR-0043 decision 4: the sealed envelope in a claim's Secret is deleted, not blanked, when the claim is released, and an envelope for a claim that never binds is deleted when the claim's ttl_seconds has passed counted from creation; the released-claim marker moves to the AgentSandbox status record. ADR-0045 adds the workload output ring beside the session Secrets (data-asset-workload-output). ADR-0069 (accepted and implemented 2026-11-27) adds tripped to the record: the first event that ended the claim (id, the reporter's time and the broker's, kind, trap, class, target, source), written by compare-and-set before the release; a record with tripped set is never restarted and its token is refused. ADR-0070 writes the same field for a claim a protocol class ended (kind protocol, source peer, the class). The claim's trip summary is kept apart from the record (status.tripwires on the cluster, a map in memory under dev_mode) and goes when the record is swept. ADR-0099 (accepted 2026-12-11) adds subject blocks as SubjectBlock resources in the broker's namespace, named sb- and 40 hex digits of SHA-256 over the issuer and the subject id, each with the issuer, the id, blockedAt, expiresAt and an optional reason: written, listed and lifted by a responder's mediatore revoke commands with the responder's own kubeconfig (the Role mediatore-responder), read by the broker by name at claim creation, by the reconciler before any claim exists and on every token or gateway credential issue (the broker's Role mediatore-store reads subjectblocks and never writes one). An expired block reads as none and stays listed until it is lifted; a block that cannot be read answers 503, never as no block. ADR-0100 decision 1 (built): a node's sandboxes are found through a per-replica index of the AgentSandbox metadata labelled mediatore.io/node, filled by one watch, and read by name; the index only narrows, the object read decides. /healthz pings the store at most once per five seconds per replica."
+"description": "What the broker remembers, in the Kubernetes API (ADR-0034, superseding the database of ADR-0012): the claim record on the AgentSandbox status (status.record, the store's alone: the SPIRE entry id, the node, the bind deadline, the revocation, the policy incarnation and bundle version, the guest's report, the workload's exit, and since ADR-0061 what the guest was handed at its first GET /v1/me (bundle version and digest, routes and rules, egress) and the follow rule's last refusal; the claim UID and the node as labels), the sealed refresh envelope in a Secret owned by the sandbox (key id, nonce, AES-256-GCM ciphertext bound to the sandbox UID; parked by the API, claimed by the reconciler, rotated at every mint, emptied on revocation), attested nodes as SandboxNode resources (EK hash, agent SPIFFE ID, DMI UUID, banned), removed by the watcher once no VM publishes their EK hash (ADR-0039), notaio's version floors as PolicyFloor resources moved by compare-and-set on resourceVersion. The Secrets and the SandboxNode and PolicyFloor resources live in the store's namespace (store.namespace, ADR-0096; deploy/base ships mediatore-store), under the Roles mediatore-sessions and mediatore-store there; the watcher's Lease stays in the broker's own namespace, mediatore-system (ADR-0056), under mediatore-watcher-lease, and no Role the broker holds there reaches the Secrets it mounts (the STS key, the local sealing key, the trap slice key). With store.namespace unset the store stays in mediatore-system as before, the Roles kept there by deploy/components/store-in-home, and the broker warns at start. The ClusterRole holds no verb on the core group and none on the store's two kinds. An envelope is bound to the sandbox's UID and its slot and to no namespace, so a session Secret re-created in another home, without an owner reference, opens for its sandbox (the migration of ADR-0056 decision 7). Since ADR-0057 an update of a claim's record is conditional on the resourceVersion it was read at, a release carries no precondition, the status is written before the Secrets, and the record names its sandbox (sandboxUid, namespace). An ended claim is held by its finalizer for store.retention_secs and then swept, the audit line in the log. In memory under dev_mode only. ADR-0043 decision 4: the sealed envelope in a claim's Secret is deleted, not blanked, when the claim is released, and an envelope for a claim that never binds is deleted when the claim's ttl_seconds has passed counted from creation; the released-claim marker moves to the AgentSandbox status record. ADR-0045 adds the workload output ring beside the session Secrets (data-asset-workload-output). ADR-0069 (accepted and implemented 2026-11-27) adds tripped to the record: the first event that ended the claim (id, the reporter's time and the broker's, kind, trap, class, target, source), written by compare-and-set before the release; a record with tripped set is never restarted and its token is refused. ADR-0070 writes the same field for a claim a protocol class ended (kind protocol, source peer, the class). The claim's trip summary is kept apart from the record (status.tripwires on the cluster, a map in memory under dev_mode) and goes when the record is swept. ADR-0099 (accepted 2026-12-11) adds subject blocks as SubjectBlock resources in the store's namespace (since ADR-0096), named sb- and 40 hex digits of SHA-256 over the issuer and the subject id, each with the issuer, the id, blockedAt, expiresAt and an optional reason: written, listed and lifted by a responder's mediatore revoke commands with the responder's own kubeconfig (the Role mediatore-responder), read by the broker by name at claim creation, by the reconciler before any claim exists and on every token or gateway credential issue (the broker's Role mediatore-store reads subjectblocks and never writes one). An expired block reads as none and stays listed until it is lifted; a block that cannot be read answers 503, never as no block. ADR-0100 decision 1 (built): a node's sandboxes are found through a per-replica index of the AgentSandbox metadata labelled mediatore.io/node, filled by one watch, and read by name; the index only narrows, the object read decides. /healthz pings the store at most once per five seconds per replica."
+    },
+    {
+      "unique-id": "system-mediatore-store-namespace",
+      "node-type": "system",
+      "name": "Store namespace (mediatore-store)",
+      "description": "ADR-0096: the Kubernetes namespace that holds what the store makes at run time and nothing else: the session, delegation and output Secrets (mediatore-session-<sandbox uid>, its delegations, mediatore-logs-<claim uid>-<segment>) and the SandboxNode, PolicyFloor and SubjectBlock resources (the last written by a responder's Role mediatore-responder, here too). Inside TB-9 (the Kubernetes API as the broker's store): the broker's ServiceAccount, from mediatore-system, holds the Roles mediatore-sessions (every verb on Secrets, which no resourceNames can bound since the names are made at run time) and mediatore-store here, so the namespace is the bound of that grant. Nothing runs here (Pod Security restricted); no sandbox lives here, so no store Secret has an owner reference and the retention sweep removes them. The keys the broker mounts stay in mediatore-system, outside every Role it holds. store.namespace may not be a sandbox namespace, a namespace the configuration names for another purpose, a platform namespace or default."
     },
     {
       "unique-id": "service-openbao",
@@ -254,7 +260,7 @@
       "unique-id": "data-asset-workload-output",
       "node-type": "data-asset",
       "name": "Workload output (the Secret ring)",
-      "description": "ADR-0045: the redacted stdout and stderr of a sandbox whose requester opted in (workload.logs: true), as the broker keeps it: a ring of Secrets in the broker's own namespace, mediatore-logs-<claim uid>-<segment>, 64 KiB of record text per segment, labelled mediatore.io/logs=segment with the claim and sandbox UIDs, owned by the AgentSandbox when it shares the namespace, capped at logs.max_bytes per claim (default 1 MiB, ceiling 4 MiB; the oldest segment dropped and the dropped bytes counted), swept by the leader's resync logs.retention_secs after the claim ended (default: store.retention_secs). Since ADR-0052 each segment's entries are sealed per ingested batch with the broker's OpenBao transit key (the same mount, key and role as the sessions, a separate derivation context bound to the claim UID and the output's purpose): one blob per line, with only the sequence range, the record text byte count and the key id in clear, the segment marked mediatore.io/seal=v1; at most 64 KiB of record text per blob, so a maximum batch is at most 5 transit calls. Each stored unit, once opened, is a LogRecord {seq, stream, ts, text} or a LogGap {lost_stdout, lost_stderr, unreadable}. Readable through the broker by the claim's owner alone (the same subject check as GET /v1/claims/{name}); an unreachable sealer is a 503 on ingest and on read and never a plaintext fallback, a blob that does not open for the claim or a segment without the seal marker is served as an unreadable gap and never as output, and logs.enabled without store.sealing refuses to start. A cluster administrator reading the Secrets directly sees ciphertext; acting as the broker at OpenBao is what decrypts (threat model R-39, narrowed). Redaction happened in the VM and is best effort (R-38): the ring is a Secret, not a ConfigMap, because it may hold what redaction missed. In memory under dev_mode with the same cap, cursor and sweep rules (LogRing, crates/mediatore-store). Nothing is stored for a sandbox that did not opt in or on a broker with logs.enabled false."
+      "description": "ADR-0045: the redacted stdout and stderr of a sandbox whose requester opted in (workload.logs: true), as the broker keeps it: a ring of Secrets in the broker's own namespace, mediatore-logs-<claim uid>-<segment>, 64 KiB of record text per segment, labelled mediatore.io/logs=segment with the claim and sandbox UIDs, owned by the AgentSandbox when it shares the namespace, capped at logs.max_bytes per claim (default 1 MiB, ceiling 4 MiB; the oldest segment dropped and the dropped bytes counted) and at logs.max_total_bytes for every claim together (default 256 MiB; past it the ingest answers 429 log_storage_full), swept by the leader's resync logs.retention_secs after the claim ended (default: store.retention_secs). Since ADR-0052 each segment's entries are sealed per ingested batch with the broker's OpenBao transit key (the same mount, key and role as the sessions, a separate derivation context bound to the claim UID and the output's purpose): one blob per line, with only the sequence range, the record text byte count and the key id in clear, the segment marked mediatore.io/seal=v1; at most 64 KiB of record text per blob, so a maximum batch is at most 5 transit calls. Each stored unit, once opened, is a LogRecord {seq, stream, ts, text} or a LogGap {lost_stdout, lost_stderr, unreadable}. Readable through the broker by the claim's owner alone (the same subject check as GET /v1/claims/{name}); an unreachable sealer is a 503 on ingest and on read and never a plaintext fallback, a blob that does not open for the claim or a segment without the seal marker is served as an unreadable gap and never as output, and logs.enabled without store.sealing refuses to start. A cluster administrator reading the Secrets directly sees ciphertext; acting as the broker at OpenBao is what decrypts (threat model R-39, narrowed). Redaction happened in the VM and is best effort (R-38): the ring is a Secret, not a ConfigMap, because it may hold what redaction missed. In memory under dev_mode with the same cap, cursor and sweep rules (LogRing, crates/mediatore-store). Nothing is stored for a sandbox that did not opt in or on a broker with logs.enabled false."
     },
     {
       "unique-id": "data-asset-host-signing-ca-bundle",
@@ -359,7 +365,8 @@
             "service-spire-server",
             "service-spire-controller-manager",
             "service-spire-agent-k8s",
-            "data-asset-cluster-static-entries"
+            "data-asset-cluster-static-entries",
+            "system-mediatore-store-namespace"
           ]
         }
       }
@@ -1761,6 +1768,41 @@
           "S-4"
         ]
       }
+    },
+    {
+      "unique-id": "rel-store-namespace-composition",
+      "description": "ADR-0096: the store's Secrets and namespaced kinds, kept in a namespace of their own: the sealed envelopes and delegations of the claim store and the workload output ring. The claim record itself stays on each AgentSandbox, in the sandbox's namespace.",
+      "relationship-type": {
+        "composed-of": {
+          "container": "system-mediatore-store-namespace",
+          "nodes": [
+            "data-asset-workload-output"
+          ]
+        }
+      }
+    },
+    {
+      "unique-id": "rel-mediatore-store-namespace",
+      "description": "TB-9, ADR-0096: the watcher, the reconciler and the two APIs read and write the store's Secrets, SandboxNodes and PolicyFloors in the store's namespace through the Kubernetes API as the broker's ServiceAccount, under the two Roles there; the broker reads no Secret in its own namespace through the API.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "service-mediatore-watcher"
+          },
+          "destination": {
+            "node": "system-mediatore-store-namespace"
+          }
+        }
+      },
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses)",
+        "signature": "the API server's certificate from the cluster CA, classical",
+        "pqc-register": [
+          "K-2",
+          "S-9"
+        ]
+      }
     }
   ],
   "flows": [
@@ -2200,6 +2242,7 @@
     "docs/adr/0081-a-trip-names-the-executable-that-took-the-bait.md",
     "docs/adr/0086-telemetry-exported-over-otlp-http-on-the-brokers-svid-a-closed-schema-off-by-default.md",
     "docs/adr/0087-post-quantum-cryptography-the-hybrid-where-both-ends-are-ours-ml-dsa-signatures-one-register.md",
+    "docs/adr/0096-the-stores-secrets-in-a-namespace-of-their-own.md",
     "docs/adr/0099-cutting-a-running-claim-without-waiting-for-its-deadline.md",
     "docs/adr/0101-the-sandbox-username-carries-96-bits-of-the-subject-hash.md"
   ]

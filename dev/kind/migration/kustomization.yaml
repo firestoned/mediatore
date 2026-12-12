@@ -14,11 +14,17 @@
 # `namespaceSelector`, and the `subjects[].namespace` of the ClusterRoleBinding and the
 # three RoleBindings (a subject that names its namespace is left as it is). The Namespace object the base ships is dropped: banlieue's
 # namespace is not the broker's to create or to label.
+#
+# The broker of that time kept its store at home, so the store's Roles come back home
+# with it (deploy/components/store-in-home, ADR-0096), and the rehearsal removes
+# store.namespace from the config it applies here.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: banlieue-system
 resources:
   - ../broker
+components:
+  - ../../../deploy/components/store-in-home
 patches:
   - patch: |-
       apiVersion: v1

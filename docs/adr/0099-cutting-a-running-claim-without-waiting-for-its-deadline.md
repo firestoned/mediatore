@@ -109,7 +109,8 @@ hardening changes that need no decision (listed below). What was left needed one
    issuer-qualified subject, the `(issuer, subject id)` pair a claim records (the `Subject`
    the broker computes from the validated token; when the subject id's shape changes, a block
    names the new shape the same way). The block:
-   - is a `SubjectBlock` resource in the broker's namespace (a new kind of the store, ADR-0034),
+   - is a `SubjectBlock` resource in the store's namespace (a new kind of the store, ADR-0034;
+     the broker's home until ADR-0096 gave the store its own),
      named `sb-` and 40 hex digits of SHA-256 over the issuer and the id, its spec carrying the
      issuer, the id, `blockedAt`, `expiresAt` and an optional reason. A block whose
      `expiresAt` has passed reads as no block; it stays listed until it is lifted;

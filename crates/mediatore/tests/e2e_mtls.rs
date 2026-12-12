@@ -75,6 +75,7 @@ fn state(idp: &FakeIdp, dev_mode: bool) -> Arc<AppState> {
         audience_catalog: None,
         logs: None,
         log_limiter: Limiter::per_second(2),
+        log_budget: mediatore_api::LogBudget::default(),
         log_wakes: mediatore_api::LogWakes::default(),
         load: mediatore_api::Load::default(),
         accept_shared_gateway_authorizer: false,

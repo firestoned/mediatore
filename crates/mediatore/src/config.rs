@@ -1405,7 +1405,32 @@ pub struct StoreSection {
     /// fails the claim that needs it rather than storing plaintext.
     #[serde(default)]
     pub sealing: Option<SealingSection>,
+    /// The namespace the store's objects live in (ADR-0096 decision 1): the session,
+    /// delegation and output Secrets, the `SandboxNode`s and the `PolicyFloor`s, read and
+    /// written there and nowhere else. An RFC 1123 label; `deploy/base` ships
+    /// `mediatore-store` and its Roles. Unset, the store stays in the broker's home
+    /// namespace, as before, and the broker warns at start when that namespace also holds a
+    /// Secret it mounts; the next release makes the key required. A sandbox namespace, a
+    /// namespace this file names for another purpose, a platform namespace or `default`
+    /// refuses the start.
+    #[serde(default)]
+    pub namespace: Option<String>,
 }
+
+/// Namespaces the store's own namespace may never be (ADR-0096 decision 1): Kubernetes' own,
+/// and the defaults of the platform the broker runs beside (banlieue, notaio, SPIRE and its
+/// controller manager). A Secret grant there would cover what is theirs.
+const PLATFORM_NAMESPACES: &[&str] = &[
+    "default",
+    "kube-system",
+    "kube-public",
+    "kube-node-lease",
+    "banlieue-system",
+    "notaio-system",
+    "spire-system",
+    "spire-server",
+    "spire-mgmt",
+];
 
 impl Config {
     /// The audiences of this file set `key_exchange: hybrid-only` (roadmap 19, register row
@@ -1477,6 +1502,7 @@ impl Default for StoreSection {
             retention_secs: default_retention_secs(),
             node_grace_secs: default_node_grace_secs(),
             sealing: None,
+            namespace: None,
         }
     }
 }
@@ -1498,6 +1524,12 @@ pub struct LogsSection {
     /// segments beyond it are dropped and their text counted (ADR-0045, ADR-0052).
     #[serde(default = "default_log_max_bytes")]
     pub max_bytes: usize,
+    /// The stored output of every claim together, in the bytes each ring counts (default
+    /// 256 MiB, at least `max_bytes`). Past it the broker takes no new batch, answers `429
+    /// log_storage_full`, and the nodes count what they cannot queue as a gap until the
+    /// retention sweep or a release frees room (ADR-0045 decision 4, amended 2026-12-11).
+    #[serde(default = "default_log_max_total_bytes")]
+    pub max_total_bytes: u64,
     /// Seconds a claim's output outlives the claim's end before the resync sweeps it. Default:
     /// `store.retention_secs`, the ended claim's own window.
     #[serde(default)]
@@ -1508,11 +1540,16 @@ fn default_log_max_bytes() -> usize {
     DEFAULT_LOG_MAX_BYTES
 }
 
+fn default_log_max_total_bytes() -> u64 {
+    mediatore_proto::DEFAULT_LOG_MAX_TOTAL_BYTES
+}
+
 impl Default for LogsSection {
     fn default() -> Self {
         Self {
             enabled: false,
             max_bytes: default_log_max_bytes(),
+            max_total_bytes: default_log_max_total_bytes(),
             retention_secs: None,
         }
     }
@@ -2220,6 +2257,7 @@ impl Config {
         // next resync, which is how the kind tiers run. At a retention not above the claim
         // SVID's lifetime the `no_record` class is not judged (`Config::no_record_judged`).
         cfg.check_policy()?;
+        cfg.check_store_namespace()?;
         cfg.check_tripwires()?;
         cfg.check_gateways()?;
         if cfg.store.node_grace_secs == 0 {
@@ -3051,6 +3089,122 @@ impl Config {
         }
     }
 
+    /// ADR-0096 decision 1: `store.namespace`, when set, is an RFC 1123 label and none of the
+    /// namespaces another party keeps objects in: a platform namespace or `default`, a
+    /// namespace sandboxes are claimed in, or one this file names for another purpose (the
+    /// policy and audience bundles' namespaces, the trap catalogue's, the x509pop pools' and
+    /// the Providers'). The Roles that follow the store grant every Secret verb there, so
+    /// sharing it would hand that reach over someone else's Secrets. Called after
+    /// `check_policy`, which fills in `policy.namespaces`.
+    fn check_store_namespace(&self) -> anyhow::Result<()> {
+        let Some(store) = &self.store.namespace else {
+            return Ok(());
+        };
+        if !mediatore_proto::is_dns_label(store) {
+            anyhow::bail!("store.namespace: {store:?} is not a Kubernetes namespace name");
+        }
+        if PLATFORM_NAMESPACES.contains(&store.as_str()) {
+            anyhow::bail!(
+                "store.namespace: {store} is a namespace of Kubernetes or of the platform; the store's Secrets need a namespace of their own (deploy/base ships mediatore-store, ADR-0096)"
+            );
+        }
+        if let Some(what) = self
+            .namespaces_named_elsewhere()
+            .into_iter()
+            .find_map(|(ns, what)| (ns == *store).then_some(what))
+        {
+            anyhow::bail!(
+                "store.namespace: {store} is also {what}; the store's Secrets need a namespace of their own (deploy/base ships mediatore-store, ADR-0096)"
+            );
+        }
+        Ok(())
+    }
+
+    /// Every namespace this file names, with the key that names it: where sandboxes are
+    /// claimed, where bundles are read, where the trap catalogue and the Providers are, and
+    /// the x509pop pools' namespaces.
+    fn namespaces_named_elsewhere(&self) -> Vec<(String, &'static str)> {
+        let mut out: Vec<(String, &'static str)> = match self.namespaces() {
+            Namespaces::Single(ns) => vec![(ns, "sandboxes.namespace")],
+            Namespaces::Map(map) => map
+                .into_keys()
+                .map(|ns| (ns, "a key of sandboxes.namespaces"))
+                .collect(),
+        };
+        if let Some(policy) = &self.policy {
+            out.extend(
+                policy
+                    .namespaces
+                    .iter()
+                    .map(|ns| (ns.clone(), "in policy.namespaces")),
+            );
+            if let Some(d) = &policy.audience_definitions {
+                out.push((
+                    d.platform_namespace.clone(),
+                    "policy.audience_definitions.platform_namespace",
+                ));
+            }
+        }
+        if let Some(ns) = self
+            .tripwires
+            .catalogue
+            .as_ref()
+            .and_then(|c| c.namespace.clone())
+        {
+            out.push((ns, "tripwires.catalogue.namespace"));
+        }
+        if let Some(ns) = &self.watcher.provider_namespace {
+            out.push((ns.clone(), "watcher.provider_namespace"));
+        }
+        out.extend(self.watcher.x509pop_pools.iter().filter_map(|entry| {
+            entry
+                .split_once('/')
+                .map(|(ns, _)| (ns.to_owned(), "a namespace of watcher.x509pop_pools"))
+        }));
+        out
+    }
+
+    /// The files this configuration reads that are, by their key's contract, mounted
+    /// Secrets, with the key that names each: the STS signing key, the local sealing key,
+    /// the trap slice key, an audience's `secret_file` and a registry's `password_file`. A
+    /// pod mounts only Secrets of its own namespace, so each is a Secret in the broker's home
+    /// (ADR-0096: the start-up warning when the store shares that namespace).
+    #[must_use]
+    pub fn mounted_secret_files(&self) -> Vec<(String, PathBuf)> {
+        let mut out = Vec::new();
+        if let Some(sts) = &self.sts {
+            out.push((
+                "sts.signing_key_file".to_owned(),
+                sts.signing_key_file.clone(),
+            ));
+        }
+        if let Some(key) = self.store.sealing.as_ref().and_then(|s| s.key_file.clone()) {
+            out.push(("store.sealing.key_file".to_owned(), key));
+        }
+        if let Some(key) = self
+            .tripwires
+            .catalogue
+            .as_ref()
+            .and_then(|c| c.slice_key_file.clone())
+        {
+            out.push(("tripwires.catalogue.slice_key_file".to_owned(), key));
+        }
+        for a in &self.audiences {
+            if let Some(file) = &a.secret_file {
+                out.push((format!("audiences[{}].secret_file", a.name), file.clone()));
+            }
+        }
+        for r in &self.registries {
+            if let Some(file) = &r.password_file {
+                out.push((
+                    format!("registries[{}].password_file", r.host),
+                    file.clone(),
+                ));
+            }
+        }
+        out
+    }
+
     /// ADR-0045 decision 4: `logs.max_bytes` within its floor (one segment) and ceiling, checked
     /// whether or not the feature is on, so a typo is found before the switch is flipped.
     fn check_logs(&self) -> anyhow::Result<()> {
@@ -3070,6 +3224,13 @@ impl Config {
         if self.logs.max_bytes < LOG_SEGMENT_BYTES {
             anyhow::bail!(
                 "logs.max_bytes {} is under one segment of {LOG_SEGMENT_BYTES} bytes (ADR-0045 decision 6)",
+                self.logs.max_bytes
+            );
+        }
+        if u64::try_from(self.logs.max_bytes).unwrap_or(u64::MAX) > self.logs.max_total_bytes {
+            anyhow::bail!(
+                "logs.max_total_bytes {} is under logs.max_bytes {}: the bound on every claim's output together must hold at least one claim's (ADR-0045 decision 4)",
+                self.logs.max_total_bytes,
                 self.logs.max_bytes
             );
         }
@@ -4065,6 +4226,178 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
         assert_eq!(
             cfg.logs.max_bytes, LOG_MAX_BYTES_CEILING,
             "the ceiling itself is valid"
+        );
+    }
+
+    /// The example overlay's config, as shipped, with notaio's two placeholder keys replaced by
+    /// real ones (a placeholder is not a key, and the file must not carry one of its own).
+    fn example_config(overlay: &str) -> String {
+        let path = format!(
+            "{}/../../deploy/overlays/{overlay}/mediatore.yaml",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let (ed, ml) = hybrid_conformance_keys();
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("<base64 Ed25519 public key>", &ed)
+            .replace("<base64 ML-DSA-65 public key>", &ml)
+    }
+
+    /// The reference overlay is the posture a production install starts from: it parses, and
+    /// every control it is there to show is on. A change that turns one off here is a change
+    /// to what the project recommends, not an edit of an example.
+    #[test]
+    fn the_reference_overlay_parses_in_the_reference_posture() {
+        use mediatore_claims::policy::EgressMode;
+        let cfg = Config::parse(&example_config("reference-example")).unwrap();
+        assert!(!cfg.dev_mode);
+        assert!(
+            cfg.watcher.x509pop_pools.is_empty(),
+            "every machine attests with its TPM"
+        );
+        assert!(
+            !cfg.gateways.is_empty(),
+            "every upstream through the gateways"
+        );
+        assert!(
+            cfg.gateway_inject_port.is_some(),
+            "credentials placed at the gateway"
+        );
+        let sealing = cfg.store.sealing.as_ref().expect("sealing");
+        assert!(
+            sealing.transit.is_some() && sealing.key_file.is_none(),
+            "the sealing key stays in OpenBao"
+        );
+        assert_eq!(cfg.audience_mode(), AudienceMode::Bundles);
+        assert!(cfg.audiences.is_empty());
+        let policy = cfg.policy.as_ref().expect("policy");
+        assert_eq!(
+            policy.signatures,
+            mediatore_policy::SignatureRequirement::Hybrid
+        );
+        for (what, mode) in [
+            ("egress", policy.egress),
+            ("audiences", policy.audiences),
+            ("follow", policy.follow),
+        ] {
+            assert_eq!(mode, EgressMode::Enforce, "policy.{what}");
+        }
+        assert_eq!(cfg.traps_mode(), TrapsMode::Enforce);
+        for class in [
+            TripClass::ForeignRoute,
+            TripClass::UnknownRoute,
+            TripClass::AudienceOutsideRendered,
+        ] {
+            assert_eq!(cfg.tripwires.action(class), ClassAction::Trip, "{class:?}");
+        }
+        assert!(cfg.tripwires.catalogue.is_some(), "the trap catalogue");
+        assert_eq!(
+            cfg.store.namespace.as_deref(),
+            Some("mediatore-store"),
+            "the store apart from the keys mounted at home (ADR-0096)"
+        );
+        assert!(cfg.no_record_judged());
+        assert!(
+            cfg.logs.enabled
+                && cfg.logs.max_total_bytes >= u64::try_from(cfg.logs.max_bytes).unwrap()
+        );
+    }
+
+    /// The homelab overlay is for development, but it still parses as shipped.
+    #[test]
+    fn the_homelab_overlay_parses() {
+        let cfg = Config::parse(&example_config("homelab-example")).unwrap();
+        assert!(!cfg.dev_mode);
+        assert_eq!(cfg.store.namespace.as_deref(), Some("mediatore-store"));
+    }
+
+    /// ADR-0096 decision 1: `store.namespace` is optional (absent, the store stays home), an
+    /// RFC 1123 label when set, and never a namespace another party keeps objects in.
+    #[test]
+    fn the_stores_namespace_is_its_own_or_the_start_is_refused() {
+        let cfg = with("").unwrap();
+        assert_eq!(cfg.store.namespace, None, "absent: the home namespace");
+        let cfg = with("store: { namespace: mediatore-store }\n").unwrap();
+        assert_eq!(cfg.store.namespace.as_deref(), Some("mediatore-store"));
+        let err = refused("store: { namespace: Not_A_Label }\n");
+        assert!(
+            err.contains("store.namespace") && err.contains("namespace name"),
+            "{err}"
+        );
+        for platform in [
+            "default",
+            "kube-system",
+            "banlieue-system",
+            "notaio-system",
+            "spire-system",
+        ] {
+            let err = refused(&format!("store: {{ namespace: {platform} }}\n"));
+            assert!(
+                err.contains("store.namespace") && err.contains("platform"),
+                "{platform}: {err}"
+            );
+        }
+        // The single sandbox namespace, by default `sandboxes`.
+        let err = refused("store: { namespace: sandboxes }\n");
+        assert!(err.contains("sandboxes.namespace"), "{err}");
+        // A key of the namespace map.
+        let err = with("sandboxes:\n  namespaces:\n    team-a: { groups: [a] }\nstore: { namespace: team-a }\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("a key of sandboxes.namespaces"), "{err}");
+        with("sandboxes:\n  namespaces:\n    team-a: { groups: [a] }\nstore: { namespace: mediatore-store }\n")
+            .expect("a namespace of its own");
+        // Namespaces the file names for another purpose.
+        let err = refused("watcher: { provider_namespace: hosts }\nstore: { namespace: hosts }\n");
+        assert!(err.contains("watcher.provider_namespace"), "{err}");
+        let err =
+            refused("watcher: { x509pop_pools: [pools/gateways] }\nstore: { namespace: pools }\n");
+        assert!(err.contains("x509pop_pools"), "{err}");
+    }
+
+    /// ADR-0096: the files whose key says they are a mounted Secret, named by that key, and
+    /// nothing that is not one (a CA file is public).
+    #[test]
+    fn the_mounted_secret_files_are_the_keys_that_name_a_secret() {
+        let cfg = Config::parse(&format!(
+            "{BASE}dev_mode: true\nsts: {{ issuer: https://mediatore.test, kid: k, signing_key_file: /etc/mediatore-sts/sts.pem }}\nstore: {{ sealing: {{ key_file: /etc/mediatore-sealing/key }} }}\n"
+        ))
+        .unwrap();
+        let keys: Vec<String> = cfg
+            .mounted_secret_files()
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        assert_eq!(keys, ["sts.signing_key_file", "store.sealing.key_file"]);
+        let cfg = Config::parse(&format!("{BASE}dev_mode: true\n")).unwrap();
+        assert_eq!(cfg.mounted_secret_files(), Vec::new());
+    }
+
+    #[test]
+    fn the_output_of_every_claim_together_is_bounded_and_holds_at_least_one_claims() {
+        // ADR-0045 decision 4, amended 2026-12-11.
+        let cfg = Config::parse(&format!("{BASE}dev_mode: true\n")).unwrap();
+        assert_eq!(
+            cfg.logs.max_total_bytes,
+            mediatore_proto::DEFAULT_LOG_MAX_TOTAL_BYTES,
+            "bounded by default, not unbounded"
+        );
+        let err = Config::parse(&format!(
+            "{BASE}{SPIRE}{SEALED}logs: {{ enabled: true, max_bytes: 131072, max_total_bytes: 131071 }}\n"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("logs.max_total_bytes") && err.contains("logs.max_bytes"),
+            "{err}"
+        );
+        let cfg = Config::parse(&format!(
+            "{BASE}{SPIRE}{SEALED}logs: {{ enabled: true, max_bytes: 131072, max_total_bytes: 131072 }}\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            cfg.logs.max_total_bytes, 131_072,
+            "one claim's worth is valid"
         );
     }
 
@@ -6589,8 +6922,14 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
             files.len() >= 4,
             "the shipped broker configs were found: {files:?}"
         );
+        // notaio's keys are placeholders in a shipped file (the operator's own go there): the
+        // conformance keys stand in for them, as in `example_config`.
+        let (ed, ml) = hybrid_conformance_keys();
         for f in &files {
-            let text = std::fs::read_to_string(f).unwrap();
+            let text = std::fs::read_to_string(f)
+                .unwrap()
+                .replace("<base64 Ed25519 public key>", &ed)
+                .replace("<base64 ML-DSA-65 public key>", &ml);
             if let Err(e) = Config::parse(&text) {
                 panic!("{} does not parse: {e}", f.display());
             }

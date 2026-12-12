@@ -63,6 +63,15 @@ None of those are this repository's to install. What follows is.
 
 ## 1. Copy the example overlay and put your values in
 
+Two overlays ship. `deploy/overlays/reference-example` is the posture to deploy: TPM
+attestation, every upstream through the egress gateways with credentials placed there, the
+sealing key kept in OpenBao (transit), audiences from notaio's signed bundles with policy on
+`enforce`, tripwires on, and a NetworkPolicy with egress. `deploy/overlays/homelab-example`
+is for development only: the smallest install that runs, with the local sealer, no gateways
+and no signed policy. The steps below start from the homelab overlay because it needs the
+fewest other pieces; a production install copies the reference overlay instead and follows
+the same steps, plus the sections on gateways, OpenBao, policy bundles and tripwires.
+
 ```sh
 cp -r deploy/overlays/homelab-example ~/.config/mediatore/core
 ```
@@ -129,11 +138,40 @@ URL, your CIDRs. Edit:
 
 The base deploys into `mediatore-system` and ships that `Namespace`, labelled
 `pod-security.kubernetes.io/enforce: restricted` (more details [here](../adr/0056-the-broker-in-a-namespace-of-its-own.md)). It holds the broker and
-what is the broker's and nothing else: its `ServiceAccount`, its keys, the session, delegation
-and log Secrets the store writes, the `SandboxNode` and `PolicyFloor` resources, the watcher's
-Lease, and the ConfigMap that names the broker to the admission policies. The broker's `Role`
-on Secrets cannot be narrowed by name (the store makes one Secret per sandbox), so the
-namespace is its bound: keep it to the broker.
+what is the broker's and nothing else: its `ServiceAccount`, its keys, the watcher's Lease,
+and the ConfigMap that names the broker to the admission policies.
+
+The base also ships the store's namespace, `mediatore-store`, labelled the same way (more
+details [here](../adr/0096-the-stores-secrets-in-a-namespace-of-their-own.md)). It holds the
+session, delegation and log Secrets the store writes and the `SandboxNode` and `PolicyFloor`
+resources, and nothing runs in it. The broker's `Role` on Secrets cannot be narrowed by name
+(the store makes one Secret per sandbox), so that namespace is its bound, and the keys in
+`mediatore-system` are outside every Role the broker holds. The example overlays' configs
+point the broker at it with `store.namespace: mediatore-store`; the release manifest ships no
+config, so a config of your own sets it too.
+
+- **Overlays set the namespace with a transformer, not `namespace:`.** A kustomize
+  `namespace:` moves every object, which would fold the store's Roles into the broker's
+  home (or fail to render, two `Namespace` objects becoming one). The base and the example
+  overlays use the same `NamespaceTransformer` with `unsetOnly: true`, which sets
+  `mediatore-system` on what has no namespace and leaves the store's Roles in theirs:
+
+  ```yaml
+  transformers:
+    - |-
+      apiVersion: builtin
+      kind: NamespaceTransformer
+      metadata:
+        name: mediatore-home
+        namespace: mediatore-system
+      unsetOnly: true
+  ```
+
+- **An install whose store has not moved yet** (`store.namespace` unset) adds the component
+  `deploy/components/store-in-home` to its overlay: it keeps the two store Roles in
+  `mediatore-system` and drops the `mediatore-store` Namespace. The broker warns at every
+  start in that shape, and the next release refuses it: move with
+  [the procedure below](#moving-the-store-to-its-own-namespace).
 
 - **Pools, claims and sandboxes live somewhere else**: banlieue's namespace, `sandboxes`, a
   team's. The broker reaches them through its `ClusterRole`, which holds no verb on Secrets
@@ -160,7 +198,7 @@ namespace is its bound: keep it to the broker.
   | --- | --- | --- |
   | the value of `broker`, `system:serviceaccount:<namespace>:<name>` | ConfigMap `mediatore-agentsandbox-subject-policy` (`deploy/base/admission/agentsandbox-subject.yaml`) | the broker's entries and status writes are refused; it stops at start saying the policy does not name it |
   | `paramRef.namespace` | the four bindings `mediatore-agentsandbox-subject`, `mediatore-agentsandbox-status`, `mediatore-clusterstaticentry`, `mediatore-clusterspiffeid` | no parameter is found: every `AgentSandbox`, status write, `ClusterStaticEntry` and `ClusterSPIFFEID` is refused, and the broker stops at start saying the policy cannot be evaluated |
-  | `subjects[0].namespace` | the `ClusterRoleBinding` `mediatore` and the three `RoleBinding`s in `deploy/base/rbac.yaml` (a subject that names its namespace is left as it is) | the broker has no verb: it stops at start on RBAC |
+  | `subjects[0].namespace` | the `ClusterRoleBinding` `mediatore` and the three `RoleBinding`s in `deploy/base/rbac.yaml`, two of them in `mediatore-store` (a subject that names its namespace is left as it is) | the broker has no verb: it stops at start on RBAC |
   | `namespaceSelector` | the `ClusterSPIFFEID` `mediatore` (`deploy/base/clusterspiffeid.yaml`) | the broker is issued no SVID and does not start |
   | the subject's namespace | the `RoleBinding`s of `deploy/policy-bundles` and `deploy/audience-credentials` in each namespace that has one | bundles and credentials there are not read |
 
@@ -480,7 +518,7 @@ responders' group ([incident response](incident-response.md)):
 ```sh
 kubectl apply -k deploy/responder
 kubectl create clusterrolebinding mediatore-responder --clusterrole mediatore-responder --group <responders group>
-kubectl -n mediatore-system create rolebinding mediatore-responder --role mediatore-responder --group <responders group>
+kubectl -n mediatore-store create rolebinding mediatore-responder --role mediatore-responder --group <responders group>
 ```
 
 ## 4. Prove the cluster side as the broker's ServiceAccount
@@ -1154,8 +1192,8 @@ each resync, on the replica holding the watcher's Lease, when no pool member `Vi
 gives its node key (its EK hash, or for a pool listed as `x509pop` the key of its agent ID). Two settings matter. `watcher.resync_secs` (five minutes) is how often it
 looks; `store.node_grace_secs` (ten minutes, zero refused) is how old a registration must be
 before it can go, so a registration that precedes its VM's published certificate is never
-collected. The ClusterRole in `deploy/base/rbac.yaml` already grants `delete` on `sandboxnodes`
-and `list` on `virtualmachines`; check a role you maintain yourself has both. A banned node stays
+collected. `deploy/base/rbac.yaml` already grants `delete` on `sandboxnodes` (the `mediatore-store`
+Role) and `list` on `virtualmachines` (the ClusterRole); check a role you maintain yourself has both. A banned node stays
 until you delete it. For the pools listed as `x509pop` there is one more hold: a pass that holds
 removes no x509pop node and no x509pop node entry, in any listed pool, and logs `an x509pop
 machine gives no key yet; no x509pop node or entry is collected in this pass` for the machine that
@@ -1801,8 +1839,9 @@ copied() {   # a kubectl JSON list on stdin, the copies for $1 on stdout
    sandbox's UID and its purpose and to nothing else: neither the namespace nor the
    Secret's name is in the binding, and the sandbox did not move.
 
-7. **Apply the base in `mediatore-system`**, your overlay now with `namespace:
-   mediatore-system` and none of step 1's patches: the `ServiceAccount`, the `Role`s and
+7. **Apply the base in `mediatore-system`**, your overlay now setting `mediatore-system`
+   (with the `unsetOnly` transformer of [the namespace section](#the-brokers-own-namespace))
+   and none of step 1's patches: the `ServiceAccount`, the `Role`s and
    bindings, the `ClusterRoleBinding`'s subject, the `ClusterSPIFFEID`'s selector, the
    parameter's `broker` and the bindings' `paramRef.namespace` all move with it. If the
    apply says the `ClusterSPIFFEID` `mediatore` was denied by `mediatore-clusterspiffeid`, it
@@ -1842,6 +1881,97 @@ copied() {   # a kubectl JSON list on stdin, the copies for $1 on stdout
    Leave banlieue's own objects alone: its controller, its Secrets and ConfigMaps (the claim
    subject policy among them), the pools and the gateways' objects stay where they are.
 
+   This procedure lands the store in `mediatore-system` with the broker: keep
+   `store.namespace` unset and `deploy/components/store-in-home` in the overlay for it, then
+   move the store with the next section, or copy straight to `mediatore-store` in steps 5
+   and 6 and set `store.namespace` in step 7.
+
+## Moving the store to its own namespace
+
+Before [ADR-0096](../adr/0096-the-stores-secrets-in-a-namespace-of-their-own.md) the store
+kept its Secrets, `SandboxNode`s and `PolicyFloor`s in the broker's home, `mediatore-system`,
+beside the keys the broker mounts, and the `mediatore-sessions` Role, which cannot be bounded
+by name, reached all of them. The base now ships `mediatore-store` and puts the store's two
+Roles there. A broker whose `store.namespace` is unset keeps its store at home and logs at
+start:
+
+```text
+WARN ... the store's Secrets share the broker's home with the Secrets it mounts ... The next release refuses to start in this shape (ADR-0096) namespace=mediatore-system keys=["sts.signing_key_file", ...]
+```
+
+**Until you move, keep the Roles at home**: add `deploy/components/store-in-home` to the
+overlay's `components:`. Without it the base's Roles are in `mediatore-store` and a broker
+whose store is still at home is refused every Secret it reads or writes.
+
+The move has one outage, between steps 2 and 4, as short as a restart: no token is issued and
+no claim binds; running sandboxes keep their SVIDs and the tokens their proxies hold. Claims
+need not drain: a session envelope is sealed to its sandbox's UID and its purpose, never to a
+namespace, so a copy opens in the new one. The commands use the `copied` filter of
+[the move above](#moving-a-running-broker-from-banlieue-system-to-mediatore-system), with
+`BROKER=mediatore-system STORE=mediatore-store`.
+
+1. **Create the store's namespace.**
+
+   ```sh
+   kubectl apply -f deploy/base/store-namespace.yaml
+   ```
+
+2. **Scale the broker to zero**, and wait for its pods to be gone. The outage starts here.
+
+   ```sh
+   kubectl -n $BROKER scale deploy/mediatore --replicas=0
+   kubectl -n $BROKER wait --for=delete pod -l app.kubernetes.io/name=mediatore --timeout=120s
+   ```
+
+3. **Copy the store's objects**: the session and delegation Secrets, the stored output, every
+   `SandboxNode` (a ban is a security record) and every `PolicyFloor` (the replay floor). The
+   filter drops `ownerReferences`, `uid` and `resourceVersion`: an owner reference cannot
+   cross a namespace, and the garbage collector would delete a copy that carried one.
+
+   ```sh
+   kubectl -n $BROKER get secrets -l mediatore.io/sandbox-uid -o json | copied $STORE | kubectl apply -f -
+   kubectl -n $BROKER get secrets -l mediatore.io/logs -o json | copied $STORE | kubectl apply -f -
+   kubectl -n $BROKER get sandboxnodes -o json | copied $STORE | kubectl apply -f -
+   kubectl -n $BROKER get policyfloors -o json | copied $STORE | kubectl apply -f -
+   ```
+
+4. **Set `store.namespace: mediatore-store`** in the broker's config, take
+   `deploy/components/store-in-home` out of the overlay, apply it, remove the two Roles the
+   apply left at home, and start the broker.
+
+   ```sh
+   kubectl apply -k <your overlay>
+   kubectl -n $BROKER delete rolebinding/mediatore-sessions rolebinding/mediatore-store      role/mediatore-sessions role/mediatore-store
+   kubectl auth can-i get secret/mediatore-sts -n $BROKER      --as=system:serviceaccount:mediatore-system:mediatore     # no
+   kubectl -n $BROKER scale deploy/mediatore --replicas=<your replicas>
+   kubectl -n $BROKER rollout status deploy/mediatore
+   kubectl -n $BROKER logs deploy/mediatore | grep -E 'store:|claim watcher running'
+   # store: the Kubernetes API (ADR-0034) namespace="mediatore-store" home=mediatore-system
+   ```
+
+   The warning is gone from the start-up log. If the broker logs `403` on a Secret, the
+   store's Roles are not in the namespace `store.namespace` names.
+
+5. **Verify, then delete the copies left at home.** A login, a claim, a token; for a claim
+   that was running, a token from its workload. Then:
+
+   ```sh
+   kubectl -n $BROKER delete secrets -l mediatore.io/sandbox-uid
+   kubectl -n $BROKER delete secrets -l mediatore.io/logs
+   kubectl -n $BROKER delete sandboxnodes,policyfloors --all
+   ```
+
+   The keys (`mediatore-sts`, `mediatore-sealing`, `mediatore-traps-slice`, credential
+   Secrets) stay in `mediatore-system`, mounted, and no Role the broker holds reaches them.
+
+**Rolling back** before step 5: scale to zero, put `store.namespace` back to unset and the
+component back in the overlay, apply, and start; the originals are still at home. A claim
+that rotated its session after step 4 has its newer envelope only in `mediatore-store`, so
+copy the Secrets back the same way first.
+
+The rehearsal of this section and of the move above is `make kind-rehearse-migration`
+(`dev/kind/migration-rehearsal.sh`).
+
 ## What the NetworkPolicy allows
 
 The object itself is in `deploy/base` (`networkpolicy.yaml`), so the release's install
@@ -1865,6 +1995,67 @@ enforcing CNI lets nobody reach the broker.
 The Workload API is a socket on the node and needs no rule. Nothing else is open: the
 broker never reaches the internet unless the issuer or OpenBao is there, in which case
 their addresses go in. More details [here](../adr/0007-broker-identity-and-spiffe-mtls.md).
+
+### Restricting the broker's egress
+
+The base restricts ingress only: every address the broker dials is one only your install
+knows, and a wrong guess stops the broker from starting. The egress half is an opt-in
+component, `deploy/components/broker-egress`, which an overlay takes and fills. It ships
+one NetworkPolicy per destination: `mediatore-egress` selects the broker's pods for Egress
+with no rule, so what nothing else admits is refused, and each of the others opens one
+destination.
+
+| Object | Port | What the broker dials there | Your value |
+| --- | --- | --- | --- |
+| `mediatore-egress-dns` | 53 UDP and TCP | the cluster DNS, before every name below | none for `k8s-app: kube-dns` in `kube-system`; patch it for another resolver |
+| `mediatore-egress-apiserver` | 443, 6443 | the store, claims, entries, the Lease, bundles, the trap catalogue | the `kubernetes` Service's ClusterIP and the control-plane addresses (both: a CNI matches before or after the Service's translation) |
+| `mediatore-egress-issuers` | 443 | each issuer's discovery, JWKS, refresh grant, Entra's On-Behalf-Of | each issuer's addresses, and those of the hosts its discovery document names; a selector for an issuer in the cluster |
+| `mediatore-egress-openbao` | 8200 | transit (sealing, the Entra assertion key), KV for platform audiences | OpenBao's address and port; delete it under the local sealer with neither of the others |
+| `mediatore-egress-spire` | 8081 | the agent's Workload API, when it is a `tcp://` address | that address and port; delete it for the base's socket, which is not a network path |
+| `mediatore-egress-token-endpoints` | 443 | delegated audiences' `refresh.token_endpoint` | their addresses; delete it when no audience sets `refresh` |
+| `mediatore-egress-telemetry` | 4318 | the OTLP collector (`telemetry.endpoint`) | its address and port; delete it when `telemetry` is unset |
+
+Every per-install peer ships as a documentation address (RFC 5737) that admits nothing
+real, so a destination you neither fill nor delete is closed. Fill one with a patch that
+restates the whole rule (`egress` has no merge key), and drop one with `$patch: delete`:
+
+```yaml
+# kustomization.yaml
+components:
+  - ../../components/broker-egress
+patches:
+  - path: broker-egress.yaml
+```
+
+```yaml
+# broker-egress.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mediatore-egress-openbao
+spec:
+  egress:
+    - to:
+        - ipBlock: { cidr: 203.0.113.20/32 }
+      ports:
+        - { port: 8200, protocol: TCP }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mediatore-egress-telemetry
+$patch: delete
+```
+
+`deploy/overlays/reference-example/broker-egress.yaml` fills every row it needs.
+NetworkPolicy matches addresses, not names: for an issuer on the internet, put its
+published ranges in, or add your CNI's name-based policy beside these. After applying,
+check that the broker still starts (`kubectl -n mediatore-system rollout status
+deploy/mediatore`) and that a login and a claim go through: a destination left closed
+shows in the broker's log as a connection to that address timing out. The homelab example keeps its egress
+rules in its own `networkpolicy.yaml` instead. `make kind-broker` applies the component
+with kind's values (`dev/kind/broker/broker-egress.yaml`) and probes it from inside the
+broker's pod.
 
 The two `8443` rows only hold if the client's source address reaches the pod intact, which
 is why `deploy/base/service-sandbox.yaml` sets `externalTrafficPolicy: Local` on the

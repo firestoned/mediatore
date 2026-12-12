@@ -9,9 +9,22 @@
 # SPIRE_TRUST_DOMAIN placeholder.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-namespace: mediatore-system
+transformers:
+  # The base's: objects without a namespace go home, the store's Roles keep theirs
+  # (ADR-0096). A plain `namespace:` here would fold mediatore-store into mediatore-system.
+  - |-
+    apiVersion: builtin
+    kind: NamespaceTransformer
+    metadata:
+      name: mediatore-home
+      namespace: mediatore-system
+    unsetOnly: true
 resources:
   - ../../../deploy/base
+components:
+  # The broker's egress restricted as an install would (ADR-0007 decision 7), with kind's
+  # values in broker-egress.yaml; `make kind-broker` probes it from inside the broker's pod.
+  - ../../../deploy/components/broker-egress
 images:
   - name: ghcr.io/firestoned/mediatore
     newTag: kind
@@ -53,6 +66,9 @@ patches:
       metadata:
         name: mediatore
       $patch: delete
+  # The broker-egress destinations in kind: Dex and OpenBao in mediatore-system, the API
+  # server, and nothing else.
+  - path: broker-egress.yaml
   # No Traefik in kind, and the user API is not what this tier is about.
   - patch: |-
       apiVersion: traefik.io/v1alpha1

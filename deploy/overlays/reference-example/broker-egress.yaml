@@ -1,0 +1,66 @@
+# Copyright (c) 2026 Erick Bourgeois, mediatore
+# SPDX-License-Identifier: Apache-2.0
+#
+# The values of deploy/components/broker-egress for the reference posture: a patch per
+# destination. `egress` is a list without a merge key, so each patch restates its whole
+# rule, ports included. Every CIDR is a placeholder (RFC 5737): put your cluster's and your
+# services' addresses in. DNS and the default deny need no value and are not here.
+#
+# The API server: the `kubernetes` Service's ClusterIP and the control-plane addresses.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mediatore-egress-apiserver
+spec:
+  egress:
+    - to:
+        - ipBlock: { cidr: 192.0.2.1/32 }
+        - ipBlock: { cidr: 198.51.100.0/28 }
+      ports:
+        - { port: 443, protocol: TCP }
+        - { port: 6443, protocol: TCP }
+---
+# The identity provider (login.home.example): discovery, JWKS, the refresh grant.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mediatore-egress-issuers
+spec:
+  egress:
+    - to:
+        - ipBlock: { cidr: 203.0.113.10/32 }
+      ports:
+        - { port: 443, protocol: TCP }
+---
+# OpenBao (openbao.home.example): transit for the sealing key.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mediatore-egress-openbao
+spec:
+  egress:
+    - to:
+        - ipBlock: { cidr: 203.0.113.20/32 }
+      ports:
+        - { port: 8200, protocol: TCP }
+---
+# The Workload API is deploy/base's socket on the node: no network path.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mediatore-egress-spire
+$patch: delete
+---
+# No audience here sets `refresh`.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mediatore-egress-token-endpoints
+$patch: delete
+---
+# No `telemetry` section here.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mediatore-egress-telemetry
+$patch: delete

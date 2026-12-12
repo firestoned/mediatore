@@ -1,0 +1,17 @@
+# Copyright (c) 2026 Erick Bourgeois, mediatore
+# SPDX-License-Identifier: Apache-2.0
+#
+# A voluntary disruption (a node drain, a cluster upgrade) takes at most one broker pod at a
+# time, so with the base's two replicas one keeps serving the user API, the sandbox listener
+# and the token endpoint. maxUnavailable rather than minAvailable: an overlay that runs one
+# replica (deploy/overlays/homelab-example) can still drain its node, where minAvailable 1
+# would block the drain for ever.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: mediatore
+  labels: { app.kubernetes.io/name: mediatore }
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: mediatore }

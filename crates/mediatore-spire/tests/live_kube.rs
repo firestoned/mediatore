@@ -30,7 +30,7 @@
 use std::panic::AssertUnwindSafe;
 
 use futures::FutureExt as _;
-use kube::api::{Api, DeleteParams, ObjectMeta, Patch, PatchParams, PostParams};
+use kube::api::{Api, DeleteParams, ListParams, ObjectMeta, Patch, PatchParams, PostParams};
 use kube::config::{KubeConfigOptions, Kubeconfig};
 use kube::{Client, Config};
 use mediatore_spire::{
@@ -151,6 +151,23 @@ async fn expect_admission_denied(
     }
 }
 
+/// Reads one entry the way the broker can: its Role lists entries but holds no `get`
+/// (`deploy/base/rbac.yaml`), so the read is a list narrowed to the name.
+async fn read_opt(
+    api: &Api<ClusterStaticEntry>,
+    name: &str,
+) -> Result<Option<ClusterStaticEntry>, String> {
+    let lp = ListParams::default().fields(&format!("metadata.name={name}"));
+    let mut items = api.list(&lp).await.map_err(|e| e.to_string())?.items;
+    Ok(items.pop())
+}
+
+async fn read(api: &Api<ClusterStaticEntry>, name: &str) -> Result<ClusterStaticEntry, String> {
+    read_opt(api, name)
+        .await?
+        .ok_or_else(|| format!("entry {name} not listed"))
+}
+
 #[tokio::test]
 #[ignore = "needs a cluster with the SPIRE Controller Manager and deploy/base applied"]
 async fn declares_waits_refuses_and_retracts() {
@@ -203,17 +220,20 @@ async fn run(
         Ok(name) => name,
         Err(e) => {
             // Show what the controller manager actually wrote, so a timeout is diagnosable.
-            let seen = api
-                .get_opt(&node_entry_name(EK))
-                .await
-                .map_err(|e| e.to_string())?;
+            let seen = read_opt(api, &node_entry_name(EK)).await?;
             return Err(format!(
                 "ensure_node_entry: {e}; resource as seen: {seen:?}"
             ));
         }
     };
     assert_eq!(node, node_entry_name(EK));
-    let got = api.get(&node).await.map_err(|e| e.to_string())?;
+    // The broker reads entries by listing; a direct get is not in its Role.
+    match api.get(&node).await {
+        Err(kube::Error::Api(e)) if e.code == 403 => {}
+        Err(e) => return Err(format!("get: wanted RBAC 403, got {e}")),
+        Ok(_) => return Err("RBAC allowed get on clusterstaticentries".into()),
+    }
+    let got = read(api, &node).await?;
     let st = got.status.clone().unwrap_or_default();
     // Steady state: rendered, not masked; `set` was the transient the manager waited on.
     assert!(st.rendered && !st.masked, "node status {st:?}");
@@ -239,7 +259,7 @@ async fn run(
         .await
         .map_err(|e| format!("create_claim_entry: {e}"))?;
     assert_eq!(claim, claim_entry_name(claim_uid));
-    let got = api.get(&claim).await.map_err(|e| e.to_string())?;
+    let got = read(api, &claim).await?;
     let st = got.status.clone().unwrap_or_default();
     assert!(st.rendered && !st.masked, "claim status {st:?}");
     assert_eq!(got.spec.spiffe_id, naming.claim_id(claim_uid));
@@ -414,7 +434,7 @@ async fn run(
     }
 
     // RBAC refuses edits: entries are replaced, never updated or patched.
-    let mut edited = api.get(&node).await.map_err(|e| e.to_string())?;
+    let mut edited = read(api, &node).await?;
     edited.spec.hint = Some("edited".into());
     match api.replace(&node, &PostParams::default(), &edited).await {
         Err(kube::Error::Api(e)) if e.code == 403 => {}

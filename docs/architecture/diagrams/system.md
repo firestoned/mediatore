@@ -33,6 +33,7 @@ flowchart LR
     service-mediatore-sts["STS"]
     data-asset-agentsandbox-cr["AgentSandbox resources"]
     data-asset-claim-store["Claim Store (the Kubernetes API)"]
+    system-mediatore-store-namespace["Store namespace (mediatore-store)"]
     service-openbao["OpenBao (transit, PKI)"]
     data-asset-sts-signing-key["STS Signing Key"]
     data-asset-sealing-key["Sealing Key"]
@@ -97,6 +98,7 @@ flowchart LR
         service-spire-controller-manager
         service-spire-agent-k8s
         data-asset-cluster-static-entries
+        system-mediatore-store-namespace
     end
     subgraph sg_network-identity-cluster [Network Identity Cluster]
         service-spire-root
@@ -170,6 +172,10 @@ flowchart LR
     service-egress-gateway --> service-egress-gateway
     service-mediatore-sandbox-api -->|HTTPS| service-kubernetes-api
     system-mediatore -->|mTLS| ecosystem-otel-collector
+    subgraph sg_system-mediatore-store-namespace [System Mediatore Store Namespace]
+        data-asset-workload-output
+    end
+    service-mediatore-watcher -->|HTTPS| system-mediatore-store-namespace
 ```
 
 ## Key exchange and signatures per connection
@@ -231,5 +237,6 @@ rows of roadmap 19's register of classical exceptions that apply to it
 | `rel-mediatore-tripwire-record` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | the API server's certificate from the cluster CA, classical | K-2 S-9  |
 | `rel-sandbox-api-machine-cache` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | the API server's certificate from the cluster CA, classical | K-2 S-9  |
 | `rel-mediatore-otel-collector` | X25519MLKEM768 only (mediatore_tls::client_config): a collector without ML-KEM is refused | SPIRE X.509-SVIDs on both sides, classical from SPIRE (the verifiers accept ML-DSA) (the broker SVID and the collector's) | S-4  |
+| `rel-mediatore-store-namespace` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | the API server's certificate from the cluster CA, classical | K-2 S-9  |
 
 <sub>Source: nodes and relationships in `architecture.json`.</sub>

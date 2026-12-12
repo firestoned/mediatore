@@ -308,9 +308,10 @@ pub struct SubjectBlockSpec {
 /// everything else in the broker's own namespace.
 pub struct KubeStore {
     client: Client,
-    /// The broker's own namespace, the client's default (the `ServiceAccount`'s in a pod):
-    /// the session Secrets, `SandboxNode` and `PolicyFloor` live here, where the RBAC of
-    /// `deploy/base` reaches and which exists before any sandbox does.
+    /// The store's namespace: `store.namespace` when set (ADR-0096), otherwise the broker's
+    /// own, the client's default (the `ServiceAccount`'s in a pod). The session Secrets,
+    /// `SandboxNode` and `PolicyFloor` live here, where the RBAC of `deploy/base` reaches
+    /// and which exists before any sandbox does.
     home: String,
     /// Where the sandbox of a claim was last found, `(namespace, name)` by claim UID: a
     /// hint, never state. It only chooses which read is tried first; what it names is read
@@ -414,6 +415,16 @@ impl KubeStore {
             .ok_or_else(|| StoreError::NotFound(node_id.to_owned()))
     }
 
+    /// Keep the session, delegation and output Secrets, the `SandboxNode`s and the
+    /// `PolicyFloor`s in `namespace` instead of the client's default (`store.namespace`,
+    /// ADR-0096 decision 1). A sandbox there would never own them: the session rule owns a
+    /// Secret only from the same namespace, and the retention sweep removes the rest.
+    #[must_use]
+    pub fn in_namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.home = namespace.into();
+        self
+    }
+
     /// Seal the claims' stored output with `sealer` (ADR-0052 decision 1).
     #[must_use]
     pub fn with_log_sealer(mut self, sealer: Arc<dyn Sealer>) -> Self {
@@ -430,7 +441,7 @@ impl KubeStore {
         })
     }
 
-    /// The broker's own namespace, where the Secrets, nodes and floors are kept.
+    /// The store's namespace, where the Secrets, nodes and floors are kept.
     #[must_use]
     pub fn namespace(&self) -> &str {
         &self.home
@@ -2308,6 +2319,30 @@ impl LogStore for KubeStore {
         Ok(())
     }
 
+    async fn logs_total_bytes(&self) -> Result<u64, StoreError> {
+        // The metadata alone: each segment's size is its annotation, written with its entries
+        // in the one object (`segment_secret`). A segment whose annotation is missing or
+        // unreadable counts as a full segment, never as nothing.
+        let list = self
+            .secrets()
+            .list_metadata(&ListParams::default().labels(&format!("{LOGS_LABEL}={LOGS_SEGMENT}")))
+            .await
+            .map_err(|e| backend(&e))?;
+        let full = u64::try_from(mediatore_proto::LOG_SEGMENT_BYTES).unwrap_or(u64::MAX);
+        Ok(list
+            .items
+            .iter()
+            .map(|s| {
+                s.metadata
+                    .annotations
+                    .as_ref()
+                    .and_then(|a| a.get(BYTES_ANNOTATION))
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(full)
+            })
+            .fold(0u64, u64::saturating_add))
+    }
+
     async fn sweep_logs(&self, before: Timestamp) -> Result<usize, StoreError> {
         // The labels are all that is read of the segments: their metadata, not their entries.
         let list = self
@@ -3275,6 +3310,8 @@ mod tests {
 
         pub const HOME: &str = "infra";
         pub const TENANT: &str = "team-a";
+        /// The store's own namespace, apart from the broker's home (ADR-0096).
+        pub const STORE: &str = "infra-store";
 
         #[derive(Default)]
         pub struct State {
@@ -4478,6 +4515,73 @@ mod tests {
         assert!(st.sandboxes.is_empty(), "deleted, its finalizer released");
     }
 
+    /// ADR-0096 decisions 1 and 3: with `store.namespace` set apart from the broker's home,
+    /// every Secret the store reads, writes and sweeps is in that namespace, and none is
+    /// owned by its sandbox, even a sandbox in the broker's home: an owner reference never
+    /// crosses a namespace, so the retention sweep is what removes them, and it does.
+    #[tokio::test]
+    async fn the_store_in_a_namespace_of_its_own_keeps_every_secret_there_and_owns_none() {
+        let (state, claim) = fake::seed(true);
+        {
+            let mut st = state.lock().unwrap();
+            // Beside the broker: the one case where a store at home would own its Secrets.
+            st.sandboxes[0]["metadata"]["namespace"] = fake::HOME.into();
+            st.sandboxes[0]["status"]["record"]["namespace"] = fake::HOME.into();
+            for secret in &mut st.secrets {
+                secret["metadata"]["namespace"] = fake::STORE.into();
+            }
+        }
+        let store = fake::store(&state).in_namespace(fake::STORE);
+        assert_eq!(store.namespace(), fake::STORE);
+        let rec = store.get_claim(claim).await.unwrap();
+        assert_eq!(rec.namespace, fake::HOME, "the sandbox did not move");
+        assert!(
+            rec.refresh.is_some(),
+            "the session is read in the store's namespace"
+        );
+        let limits = LogLimits {
+            max_bytes: mediatore_proto::DEFAULT_LOG_MAX_BYTES,
+        };
+        store
+            .append_logs(&rec, &log_batch(1, 1, "hello"), &limits)
+            .await
+            .unwrap();
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(
+                fake::sandbox_gets(&st),
+                0,
+                "no owner is looked up across namespaces"
+            );
+            for secret in &st.secrets {
+                let name = secret["metadata"]["name"].as_str().unwrap_or_default();
+                assert_eq!(secret["metadata"]["namespace"], fake::STORE, "{name}");
+                assert!(
+                    secret["metadata"]["ownerReferences"].is_null(),
+                    "{name}: owned across namespaces"
+                );
+            }
+            assert!(
+                st.secrets
+                    .iter()
+                    .any(|s| s["metadata"]["labels"][LOGS_LABEL] == LOGS_SEGMENT),
+                "the segment was written"
+            );
+        }
+        // The retention sweep, which owner references play no part in, removes them all.
+        assert_eq!(store.sweep(Timestamp::now()).await.unwrap(), 1);
+        let st = state.lock().unwrap();
+        assert!(st.secrets.is_empty(), "swept from the store's namespace");
+        for (m, p) in &st.log {
+            if p.contains("/secrets") {
+                assert!(
+                    p.starts_with(&format!("/api/v1/namespaces/{}/secrets", fake::STORE)),
+                    "{m} {p}: a Secret outside the store's namespace"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_swept_claim_is_not_found_again() {
         let (state, claim) = fake::seed(true);
@@ -5543,6 +5647,53 @@ mod tests {
             after_cursor(vec![gap], Some(0)),
             vec![],
             "a gap with nothing after it is not sent"
+        );
+    }
+
+    /// ADR-0045 decision 4, amended 2026-12-11: the total of every ring is read from the
+    /// segments' size annotations, the metadata alone, and a segment whose annotation is
+    /// gone counts as a full segment rather than as nothing.
+    #[tokio::test]
+    async fn the_output_total_is_the_sum_of_the_segments_annotations() {
+        let (state, claim) = fake::seed(false);
+        let store = fake::store(&state);
+        assert_eq!(store.logs_total_bytes().await.unwrap(), 0);
+        let rec = store.get_claim(claim).await.unwrap();
+        let limits = LogLimits {
+            max_bytes: mediatore_proto::DEFAULT_LOG_MAX_BYTES,
+        };
+        store
+            .append_logs(&rec, &log_batch(1, 3, "hello"), &limits)
+            .await
+            .unwrap();
+        let annotated: u64 = segment_secrets(&state)
+            .iter()
+            .map(|s| {
+                s["metadata"]["annotations"][BYTES_ANNOTATION]
+                    .as_str()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap()
+            })
+            .sum();
+        assert!(annotated >= 15, "three records of five bytes: {annotated}");
+        assert_eq!(store.logs_total_bytes().await.unwrap(), annotated);
+        {
+            let mut st = state.lock().unwrap();
+            let seg = st
+                .secrets
+                .iter_mut()
+                .find(|s| s["metadata"]["labels"][LOGS_LABEL] == LOGS_SEGMENT)
+                .unwrap();
+            seg["metadata"]["annotations"]
+                .as_object_mut()
+                .unwrap()
+                .remove(BYTES_ANNOTATION);
+        }
+        assert_eq!(
+            store.logs_total_bytes().await.unwrap(),
+            u64::try_from(mediatore_proto::LOG_SEGMENT_BYTES).unwrap(),
+            "an unannotated segment counts as full"
         );
     }
 

@@ -277,6 +277,9 @@ jobs:
       - name: Release assets, dry run (the release-only logic, proven on every event)
         run: make release-assets-test
 
+      - name: Every kustomization renders (the base, both example overlays, the companions)
+        run: make manifests
+
       - name: Release version stamp works (the release-only step, proven on every event)
         run: make set-version-test
 

@@ -42,15 +42,16 @@ The store is the Kubernetes API (more details [here](../adr/0034-the-kubernetes-
 A session Secret holds `key_id`, `nonce` and `ciphertext` (the sealed envelope) beside `subject`, `issuer`, `created_at`
 and, when set, `expires_at`. It is labelled `mediatore.io/session` as `parked` (the API wrote it and no record has taken
 it yet) or `claimed` (the record has taken it), with the sandbox's UID and, for a delegation, the audience as further
-labels. A `claimed` Secret is owned by the sandbox, so the cluster's garbage collector removes it with the sandbox;
-ownership is set only within the broker's own namespace, since an owner reference cannot cross one.
+labels. A `claimed` Secret is owned by the sandbox only when the two share a namespace, since an owner reference cannot
+cross one: the session Secrets live in the store's namespace (`store.namespace`, ADR-0096; the broker's own when unset),
+where no sandbox lives, so the retention sweep is what removes them.
 
 ## The workload output ring (more details [here](../adr/0045-a-sandbox-workloads-output-streamed-to-its-owner.md))
 
 Beside the session Secrets, `KubeStore` keeps a sandbox workload's output when its requester
 opted in (`workload.logs`) and the broker's `logs.enabled` is on: the `LogStore` trait, which
 `ClaimStore` requires so the one store object serves both. Secrets
-`mediatore-logs-<claim uid>-<segment>` in the broker's namespace, 64 KiB of record text each
+`mediatore-logs-<claim uid>-<segment>` in the store's namespace, 64 KiB of record text each
 (`entries`, NDJSON of `LogRecord` and `LogGap`), the segment's counters as annotations, labels
 `mediatore.io/logs=segment`, `mediatore.io/claim-uid` and `mediatore.io/sandbox-uid`, an
 owner reference to the `AgentSandbox` under the same rule as the session Secret. An append

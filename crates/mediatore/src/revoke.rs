@@ -38,8 +38,8 @@ pub const OLD_FORM_REMOVED_IN: &str = "v0.5.12";
 // refuses an old flag beside a subcommand, and `revoke` with no cut at all.
 #[command(arg_required_else_help = true)]
 pub struct RevokeArgs {
-    /// The broker's namespace, where blocks and nodes are kept
-    #[arg(long, global = true, default_value = "mediatore-system")]
+    /// The store's namespace (`store.namespace`, ADR-0096), where blocks and nodes are kept
+    #[arg(long, global = true, default_value = "mediatore-store")]
     pub namespace: String,
     /// What to cut.
     #[command(subcommand)]

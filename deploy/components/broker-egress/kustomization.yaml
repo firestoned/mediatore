@@ -1,0 +1,16 @@
+# Copyright (c) 2026 Erick Bourgeois, mediatore
+# SPDX-License-Identifier: Apache-2.0
+#
+# Restricts what the broker's pods may dial (ADR-0007 decision 7, amended 2026-12-12). Opt
+# in: the base restricts ingress only, because every destination below is an address only
+# the install knows, and a wrong guess stops the broker from starting.
+#
+# Add it to an overlay as `components: [<path>/deploy/components/broker-egress]`, then, in
+# that overlay's `patches`, fill each per-install destination with your peers or delete the
+# ones your install does not use (networkpolicy.yaml says which is which, and
+# docs/guides/deploying.md, "Restricting the broker's egress", walks through it).
+# deploy/overlays/reference-example does both.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - networkpolicy.yaml

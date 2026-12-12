@@ -209,6 +209,9 @@ pub struct AppState {
     /// routes, a bucket per subject on `POST /v1/claims`, the follower caps, and the line a
     /// refused token request leaves. [`Load::default`] holds the shipped bounds.
     pub load: Load,
+    /// `logs.max_total_bytes` (ADR-0045 decision 4, amended 2026-12-11): every claim's stored
+    /// output together; past it `POST /v1/me/logs` answers `429 log_storage_full`.
+    pub log_budget: LogBudget,
     /// `accept_shared_gateway_authorizer` (ADR-0103 decision 1): while gateways move to an
     /// authorizer identity each, the gateway routes also answer the shared
     /// `spiffe://<td>/gateway/authorizer`, each ask a `warn` line, and a batch under it names
@@ -781,6 +784,88 @@ impl Limiter {
         } else {
             false
         }
+    }
+}
+
+/// The bound on every claim's stored output together, `logs.max_total_bytes` (ADR-0045
+/// decision 4, amended 2026-12-11). The total is read from the store, so every replica sees
+/// the same one; between reads a replica adds what it took itself, and reads again at most
+/// every [`LOG_TOTAL_REFRESH`]. A batch that would pass the bound is refused only on a total
+/// read no longer ago than [`LOG_TOTAL_RECHECK`], so a ring trimmed or swept since the last
+/// read is seen before the refusal. Several replicas may each take up to one refresh
+/// interval's worth of batches over the bound before they read it; at two batches a second
+/// per claim that excess is small and bounded.
+pub struct LogBudget {
+    max_total_bytes: u64,
+    /// The last total read, plus what this replica took since, and when it was read.
+    seen: std::sync::Mutex<Option<(u64, std::time::Instant)>>,
+}
+
+/// Longest a replica goes between two reads of the stored total while it admits batches.
+pub const LOG_TOTAL_REFRESH: std::time::Duration = std::time::Duration::from_secs(10);
+/// A refusal stands on a total read at most this long ago; older, the total is read again.
+pub const LOG_TOTAL_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+impl Default for LogBudget {
+    /// The default bound, [`mediatore_proto::DEFAULT_LOG_MAX_TOTAL_BYTES`].
+    fn default() -> Self {
+        Self::new(mediatore_proto::DEFAULT_LOG_MAX_TOTAL_BYTES)
+    }
+}
+
+impl LogBudget {
+    /// A budget of `max_total_bytes` over every claim's stored output.
+    #[must_use]
+    pub fn new(max_total_bytes: u64) -> Self {
+        Self {
+            max_total_bytes,
+            seen: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Whether `bytes` more may be stored, counting them taken when they may. A store that
+    /// cannot say its total fails the call: nothing is taken on a total nobody read.
+    ///
+    /// # Errors
+    /// The store's, from reading the total.
+    pub async fn admit(&self, store: &dyn ClaimStore, bytes: u64) -> Result<bool, StoreError> {
+        self.admit_at(store, bytes, std::time::Instant::now()).await
+    }
+
+    async fn admit_at(
+        &self,
+        store: &dyn ClaimStore,
+        bytes: u64,
+        now: std::time::Instant,
+    ) -> Result<bool, StoreError> {
+        let cached = *self
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (total, read_at) = match cached {
+            Some((total, at)) if now.saturating_duration_since(at) < LOG_TOTAL_REFRESH => {
+                (total, at)
+            }
+            _ => (store.logs_total_bytes().await?, now),
+        };
+        let (total, read_at) = if total.saturating_add(bytes) > self.max_total_bytes
+            && now.saturating_duration_since(read_at) >= LOG_TOTAL_RECHECK
+        {
+            (store.logs_total_bytes().await?, now)
+        } else {
+            (total, read_at)
+        };
+        let admitted = total.saturating_add(bytes) <= self.max_total_bytes;
+        let kept = if admitted {
+            total.saturating_add(bytes)
+        } else {
+            total
+        };
+        *self
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((kept, read_at));
+        Ok(admitted)
     }
 }
 
@@ -2786,6 +2871,35 @@ async fn ingest_logs(
             Json(ErrorBody {
                 error: "too_many_batches".into(),
                 detail: Some("two batches per second per claim".into()),
+            }),
+        )
+            .into_response());
+    }
+    // Every claim's output together (decision 4, amended 2026-12-11): past the bound the node
+    // is asked to wait, as for the rate, and keeps counting what it cannot queue meanwhile, so
+    // the loss reaches the owner as a gap once room comes back.
+    let wanted = u64::try_from(bytes).unwrap_or(u64::MAX);
+    if !st
+        .log_budget
+        .admit(st.store.as_ref(), wanted)
+        .await
+        .map_err(store_error)?
+    {
+        tracing::warn!(
+            claim_uid = %rec.uid,
+            records = body.records.len(),
+            bytes,
+            "output batch refused: the stored output of every claim is at logs.max_total_bytes (ADR-0045 decision 4)"
+        );
+        return Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            [(
+                header::RETRY_AFTER,
+                mediatore_proto::LOG_FULL_RETRY_AFTER_SECS.to_string(),
+            )],
+            Json(ErrorBody {
+                error: "log_storage_full".into(),
+                detail: Some("the broker's store of workload output is full".into()),
             }),
         )
             .into_response());
@@ -5094,6 +5208,7 @@ mod tests {
             audience_catalog: None,
             logs: None,
             log_limiter: Limiter::per_second(2),
+            log_budget: crate::LogBudget::default(),
             log_wakes: LogWakes::default(),
             load: Load::default(),
             accept_shared_gateway_authorizer: false,
@@ -10147,6 +10262,10 @@ mod tests {
             async fn delete_logs(&self, claim_uid: Uuid) -> Result<(), StoreError> {
                 self.inner.delete_logs(claim_uid).await
             }
+
+            async fn logs_total_bytes(&self) -> Result<u64, StoreError> {
+                self.inner.logs_total_bytes().await
+            }
             async fn sweep_logs(&self, before: Timestamp) -> Result<usize, StoreError> {
                 self.inner.sweep_logs(before).await
             }
@@ -10925,6 +11044,81 @@ mod tests {
             b.st.log_wakes.followed(),
             0,
             "a batch for a claim nobody follows makes no entry"
+        );
+    }
+
+    /// ADR-0045 decision 4, amended 2026-12-11: past `logs.max_total_bytes` a batch is told to
+    /// wait (`429 log_storage_full`) and nothing of it is stored; the node keeps counting what
+    /// it cannot queue meanwhile, which reaches the owner as a gap.
+    #[tokio::test]
+    async fn a_batch_past_the_bound_on_every_claims_output_is_told_to_wait_and_not_stored() {
+        let (b, rec, peer) = followed_claim().await;
+        let Broker {
+            idp,
+            st,
+            front,
+            counting,
+        } = b;
+        let mut st = Arc::into_inner(st).expect("the only holder");
+        st.log_budget = LogBudget::new(10);
+        let b = Broker {
+            idp,
+            st: Arc::new(st),
+            front,
+            counting,
+        };
+        let body = serde_json::to_value(one_line(1, "0123456789")).unwrap();
+        let (status, _, text) = call(&b.st, "POST", "/v1/me/logs", Some(&peer), body).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "up to the bound: {text}");
+        let body = serde_json::to_value(one_line(2, "x")).unwrap();
+        let (status, refusal, _) = call(&b.st, "POST", "/v1/me/logs", Some(&peer), body).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(refusal["error"], "log_storage_full");
+        let stored = b.st.store.read_logs(rec.uid, None).await.unwrap();
+        assert_eq!(stored.last_seq, Some(1), "the refused batch stored nothing");
+    }
+
+    /// The bound reads the total from the store, adds what this replica took since, and
+    /// refuses only on a read at most `LOG_TOTAL_RECHECK` old, so room freed by a sweep or a
+    /// release is seen within a second of the first refusal.
+    #[tokio::test]
+    async fn the_output_bound_reads_the_store_again_before_a_refusal_stands() {
+        use mediatore_store::LogStore as _;
+        let store = mediatore_store::MemoryStore::shared();
+        let mut rec = claim(&[], None);
+        rec.workload.logs = true;
+        store.put_claim(rec.clone()).await.unwrap();
+        let roomy = LogLimits {
+            max_bytes: mediatore_proto::DEFAULT_LOG_MAX_BYTES,
+        };
+        store
+            .append_logs(&rec, &one_line(1, "0123456789"), &roomy)
+            .await
+            .unwrap();
+        let budget = LogBudget::new(15);
+        let t0 = std::time::Instant::now();
+        assert!(
+            budget.admit_at(store.as_ref(), 5, t0).await.unwrap(),
+            "10 + 5"
+        );
+        assert!(
+            !budget.admit_at(store.as_ref(), 1, t0).await.unwrap(),
+            "what this replica took counts before the next read"
+        );
+        store.delete_logs(rec.uid).await.unwrap();
+        let soon = t0 + std::time::Duration::from_millis(500);
+        assert!(
+            !budget.admit_at(store.as_ref(), 1, soon).await.unwrap(),
+            "within the recheck interval the last read stands"
+        );
+        let later = t0 + LOG_TOTAL_RECHECK + std::time::Duration::from_millis(1);
+        assert!(
+            budget.admit_at(store.as_ref(), 1, later).await.unwrap(),
+            "read again before refusing: the room is back"
+        );
+        assert!(
+            !budget.admit_at(store.as_ref(), 15, later).await.unwrap(),
+            "1 taken + 15 is past 15"
         );
     }
 

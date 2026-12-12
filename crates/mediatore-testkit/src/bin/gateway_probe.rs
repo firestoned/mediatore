@@ -10,7 +10,9 @@
 //! expected. `check` is the sandbox leg by hand, what the forwarder does inside the proxy:
 //! the claim SVID from the Workload API, TLS 1.3 to a gateway, its SVID verified as exactly
 //! `spiffe://<td>/gateway`, `CONNECT host:port`, one request inside the tunnel; for probing
-//! a gateway from a VM.
+//! a gateway from a VM. `reach` is a plain TCP connect per check, expected to open or not:
+//! run as an ephemeral container in the broker's pod, it proves what the broker-egress
+//! `NetworkPolicy` objects admit (`dev/kind/broker-egress-e2e.sh`).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -40,6 +42,8 @@ enum Cmd {
     Check(CheckArgs),
     /// The jailed workload: requests through the egress proxy on loopback, once per check
     ViaProxy(ViaProxyArgs),
+    /// TCP connects from this pod's network, once per check: what its `NetworkPolicy` admits
+    Reach(ReachArgs),
     /// A destination: answers every request with the host it was asked for
     Serve {
         /// Address to listen on
@@ -99,11 +103,23 @@ struct ViaProxyArgs {
     checks: Vec<String>,
 }
 
+#[derive(clap::Args)]
+struct ReachArgs {
+    /// How long one connect may take before it counts as refused
+    #[arg(long, default_value_t = 5)]
+    timeout_secs: u64,
+    /// A check, `host:port=expect`: expect `open` (the connect completes) or `closed` (it
+    /// is refused, reset or times out)
+    #[arg(long = "check", required = true)]
+    checks: Vec<String>,
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     match Cli::parse().cmd {
         Cmd::Check(args) => check(args).await,
         Cmd::ViaProxy(args) => via_proxy(args).await,
+        Cmd::Reach(args) => reach(args).await,
         Cmd::Serve {
             listen,
             tls_cert,
@@ -207,6 +223,39 @@ async fn tunnel(
 }
 
 /// The jailed workload's side: wait for the proxy, then one request per check through it.
+/// One line per check, a non-zero exit when any did not end as expected. A name that does
+/// not resolve counts as closed: DNS is one of the destinations a policy admits or not.
+async fn reach(args: ReachArgs) -> anyhow::Result<()> {
+    let timeout = Duration::from_secs(args.timeout_secs);
+    let mut bad = 0;
+    for spec in &args.checks {
+        let (addr, expect) = spec
+            .rsplit_once('=')
+            .ok_or_else(|| anyhow::anyhow!("check {spec}: want host:port=open|closed"))?;
+        let want_open = match expect {
+            "open" => true,
+            "closed" => false,
+            other => anyhow::bail!("check {spec}: expect {other} is neither open nor closed"),
+        };
+        let got = match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err(format!("no answer in {}s", args.timeout_secs)),
+        };
+        let ok = got.is_ok() == want_open;
+        if !ok {
+            bad += 1;
+        }
+        println!(
+            "{} reach {addr}: {} (expected {expect})",
+            if ok { "PASS" } else { "FAIL" },
+            got.map_or_else(|e| format!("closed, {e}"), |()| "open".to_owned()),
+        );
+    }
+    anyhow::ensure!(bad == 0, "{bad} reach check(s) did not end as expected");
+    Ok(())
+}
+
 async fn via_proxy(args: ViaProxyArgs) -> anyhow::Result<()> {
     let proxy = args
         .proxy

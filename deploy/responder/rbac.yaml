@@ -7,12 +7,14 @@
 #
 #   kubectl create clusterrolebinding mediatore-responder \
 #     --clusterrole mediatore-responder --group <responders group>
-#   kubectl -n mediatore-system create rolebinding mediatore-responder \
+#   kubectl -n mediatore-store create rolebinding mediatore-responder \
 #     --role mediatore-responder --group <responders group>
 #
 # `revoke claim` and `revoke subject` delete AgentSandboxes wherever they live (the finalizer
-# releases each claim), so that grant is cluster-wide. Blocks and bans are kept in the broker's
-# namespace, so that grant is a Role there.
+# releases each claim), so that grant is cluster-wide. Blocks and bans are kept in the store's
+# namespace (`store.namespace`, ADR-0096), so that grant is a Role there. An install that
+# keeps the store in the broker's home (deploy/components/store-in-home) sets this Role's
+# namespace to the home, and its responders pass `mediatore revoke --namespace` the same.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -26,7 +28,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: mediatore-responder
-  namespace: mediatore-system
+  namespace: mediatore-store
 rules:
   - apiGroups: ["mediatore.io"]
     resources: ["subjectblocks"]

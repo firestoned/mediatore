@@ -232,6 +232,13 @@ nothing else. The Workload API is a socket, not a network path, so no egress rul
 for it. The manifest is deployment-specific (CIDRs) and lands with roadmap 02. (Landed:
 `deploy/overlays/homelab-example/networkpolicy.yaml`, with RFC 5737 placeholders for the
 CIDRs.)
+*Amended 2026-12-12:* the ingress half is in `deploy/base/networkpolicy.yaml`; the egress
+half is an opt-in kustomize component, `deploy/components/broker-egress`, one NetworkPolicy
+per destination (DNS, the API server, the identity providers, OpenBao, a TCP Workload API,
+delegated audiences' token endpoints, the telemetry collector) behind a default deny, each
+per-install peer a placeholder an overlay fills or deletes. It stays out of the base
+because those addresses are the install's, and a wrong one stops the broker. The deploying
+guide's "Restricting the broker's egress" lists the rows.
 
 **8. Tests.** `mediatore-testkit` gains a test CA (`TestCa`) that mints SPIFFE-shaped X.509
 SVIDs (URI SAN, short TTL) and an in-memory, rotatable `MaterialSource`, so the e2e suite

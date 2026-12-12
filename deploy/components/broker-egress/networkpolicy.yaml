@@ -1,0 +1,159 @@
+# Copyright (c) 2026 Erick Bourgeois, mediatore
+# SPDX-License-Identifier: Apache-2.0
+#
+# The broker's egress, one NetworkPolicy per destination. NetworkPolicies add up: the first
+# object selects the broker's pods for Egress with no rule, so what no object below admits
+# is refused (on a CNI that enforces NetworkPolicy), and each object after it opens one
+# destination. One object per destination so that an overlay fills one by patching it and
+# drops one it does not use with `$patch: delete`, without restating the others. `egress`
+# is a list without a merge key: a patch replaces the whole rule, so it restates the ports.
+#
+# Every per-install peer is a documentation address (RFC 5737) that admits nothing real.
+# NetworkPolicy matches addresses, not names: for a destination on the internet, put its
+# published ranges in, or use your CNI's name-based policy beside this one.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mediatore-egress
+  labels: { app.kubernetes.io/name: mediatore }
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: mediatore }
+  policyTypes: [Egress]
+---
+# DNS: every name below is resolved first. The cluster DNS as kubeadm, kind and k0s label
+# it; patch it for NodeLocal DNSCache or a differently labelled resolver.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mediatore-egress-dns
+  labels: { app.kubernetes.io/name: mediatore }
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: mediatore }
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: kube-system }
+          podSelector:
+            matchLabels: { k8s-app: kube-dns }
+      ports:
+        - { port: 53, protocol: UDP }
+        - { port: 53, protocol: TCP }
+---
+# The Kubernetes API server: the store (AgentSandbox status, the store's Secrets,
+# SandboxNode, PolicyFloor), the VM claims, the ClusterStaticEntries SPIRE's controller
+# manager turns into entries, the Lease, the policy bundles, the trap catalogue, the
+# admission dry runs. Per install: the `kubernetes` Service's ClusterIP on 443 and the
+# control-plane addresses on 6443 (`kubectl get endpointslices -n default -l
+# kubernetes.io/service-name=kubernetes`); which one a CNI matches depends on whether it
+# looks before or after the Service's translation, so give both.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mediatore-egress-apiserver
+  labels: { app.kubernetes.io/name: mediatore }
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: mediatore }
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock: { cidr: 192.0.2.1/32 } # placeholder: the kubernetes Service's ClusterIP
+        - ipBlock: { cidr: 192.0.2.2/32 } # placeholder: the control-plane addresses
+      ports:
+        - { port: 443, protocol: TCP }
+        - { port: 6443, protocol: TCP }
+---
+# The identity providers (`issuers[].url`): discovery, the JWKS, the refresh grant before
+# every issue, Entra's On-Behalf-Of exchange. Per install: each issuer's addresses, and
+# those of the hosts its discovery document names when they differ (`jwks_uri`,
+# `token_endpoint`). An issuer in the cluster (Dex) is a namespaceSelector and podSelector
+# on its port instead.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mediatore-egress-issuers
+  labels: { app.kubernetes.io/name: mediatore }
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: mediatore }
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock: { cidr: 198.51.100.1/32 } # placeholder: the identity providers
+      ports:
+        - { port: 443, protocol: TCP }
+---
+# OpenBao: transit for the sealing key (`store.sealing.transit`), the Entra client
+# assertion's key (`issuers[].entra.transit`), and KV for platform audiences
+# (`policy.audience_definitions.openbao`). Per install: its address and port. Delete it
+# under the local sealer with none of the other two set.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mediatore-egress-openbao
+  labels: { app.kubernetes.io/name: mediatore }
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: mediatore }
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock: { cidr: 203.0.113.1/32 } # placeholder: OpenBao
+      ports:
+        - { port: 8200, protocol: TCP }
+---
+# SPIRE: the broker reaches the agent's Workload API and nothing else of SPIRE (its entries
+# go through the API server). deploy/base mounts that API as a socket on the node, which is
+# not a network path: delete this object then. It is for an agent whose Workload API is a
+# TCP address (`spire.workload_api_socket: tcp://...`): that address and port.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mediatore-egress-spire
+  labels: { app.kubernetes.io/name: mediatore }
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: mediatore }
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock: { cidr: 192.0.2.3/32 } # placeholder: the agent's Workload API address
+      ports:
+        - { port: 8081, protocol: TCP } # placeholder: its port
+---
+# The token endpoints of delegated audiences (`audiences[].refresh.token_endpoint`,
+# ADR-0035), where the broker refreshes a caller's credential; they need not be an
+# issuer's. Delete it when no audience sets `refresh`.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mediatore-egress-token-endpoints
+  labels: { app.kubernetes.io/name: mediatore }
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: mediatore }
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock: { cidr: 198.51.100.2/32 } # placeholder: the token endpoints
+      ports:
+        - { port: 443, protocol: TCP }
+---
+# The OTLP collector (`telemetry.endpoint`, ADR-0086). Delete it when `telemetry` is unset.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mediatore-egress-telemetry
+  labels: { app.kubernetes.io/name: mediatore }
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: mediatore }
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock: { cidr: 203.0.113.2/32 } # placeholder: the collector
+      ports:
+        - { port: 4318, protocol: TCP } # placeholder: its OTLP/HTTP port

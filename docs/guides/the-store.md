@@ -14,12 +14,12 @@ a restart.
 | What | Where | Found by |
 | --- | --- | --- |
 | The claim record: the SPIRE entry id, the bound node, the bind deadline, the revocation, the policy incarnation and bundle version the claim was created under, the guest's report, the workload's exit, and `tripped`, the tripwire event that ended the claim (more details [here](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)) | `AgentSandbox.status.record`, written by the store alone (the reconciler's mirroring leaves it out of its patches) | the label `mediatore.io/claim-uid` (the claim's UID, the record's key) and `mediatore.io/node` (a digest of the bound node's SPIFFE ID) |
-| The sealed session: the delegated refresh token, sealed with the sandbox's UID | Secret `mediatore-session-<sandbox uid>` in the broker's own namespace, owned by the `AgentSandbox` when the sandboxes live there too (an owner reference cannot cross a namespace), deleted by the retention sweep otherwise; parked by `POST /v1/claims`, claimed by the reconciler when it writes the record, rotated in place at every mint, deleted on revocation | its name; the labels `mediatore.io/sandbox-uid` and `mediatore.io/session` (`parked` or `claimed`) |
-| The attested nodes: node key (a TPM node's EK hash, an x509pop node's SHA-256 of its agent ID; the field is still `ekHash`), the agent's SPIFFE ID, DMI UUID, hostname, provider, banned | `SandboxNode` in the broker's namespace, named by the node key | its name; the label `mediatore.io/dmi-uuid` for the clone check |
-| The workload's output, when the requester opted in with `workload.logs` (more details [here](../adr/0045-a-sandbox-workloads-output-streamed-to-its-owner.md)): the redacted stdout and stderr lines, with their sequence numbers, and the gaps where the guest's queue overflowed | Secrets `mediatore-logs-<claim uid>-<segment>` in the broker's own namespace, 64 KiB of text each, sealed per batch (more details [here](../adr/0052-a-sandbox-workloads-stored-output-sealed-per-batch-with-the-transit-key.md)), owned by the `AgentSandbox` when it lives there too, the oldest deleted beyond `logs.max_bytes`; swept `logs.retention_secs` after the claim ended, or with the claim's audit sweep, or at once when the record is gone | the labels `mediatore.io/logs=segment`, `mediatore.io/claim-uid` and `mediatore.io/sandbox-uid` |
+| The sealed session: the delegated refresh token, sealed with the sandbox's UID | Secret `mediatore-session-<sandbox uid>` in the store's namespace (`store.namespace`, `mediatore-store` in the base; the broker's own namespace when unset), owned by the `AgentSandbox` only when the sandbox lives in that same namespace (an owner reference cannot cross a namespace), which in the store's own namespace never happens, deleted by the retention sweep otherwise; parked by `POST /v1/claims`, claimed by the reconciler when it writes the record, rotated in place at every mint, deleted on revocation | its name; the labels `mediatore.io/sandbox-uid` and `mediatore.io/session` (`parked` or `claimed`) |
+| The attested nodes: node key (a TPM node's EK hash, an x509pop node's SHA-256 of its agent ID; the field is still `ekHash`), the agent's SPIFFE ID, DMI UUID, hostname, provider, banned | `SandboxNode` in the store's namespace, named by the node key | its name; the label `mediatore.io/dmi-uuid` for the clone check |
+| The workload's output, when the requester opted in with `workload.logs` (more details [here](../adr/0045-a-sandbox-workloads-output-streamed-to-its-owner.md)): the redacted stdout and stderr lines, with their sequence numbers, and the gaps where the guest's queue overflowed | Secrets `mediatore-logs-<claim uid>-<segment>` in the store's namespace, 64 KiB of text each, sealed per batch (more details [here](../adr/0052-a-sandbox-workloads-stored-output-sealed-per-batch-with-the-transit-key.md)), owned by the `AgentSandbox` only when it lives in that same namespace, the oldest deleted beyond `logs.max_bytes`; swept `logs.retention_secs` after the claim ended, or with the claim's audit sweep, or at once when the record is gone | the labels `mediatore.io/logs=segment`, `mediatore.io/claim-uid` and `mediatore.io/sandbox-uid` |
 | The claim's trip summary: every tripwire event the broker accepted, folded per effect, kind, trap or class, target and source address, at most 16 entries and an overflow count (more details [here](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) and [here](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)) | `AgentSandbox.status.tripwires`, written by the store alone, apart from the record, by compare-and-set on `resourceVersion` in a patch that names nothing else; the mirror never names it and the controller's watch ignores a change there | with the sandbox, like the record |
-| The version floor of each notaio policy (more details [here](../adr/0026-notaio-bundles-verified-in-shadow.md)) | `PolicyFloor` in the broker's namespace, named `<policy namespace>.<policy name>` | its name; moved by compare-and-set on `resourceVersion`, so two replicas cannot move a floor down |
-| A block on one subject's next claims, with its expiry and a reason (more details [here](../adr/0099-cutting-a-running-claim-without-waiting-for-its-deadline.md)) | `SubjectBlock` in the broker's namespace, written and lifted by a responder's `mediatore revoke` ([incident response](incident-response.md)); the broker only reads it, at claim creation and on every issue | its name, `sb-` and a digest of the issuer and the subject id; an expired block is kept, and refuses nothing, until it is lifted |
+| The version floor of each notaio policy (more details [here](../adr/0026-notaio-bundles-verified-in-shadow.md)) | `PolicyFloor` in the store's namespace, named `<policy namespace>.<policy name>` | its name; moved by compare-and-set on `resourceVersion`, so two replicas cannot move a floor down |
+| A block on one subject's next claims, with its expiry and a reason (more details [here](../adr/0099-cutting-a-running-claim-without-waiting-for-its-deadline.md)) | `SubjectBlock` in the store's namespace, written and lifted by a responder's `mediatore revoke` ([incident response](incident-response.md)); the broker only reads it, at claim creation and on every issue | its name, `sb-` and a digest of the issuer and the subject id; an expired block is kept, and refuses nothing, until it is lifted |
 
 The request fields (subject, audiences, workload, TTL, policy) are the `AgentSandbox`'s
 spec, frozen at admission; the record keeps no copy. `kubectl get agentsandboxes
@@ -35,6 +35,7 @@ store:
 logs:                    # the workload output ring, below; off by default
   enabled: true
   max_bytes: 1048576     # the newest output kept per claim; at least 65536, at most 4 MiB
+  max_total_bytes: 268435456  # every claim's output together; default 256 MiB, at least max_bytes
   retention_secs: 3600   # how long after the claim ended it is kept; default: store.retention_secs
 ```
 
@@ -117,17 +118,33 @@ holds `status.tripwires` and the record's `tripped` in both served versions and 
 ## RBAC
 
 The broker's ServiceAccount patches `agentsandboxes/status` and the resource's labels and
-finalizers (as before), and holds two Roles in its own namespace alone: every verb on
-`sandboxnodes` and `policyfloors`, and `get` and `list` on `subjectblocks`, which it never
-writes (`mediatore-store`), and `get`, `list`, `create`,
-`update`, `patch` and `delete` on Secrets (`mediatore-sessions`): `deploy/base/rbac.yaml`.
-Its ClusterRole holds neither. That namespace is `mediatore-system`, the broker's own (more details [here](../adr/0056-the-broker-in-a-namespace-of-its-own.md)): it holds the broker's
-Secrets and nothing of banlieue's or a tenant's, so the grant on Secrets, which cannot be
-narrowed by name, is bounded by the namespace. The broker reads no Secret
-elsewhere, but for the audience credentials a team grants it by name
-(`deploy/audience-credentials`). The broker's namespace is the client's default, the
-ServiceAccount's in a pod, so nothing names it in the configuration, and the broker
-refuses to start when it is `default`. The sandboxes may live anywhere the
+finalizers (as before), and holds two Roles in the store's namespace alone: the verbs the
+store calls on `sandboxnodes` and `policyfloors`, and `get` and `list` on `subjectblocks`,
+which it never writes (`mediatore-store`), and `get`, `list`,
+`create`, `update`, `patch` and `delete` on Secrets (`mediatore-sessions`):
+`deploy/base/rbac.yaml`. Its ClusterRole holds neither. The grant on Secrets cannot be
+narrowed by name (the store makes them at run time), so the namespace is its bound, and
+since [ADR-0096](../adr/0096-the-stores-secrets-in-a-namespace-of-their-own.md) that
+namespace is the store's own, `mediatore-store`, named by `store.namespace`: it holds the
+store's Secrets and nothing else.
+
+| Namespace | What lives there | The broker's grant there |
+| --- | --- | --- |
+| `mediatore-system`, the broker's home ([ADR-0056](../adr/0056-the-broker-in-a-namespace-of-its-own.md)) | the broker's pod and `ServiceAccount`, the Secrets it mounts (`mediatore-sts`, `mediatore-sealing` with the local sealer, `mediatore-traps-slice`, audience and registry credentials), the watcher's Lease, the admission parameter | the Lease Role alone; no verb on the core group, so no Secret is read through the API |
+| `mediatore-store`, the store's (`store.namespace`) | the session, delegation and output Secrets, the `SandboxNode`s, `PolicyFloor`s and `SubjectBlock`s; nothing runs there | `mediatore-sessions` and `mediatore-store` |
+| a sandbox namespace | the `AgentSandbox` and its record | the ClusterRole's verbs on `agentsandboxes` |
+
+The broker reads no Secret elsewhere, but for the audience credentials a team grants it by
+name (`deploy/audience-credentials`). With `store.namespace` unset the store stays in the
+home namespace, as before ADR-0096: the overlay then adds
+`deploy/components/store-in-home`, which keeps the two Roles there, and the broker warns at
+start, naming the configuration keys of the Secrets it mounts there. The next release
+requires `store.namespace` and refuses that shape; moving is in
+[the deploying guide](deploying.md#moving-the-store-to-its-own-namespace). A
+`store.namespace` that is a sandbox namespace, one the configuration names for another
+purpose, a platform namespace or `default` refuses the start. The broker's home namespace
+is the client's default, the ServiceAccount's in a pod, so nothing names it in the
+configuration, and the broker refuses to start when it is `default`. The sandboxes may live anywhere the
 controller watches: `sandboxes.namespace` is where `POST /v1/claims` creates them (or, since
 v0.3.0, the namespace the request names, one of `sandboxes.namespaces`,
 [more details here](../adr/0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)),
@@ -274,6 +291,33 @@ on Secrets in the broker's namespace sees ciphertext, and decrypting it takes ac
 broker at OpenBao (its ServiceAccount token, a shell in its pod, the OpenBao operator), which is
 break-glass and visible in the audit logs of both. Under `dev_mode` the in-memory store keeps
 the same ring with the same cap and sweep rules (it is memory, not a store at rest).
+
+Every claim's output together is bounded too, by `logs.max_total_bytes` (default 256 MiB, at
+least `logs.max_bytes`, else the broker refuses to start; more details
+[here](../adr/0045-a-sandbox-workloads-output-streamed-to-its-owner.md), decision 4 as amended
+2026-12-11). Before it takes a batch the broker reads the total the segments' size annotations
+add up to (their metadata, no entry) and adds what it took since; past the bound it answers
+`429 log_storage_full` with `Retry-After: 30`, the guest waits and sends the batch again, and
+what the guest could not queue meanwhile reaches the owner as a gap. Room comes back with the
+sweep and with each release. The broker logs `output batch refused: the stored output of every
+claim is at logs.max_total_bytes` with the claim UID when it happens. As the cluster's own
+backstop, give the broker's namespace a `ResourceQuota` on Secrets, sized above the most claims
+you run at once times the segments each may hold, plus the broker's own Secrets:
+
+```yaml
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: mediatore-secrets
+  namespace: mediatore-system
+spec:
+  hard:
+    count/secrets: "5000"   # 16 segments per claim at max_bytes 1 MiB, about 300 claims
+```
+
+A namespace at its quota refuses the create: the batch is a `500` to the guest, whose records in
+it are lost (the guest logs that it was refused), and the session Secrets of new claims are
+refused too, so size the quota for the bound above and treat reaching it as an incident.
 
 ## Nodes
 

@@ -9,7 +9,8 @@
 #   blockOwnerDeletion. The subject admission policy exempts this
 #   ServiceAccount from the caller-equals-subject check; its token validation
 #   is the control there.
-# - VirtualMachineClaim: create/delete/watch (ADR-0002); status read for binding.
+# - VirtualMachineClaim: create/delete/watch (ADR-0002); the status is read on the object
+#   itself, so nothing is granted on the status subresource.
 # - VirtualMachine: read-only, for node resolution and the EK certificate
 #   (banlieue ADR-0045) the node entry is derived from.
 # - Provider: list, nothing else, for the one public certificate a host's
@@ -20,22 +21,32 @@
 #   machine's alone, because two that assert different CAs under one common
 #   name are refused both. No ConfigMap and no Secret is read for it: a hostCa
 #   given as a reference is refused, not resolved.
-# - ClusterStaticEntry: declare and retract the two entry shapes (ADR-0006).
-#   No update/patch (entries are replaced, never edited) and nothing on
+# - ClusterStaticEntry: declare and retract the two entry shapes (ADR-0006), and
+#   list/watch them for the informer. No get (no path reads one entry by name), no
+#   update/patch (entries are replaced, never edited) and nothing on
 #   ClusterSPIFFEID or ClusterFederatedTrustDomain. The shape of what this
 #   ServiceAccount may declare is further restricted at admission by
 #   deploy/base/admission/clusterstaticentry-mediatore.yaml.
 #
 # The ClusterRole holds no verb on the core group (no Secret, no ConfigMap) and
 # none on the store's two namespaced kinds: SandboxNode and PolicyFloor are used
-# in the broker's own namespace only and are granted there, by the
-# mediatore-store Role below (ADR-0056 decision 3 and open question 5). The
+# in the store's namespace only and are granted there, by the mediatore-store
+# Role below (ADR-0056 decision 3 and open question 5, ADR-0096). The
 # ClusterRole's rules are pinned by a unit test
 # (the_brokers_cluster_role_is_pinned, crates/mediatore-claims/src/sandbox.rs).
 #
-# Every namespaced grant below is in mediatore-system, the broker's own
-# namespace (ADR-0056 decision 1, namespace.yaml). The broker holds nothing
-# scoped to banlieue's namespace.
+# Two namespaces hold the broker's namespaced grants (ADR-0096 decision 2):
+# - mediatore-system, its home (namespace.yaml): the watcher's Lease and nothing
+#   on the core group. The keys mounted there (mediatore-sts, mediatore-sealing,
+#   mediatore-traps-slice, an audience's credential file) are covered by no Role
+#   the broker holds: it reads them as files, never through the API.
+# - mediatore-store, the store's (store-namespace.yaml): the session, delegation
+#   and output Secrets and the two store kinds, which the config's
+#   store.namespace points the broker at.
+# Both are bound to the ServiceAccount in mediatore-system. The broker holds
+# nothing scoped to banlieue's namespace. An install that keeps the store in the
+# home namespace (store.namespace unset) adds deploy/components/store-in-home,
+# which puts these two Roles back there until it moves.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -54,9 +65,6 @@ rules:
     resources: ["virtualmachineclaims"]
     verbs: ["get", "list", "watch", "create", "delete"]
   - apiGroups: ["banlieue.io"]
-    resources: ["virtualmachineclaims/status"]
-    verbs: ["get"]
-  - apiGroups: ["banlieue.io"]
     resources: ["virtualmachines"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["banlieue.io"]
@@ -64,7 +72,7 @@ rules:
     verbs: ["list"]
   - apiGroups: ["spire.spiffe.io"]
     resources: ["clusterstaticentries"]
-    verbs: ["get", "list", "watch", "create", "delete"]
+    verbs: ["list", "watch", "create", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -110,19 +118,18 @@ subjects:
     name: mediatore
     namespace: mediatore-system
 ---
-# The sealed sessions (ADR-0034 decision 2): one Secret per sandbox in the broker's own
-# namespace, created by the API, claimed and rotated by the reconciler and the token
-# endpoint, garbage-collected with the AgentSandbox that owns it when the sandboxes live
-# here too, deleted by the retention sweep otherwise. Namespace-scoped on purpose: the
-# broker reads no Secret elsewhere. A Role cannot name Secrets that do not exist yet, so
-# the namespace is the bound: mediatore-system holds the broker's Secrets and nothing of
-# banlieue's or a tenant's (ADR-0056 decision 1). The rules are pinned by a unit test
-# (the_secrets_role_is_namespaced_and_its_rules_are_pinned).
+# The sealed sessions (ADR-0034 decision 2), the delegations and the workload output
+# (ADR-0045): Secrets made at run time in the store's namespace, created by the API,
+# claimed and rotated by the reconciler and the token endpoint, deleted by the retention
+# sweep (no sandbox lives in this namespace, so none owns them). A Role cannot name
+# Secrets that do not exist yet, so the namespace is the bound: mediatore-store holds the
+# store's Secrets and nothing else, not the broker's keys (ADR-0096 decision 2). The rules
+# are pinned by a unit test (the_secrets_role_is_namespaced_and_its_rules_are_pinned).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: mediatore-sessions
-  namespace: mediatore-system
+  namespace: mediatore-store
 rules:
   - apiGroups: [""]
     resources: ["secrets"]
@@ -132,7 +139,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: mediatore-sessions
-  namespace: mediatore-system
+  namespace: mediatore-store
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
@@ -142,21 +149,27 @@ subjects:
     name: mediatore
     namespace: mediatore-system
 ---
-# The store's namespaced kinds (ADR-0034 decision 3): attested nodes and the policy
-# version floors, read and written in the broker's own namespace only, and the subject blocks
-# (ADR-0099 decision 4), read only: a responder's `mediatore revoke` writes and lifts them with
-# its own grants (deploy/responder), and the broker never writes one. A Role here, not a
-# ClusterRole rule (ADR-0056 open question 5): the grant covers the namespace the code
-# uses and no other.
+# The store's namespaced kinds (ADR-0034 decision 3): attested nodes and the policy version
+# floors, read and written in the store's namespace only (ADR-0096), and the subject blocks
+# (ADR-0099 decision 4), read only: a responder's `mediatore revoke` writes and lifts them
+# with its own grants (deploy/responder), and the broker never writes one. A Role there, not
+# a ClusterRole rule (ADR-0056 open question 5): the grant covers the namespace the code
+# uses and no other. Each kind has the verbs the store calls on it and no more: a node is
+# registered, read, listed, banned by a merge patch and deleted; a floor is read, created
+# and moved by a compare-and-set replace, and is never listed, patched or deleted, so the
+# broker cannot remove the anti-rollback record it keeps.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: mediatore-store
-  namespace: mediatore-system
+  namespace: mediatore-store
 rules:
   - apiGroups: ["mediatore.io"]
-    resources: ["sandboxnodes", "policyfloors"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+    resources: ["sandboxnodes"]
+    verbs: ["get", "list", "create", "patch", "delete"]
+  - apiGroups: ["mediatore.io"]
+    resources: ["policyfloors"]
+    verbs: ["get", "create", "update"]
   - apiGroups: ["mediatore.io"]
     resources: ["subjectblocks"]
     verbs: ["get", "list"]
@@ -165,7 +178,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: mediatore-store
-  namespace: mediatore-system
+  namespace: mediatore-store
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role

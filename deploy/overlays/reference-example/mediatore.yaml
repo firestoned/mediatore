@@ -1,0 +1,91 @@
+# Copyright (c) 2026 Erick Bourgeois, mediatore
+# SPDX-License-Identifier: Apache-2.0
+#
+# The broker's config in the reference posture (kustomization.yaml says what that is).
+# Placeholders throughout: your trust domain, your issuer, your gateways, your OpenBao and
+# notaio's two public keys. docs/design/configuration.md is the reference for each field.
+# The store is the Kubernetes API (ADR-0034): nothing to point at.
+trust_domain: sandbox.home.example
+listen:
+  user: 0.0.0.0:8080
+  sandbox: 0.0.0.0:8443
+spire:
+  workload_api_socket: unix:///run/spire/sockets/spire-agent.sock
+  entries:
+    # The SPIRE Controller Manager's class (the chart's release name plus `-spire`).
+    class_name: spire-server-spire
+# No watcher.x509pop_pools: every pool member attests with its TPM (ADR-0018).
+issuers:
+  - url: https://login.home.example
+    backend: sts
+    client_id: mediatore
+    subject_claim: preferred_username
+    # The subject id is the connector id, a /, then the name (`github/octocat`), so two
+    # connectors behind this issuer never share a person (ADR-0097).
+    subject_qualifier: federated_claims.connector_id
+    required_group: example-org:sandbox-users
+    ca_file: /etc/mediatore-ca/root.pem
+    session: { client_id: mediatore }
+sts:
+  issuer: https://mediatore.home.example
+  kid: reference-1
+  signing_key_file: /etc/mediatore-sts/sts.pem
+# The egress gateways (ADR-0028 decision 6): their sandbox addresses and data-plane port. Every
+# upstream is tunnelled through one of them, the sandbox reaches nothing else, and an audience
+# signed with gateway placement has its credential placed there and never enters the VM
+# (ADR-0040). The registry is an audience of `role: registry` in the bundles (ADR-0063).
+gateways: ["192.0.2.10:8443", "192.0.2.11:8443", "192.0.2.12:8443"]
+gateway_inject_port: 3133
+sandboxes:
+  namespace: sandboxes
+store:
+  # The store's Secrets, SandboxNodes and PolicyFloors in a namespace of their own, apart
+  # from the keys mounted in mediatore-system (ADR-0096; deploy/base ships it).
+  namespace: mediatore-store
+  # Above the claim SVID's 900 s, so the `no_record` tripwire class is judged.
+  retention_secs: 3600
+  # The sealing key stays in OpenBao (ADR-0015): the broker asks transit to seal and open, and
+  # logs in with the projected token deploy/base mounts at /var/run/secrets/openbao.
+  sealing:
+    transit:
+      url: https://openbao.home.example
+      ca_file: /etc/mediatore-ca/root.pem
+      key: mediatore-seal
+      role: mediatore
+policy:
+  # notaio's two public keys, from notaio's release or its OpenBao, never from the cluster.
+  trusted_keys:
+    - { id: "notaio:v1", public_key: "<base64 Ed25519 public key>" }
+    - { id: "notaio-mldsa:v1", algorithm: ml-dsa-65, public_key: "<base64 ML-DSA-65 public key>" }
+  # Both signatures on every bundle (ADR-0085).
+  signatures: hybrid
+  namespaces: [sandboxes]
+  # A bundle's direct egress is served, a claim must be under a bundle that grants what it
+  # asks, and a running claim follows a newer bundle only while it stays inside it.
+  egress: enforce
+  audiences: enforce
+  follow: enforce
+  # Every audience is a signed SandboxAudience (ADR-0055): no audiences[] in this file.
+  audience_definitions:
+    mode: bundles
+    platform_namespace: sandbox-platform
+  # Tripwires on the VM (ADR-0069): a trap the workload takes ends its claim.
+  traps: enforce
+# Tripwires past the jail (ADR-0070): the three classes scoped to a claim end it; every other
+# class records. The deployment's trap catalogue, signed by notaio (ADR-0080), each claim
+# handed its own slice under the slice key.
+tripwires:
+  foreign_route: trip
+  unknown_route: trip
+  audience_outside_rendered: trip
+  catalogue:
+    source: bundle
+    namespace: notaio-system
+    name: deployment
+    slice_key_file: /etc/mediatore-traps/slice.key
+# A workload's output (ADR-0045), sealed per batch by the transit key, bounded per claim and
+# for every claim together.
+logs:
+  enabled: true
+  max_bytes: 1048576
+  max_total_bytes: 268435456
