@@ -99,6 +99,35 @@ jobs:
       - name: Run the front-to-back loop
         run: make e2e
 
+  # The jail's kernel controls on the runner's own kernel (Landlock, the second seccomp
+  # filter, nsjail, a loaded nftables table, the claim's tmpfs, the teardown): every ignored
+  # test of jail_exec_live.rs and of mediatore-guest's net, sandboxfs and supervise modules,
+  # as root inside throwaway network and mount namespaces (`make jail-live-test`). nsjail
+  # is built from the commit image/Dockerfile pins.
+  jail-live:
+    name: 🔒 Jail controls against the kernel
+    if: ${{ inputs.called || github.event.pull_request.user.login != 'dependabot[bot]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (moving ref: re-pin quarterly)
+
+      - name: Cache cargo dependencies
+        uses: firestoned/github-actions/rust/cache-cargo@f52366c4f57f0110012035ac1bcd0bee4075b3e9 # v1.4.0
+        with:
+          key: jail-live
+
+      # nft and nc for the tests; the rest builds nsjail.
+      - name: Install the tests' tools and nsjail's build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nftables netcat-openbsd autoconf bison flex g++ libnl-route-3-dev libprotobuf-dev libtool make pkg-config protobuf-compiler
+
+      - name: Run the jail's live tests as root
+        run: make jail-live-test
+
   # The one compile of the live tiers: dist/mediatore and the testkit's binaries (the e2e
   # image's two and the fixture helpers), musl, release.
   kind-build:
@@ -153,8 +182,10 @@ jobs:
           - shard: gateway
             suites: kind-e2e-gateway
             cargo: false
+          # The audience tier runs the policy tier first (its own recipe), so this shard
+          # covers both and the shards' union is `make kind-e2e`.
           - shard: gateway-policy
-            suites: kind-e2e-gateway-policy
+            suites: kind-e2e-gateway-audience
             cargo: false
     steps:
       - name: Checkout repository

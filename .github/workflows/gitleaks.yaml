@@ -40,3 +40,8 @@ jobs:
 
       - name: Scan the git history for secrets
         run: make gitleaks
+
+      # The configuration itself: a key planted under .cargo/ or a crate's tests/ is found,
+      # committed and staged (the pre-commit hook's mode), so no allowlist hides a path.
+      - name: Prove the configuration allows no path wholesale
+        run: make gitleaks-config-test

@@ -41,6 +41,9 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # A finding fails the job (`--error`); the SARIF is uploaded either way. Excluded: the
+      # SPIRE distribution rendered from its upstream charts for the kind tiers alone
+      # (`make kind-spire-render`), never edited here, whose CSI driver pod is privileged by design.
       - name: Run Semgrep
         run: |
           semgrep scan \
@@ -48,11 +51,13 @@ jobs:
             --config=p/security-audit \
             --config=p/secrets \
             --config=p/owasp-top-ten \
+            --exclude=dev/kind/spire/spire.yaml \
             --sarif --output=semgrep.sarif \
             --metrics=off \
-            --error || true
+            --error
 
       - name: Upload Semgrep SARIF to Code Scanning
+        if: ${{ !cancelled() }}
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: semgrep.sarif

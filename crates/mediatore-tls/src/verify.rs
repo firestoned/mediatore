@@ -269,3 +269,119 @@ impl ServerCertVerifier for SpiffeServerVerifier {
         self.algs.supported_schemes()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use rcgen::{
+        BasicConstraints as Bc, CertificateParams, IsCa, KeyPair, KeyUsagePurpose, SanType,
+    };
+
+    use super::*;
+
+    const NODE: &str = "spiffe://sandbox.test/node/a";
+
+    /// A self-signed certificate with `uris` as its URI SANs and `usages` as its key usage
+    /// (none: no key usage extension). `leaf_spiffe_id` reads the leaf's shape only, the
+    /// chain is the verifier's next step, so no CA is needed here. ML-DSA: the leaf's own
+    /// algorithm plays no part in what is checked.
+    fn leaf(uris: &[&str], usages: &[KeyUsagePurpose], ca: IsCa) -> CertificateDer<'static> {
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("a key");
+        let mut params = CertificateParams::default();
+        params.subject_alt_names = uris
+            .iter()
+            .map(|u| SanType::URI((*u).try_into().expect("an IA5 string")))
+            .collect();
+        params.key_usages = usages.to_vec();
+        params.is_ca = ca;
+        params
+            .self_signed(&key)
+            .expect("a certificate")
+            .der()
+            .clone()
+    }
+
+    fn refusal(der: &CertificateDer<'_>) -> String {
+        match leaf_spiffe_id(der) {
+            Ok(id) => panic!("accepted as {id}"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn an_svid_shaped_leaf_is_read() {
+        let der = leaf(&[NODE], &[KeyUsagePurpose::DigitalSignature], IsCa::NoCa);
+        assert_eq!(leaf_spiffe_id(&der).expect("accepted").to_string(), NODE);
+    }
+
+    #[test]
+    fn key_cert_sign_is_refused() {
+        let der = leaf(
+            &[NODE],
+            &[
+                KeyUsagePurpose::DigitalSignature,
+                KeyUsagePurpose::KeyCertSign,
+            ],
+            IsCa::NoCa,
+        );
+        assert!(refusal(&der).contains("keyCertSign"));
+    }
+
+    #[test]
+    fn crl_sign_is_refused() {
+        let der = leaf(
+            &[NODE],
+            &[KeyUsagePurpose::DigitalSignature, KeyUsagePurpose::CrlSign],
+            IsCa::NoCa,
+        );
+        assert!(refusal(&der).contains("cRLSign"));
+    }
+
+    #[test]
+    fn a_leaf_without_digital_signature_is_refused() {
+        let der = leaf(&[NODE], &[KeyUsagePurpose::KeyEncipherment], IsCa::NoCa);
+        assert!(refusal(&der).contains("digitalSignature"));
+    }
+
+    #[test]
+    fn a_leaf_without_key_usage_is_refused() {
+        let der = leaf(&[NODE], &[], IsCa::NoCa);
+        assert!(refusal(&der).contains("key usage extension is missing"));
+    }
+
+    #[test]
+    fn a_ca_flagged_leaf_is_refused_whatever_its_key_usage() {
+        let der = leaf(
+            &[NODE],
+            &[KeyUsagePurpose::DigitalSignature],
+            IsCa::Ca(Bc::Unconstrained),
+        );
+        assert!(refusal(&der).contains("CA is true"));
+    }
+
+    #[test]
+    fn two_uri_sans_are_refused() {
+        let two_ids = leaf(
+            &[NODE, "spiffe://sandbox.test/node/b"],
+            &[KeyUsagePurpose::DigitalSignature],
+            IsCa::NoCa,
+        );
+        assert!(refusal(&two_ids).contains("SPIFFE ID"));
+        // A second URI of another scheme counts too: an SVID carries exactly one URI SAN.
+        let id_and_url = leaf(
+            &[NODE, "https://sandbox.test/node/a"],
+            &[KeyUsagePurpose::DigitalSignature],
+            IsCa::NoCa,
+        );
+        assert!(refusal(&id_and_url).contains("SPIFFE ID"));
+    }
+
+    #[test]
+    fn an_id_without_a_path_is_refused() {
+        let der = leaf(
+            &["spiffe://sandbox.test"],
+            &[KeyUsagePurpose::DigitalSignature],
+            IsCa::NoCa,
+        );
+        assert!(refusal(&der).contains("no path"));
+    }
+}

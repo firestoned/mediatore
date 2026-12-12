@@ -27,11 +27,11 @@ description = "Private key in Rust code"
 regex = '''(?i)(private[_-]?key|secret[_-]?key)\s*[=:]\s*["']([A-Za-z0-9+/]{40,})["']'''
 tags = ["key", "rust"]
 
+# `.cargo/` is not here: .cargo/audit.toml and .cargo/config.toml are tracked and scanned.
 [[allowlists]]
 description = "Build output and vendored dependencies, never committed"
 paths = [
     '''(^|/)target/''',
-    '''(^|/)\.cargo/''',
     '''(^|/)node_modules/''',
 ]
 
@@ -43,10 +43,6 @@ regexes = [
     '''(?i)^AES-(128|192|256)(-[A-Z0-9]+)*$''',
 ]
 
-[[allowlists]]
-description = "Throwaway private keys of the integration tests and the test kit (openssl genpkey, test material only)"
-targetRules = ["private-key"]
-paths = [
-    '''^crates/[^/]+/tests/''',
-    '''^crates/mediatore-testkit/''',
-]
+# The tests' throwaway private keys are not allowed by path: each committed occurrence is a
+# fingerprint in .gitleaksignore, so a key added to a test file is a finding like any other
+# (`make gitleaks-config-test` proves it).

@@ -48,9 +48,9 @@ ARG SPIRE_AGENT_IMG=ghcr.io/spiffe/spire-agent:1.15.5@sha256:3652c732b0f0d36f4dd
 ARG TPM_PLUGIN_AGENT_IMG=ghcr.io/spiffe/spire-tpm-plugin-tpm-attestor-agent:v1.11.3@sha256:4dba6dc77fcec06b66962b632b6453636d49d51a38946efb0bc6fed29e4b75b1
 ARG TPM_PLUGIN_AGENT_SHA=ffb7e266c7a10a7b1bdb349409d6c2ded8090715770287813055431cb692575c
 # The compile stage's toolchain image (BINARY_FROM=container alone uses it; CI and the
-# release copy dist/mediatore). A moving tag until it carries a digest: pin it here as
-# <tag>@sha256:<digest>, from `crane digest docker.io/library/rust:1-slim`.
-ARG RUST_IMG=rust:1-slim
+# release copy dist/mediatore). Pinned by digest (`make base-pin-check`); Dependabot's
+# docker updates move it, or `crane digest docker.io/library/rust:1-slim` by hand.
+ARG RUST_IMG=rust:1-slim@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578
 
 FROM ${RUST_IMG} AS build-container
 RUN rustup target add x86_64-unknown-linux-musl && apt-get update && apt-get install -y --no-install-recommends musl-tools && rm -rf /var/lib/apt/lists/*

@@ -254,6 +254,12 @@ live!(
     the_jail_cannot_list_the_decoys_through_its_own_proc_net
 );
 live!(
+    /// The VM's `/run` and `/var/run` are not in the jail: neither lists, and a listening unix socket under `/run`
+    /// (where the SPIRE agent's socket is on a pool member) cannot be reached by its path from the jail, though the
+    /// same probe reaches it outside.
+    no_unix_socket_under_run_is_reachable_from_the_jail
+);
+live!(
     /// ADR-0079 decision 2: after a trip under the hold the teardown kills every process of the uid and keeps the
     /// cut as ever, and keeps the claim's tmpfs mounted, read-only and `noexec`, with what the workload wrote.
     teardown_after_a_trip_keeps_the_tmpfs_read_only_under_quarantine
@@ -1245,6 +1251,77 @@ while True:
         drop(loaded);
         let _ = proxy.start_kill();
         supervise::teardown_after(&live.root, &live.user, false).await;
+    }
+
+    pub async fn no_unix_socket_under_run_is_reachable_from_the_jail() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let live = Live::start().await;
+        let nc = Path::new("/usr/bin/nc");
+        assert!(nc.exists(), "nc (with -U) is needed by this test");
+        install(&live.rootfs, nc, true);
+        // A live socket under the VM's /run, open to every uid: only the jail's mount view may keep the workload
+        // from it. Under this namespace's /run, removed at the end.
+        let dir = PathBuf::from(format!(
+            "/run/mediatore-live-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&dir).expect("a directory under /run");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let socket = dir.join("agent.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("a listening socket");
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+        let outside = sh("nc", &["-U", "-z", socket.to_str().expect("a path")]);
+        assert!(
+            outside.status.success(),
+            "the probe does not reach the socket outside the jail, so its refusal inside would prove nothing"
+        );
+        let broker = Arc::new(Broker::default());
+        let (mut loaded, mut proxy) = live.load(None, DeniedSwitches::default(), &broker).await;
+        let script = format!(
+            "for d in /run /var/run; do echo \"list $d: $(/usr/bin/ls -a $d 2>&1 | /usr/bin/tr '\\n' ' ')\"; done; \
+             for s in {socket} /run/spire/sockets/agent.sock /var/run/spire/sockets/agent.sock; do \
+             if [ -e \"$s\" ]; then echo \"present $s\"; fi; \
+             if /usr/bin/nc -U -z \"$s\" </dev/null 2>/dev/null; then echo \"connected $s\"; else echo \"refused $s\"; fi; done; echo done",
+            socket = socket.display()
+        );
+        let (outcome, lines) = live.jail(&mut loaded, &mut proxy, &script).await;
+        for line in &lines {
+            println!("LIVE jail: {line}");
+        }
+        assert!(matches!(outcome, Outcome::WorkloadDone { status, .. } if status.success()));
+        assert!(
+            lines.iter().any(|l| l == "done"),
+            "the probe did not finish"
+        );
+        for d in ["/run", "/var/run"] {
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.starts_with(&format!("list {d}:")) && l.contains("No such file")),
+                "the jail lists {d}"
+            );
+        }
+        assert!(
+            !lines.iter().any(|l| l.starts_with("present ")),
+            "a socket path under /run exists in the jail"
+        );
+        assert!(
+            !lines.iter().any(|l| l.starts_with("connected ")),
+            "the jail reached a unix socket under /run"
+        );
+        assert_eq!(
+            lines.iter().filter(|l| l.starts_with("refused ")).count(),
+            3,
+            "every socket path was tried"
+        );
+        println!(
+            "LIVE no_unix_socket_under_run_is_reachable_from_the_jail: /run and /var/run absent, no socket under them reached"
+        );
+        drop(loaded);
+        let _ = proxy.start_kill();
+        supervise::teardown_after(&live.root, &live.user, false).await;
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     pub async fn the_jail_cannot_list_the_decoys_through_its_own_proc_net() {
