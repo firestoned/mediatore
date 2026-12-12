@@ -742,6 +742,7 @@ mod tests {
             provider: None,
             banned: false,
             registered_at: at(0),
+            username_hash_len: None,
         }
     }
 

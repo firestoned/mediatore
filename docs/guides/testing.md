@@ -306,8 +306,11 @@ fails, a bind fails, and a run with no port is refused with exit 125. The same r
 the seccomp layer (more details [here](../adr/0051-socket-families-and-io-uring-denied-to-the-workload-by-seccomp.md)):
 `AF_VSOCK`, `AF_NETLINK` and `AF_PACKET` fail with `EAFNOSUPPORT`, a UDP or raw inet socket and
 `io_uring_setup` fail with `EPERM`, a non-blocking inet stream socket and `AF_UNIX` work, and a
-forked child keeps the filter. On a pool member the same layer shows in the guest's journal as
-`seccomp_filters=2` on the jail's `confinement applied; exec` line. The policy itself is pinned on every platform by
+forked child keeps the filter. `add_key`, `request_key` and `keyctl` fail with `EPERM`, an x32
+call fails with the filter's `EPERM` rather than the kernel's `ENOSYS`, and a connect to an
+abstract unix socket outside the jail fails with `EPERM` (Landlock's scope, ABI V6). On a pool
+member the same layer shows in the guest's journal as `seccomp_filters=3` (two off `x86_64`)
+and `landlock_abi=V6` on the jail's `confinement applied; exec` line. The policy itself is pinned on every platform by
 `crates/mediatore-guest/src/seccomp.rs`. It needs Linux with
 Landlock (6.7 or later for the ports; Debian 13 is 6.12) and `python3`, and it fails
 rather than skips anywhere else:

@@ -89,7 +89,17 @@ impl Reconciler {
     /// and nothing is written; otherwise the entry id and the node are set, and the deadline
     /// only if none is set. A claim released (or gone) under the bind gets the entry it has
     /// just been given retracted before this returns, and the bind is an error.
-    pub async fn bind(&self, claim_uid: Uuid, node: &NodeIdentity) -> anyhow::Result<()> {
+    ///
+    /// The entry selects the subject's sandbox user at the width the node's guest declared
+    /// when it registered (`username_hash_len`, ADR-0101 decision 3): the 96-bit name for a
+    /// guest that declared it, the 48-bit one for a guest that predates the declaration and
+    /// can create no other. A width this release does not take binds nothing.
+    pub async fn bind(
+        &self,
+        claim_uid: Uuid,
+        node: &NodeIdentity,
+        username_hash_len: Option<u8>,
+    ) -> anyhow::Result<()> {
         let rec = self.store.get_claim(claim_uid).await?;
         if rec.entry_id.is_some() {
             return Ok(()); // idempotent on restart
@@ -97,7 +107,14 @@ impl Reconciler {
         if rec.revoked_at.is_some() {
             anyhow::bail!("claim {claim_uid} is released; no entry is declared for it");
         }
-        let user = rec.subject.sandbox_username();
+        let user = mediatore_proto::username_hash_len(username_hash_len)
+            .and_then(|len| rec.subject.sandbox_username_of_width(len))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "node {} declared a sandbox username width this release does not take; no entry is declared for claim {claim_uid} (ADR-0101)",
+                    node.key
+                )
+            })?;
         // The SVID never outlives the claim (ADR-0027 decision 7): the clock starts now.
         let claim_ttl = std::time::Duration::from_secs(u64::from(rec.ttl_seconds));
         let entry = self
@@ -330,7 +347,7 @@ mod tests {
         let (r, entries, store) = reconciler();
         let uid = Uuid::new_v4();
         store.put_claim(record(uid)).await.unwrap();
-        r.bind(uid, &node()).await.unwrap();
+        r.bind(uid, &node(), WIDE).await.unwrap();
         let rec = store.get_claim(uid).await.unwrap();
         assert_eq!(
             rec.entry_id.as_deref(),
@@ -343,8 +360,99 @@ mod tests {
         assert!(rec.expires_at.is_some());
         assert_eq!(entries.names(), vec![claim_entry_name(uid)]);
         // Idempotent: a second bind declares nothing new.
-        r.bind(uid, &node()).await.unwrap();
+        r.bind(uid, &node(), WIDE).await.unwrap();
         assert_eq!(entries.names().len(), 1);
+    }
+
+    /// The width a node of this release declares (ADR-0101).
+    const WIDE: Option<u8> = Some(mediatore_proto::USERNAME_HASH_LEN_DECLARED);
+
+    /// Entries that remember the user each claim entry selects.
+    #[derive(Default)]
+    struct Users {
+        inner: MemoryEntries,
+        users: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl EntryManager for Users {
+        async fn ensure_node_entry(
+            &self,
+            attestation: &NodeAttestation,
+        ) -> Result<String, SpireError> {
+            self.inner.ensure_node_entry(attestation).await
+        }
+
+        async fn create_claim_entry(
+            &self,
+            node: &NodeIdentity,
+            claim_uid: Uuid,
+            unix_user: &str,
+            claim_ttl: std::time::Duration,
+        ) -> Result<String, SpireError> {
+            self.users.lock().unwrap().push(unix_user.to_owned());
+            self.inner
+                .create_claim_entry(node, claim_uid, unix_user, claim_ttl)
+                .await
+        }
+
+        async fn delete_entry(&self, name: &str) -> Result<(), SpireError> {
+            self.inner.delete_entry(name).await
+        }
+
+        async fn list_entries(&self) -> Result<Vec<EntryRef>, SpireError> {
+            self.inner.list_entries().await
+        }
+    }
+
+    /// The user the entry of a claim bound on a node that declared `declared` selects, or the
+    /// bind's error.
+    async fn selected_user(declared: Option<u8>) -> Result<String, String> {
+        let users = Arc::new(Users {
+            inner: MemoryEntries::in_trust_domain("sandbox.test"),
+            users: std::sync::Mutex::default(),
+        });
+        let store = MemoryStore::shared();
+        let r = Reconciler {
+            store: store.clone(),
+            spire: users.clone(),
+            naming: naming(),
+        };
+        let uid = Uuid::new_v4();
+        store.put_claim(record(uid)).await.unwrap();
+        r.bind(uid, &node(), declared)
+            .await
+            .map_err(|e| e.to_string())?;
+        let got = users.users.lock().unwrap().clone();
+        assert_eq!(got.len(), 1, "one entry per bind");
+        Ok(got[0].clone())
+    }
+
+    #[tokio::test]
+    async fn a_node_that_declared_the_wide_name_gets_an_entry_selecting_it() {
+        let user = selected_user(WIDE).await.unwrap();
+        assert_eq!(user, record(Uuid::nil()).subject.sandbox_username());
+        assert_eq!(user.len(), 27);
+    }
+
+    #[tokio::test]
+    async fn a_node_that_declared_nothing_gets_the_legacy_name_its_guest_creates() {
+        let user = selected_user(None).await.unwrap();
+        assert_eq!(user.len(), 15);
+        assert!(
+            record(Uuid::nil())
+                .subject
+                .sandbox_username()
+                .starts_with(&user)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_width_this_release_does_not_take_binds_nothing() {
+        for declared in [Some(12), Some(16), Some(0)] {
+            let err = selected_user(declared).await.unwrap_err();
+            assert!(err.contains("ADR-0101"), "{err}");
+        }
     }
 
     /// What lands on the record while `create_claim_entry` is in flight, which is between a
@@ -432,7 +540,7 @@ mod tests {
         let uid = Uuid::new_v4();
         store.put_claim(record(uid)).await.unwrap();
         assert!(
-            r.bind(uid, &node()).await.is_err(),
+            r.bind(uid, &node(), WIDE).await.is_err(),
             "a bind that lost to a release is an error"
         );
         assert!(
@@ -444,7 +552,7 @@ mod tests {
         assert!(unbound, "nothing of the bind is on the record");
         assert!(rec.revoked_at.is_some(), "and the release stands");
         // A bind of a claim already released declares nothing at all.
-        assert!(r.bind(uid, &node()).await.is_err());
+        assert!(r.bind(uid, &node(), WIDE).await.is_err());
         assert!(entries.names().is_empty(), "no entry for a released claim");
     }
 
@@ -457,7 +565,7 @@ mod tests {
         let (r, entries, store) = interleaved(Meanwhile::Deadline(deadline));
         let uid = Uuid::new_v4();
         store.put_claim(record(uid)).await.unwrap();
-        r.bind(uid, &node()).await.unwrap();
+        r.bind(uid, &node(), WIDE).await.unwrap();
         let rec = store.get_claim(uid).await.unwrap();
         let bound = rec.entry_id.as_deref() == Some(claim_entry_name(uid).as_str())
             && rec.node_id.is_some();
@@ -466,7 +574,7 @@ mod tests {
         assert_eq!(entries.names().len(), 1);
         // A second bind finds the entry id and writes nothing.
         let before = rec.version;
-        r.bind(uid, &node()).await.unwrap();
+        r.bind(uid, &node(), WIDE).await.unwrap();
         assert_eq!(entries.names().len(), 1, "bound once");
         let again = store.get_claim(uid).await.unwrap();
         assert!(
@@ -496,7 +604,7 @@ mod tests {
                 "spiffe://sandbox.test/spire/agent/x509pop/hv-02/vm-1",
             ),
         ] {
-            assert!(r.bind(uid, &bad).await.is_err());
+            assert!(r.bind(uid, &bad, WIDE).await.is_err());
             let rec = store.get_claim(uid).await.unwrap();
             assert!(rec.entry_id.is_none() && rec.node_id.is_none());
             assert_eq!(entries.names(), Vec::<String>::new());
@@ -511,7 +619,7 @@ mod tests {
         let uid = Uuid::new_v4();
         store.put_claim(record(uid)).await.unwrap();
         let node = x509pop_node();
-        r.bind(uid, &node).await.unwrap();
+        r.bind(uid, &node, WIDE).await.unwrap();
         let agent = "spiffe://sandbox.test/spire/agent/x509pop/hv-01/vm-1";
         let rec = store.get_claim(uid).await.unwrap();
         assert_eq!(rec.node_id.as_deref(), Some(agent));
@@ -534,7 +642,7 @@ mod tests {
         let (r, entries, store) = reconciler();
         let uid = Uuid::new_v4();
         store.put_claim(record(uid)).await.unwrap();
-        r.bind(uid, &node()).await.unwrap();
+        r.bind(uid, &node(), WIDE).await.unwrap();
         r.release(uid, Release::new("deleted", "subject"))
             .await
             .unwrap();
@@ -556,7 +664,7 @@ mod tests {
         let (r, entries, store) = reconciler();
         let uid = Uuid::new_v4();
         store.put_claim(record(uid)).await.unwrap();
-        r.bind(uid, &node()).await.unwrap();
+        r.bind(uid, &node(), WIDE).await.unwrap();
         entries.refuse_deletes_with(Some("clusterstaticentries: forbidden"));
         assert!(
             r.release(uid, Release::new("deleted", "subject"))
@@ -592,7 +700,7 @@ mod tests {
         let (r, _entries, store) = reconciler();
         let uid = Uuid::new_v4();
         store.put_claim(record(uid)).await.unwrap();
-        r.bind(uid, &node()).await.unwrap();
+        r.bind(uid, &node(), WIDE).await.unwrap();
         for _ in 0..3 {
             r.release(uid, Release::new("deleted", "subject"))
                 .await
@@ -612,8 +720,8 @@ mod tests {
         let unknown = Uuid::new_v4();
         store.put_claim(record(live)).await.unwrap();
         store.put_claim(record(revoked)).await.unwrap();
-        r.bind(live, &node()).await.unwrap();
-        r.bind(revoked, &node()).await.unwrap();
+        r.bind(live, &node(), WIDE).await.unwrap();
+        r.bind(revoked, &node(), WIDE).await.unwrap();
         store.revoke_claim(revoked, Timestamp::now()).await.unwrap();
         // An entry declared by a previous broker instance for a claim this store never saw.
         entries

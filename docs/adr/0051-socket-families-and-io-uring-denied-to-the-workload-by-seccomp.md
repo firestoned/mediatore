@@ -3,7 +3,7 @@
 
 # ADR-0051: Socket families and io_uring denied to the workload by a seccomp filter
 
-**Status:** Accepted, implemented 2026-11-19, released in v0.4.0 · **Date:** 2026-11-18
+**Status:** Accepted, implemented 2026-11-19, released in v0.4.0 · **Date:** 2026-11-18 · **Amended:** 2026-12-11 (decision 2: the kernel keyring calls and the x32 entry point)
 
 Roadmap 06, the confinement item. Adds a third layer inside the jail of
 [ADR-0020](0020-jail-network-nftables-keyed-by-sandbox-uid.md) (nftables keyed by uid) and
@@ -91,6 +91,15 @@ the image runs.
      `SOCK_NONBLOCK | SOCK_CLOEXEC` masking and stricter: every value but `SOCK_STREAM`
      is refused. A process of another ABI (the 32-bit compat entry) is refused by the
      filter's architecture check.
+   - *Amended 2026-12-11:* `add_key`, `request_key` and `keyctl` join the `EPERM` list.
+     Nothing else refuses them: a key linked to the sandbox uid's user keyring outlives the
+     jail, the claim and `userdel`, and the next user given the same uid finds it. And a
+     third filter, first, refuses every x32 call (`x86_64` architecture, number at or above
+     `0x40000000`) with `EPERM`: an x32 call carries the `x86_64` architecture, so the
+     check above passes it, and its numbers match no rule. Debian's kernel is built with
+     x32 off, so this matters on a kernel booted with `syscall.x32=y`; the image check
+     asserts the image's command line does not. The egress proxy's family filter gets the
+     x32 filter too. `seccomp_filters` is 3 on `x86_64`.
    - Anything else is allowed (`DEFAULT ALLOW`). This is deliberate: a default-deny
      policy needs a syscall table per runtime and image, which [the jail sandboxing](0024-landlock-inside-the-jail.md) refused.
 

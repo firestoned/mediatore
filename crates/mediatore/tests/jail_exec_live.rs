@@ -109,6 +109,28 @@ def proto(domain, protocol):
 refused(proto(socket.AF_INET, 262), errno.EPERM, 27)
 refused(proto(socket.AF_INET6, 262), errno.EPERM, 28)
 ok(proto(socket.AF_INET, socket.IPPROTO_TCP), 29)
+def call(nr, *args):
+    def f():
+        if libc.syscall(nr, *args) == -1:
+            raise OSError(ctypes.get_errno(), f"syscall {nr}")
+    return f
+# x86_64 numbers: add_key 248, request_key 249, keyctl 250 (KEYCTL_GET_KEYRING_ID 0 of
+# KEY_SPEC_USER_KEYRING -4, which creates the keyring when it is missing).
+refused(call(248, b"user", b"probe", b"x", 1, -4), errno.EPERM, 30)
+refused(call(249, b"user", b"probe", None, -4), errno.EPERM, 31)
+refused(call(250, 0, -4, 1), errno.EPERM, 32)
+# getpid on the x32 ABI (0x40000000 | 39), in a child: the filter's EPERM, never the kernel's
+# ENOSYS. Under the guest's unit (SystemCallArchitectures=native) systemd's own filter kills
+# the caller with SIGSYS first, which is a refusal too.
+pid = os.fork()
+if pid == 0:
+    os._exit(0 if errno_of(call(0x40000000 | 39)) == errno.EPERM else 1)
+_, st = os.waitpid(pid, 0)
+if st != 0 and not (os.WIFSIGNALED(st) and os.WTERMSIG(st) == 31):
+    print(f"step 33: an x32 call was not refused: status {st}", file=sys.stderr); sys.exit(33)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+refused(lambda: s.connect(os.environ["ABSTRACT"].encode().replace(b"@", b"\0", 1)), errno.EPERM, 34)
+s.close()
 pid = os.fork()
 if pid == 0:
     os._exit(0 if errno_of(sock(socket.AF_VSOCK, socket.SOCK_STREAM)) == errno.EAFNOSUPPORT else 1)
@@ -131,6 +153,15 @@ sys.exit(0)
         let b = TcpListener::bind("127.0.0.1:0").unwrap();
         let port_a = a.local_addr().unwrap().port();
         let port_b = b.local_addr().unwrap().port();
+        // An abstract listener outside the confinement: Landlock's scope (ABI V6) refuses the
+        // connect, which no path or port rule names.
+        let abstract_name = format!("mediatore-live-{}", std::process::id());
+        let abstract_listener = {
+            use std::os::linux::net::SocketAddrExt as _;
+            let addr = std::os::unix::net::SocketAddr::from_abstract_name(abstract_name.as_bytes())
+                .unwrap();
+            std::os::unix::net::UnixListener::bind_addr(&addr).unwrap()
+        };
 
         let status = Command::new(bin)
             .args(["jail-exec", "--writable"])
@@ -148,6 +179,7 @@ sys.exit(0)
             .env("DENIED", &denied)
             .env("PORT_A", port_a.to_string())
             .env("PORT_B", port_b.to_string())
+            .env("ABSTRACT", format!("@{abstract_name}"))
             .status()
             .expect("spawn mediatore jail-exec");
         let code = status.code();
@@ -157,7 +189,8 @@ sys.exit(0)
             "the probe failed at the step its exit code names (10 write allowed, 11 write denied, \
              12 connect allowed, 13 connect denied, 14 bind, 15 read, 16 to 18 families, 19 to 21 non-stream \
              inet sockets, 22 io_uring, 23 to 25 allowed sockets, 26 child inheritance, 27 and 28 an \
-             MPTCP socket, 29 an explicit TCP one); 125 means confinement refused"
+             MPTCP socket, 29 an explicit TCP one, 30 to 32 the kernel keyring, 33 an x32 call, 34 an \
+             abstract socket outside the jail); 125 means confinement refused"
         );
 
         let refused = Command::new(bin)
@@ -169,7 +202,7 @@ sys.exit(0)
             Some(125),
             "ADR-0024 decision 4: no port, refused with 125, nothing run"
         );
-        drop((a, b));
+        drop((a, b, abstract_listener));
     }
 }
 

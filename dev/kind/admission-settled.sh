@@ -26,7 +26,7 @@ metadata:
 spec:
   spiffeID: spiffe://$TD/banlieue/claim/00000000-0000-4000-8000-000000000000
   parentID: spiffe://$TD/spire/agent/tpm/$ZEROS
-  selectors: ["unix:user:sb-000000000000"]
+  selectors: ["unix:user:sb-000000000000000000000000"]
   className: spire-server-spire
 YAML
 }

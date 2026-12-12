@@ -903,6 +903,7 @@ pub(crate) mod tests {
                 provider: None,
                 banned: false,
                 registered_at: Timestamp::now(),
+                username_hash_len: None,
             })
             .await
             .unwrap();

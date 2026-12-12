@@ -1,0 +1,15 @@
+# Copyright (c) 2026 Erick Bourgeois, mediatore
+# SPDX-License-Identifier: Apache-2.0
+#
+# In place of the Kairos base's /system/oem/25_autologin.yaml (Kairos v3.7.2), whose stage
+# logged root in on ttyS0 and tty1 with no password whenever the image booted live (the
+# install from the CD), so anyone on the host's console had root in the member during its
+# install. No console logs anyone in, in any mode. The drop-ins upstream's stage wrote are
+# removed in case a persistent /etc kept one.
+name: "No autologin"
+stages:
+  initramfs:
+    - name: "No autologin on the serial console or tty1"
+      only_service_manager: "systemd"
+      commands:
+        - rm -f /etc/systemd/system/serial-getty@ttyS0.service.d/override.conf /etc/systemd/system/getty@tty1.service.d/override.conf

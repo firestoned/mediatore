@@ -280,6 +280,7 @@ nav:
       - "ADR-0098: A long-lived credential reaches a pool VM only when the operator says so": adr/0098-a-long-lived-credential-reaches-a-pool-vm-only-when-the-operator-says-so.md
       - "ADR-0099: Cutting a running claim without waiting for its deadline": adr/0099-cutting-a-running-claim-without-waiting-for-its-deadline.md
       - "ADR-0100: Bounds on what one caller can make the broker do": adr/0100-bounds-on-what-one-caller-can-make-the-broker-do.md
+      - "ADR-0101: The sandbox username carries 96 bits of the subject hash": adr/0101-the-sandbox-username-carries-96-bits-of-the-subject-hash.md
       - "ADR-0102: A released claim's established tunnels are ended at the gateway": adr/0102-a-released-claims-established-tunnels-are-ended-at-the-gateway.md
       - "ADR-0103: Each gateway's authorizer has an identity of its own": adr/0103-each-gateways-authorizer-has-an-identity-of-its-own.md
   - Security:

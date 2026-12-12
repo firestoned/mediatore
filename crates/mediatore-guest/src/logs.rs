@@ -501,10 +501,11 @@ fn incomplete_utf8_suffix(bytes: &[u8]) -> usize {
     0
 }
 
-/// Whether `c` is written out as an escape: every C0 control but tab, DEL, and the C1 range
-/// (U+0080 to U+009F). That is Unicode's `Cc` category less the tab.
+/// Whether `c` is written out as an escape: every control but the tab, the line and
+/// paragraph separators, and the format characters that reorder or hide text
+/// ([`mediatore_proto::output::is_escaped`], the predicate the CLI applies too).
 fn is_neutralised(c: char) -> bool {
-    c != '\t' && c.is_control()
+    mediatore_proto::output::is_escaped(c)
 }
 
 /// `line` with every control character but the tab replaced by its visible spelling: `\x1b`

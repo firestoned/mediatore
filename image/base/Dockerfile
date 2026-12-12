@@ -34,5 +34,11 @@ RUN apt-get update \
 # resolvers, which resolved imported as global servers and a process reading the file asked
 # directly. COPY, not RUN: a build mounts its own /etc/resolv.conf over the image's during RUN.
 COPY image/base/resolved/60-mediatore.conf /usr/lib/systemd/resolved.conf.d/60-mediatore.conf
+
+# No console login without a password, in any mode: two of the Kairos base's stages, in
+# their own place. Booted live (the install from the CD) the base logged root in on ttyS0
+# and tty1 and gave the user kairos a published password with passwordless sudo; the
+# replacements keep everything else of the accounting stage and log nobody in.
+COPY image/base/oem/10_accounting.yaml image/base/oem/25_autologin.yaml /system/oem/
 COPY image/base/resolv.conf /etc/resolv.conf
 RUN test "$(systemctl is-enabled systemd-resolved.service)" = enabled

@@ -349,10 +349,12 @@ pub fn validate_node_key(key: &str) -> Result<(), SpireError> {
     }
 }
 
-/// Refuse a user that is not `sb-` plus 12 lowercase hex (ADR-0004), as admission would.
+/// Refuse a user that is not `sb-` plus 24 lowercase hex (ADR-0101), or 12 (ADR-0004, the
+/// legacy width accepted for one release), as admission would.
 pub fn validate_unix_user(user: &str) -> Result<(), SpireError> {
     let ok = user.strip_prefix("sb-").is_some_and(|h| {
-        h.len() == 12
+        (h.len() == mediatore_proto::USERNAME_HASH_LEN
+            || h.len() == mediatore_proto::LEGACY_USERNAME_HASH_LEN)
             && h.bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
     });
@@ -360,7 +362,7 @@ pub fn validate_unix_user(user: &str) -> Result<(), SpireError> {
         Ok(())
     } else {
         Err(SpireError::Invalid(
-            "unix user must be sb- followed by 12 lowercase hex characters".into(),
+            "unix user must be sb- followed by 24 (or, for one release, 12) lowercase hex characters".into(),
         ))
     }
 }
@@ -809,6 +811,11 @@ mod tests {
         assert!(validate_unix_user("sb-0123456789AB").is_err());
         assert!(validate_unix_user("root").is_err());
         assert!(validate_unix_user("sb-0123").is_err());
+        // ADR-0101: the 24-character name, and the 12-character one for this release only.
+        assert!(validate_unix_user("sb-0123456789abcdef01234567").is_ok());
+        assert!(validate_unix_user("sb-0123456789abcdef").is_err());
+        assert!(validate_unix_user("sb-0123456789abcdef012345678").is_err());
+        assert!(validate_unix_user("sb-0123456789ABCDEF01234567").is_err());
     }
 
     fn naming() -> Naming {

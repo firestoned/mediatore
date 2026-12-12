@@ -1716,7 +1716,11 @@ async fn dev_claim(
     // node is "Ready pool member"; binding is immediate.
     if let Some(node) = free_node(st).await? {
         reconciler(st)
-            .bind(uid, &NodeIdentity::stored(&node.ek_hash, &node.node_id))
+            .bind(
+                uid,
+                &NodeIdentity::stored(&node.ek_hash, &node.node_id),
+                node.username_hash_len,
+            )
             .await
             .map_err(|e| ApiError::internal(e.to_string()))?;
     }
@@ -2884,6 +2888,18 @@ async fn register_node(
             "peer {peer} may not register {expected}"
         )));
     }
+    // The sandbox username width the guest says it creates (ADR-0101 decision 3): the 96-bit
+    // name, or nothing from a guest that predates the declaration. Anything else would bind
+    // claims to entries no process of the node matches.
+    if mediatore_proto::username_hash_len(reg.username_hash_len).is_none() {
+        return Err(ApiError::bad_request(
+            error_code::INVALID_USERNAME_HASH_LEN,
+            format!(
+                "username_hash_len must be {} or absent",
+                mediatore_proto::USERNAME_HASH_LEN
+            ),
+        ));
+    }
     // A key already registered under another agent ID (first presented under the other
     // attestor): answering 200 with the ID derived here would tell the guest something the
     // record does not say, and its claims would be parented to the stored one. Refused, and
@@ -2914,13 +2930,28 @@ async fn register_node(
             provider: reg.provider,
             banned: false,
             registered_at: Timestamp::now(),
+            username_hash_len: reg.username_hash_len,
         })
         .await
         .map_err(|e| match e {
             StoreError::Conflict(d) => ApiError::new(StatusCode::CONFLICT, "duplicate_ek", Some(d)),
             other => ApiError::internal(other.to_string()),
         })?;
-    tracing::info!(node_key = %node.key, agent_id = %node.agent_id, dmi = %reg.dmi_uuid, "node registered");
+    // The first record stands (a reboot changes nothing), its width included: what the
+    // node's entries select and GET /v1/me names is the stored width, not this request's.
+    let username_hash_len = st
+        .store
+        .get_node(&node.key)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .username_hash_len;
+    tracing::info!(node_key = %node.key, agent_id = %node.agent_id, dmi = %reg.dmi_uuid, ?username_hash_len, "node registered");
+    if username_hash_len.is_none() {
+        tracing::warn!(
+            node_key = %node.key,
+            "node registered by a guest that declares no sandbox username width: its claims select the 48-bit name until the pool member is replaced with a current image; the next release refuses it (ADR-0101)"
+        );
+    }
 
     // Dev binder, other direction: a pending claim may have been waiting for a node.
     if st.dev_mode
@@ -2930,7 +2961,9 @@ async fn register_node(
             .iter()
             .filter(|c| c.entry_id.is_none() && c.revoked_at.is_none())
             .min_by_key(|c| c.created_at)
-        && let Err(e) = reconciler(&st).bind(pending.uid, &node).await
+        && let Err(e) = reconciler(&st)
+            .bind(pending.uid, &node, username_hash_len)
+            .await
     {
         tracing::warn!(uid = %pending.uid, error = %e, "dev bind on registration failed");
     }
@@ -3451,6 +3484,16 @@ async fn me_answer(
     let expires_at = rec
         .expires_at
         .ok_or_else(|| ApiError::internal("bound claim has no deadline".to_owned()))?;
+    // The user the claim entry selects, from the same record the bind read (ADR-0101
+    // decision 3). A width no registration could have stored is refused, never guessed.
+    let sandbox_user = mediatore_proto::username_hash_len(node.username_hash_len)
+        .and_then(|len| rec.subject.sandbox_username_of_width(len))
+        .ok_or_else(|| {
+            ApiError::internal(format!(
+                "node {} holds a sandbox username width this release does not take (ADR-0101)",
+                node.ek_hash
+            ))
+        })?;
     let rendering = rec.rendered.is_none();
     follow::gate(&st, &rec, rendering).await?;
     let (egress, every_route) = handed(&st, &rec);
@@ -3481,6 +3524,7 @@ async fn me_answer(
         routes,
         registry_credential,
         gateways: st.gateways.clone(),
+        sandbox_user: Some(sandbox_user),
     })
 }
 
@@ -6094,6 +6138,7 @@ mod tests {
                 provider: None,
                 banned: false,
                 registered_at: Timestamp::now(),
+                username_hash_len: None,
             })
             .await
             .unwrap();
@@ -6858,6 +6903,7 @@ mod tests {
                 provider: None,
                 banned: false,
                 registered_at: Timestamp::now(),
+                username_hash_len: None,
             })
             .await
             .unwrap();
@@ -7029,6 +7075,7 @@ mod tests {
                 provider: None,
                 banned: false,
                 registered_at: Timestamp::now(),
+                username_hash_len: None,
             })
             .await
             .unwrap();
@@ -7347,6 +7394,7 @@ mod tests {
                 provider: None,
                 banned: false,
                 registered_at: Timestamp::now(),
+                username_hash_len: None,
             })
             .await
             .unwrap();
@@ -7411,6 +7459,7 @@ mod tests {
                 provider: None,
                 banned: false,
                 registered_at: Timestamp::now(),
+                username_hash_len: None,
             })
             .await
             .unwrap();
@@ -8904,6 +8953,7 @@ mod tests {
                 provider: None,
                 banned: false,
                 registered_at: Timestamp::now(),
+                username_hash_len: None,
             })
             .await
             .unwrap();
@@ -10266,6 +10316,7 @@ mod tests {
                 provider: None,
                 banned: false,
                 registered_at: Timestamp::now(),
+                username_hash_len: None,
             })
             .await
             .unwrap();
@@ -10286,6 +10337,7 @@ mod tests {
                 provider: None,
                 banned: false,
                 registered_at: Timestamp::now(),
+                username_hash_len: None,
             })
             .await
             .unwrap();
@@ -10651,6 +10703,7 @@ mod tests {
                 provider: None,
                 banned: false,
                 registered_at: Timestamp::now(),
+                username_hash_len: None,
             })
             .await
             .unwrap();
@@ -11172,6 +11225,7 @@ mod tests {
                     provider: None,
                     banned: false,
                     registered_at: Timestamp::now(),
+                    username_hash_len: None,
                 })
                 .await
                 .unwrap();
@@ -11305,6 +11359,7 @@ mod tests {
                     provider: None,
                     banned: false,
                     registered_at: Timestamp::now(),
+                    username_hash_len: None,
                 })
                 .await
                 .unwrap();
@@ -11703,6 +11758,7 @@ mod tests {
                     provider: None,
                     banned: false,
                     registered_at: Timestamp::now(),
+                    username_hash_len: None,
                 })
                 .await
                 .unwrap();
@@ -11914,6 +11970,7 @@ mod tests {
                 provider: None,
                 banned: false,
                 registered_at: Timestamp::now(),
+                username_hash_len: None,
             })
             .await
             .unwrap();

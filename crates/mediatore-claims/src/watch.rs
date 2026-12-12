@@ -627,8 +627,9 @@ impl From<anyhow::Error> for WatchError {
 /// Where a `Bound` claim stands with respect to a node.
 #[derive(Debug, PartialEq, Eq)]
 enum Resolution {
-    /// A registered, unbanned node: its key and its stored agent ID.
-    Node(NodeIdentity),
+    /// A registered, unbanned node: its key and its stored agent ID, and the sandbox
+    /// username width its guest declared (ADR-0101).
+    Node(NodeIdentity, Option<u8>),
     /// Not resolvable yet; may become so (no certificate, node not registered).
     NotYet(String),
     /// Never resolvable: fail now.
@@ -827,8 +828,8 @@ impl Watcher {
                 Ok(Action::await_change())
             }
             Intent::Bind => match self.resolve(claim).await? {
-                Resolution::Node(node) => {
-                    self.reconciler.bind(uid, &node).await?;
+                Resolution::Node(node, username_hash_len) => {
+                    self.reconciler.bind(uid, &node, username_hash_len).await?;
                     self.forget(uid);
                     Ok(Action::await_change())
                 }
@@ -883,10 +884,10 @@ impl Watcher {
             Ok(node) if node.node_id != agent_id => Ok(Resolution::Refused(format!(
                 "node {key} is registered under another agent ID than its machine attests as"
             ))),
-            Ok(node) => Ok(Resolution::Node(NodeIdentity::stored(
-                &node.ek_hash,
-                &node.node_id,
-            ))),
+            Ok(node) => Ok(Resolution::Node(
+                NodeIdentity::stored(&node.ek_hash, &node.node_id),
+                node.username_hash_len,
+            )),
             Err(StoreError::NotFound(_)) => Ok(Resolution::NotYet(match attestation {
                 NodeAttestation::Tpm { .. } => "no node registered for the claim's EK".into(),
                 NodeAttestation::X509pop { .. } => {

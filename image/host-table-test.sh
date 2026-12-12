@@ -159,6 +159,9 @@ printf '198.51.100.1\n' > "$d/noport"; refuse "a gateway without a port" "$d/nop
 printf '# nothing\n' > "$d/empty"; refuse "an empty gateway list" "$d/empty" "$d/registries" "$d/env" "$d/agent.conf"
 refuse "no gateway list at all (a direct pool loads no host table)" "$d/absent" "$d/registries" "$d/env" "$d/agent.conf"
 printf 'MEDIATORE_URL=https://mediatore.home.example\n' > "$d/env-name"; refuse "a broker given by name" "$d/gateways" "$d/registries" "$d/env-name" "$d/agent.conf"
+for bad in 'http://198.51.100.1:3130' 'http://198.51.100.1' '198.51.100.1:3130'; do
+  printf 'MEDIATORE_URL=%s\n' "$bad" > "$d/env-plain"; refuse "a broker at $bad (no port 80, no plain leg)" "$d/gateways" "$d/registries" "$d/env-plain" "$d/agent.conf"
+done
 printf 'agent {\n  server_address = "spire.home.example"\n  server_port = "8081"\n}\n' > "$d/agent-name"; refuse "a SPIRE server given by name" "$d/gateways" "$d/registries" "$d/env" "$d/agent-name"
 printf 'MEDIATORE_URL=https://198.51.100.1:3130\nSPIRE_BUNDLE_HOST=spire.home.example\nSPIRE_BUNDLE_PORT=3131\nSPIRE_BUNDLE_GATEWAY=gateway-1.home.example\n' > "$d/env-bgname"; refuse "a bundle gateway given by name" "$d/gateways" "$d/registries" "$d/env-bgname" "$d/agent.conf"
 printf 'MEDIATORE_URL=https://198.51.100.1:3130\nSPIRE_BUNDLE_HOST=spire.home.example\nSPIRE_BUNDLE_GATEWAY=198.51.100.1\n' > "$d/env-bgport"; refuse "a bundle gateway without a bundle port" "$d/gateways" "$d/registries" "$d/env-bgport" "$d/agent.conf"

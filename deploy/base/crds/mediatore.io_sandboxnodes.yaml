@@ -70,6 +70,14 @@ spec:
                 description: First registration time.
                 format: date-time
                 type: string
+              usernameHashLen:
+                description: |-
+                  The sandbox username width the node's guest declared (ADR-0101): absent for a guest
+                  that declared none, whose claim entries select the legacy name.
+                maximum: 255.0
+                minimum: 0.0
+                nullable: true
+                type: integer
             required:
             - dmiUuid
             - ekHash

@@ -31,7 +31,26 @@ SendSIGKILL=yes
 RuntimeDirectory=mediatore-guest
 # A line on stdout or stderr that starts with <N> is text, never a journal priority.
 SyslogLevelPrefix=no
-NoNewPrivileges=no
+# The guest is root, and the bound on that root (the jail, the proxy and the workload all
+# descend from it, so this is also their ceiling). The capabilities it uses and no other:
+# mounts and namespaces and nsjail's chroot (SYS_ADMIN, SYS_CHROOT), the claim's nftables
+# table (NET_ADMIN), the decoy listeners (NET_BIND_SERVICE), the switch to the sandbox
+# user and nsjail's capability drop (SETUID, SETGID, SETPCAP), the sandbox user's files
+# (CHOWN, FOWNER, DAC_OVERRIDE, DAC_READ_SEARCH), the end of its processes (KILL), the
+# trip attribution's reads of /proc/<pid>/fd and exe of another uid (SYS_PTRACE), nsjail's
+# rlimits (SYS_RESOURCE), useradd's audit record (AUDIT_WRITE). Nothing to load a module,
+# set the clock, read the kernel log, reboot or touch raw I/O, BPF or MAC policy.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_CHROOT CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_KILL CAP_SYS_PTRACE CAP_SYS_RESOURCE CAP_AUDIT_WRITE
+# Nothing the guest runs gains a privilege on exec: it is root already, and the jail sets
+# no_new_privs on the workload itself (seccomp, ADR-0051).
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+LockPersonality=yes
+# Native syscalls alone, for the guest and everything under it: no i386 or x32 entry
+# point around the jail's filters.
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target

@@ -618,7 +618,7 @@ own_refused() { # <the refusal must carry this> <dry_own arguments>
 OWN='{ app.kubernetes.io/managed-by: mediatore }'
 AGENT=/spire/agent/tpm/$ZEROS
 CLAIM_ID=/banlieue/claim/00000000-0000-4000-8000-000000000000
-CLAIM_SELECTORS='["unix:user:sb-000000000000"]'
+CLAIM_SELECTORS='["unix:user:sb-000000000000000000000000"]'
 NODE_SELECTORS='["unix:uid:0", "unix:path:/usr/bin/mediatore"]'
 # The policy has been stored since the cluster was made; the wait covers an API server
 # that was restarted into it a moment ago.

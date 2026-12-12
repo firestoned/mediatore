@@ -135,11 +135,19 @@ impl SandboxClient {
     /// `spiffe://<td>/mediatore` for the material's trust domain.
     ///
     /// # Errors
-    /// No material to read the trust domain from.
+    /// The URL is not `https://` (the TLS configuration applies to nothing else, so a plain
+    /// URL would carry the calls with no client certificate and no check of the broker), or
+    /// no material to read the trust domain from.
     pub fn with_material(
         mediatore_url: &str,
         source: Arc<dyn MaterialSource>,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            mediatore_url
+                .get(..8)
+                .is_some_and(|s| s.eq_ignore_ascii_case("https://")),
+            "MEDIATORE_URL {mediatore_url} is not https://: the broker is reached over mTLS alone"
+        );
         let own = source.current()?;
         let server = SpiffeId::new(format!("spiffe://{}/mediatore", own.trust_domain()))?;
         tracing::debug!(spiffe_id = %own.spiffe_id, broker = %server, "sandbox client");
@@ -230,7 +238,9 @@ impl SandboxClient {
                 self.bounds
                     .apply(
                         class,
-                        reqwest::Client::builder().tls_backend_preconfigured(cfg),
+                        reqwest::Client::builder()
+                            .no_proxy()
+                            .tls_backend_preconfigured(cfg),
                     )
                     .build()?
                     .request(method, url)
@@ -238,7 +248,7 @@ impl SandboxClient {
             #[cfg(feature = "dev")]
             Transport::DevHeader(id) => self
                 .bounds
-                .apply(class, reqwest::Client::builder())
+                .apply(class, reqwest::Client::builder().no_proxy())
                 .build()?
                 .request(method, url)
                 .header(DEV_PEER_HEADER, id),
@@ -449,6 +459,38 @@ mod tests {
         .await
         .expect("bounded")
         .to_ascii_lowercase()
+    }
+
+    #[test]
+    fn a_broker_url_that_is_not_https_is_refused_before_any_call() {
+        let ca = mediatore_testkit::TestCa::new("sandbox.test");
+        let material =
+            || {
+                mediatore_testkit::MemoryMaterial::new(ca.svid(
+                    "spiffe://sandbox.test/banlieue/claim/00000000-0000-4000-8000-000000000001",
+                ))
+            };
+        for url in [
+            "http://198.51.100.1:3130",
+            "HTTP://198.51.100.1",
+            "198.51.100.1:3130",
+            "",
+            "ftp://198.51.100.1",
+        ] {
+            let Err(err) = SandboxClient::with_material(url, material()) else {
+                panic!("{url}: a plain broker URL was accepted");
+            };
+            assert!(err.to_string().contains("not https://"), "{url}: {err}");
+        }
+        for url in [
+            "https://198.51.100.1:3130",
+            "HTTPS://mediatore.home.example/",
+        ] {
+            assert!(
+                SandboxClient::with_material(url, material()).is_ok(),
+                "{url}"
+            );
+        }
     }
 
     mediatore_testkit::each_trust_domain!(

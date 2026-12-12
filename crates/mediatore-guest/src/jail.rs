@@ -782,6 +782,32 @@ mod tests {
     }
 
     #[test]
+    fn the_jail_keeps_nsjails_pid_mount_ipc_uts_and_cgroup_namespaces_and_reads_no_config() {
+        // nsjail's own arguments, before the `--` that starts the inner command.
+        let a = spec().to_args();
+        let own = &a[..a.iter().position(|x| x == "--").unwrap()];
+        let disabled: Vec<&str> = own
+            .iter()
+            .map(String::as_str)
+            .filter(|x| x.starts_with("--disable_clone_"))
+            .collect();
+        assert_eq!(
+            disabled,
+            ["--disable_clone_newnet", "--disable_clone_newuser"],
+            "the PID namespace (and the mount, IPC, UTS and cgroup ones) are nsjail's defaults \
+             and stay on: the jail lists its own processes alone and cannot signal or trace the \
+             proxy of the same uid (ADR-0036): {own:?}"
+        );
+        for flag in ["-N", "-C", "--config", "-e", "--keep_env", "--keep_caps"] {
+            assert!(
+                !own.iter()
+                    .any(|x| x == flag || x.starts_with(&format!("{flag}="))),
+                "{flag}: a config file or flag that would replace the defaults the jail relies on: {own:?}"
+            );
+        }
+    }
+
+    #[test]
     fn the_jail_keeps_the_vms_network_namespace() {
         let a = spec().to_args();
         assert!(

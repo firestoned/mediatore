@@ -440,6 +440,21 @@ one step, old replicas at zero before the new ones start. A broker from before t
 cannot open an envelope the new one sealed, and if it rewrites the Secret it leaves it
 unopenable, so the two never run side by side.
 
+An upgrade to the release that widens the sandbox username to 24 hex characters
+([ADR-0101](../adr/0101-the-sandbox-username-carries-96-bits-of-the-subject-hash.md)) needs no
+order between the broker and the images, and no running VM is touched: a guest of that release
+declares the width when it registers, the broker selects that name on the node's claim
+entries and names it back on `GET /v1/me`, and a VM still on an older image keeps the 12-hex
+name it creates. Apply the CRDs and the admission policy with the broker, as one `kubectl
+apply -k` of the overlay does (the `SandboxNode` CRD gains `usernameHashLen`, and the entries
+policy admits both widths; an older policy refuses every 24-hex entry, so a broker applied
+before it binds no claim on a current image). Then roll the pool and gateway images at your
+own pace. Each node still on an older image is named at its registration by the warning
+`node registered by a guest that declares no sandbox username width` with its node key;
+replace every such member before the following release, which refuses them (ADR-0101
+decision 4). To find them at any time:
+`kubectl get sandboxnodes -o json | jq -r '.items[] | select(.spec.usernameHashLen == null) | .metadata.name'`.
+
 An upgrade to the release that pins notaio v0.13.0 moves `policy.signatures` to `hybrid` by
 default (ADR-0085): a `policy` section that trusts notaio's Ed25519 key alone and leaves
 `signatures` out stops the start. Before upgrading, trust notaio's ML-DSA-65 key beside it
