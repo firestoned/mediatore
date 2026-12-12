@@ -38,12 +38,13 @@ flowchart LR
 
 ## What the broker does
 
-**When you ask for a sandbox.** It checks your login (Entra ID, or GitHub, Google or Auth0)
-and that you are allowed a sandbox, records the sandbox as yours, and asks banlieue for a VM.
+**When you ask for a sandbox.** It checks your login (GitHub through Dex, Google or Auth0;
+Entra ID is experimental: built, but not tested against a real tenant) and that you are allowed a sandbox, records the sandbox as yours, and asks banlieue for a VM.
 Your login itself is never passed on.
 
 **When a VM starts.** It only uses VMs that have proved they are genuine machines from the
-pool. A VM that cannot prove it is never used.
+pool. A VM that cannot prove it is genuine (with its TPM, or with a certificate its host
+signed) is never used.
 
 **When your sandbox gets its VM.** It gives that VM a badge that says "working for you, right
 now". Only that VM can hold it, and only while the sandbox lives. The VM then runs your
@@ -51,13 +52,15 @@ program, locked down, as a user made for you.
 
 **When your code calls a service** (GitHub, Claude, an internal API). Your code holds only a
 fake placeholder. The broker checks the badge and that this sandbox may reach that service,
-then hands out a credential for that one service, good for minutes. It can be a token the
-broker signs, one from your identity provider, a key the operator stored, or a credential of
-your own you chose to lend. Some never reach the VM at all: they are added on the way out.
-A program that leaks its environment leaks nothing useful.
+then hands out a credential for that one service. It can be a token the broker signs (good
+for fifteen minutes), one from your identity provider, a key the operator stored, or a
+credential of your own you chose to lend (those last as long as their issuer lets them). Some
+never reach the VM at all: they are added at the gateway, on the way out (`inject: gateway`).
+The others are held by a proxy on the VM, outside your program's reach. A program that leaks
+its environment leaks nothing useful.
 
-**When traffic leaves the VM.** Everything goes through a gateway, and the broker tells the
-gateway, connection by connection, what this sandbox may reach. The rest is refused, and every
+**When traffic leaves the VM.** Where gateways are set up, everything goes through one, and the
+broker tells the gateway, connection by connection, what this sandbox may reach. The rest is refused, and every
 decision is logged.
 
 **When the sandbox needs a container image.** Same rules: only from registries this sandbox
@@ -69,21 +72,28 @@ may use it, and refuses a policy it cannot verify. A new policy can run in a "re
 mode first.
 
 **When code misbehaves.** The VM carries traps: fake secrets and fake services no honest
-program touches. Touch one and the program is stopped, its network cut, and the sandbox ended
-and marked failed, with a record of what happened.
+program touches. When the operator turns traps on (they are off by default), touching one stops the
+program, cuts its network, and ends the sandbox, marked failed, with a record of what happened.
 
 **When you want to see the output.** If you asked for it, your program's output is stored
 encrypted with secrets scrubbed out, and only you can read it.
 
 **When the sandbox is done** (finished, timed out, deleted, or your access was removed). It
-stops handing out credentials and wipes what it held for you. Anything already handed out
-expires within minutes.
+stops handing out credentials and wipes what it held for you. A login refused at your identity
+provider stops new credentials too; removal from a namespace's group takes effect when the
+sandbox ends. A token the broker minted expires within minutes; a credential you or the
+operator lent stays valid at its service until it is revoked there.
 
 ## What it never does
 
-- Put your login, password or long-lived keys inside the VM.
-- Open a way **into** the VM. No SSH, no remote shell: the sandbox can only reach out.
-- Say "yes" by default. Anything not configured is refused.
+- Put your login, password or long-lived keys inside your program's jail. (A credential the
+  proxy places is on the VM, outside the jail; one the gateway places never is.)
+- Open a way **into** the VM. No SSH, no remote shell: the sandbox can only reach out. (The
+  hypervisor host can still read the VM's files through the guest agent, as any hypervisor
+  can.)
+- Hand out a credential nobody configured. Several checks start in a "report only" mode or
+  off, so an environment can watch before it enforces; the
+  [threat model](docs/security/threat-model.md) lists them.
 - Log a token or a secret.
 
 ## Learn more

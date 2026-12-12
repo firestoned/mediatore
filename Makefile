@@ -4,7 +4,7 @@
 # All CI logic lives here (rules/github-workflows.md): workflows install tools
 # and call these targets, and every target runs identically locally.
 
-.PHONY: all help fmt fmt-check lint test deny audit openapi adr-numbers adr-numbers-test pqc-check pqc-check-test spire-pq-check spire-pq-check-test release-cache-check release-cache-check-test base-pin-check base-pin-check-test release-tag-test set-version-from-tag release-assets-from-tag static-base-verify image-scan jail-live-test workflow-checks check ci-preempt sbom dist dist-e2e dist-chmod image base-image guest-image guest-image-check crds e2e live-admission-test release-assets release-assets-test dist-darwin set-version set-version-test \
+.PHONY: all help fmt fmt-check lint test deny audit openapi adr-numbers adr-numbers-test risk-ids attest-verify-check pqc-check pqc-check-test spire-pq-check spire-pq-check-test release-cache-check release-cache-check-test base-pin-check base-pin-check-test release-tag-test set-version-from-tag release-assets-from-tag static-base-verify image-scan jail-live-test workflow-checks check ci-preempt sbom dist dist-e2e dist-chmod image base-image guest-image guest-image-check crds e2e live-admission-test release-assets release-assets-test dist-darwin set-version set-version-test \
         kind-install kind-create kind-delete kind-down kind-spire kind-deploy kind-up \
         kind-images kind-dex kind-openbao kind-broker kind-banlieue-crds kind-e2e-entries kind-e2e-mtls kind-e2e-watcher kind-e2e-sandbox \
         kind-e2e-dex kind-e2e kind-e2e-ci kind-e2e-logs \
@@ -130,7 +130,11 @@ audit: ## cargo-audit advisory scan (CI uses the security-scan composite action)
 openapi: ## Regenerate docs/api/openapi.json from the code (the test fails when the file is stale)
 	UPDATE_OPENAPI=1 cargo test -p mediatore-api --lib openapi::tests::the_committed_file_is_the_generated_document
 
-check: fmt lint test deny adr-numbers pqc-check spire-pq-check workflow-checks ## The pre-commit gate: fmt + clippy + test + deny + one file per ADR number + no unregistered classical crypto + SPIRE's require_pq_kem in step + the release and base-image checks
+check: fmt lint test deny adr-numbers risk-ids pqc-check spire-pq-check workflow-checks ## The pre-commit gate: fmt + clippy + test + deny + one file per ADR number + one row per accepted-risk id + no unregistered classical crypto + SPIRE's require_pq_kem in step + the release and base-image checks
+
+risk-ids: ## Refuse an accepted-risk id (R-NN) used by two rows of docs/security/threat-model.md section 8
+	@d=$$(grep -o '^| R-[0-9]* ' docs/security/threat-model.md | sort | uniq -d | tr -d '| '); \
+	  test -z "$$d" || { echo "accepted-risk ids used by two rows: $$d"; exit 1; }
 
 adr-numbers: ## Refuse an ADR number used by two files in docs/adr (two pairs grandfathered by name)
 	./scripts/check-adr-numbers.sh docs/adr
@@ -303,7 +307,15 @@ gateway-image-check: gateway-render-check ## Check the built gateway image carri
 kind-gateway-envoy: ## Render dev/kind/gateway/envoy.yaml from image/gateway/envoy/gateway.yaml.in and the tier's env
 	./image/gateway/render image/gateway/envoy/gateway.yaml.in dev/kind/gateway/envoy.yaml dev/kind/gateway/envoy.env
 
-gateway-render-check: ## Fail when dev/kind/gateway/envoy.yaml drifted from the image's template, an example env leaves a placeholder unfilled, or the host table's drop counters (ADR-0070) changed a verdict
+attest-verify-check: ## Every documented `gh attestation verify` names the Build workflow and a release tag, never the repository alone
+	@fail=0; for f in $$(grep -rl 'gh attestation verify' docs deploy image README.md); do \
+	  v=$$(grep -c 'gh attestation verify' $$f); \
+	  w=$$(grep -c -- '--signer-workflow firestoned/mediatore/.github/workflows/build.yaml' $$f); \
+	  r=$$(grep -c -- '--source-ref refs/tags/v' $$f); \
+	  if [ $$w -lt $$v ] || [ $$r -lt $$v ]; then echo "$$f: gh attestation verify without --signer-workflow and --source-ref refs/tags/v<version>"; fail=1; fi; \
+	done; exit $$fail
+
+gateway-render-check: attest-verify-check ## Fail when dev/kind/gateway/envoy.yaml drifted from the image's template, an example env leaves a placeholder unfilled, or the host table's drop counters (ADR-0070) changed a verdict
 	@./image/gateway/render image/gateway/envoy/gateway.yaml.in - dev/kind/gateway/envoy.env | diff -u dev/kind/gateway/envoy.yaml - \
 	  || { echo "dev/kind/gateway/envoy.yaml drifted from image/gateway/envoy/gateway.yaml.in: run make kind-gateway-envoy"; exit 1; }
 	@for t in envoy/gateway.yaml.in envoy/relay.yaml.in envoy/inject.yaml.in nftables.conf.in network.in authorizer.in; do \

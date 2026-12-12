@@ -137,9 +137,12 @@ workload. A quarantine that kept such a VM would keep a live workload.
    order: `tripped`, then the release (entry retracted, record revoked), then the fold. From
    that moment the claim SVID cannot be renewed (its current one lives at most
    `MAX_CLAIM_SVID_TTL`, fifteen minutes, and the broker refuses it anyway), its token is
-   refused at `POST /v1/token`, `GET /v1/me` is `404 no_claim`, and a gateway refuses its
-   egress, exactly as for a destroyed VM. The hold is decided after all of that, by the
-   reconciler, and only delays the deletion of the `VirtualMachineClaim`.
+   refused at `POST /v1/token`, `GET /v1/me` is `404 no_claim`, and a gateway refuses the
+   tunnels it asks for. The hold is decided after all of that, by the reconciler, and only
+   delays the deletion of the `VirtualMachineClaim`.
+
+   *Amended 2026-12-11: the comparison "exactly as for a destroyed VM" is withdrawn; the
+   gateway's answer is the authorizer's decision for a tunnel (TB-13 in the threat model).*
 
 5. **The reconciler holds the claim, then deletes it.** In `fail_tripped`
    (`crates/mediatore-claims/src/sandbox.rs`), when the hold is on, `tripped.contained` is

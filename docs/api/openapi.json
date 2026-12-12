@@ -1436,6 +1436,16 @@
             },
             "description": "No bearer token, or one that does not validate."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The sandbox belongs to another subject."
+          },
           "404": {
             "content": {
               "application/json": {
@@ -1444,7 +1454,7 @@
                 }
               }
             },
-            "description": "No such sandbox, or one the caller may not delete."
+            "description": "No such sandbox, or a namespace the caller's groups do not admit."
           },
           "501": {
             "content": {
@@ -1511,6 +1521,16 @@
             },
             "description": "No bearer token, or one that does not validate."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The sandbox belongs to another subject."
+          },
           "404": {
             "content": {
               "application/json": {
@@ -1519,7 +1539,7 @@
                 }
               }
             },
-            "description": "No such sandbox, or one the caller may not read (the two are not told apart)."
+            "description": "No such sandbox, or a namespace the caller's groups do not admit."
           },
           "503": {
             "content": {
@@ -1618,6 +1638,16 @@
             },
             "description": "No bearer token, or one that does not validate."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The sandbox belongs to another subject."
+          },
           "404": {
             "content": {
               "application/json": {
@@ -1626,7 +1656,7 @@
                 }
               }
             },
-            "description": "No such sandbox, or one the caller may not read."
+            "description": "No such sandbox, or a namespace the caller's groups do not admit."
           },
           "429": {
             "content": {

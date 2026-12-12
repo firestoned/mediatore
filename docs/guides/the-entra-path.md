@@ -3,6 +3,11 @@
 
 # The Entra path
 
+> **Experimental, not supported.** The Entra On-Behalf-Of path is not implemented to a
+> supported standard and has not been tested against a real tenant: its code runs only against
+> the test kit's fake issuer playing Entra (`crates/mediatore/tests/e2e_entra.rs`). Do not deploy
+> it; threat model §8 R-2 is the authoritative note.
+
 At work the issuer is Entra ID and the downstream APIs want Entra tokens. mediatore gets
 them On-Behalf-Of the user (more details [here](../adr/0016-entra-on-behalf-of.md)): the access
 token a caller presents to `POST /v1/claims` is exchanged once for a refresh token issued

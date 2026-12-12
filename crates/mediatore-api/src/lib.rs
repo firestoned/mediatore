@@ -2293,7 +2293,8 @@ async fn owned_claim(
     responses(
         (status = 200, description = "The sandbox's status.", body = ClaimResponse),
         (status = 401, description = "No bearer token, or one that does not validate.", body = ErrorBody),
-        (status = 404, description = "No such sandbox, or one the caller may not read (the two are not told apart).", body = ErrorBody),
+        (status = 403, description = "The sandbox belongs to another subject.", body = ErrorBody),
+        (status = 404, description = "No such sandbox, or a namespace the caller's groups do not admit.", body = ErrorBody),
         (status = 503, description = "The store or the Kubernetes API cannot be reached.", body = ErrorBody),
     )
 )]
@@ -2333,7 +2334,8 @@ async fn get_claim(
     responses(
         (status = 204, description = "The sandbox is deleted; its finalizer releases the claim."),
         (status = 401, description = "No bearer token, or one that does not validate.", body = ErrorBody),
-        (status = 404, description = "No such sandbox, or one the caller may not delete.", body = ErrorBody),
+        (status = 403, description = "The sandbox belongs to another subject.", body = ErrorBody),
+        (status = 404, description = "No such sandbox, or a namespace the caller's groups do not admit.", body = ErrorBody),
         (status = 501, description = "Deletion through the Kubernetes API is not available.", body = ErrorBody),
     )
 )]
@@ -2566,7 +2568,8 @@ impl Outgoing {
     responses(
         (status = 200, description = "The workload's redacted output as NDJSON: a header, the records and gaps in sequence, an end line.", body = mediatore_proto::LogLine, content_type = "application/x-ndjson"),
         (status = 401, description = "No bearer token, or one that does not validate.", body = ErrorBody),
-        (status = 404, description = "No such sandbox, or one the caller may not read.", body = ErrorBody),
+        (status = 403, description = "The sandbox belongs to another subject.", body = ErrorBody),
+        (status = 404, description = "No such sandbox, or a namespace the caller's groups do not admit.", body = ErrorBody),
         (status = 429, description = "A follow past the followers one sandbox's output, or the broker, holds at once.", body = ErrorBody),
         (status = 501, description = "The broker's logs.enabled is off.", body = ErrorBody),
         (status = 503, description = "The store cannot be read.", body = ErrorBody),

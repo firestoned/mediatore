@@ -94,8 +94,11 @@ make guest-image-check gateway-image-check
 | `container` | compiled from this tree inside the build | the Makefile's default |
 | `host` | `dist/mediatore` (`make dist`) | CI, the kind tiers |
 
-`MEDIATORE_IMG` is pinned by digest in each overlay; set it to the release you deploy
-(`make guest-image BINARY_FROM=image MEDIATORE_IMG=ghcr.io/firestoned/mediatore:<version>@sha256:<digest>`).
+`MEDIATORE_IMG` is pinned by digest in each overlay, but that pin is a build of `main`, not a
+release, and the Dockerfiles' `VM_BASE` is a moving tag. For an image you deploy, set
+`MEDIATORE_IMG` to the release you deploy and `VM_BASE` to a base by digest
+(`make guest-image BINARY_FROM=image MEDIATORE_IMG=ghcr.io/firestoned/mediatore:<version>@sha256:<digest> VM_BASE=<base>@sha256:<digest>`),
+or build with `BINARY_FROM=host` from the tree you checked out.
 
 ## Your own base
 

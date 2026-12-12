@@ -69,6 +69,9 @@ patterns=(
     'PKCS_ECDSA|PKCS_RSA|ECDSA_P256|ECDSA_P384|rsa-2048|rsa-4096'
     # broken or short symmetric primitives
     'sha1|SHA1|Sha1|md5|MD5|Md5|aes_128|AES_128|aes-128|AES-128|aes128|Aes128'
+    # a crate manifest naming a cryptographic crate other than aws-lc-rs (rule 4, one
+    # implementation): digests, MACs, KDFs, ciphers, curves and certificate parsing
+    '^(sha2|sha3|blake2|blake3|hmac|hkdf|aes-gcm|chacha20poly1305|p256|p384|p521|rsa|ecdsa|ed25519-dalek|x25519-dalek|x509-cert|x509-parser|der|spki|pkcs8)(\.workspace)?[[:space:]]*='
 )
 regex=$(IFS='|'; echo "${patterns[*]}")
 

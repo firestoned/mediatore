@@ -45,6 +45,11 @@ printf '%s\n' 'let v = &rustls::version::TLS12;' >>"$tmp/crates/a/src/lib.rs"
 if run; then fail "a TLS 1.2 constant in a covered file passed"; fi
 printf '%s\n' 'let alg = Algorithm::ES256;' >"$tmp/crates/a/src/lib.rs"
 
+printf '%s\n' '[dependencies]' 'sha2.workspace = true' >"$tmp/crates/a/Cargo.toml"
+if run; then fail "a second cryptographic crate in a manifest passed"; fi
+grep -q 'crates/a/Cargo.toml:2:' "$tmp/out" || fail "the refusal did not name the manifest line"
+rm "$tmp/crates/a/Cargo.toml"
+
 printf '%s\n' 'crates/a/src/*.rs Algorithm::ES256' >"$tmp/allow.txt"
 if run; then fail "an entry with no row id passed"; fi
 grep -q "no .# <row> <why>." "$tmp/out" || fail "the refusal did not name the missing row id"

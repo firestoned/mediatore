@@ -382,7 +382,7 @@ mediatore sandbox create --mediatore https://mediatore.<tailnet> --pool sandbox-
 | At `POST /v1/token` | the bearer as delegated, `Authorization: Bearer`, `expires_at` the earliest of the credential's own expiry, the claim's deadline and `max_ttl`; `extra_headers` as configured |
 | In the jail | `claude-sandbox` (`examples/claude-code`) sets `CLAUDE_CODE_OAUTH_TOKEN=$MEDIATORE_TOKEN` and `ANTHROPIC_BASE_URL` to the proxy's route; Claude Code sends the phantom as its bearer with its own `anthropic-beta` header, the proxy swaps it |
 | Bounds | a login session lives hours, so `--ttl` beyond its expiry is refused (`delegation_expires_first`) until the broker can refresh (phase 3, a configured `refresh` block); a setup-token lives long; the upstream attributes usage to the person |
-| Sealed on the desktop | phase 2: with the broker on the transit sealer, the CLI seals the envelope itself under an encrypt-only OpenBao door and completes a two-step claim; the broker never holds the plaintext |
+| Sealed on the desktop | **not built** (phase 2, planned): with the broker on the transit sealer, the CLI would seal the envelope itself under an encrypt-only OpenBao door and complete a two-step claim, so the broker would never hold the plaintext. Today the broker receives the delegation and seals it |
 
 ## I. The credential placed at the gateway instead of the pool VM
 

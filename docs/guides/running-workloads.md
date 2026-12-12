@@ -60,13 +60,13 @@ need interactivity, the workload dials **out** (see
    On Dex the login also yields a refresh token (`offline_access`), which the next
    step delegates to mediatore: an issuer configured with a `session` requires it, and
    mediatore refreshes the session before every token it mints for the sandbox, so a
-   login revoked at Dex, removed from the required group, or (under a namespace map) no
-   longer in a group the sandbox's namespace lists, stops the sandbox at its next minted token
-   (more details [here](../adr/0013-dex-session-delegation.md)). An audience served with the
-   operator's credential (`via: secret`) or your own delegated one (`via: delegated`) is
-   handed out without that refresh today, so those keep working until the sandbox's deadline
-   or the next minted token, whichever is first (a proposal to close this is
-   [ADR-0099](../adr/0099-cutting-a-running-claim-without-waiting-for-its-deadline.md)). The CLI forgets the
+   login revoked at Dex, removed from the issuer's required group, or (under a namespace map)
+   no longer in a group the sandbox's namespace lists, stops the sandbox at its next issued
+   credential (more details [here](../adr/0013-dex-session-delegation.md)). An audience served
+   with the operator's credential (`via: secret`) or your own delegated one (`via: delegated`)
+   is checked the same way, a check that passed standing for up to a minute, so the cut
+   reaches it within the egress proxy's hold time plus 60 seconds (more details
+   [here](../adr/0099-cutting-a-running-claim-without-waiting-for-its-deadline.md)). The CLI forgets the
    refresh token once delegated (Dex rotates it); a second claim is a second login.
 
 2. Claim, naming the workload (an argument that starts with a dash goes in the `--arg=-p`
@@ -149,6 +149,11 @@ sequenceDiagram
 
 ## Path B: an agent acting on behalf of a user
 
+> **Experimental, not supported.** The Entra On-Behalf-Of path is not implemented to a
+> supported standard and has not been tested against a real tenant: its code runs only against
+> the test kit's fake issuer playing Entra (`crates/mediatore/tests/e2e_entra.rs`). Do not deploy
+> it; threat model §8 R-2 is the authoritative note.
+
 An orchestrating agent (its own confidential Entra app) already holds a token *its
 users* gave it: `aud` = the agent's API, not mediatore's. It cannot forward that
 token; mediatore would reject the audience. Instead the agent performs its own
@@ -193,8 +198,7 @@ Two properties worth noticing:
 - The user's original token still never reaches mediatore or the VM: mediatore sees
   the OBO *result*, and the VM sees no user token at all, ever.
 - The sandbox's downstream tokens are minted for the **user**; the agent cannot widen
-  them beyond the audiences it requested at claim time, and the user's Conditional
-  Access / revocation applies to the whole chain.
+  them beyond the audiences it requested at claim time.
 
 **Homelab note (Dex):** Dex has no OBO. The equivalent is the `trustedPeers`
 cross-client flow: the agent's Dex client lists `mediatore` in its audience request
@@ -480,12 +484,14 @@ Because nothing inbound reaches the VM, pick one of:
 
 - Implemented today: path A end to end on any session issuer (Dex with GitHub, Google, Auth0; [issuers](issuers.md)), with the session
   delegated and refreshed before every issue (`make check` runs it against
-  the fake issuer's real grants); paths A and B on Entra, with the caller's token
-  exchanged On-Behalf-Of and every issue refreshed at Entra (against the fake
-  issuer playing Entra; [the Entra path](the-entra-path.md) has the live run); the SVID
+  the fake issuer's real grants); the SVID
   legs over SPIFFE mTLS (roadmap 01); the claim as a real `VirtualMachineClaim` behind
   an `AgentSandbox` (roadmaps 03 and 08); the persistent store (roadmap 05); the
   transit sealer (more details [here](../adr/0015-transit-sealer.md)).
+- Experimental, not supported: paths A and B on Entra (the caller's token exchanged
+  On-Behalf-Of, every issue refreshed at Entra). The code runs only against the fake
+  issuer playing Entra and has not been tested against a real tenant ([the Entra
+  path](the-entra-path.md), threat model R-2).
 - Still to come: roadmap 04's live run against a tenant; 02's SPIRE manifests rendered
   into a tracked overlay and `make live-admission-test` against the cluster; 06's tier
   that boots the guest under the image's own units on a Kairos VM; 07's remaining proxy

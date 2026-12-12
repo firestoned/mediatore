@@ -3,8 +3,11 @@
 
 # ADR-0016: The Entra path: On-Behalf-Of at claim creation, the session refreshed before every issue, the broker's credential a signed assertion
 
-**Status:** Implemented · **Date:** 2026-10-16 · **Implemented:** 2026-10-16 (roadmap 04,
-proven against the fake issuer playing Entra, `crates/mediatore/tests/e2e_entra.rs`; the
+**Status:** Experimental, not supported (amended 2026-12-11: On-Behalf-Of is not implemented
+to a supported standard and has not been tested against a real tenant; the code runs against the
+test kit's fake issuer only and is reached only through an `entra-obo` audience with an `entra`
+issuer block; do not deploy it, threat model R-2) · **Date:** 2026-10-16 · **Built:** 2026-10-16
+(roadmap 04, run against the fake issuer playing Entra, `crates/mediatore/tests/e2e_entra.rs`; the
 live run against a tenant is roadmap 04's open item) · **Amended:** 2026-10-21 by
 [ADR-0017](0017-issuer-profiles.md) (the framing: Entra is one issuer profile, the session
 path is any OIDC issuer's)

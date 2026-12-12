@@ -64,3 +64,8 @@ crates/mediatore-guest/src/draw.rs ES256 # fixture a tripwire decoy in a service
 crates/mediatore-guest/src/nodecert.rs "rsa-2048", # fixture a key type the node certificate refuses
 image/gateway/key-exchange-check.sh (classical|floor)\.yaml # fixture the self-test breaches it renders to prove the gateway check refuses them (K-1, K-3)
 crates/mediatore-proto/src/tls.rs (kx_group|NamedGroup)::X25519([^M]|$) # fixture a classical-only server, proving hybrid-only refuses it and hybrid-first logs it (K-2)
+
+# D-1 and D-2: the two recorded deviations from rule 4 (one implementation), roadmap 19
+crates/*/Cargo.toml ^sha2[.]workspace # D-1 RustCrypto's SHA-256 for digests outside TLS (EK hash, names, key ids, PKCE, image digests)
+crates/*/Cargo.toml ^x509-cert[.]workspace # D-2 certificate fields rustls-webpki does not expose (the EK, the x509pop node and host certificates)
+crates/mediatore-testkit/Cargo.toml ^p256[.]workspace # fixture an identity provider's EC P-256 key, a classical peer

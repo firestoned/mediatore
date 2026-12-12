@@ -12,9 +12,15 @@
 #   kubectl -n banlieue-imagebuild create secret generic mediatore-gateway-deployment \
 #     --from-file=cloud-config.yaml=<your copy of image/gateway/cloud-config-deployment.example.yaml>
 #
-# Pin the image by the digest of a release of ghcr.io/firestoned/mediatore-gateway (the
-# Build workflow signs and attests it; `gh attestation verify oci://<image> --repo
-# firestoned/mediatore`). The class has two interfaces in the order banlieue ADR-0109
+# Pin the image by the digest of a release of ghcr.io/firestoned/mediatore-gateway. The
+# Build workflow signs and attests it; verify against that workflow at the release's tag,
+# not the repository alone:
+#
+#   gh attestation verify oci://<image>@sha256:<digest> --repo firestoned/mediatore \
+#     --signer-workflow firestoned/mediatore/.github/workflows/build.yaml \
+#     --source-ref refs/tags/v<version> | tee
+#
+# (docs/guides/deploying.md has the matching `cosign verify`.) The class has two interfaces in the order banlieue ADR-0109
 # decision 6 requires: `egress` first, on a routable class, carrying the static address
 # and the default route the VirtualMachine's networkOverrides give it; `sandbox` second,
 # on the segment, with no address from banlieue at all: the image writes it from vm.env.
