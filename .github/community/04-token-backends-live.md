@@ -82,3 +82,25 @@ the live run against a tenant, by hand.
       a downstream audience, a revoked Entra session answering `invalid_grant`; the
       negative cases of runbook 8.7 that need the real backend. Until it is green the
       threat model keeps R-2 as "proven against the fake only"
+
+## ADR-0097 to ADR-0099: qualified subjects, the long-lived opt-in, cutting a running claim (2026-12-12)
+
+[ADR-0097](../../docs/adr/0097-a-subject-is-keyed-on-an-id-one-upstream-account-system-keeps-unique.md),
+[ADR-0098](../../docs/adr/0098-a-long-lived-credential-reaches-a-pool-vm-only-when-the-operator-says-so.md) and
+[ADR-0099](../../docs/adr/0099-cutting-a-running-claim-without-waiting-for-its-deadline.md), accepted and built 2026-12-11.
+
+- [x] `subject_qualifier` or `single_account_system: true` on an issuer keyed on a display name, or no
+      start; `federated:id` asked of a Dex (unit, e2e, `make kind-e2e-dex`)
+- [x] `allow_long_lived_on_vm` on a proxy-placed `via: secret` or `via: delegated` file audience;
+      `max_ttl` at most 3600 s
+- [x] Every backend waits for the session check; `sessionless` per `secret` audience; `SubjectBlock`;
+      `mediatore revoke subject`, `claim`, `node`, `blocks` and `lift`; `deploy/responder`; the
+      stale-Lease refusal and two Lease gauges (kind sandbox, watcher and dex tiers)
+- [x] Threat model pass (2026-12-12): R-115 closed, R-35 revised, R-119 and R-123 to R-125 new
+- [ ] The notaio half of ADR-0098: `allow_long_lived_on_vm` in notaio's audience schema
+      (`sandboxpolicy-types`) and its lint an error without it; then the broker refuses such a bundle
+      audience as inadmissible (threat model R-129)
+- [ ] v0.5.12: the old `mediatore revoke --claim`, `--ban-node` and `--subject` aliases removed
+      (`OLD_FORM_REMOVED_IN`, `crates/mediatore/src/revoke.rs`)
+- [ ] A second connector in the kind tier's Dex, two people with one name logged in through it
+      (ADR-0097 consequences)

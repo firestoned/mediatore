@@ -79,15 +79,17 @@ program, cuts its network, and ends the sandbox, marked failed, with a record of
 encrypted with secrets scrubbed out, and only you can read it.
 
 **When the sandbox is done** (finished, timed out, deleted, or your access was removed). It
-stops handing out credentials and wipes what it held for you. A login refused at your identity
-provider stops new credentials too; removal from a namespace's group takes effect when the
-sandbox ends. A token the broker minted expires within minutes; a credential you or the
-operator lent stays valid at its service until it is revoked there.
+stops handing out credentials and wipes what it held for you. Where the identity provider keeps
+a session, a login it refuses, or your removal from a namespace's group, stops new credentials
+within a minute. An operator can also end every sandbox of one person at once and block new
+ones (`mediatore revoke`). A token the broker minted expires within minutes; a credential you or
+the operator lent stays valid at its service until it is revoked there.
 
 ## What it never does
 
 - Put your login, password or long-lived keys inside your program's jail. (A credential the
-  proxy places is on the VM, outside the jail; one the gateway places never is.)
+  proxy places is on the VM, outside the jail, and a long-lived one only where the operator
+  said so; one the gateway places never is on the VM.)
 - Open a way **into** the VM. No SSH, no remote shell: the sandbox can only reach out. (The
   hypervisor host can still read the VM's files through the guest agent, as any hypervisor
   can.)

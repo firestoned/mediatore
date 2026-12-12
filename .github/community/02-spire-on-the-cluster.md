@@ -157,3 +157,22 @@ rest on 2026-11-27.
       cleaned. Until then R-45 stands for that cluster as first written
 - [ ] Sandboxes in the broker's home namespace refused, one release after the warning
       (ADR-0056 open question 6); not built, no date
+
+## ADR-0095 and ADR-0096: admission the broker proves, the store in a namespace of its own (2026-12-12)
+
+[ADR-0095](../../docs/adr/0095-admission-holds-what-the-broker-reads-back-from-a-sandbox-and-its-entries.md) and
+[ADR-0096](../../docs/adr/0096-the-stores-secrets-in-a-namespace-of-their-own.md), accepted and built 2026-12-11.
+
+- [x] The status policy proven at start and each resync by a dry-run probe; the subject policy's probe
+      whatever the issuers; the finalizer and the two labels reserved to the broker; the entries policy
+      claims `/mediatore`, bounds both TTLs and keeps the broker's labels; `configmap-guard` for the
+      broker's two ConfigMaps; `className` optional in the parameter (kind sandbox and gateway tiers)
+- [x] `store.namespace` and the `mediatore-store` namespace in the base, the store's Roles there and no
+      Secret verb in the home; the start-up warning; `deploy/components/store-in-home`; the move
+      rehearsed in kind (`dev/kind/migration-rehearsal.sh`)
+- [x] Threat model pass (2026-12-12): TB-2, TB-3 and TB-9 rows, A-7, A-9 and A-11; R-118 and R-120 new
+- [ ] Next release: `store.namespace` required (a configuration without it refuses to start), the
+      store-in-home warning a refusal, and `deploy/components/store-in-home` removed (ADR-0096,
+      threat model R-118)
+- [ ] The running cluster: `configWriters` set for its reconciler before the guard is applied, and the
+      store moved by the procedure in `docs/guides/deploying.md`

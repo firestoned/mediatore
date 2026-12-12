@@ -127,8 +127,9 @@ Added 2026-11-19 ([ADR-0053](../../docs/adr/0053-the-gateways-authorizer-has-an-
 - [x] Threat model: full pass; A-28 new, R-20 and R-27 narrowed, R-48 to R-51 new (2026-11-19)
 - [x] The tunnel check on the unix socket by default, which removes the loopback exception (ADR-0053 open question 7; built 2026-11-26, the image check green; seen on one booted gateway 2026-11-27: the check directory `2750` with the group `envoy`, the socket `0660`, a claim's tunnels decided by the authorizer listening on it)
 - [ ] The output chain's default policy moved to `drop`, once a booted gateway has given the list of users that open a connection (open question 4)
-- [ ] The transition switch removed, the release after the one that ships it
-- [ ] Per-gateway identities and binding a credential ask to the gateway serving the claim: an ADR of its own (decision 8)
+- [x] The transition switch removed: `accept_plain_gateway_identity` is an unknown field and refuses the start (2026-12-11; threat model R-50 deleted)
+- [x] Per-gateway identities: [ADR-0103](../../docs/adr/0103-each-gateways-authorizer-has-an-identity-of-its-own.md), built 2026-12-11 (below)
+- [ ] Binding a credential ask to the gateway serving the claim: a later ADR (ADR-0103 question 2, threat model R-126)
 
 - [x] One gateway VM booted from the image under the new entries, behind a broker with the transition switch off, and one claim through a tunnel: the authorizer on its own ID, the output chain loaded with every user resolved, the agent, the relay and the resolver working under it, nothing legitimate dropped (2026-11-27; ADR-0053, *Shown on a booted gateway, 2026-11-27*)
 - [x] The two boot faults that run found, fixed in the image's files and not yet booted: the agent's socket directory optional in `ReadOnlyPaths=` on the authorizer's and the tunnel Envoy's units and no start limit on the authorizer's, asserted by `image/gateway/check.sh`; the inject drop-in written in the example cloud-config's `initramfs` stage (2026-11-27)
@@ -158,3 +159,21 @@ registries it was granted.
 - [ ] Live: a pool member's boot with no flow but to a gateway (the journal's `mediatore-host drop:` lines, the
       conntrack table), and a pull through a gateway keyed by the claim SVID; the cost on a real link and several
       pulls at once
+
+Added 2026-12-12 ([ADR-0102](../../docs/adr/0102-a-released-claims-established-tunnels-are-ended-at-the-gateway.md) and
+[ADR-0103](../../docs/adr/0103-each-gateways-authorizer-has-an-identity-of-its-own.md), accepted 2026-12-12, built 2026-12-11):
+
+- [x] The authorizer keeps each admitted tunnel's flow; `mediatore gateway-cut` (a oneshot, `CAP_NET_ADMIN`
+      alone) adds a released claim's flows to the host table's `released_flows`; a hold under gateways
+      requires a gateway's confirmation; `TUNNEL_MAX_SECS` optional and 900 s by default
+- [x] `spiffe://<td>/gateway/authorizer/<name>`, the name pinned to the entry's object name at admission
+      and read from the certificate at the broker; a batch naming another gateway refused; a call and a
+      report bucket per gateway; `accept_shared_gateway_authorizer`, off by default
+- [x] A broker error status stands in for 30 s; the data plane's connection bounds; internal address
+      space refused by default (kind gateway-audience tier)
+- [x] Threat model pass (2026-12-12): A-28, TB-6, TB-13 and TB-14; R-49, R-68 and R-69 revisited;
+      R-126 to R-128 and R-130 new
+- [ ] `accept_shared_gateway_authorizer` removed, two minor releases after per-gateway IDs ship
+      (ADR-0103 question 3, threat model R-127)
+- [ ] A cut seen on a booted gateway VM (the kind tier has no cut directory, so the cap is its bound)
+- [ ] A running environment's gateways moved to per-gateway IDs by the four steps in `docs/guides/deploying.md`

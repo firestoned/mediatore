@@ -90,3 +90,15 @@ roadmap 05: the store keeps only what cannot sit on a custom resource.
       the pool must use `GuestReady`
 - [x] Threat model pass (2026-10-14): TB-1 and TB-2 rows for the resource, the policy and
       the RBAC; A-7 widened; R-5 reworded; stamp to a built ADR-0008
+
+## ADR-0100: bounds on what one caller can make the broker do (2026-12-12)
+
+[ADR-0100](../../docs/adr/0100-bounds-on-what-one-caller-can-make-the-broker-do.md), accepted and built 2026-12-11,
+amended 2026-12-12.
+
+- [x] The node index and the five-second `/healthz` ping; buckets per node, per gateway identity and
+      per subject's creates; follower caps; the sandbox listener's handshake, per-peer and idle bounds
+- [x] `sandboxes.max_live_per_subject` (`429 too_many_sandboxes` at the API, `Failed` at the
+      reconciler) and `sandboxes.pending_timeout_secs` (`PendingTimeout`)
+- [x] The refusal and release lines, the hourly weakening lines and the `mediatore.posture` gauge
+- [x] Threat model pass (2026-12-12): TB-1, TB-2, TB-6 and TB-20 rows; R-116 and R-117 narrowed; R-121 new
