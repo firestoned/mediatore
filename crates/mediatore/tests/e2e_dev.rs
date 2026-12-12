@@ -478,6 +478,7 @@ impl Harness {
                 dmi_uuid: uuid::Uuid::new_v4(),
                 hostname: "pool-a-7".into(),
                 provider: Some(mediatore_proto::Provider::Libvirt),
+                username_hash_len: Some(mediatore_proto::USERNAME_HASH_LEN_DECLARED),
             })
             .send()
             .await
@@ -1754,6 +1755,7 @@ async fn a_peer_cannot_register_someone_elses_ek() {
             dmi_uuid: uuid::Uuid::new_v4(),
             hostname: "pool-a-7".into(),
             provider: None,
+            username_hash_len: Some(mediatore_proto::USERNAME_HASH_LEN_DECLARED),
         })
         .send()
         .await
@@ -1780,6 +1782,7 @@ async fn a_malformed_ek_hash_is_refused_at_registration() {
             dmi_uuid: uuid::Uuid::new_v4(),
             hostname: "pool-a-7".into(),
             provider: None,
+            username_hash_len: Some(mediatore_proto::USERNAME_HASH_LEN_DECLARED),
         })
         .send()
         .await
@@ -1852,6 +1855,7 @@ async fn duplicate_ek_with_a_different_dmi_uuid_is_a_conflict() {
             dmi_uuid: uuid::Uuid::new_v4(),
             hostname: "pool-a-8".into(),
             provider: None,
+            username_hash_len: Some(mediatore_proto::USERNAME_HASH_LEN_DECLARED),
         })
         .send()
         .await
@@ -3028,6 +3032,7 @@ impl Harness {
                 dmi_uuid: uuid::Uuid::new_v4(),
                 hostname: "pool-a-8".into(),
                 provider: Some(mediatore_proto::Provider::Libvirt),
+                username_hash_len: Some(mediatore_proto::USERNAME_HASH_LEN_DECLARED),
             })
             .send()
             .await
@@ -4719,6 +4724,75 @@ async fn a_v0_4_0_registration_body_still_registers_and_binds() {
         Some(agent)
     );
     assert_eq!(h.me_status(&node_svid()).await, 200);
+}
+
+impl Harness {
+    /// `GET /v1/me` as the standard test node, which must answer `200`.
+    async fn me_of_node(&self) -> Me {
+        let resp = self
+            .http
+            .get(format!("{}/v1/me", self.sandbox_url))
+            .header(PEER_HEADER, node_svid())
+            .send()
+            .await
+            .expect("me");
+        assert_eq!(resp.status(), 200);
+        resp.json().await.expect("me body")
+    }
+}
+
+#[tokio::test]
+async fn a_guest_that_declares_the_wide_name_is_handed_it_on_its_claim() {
+    // ADR-0101 decision 3: the guest says which name it creates; the broker selects that
+    // name on the claim entry and names it on GET /v1/me.
+    let h = Harness::start().await;
+    let body = registration_body(&serde_json::json!({
+        "ek_hash": EK_HASH,
+        "username_hash_len": mediatore_proto::USERNAME_HASH_LEN_DECLARED,
+    }));
+    assert_eq!(h.post_node(&node_svid(), &body).await.status(), 200);
+    let (_, claim) = h.create_claim(&h.login("octocat")).await;
+    assert_eq!(claim.phase, mediatore_proto::ClaimPhase::Bound);
+    let me = h.me_of_node().await;
+    let wide = me.subject.sandbox_username();
+    assert_eq!(wide.len(), 27);
+    assert_eq!(me.sandbox_user.as_deref(), Some(wide.as_str()));
+    assert_eq!(me.sandbox_username().unwrap(), wide);
+}
+
+#[tokio::test]
+async fn a_guest_that_declares_nothing_keeps_the_legacy_name_its_image_creates() {
+    // A pool member running an older image: its claims keep working on the 48-bit name
+    // for the release that accepts both (ADR-0101 decision 3).
+    let h = Harness::start().await;
+    let body = registration_body(&serde_json::json!({ "ek_hash": EK_HASH }));
+    assert_eq!(h.post_node(&node_svid(), &body).await.status(), 200);
+    let (_, claim) = h.create_claim(&h.login("octocat")).await;
+    assert_eq!(claim.phase, mediatore_proto::ClaimPhase::Bound);
+    let me = h.me_of_node().await;
+    let legacy = me
+        .subject
+        .sandbox_username_of_width(mediatore_proto::LEGACY_USERNAME_HASH_LEN)
+        .unwrap();
+    assert_eq!(me.sandbox_user.as_deref(), Some(legacy.as_str()));
+    assert_eq!(me.sandbox_username().unwrap(), legacy);
+}
+
+#[tokio::test]
+async fn a_width_this_release_does_not_take_is_refused_at_registration() {
+    let h = Harness::start().await;
+    for declared in [0, 12, 16, 32, 255] {
+        let body = registration_body(&serde_json::json!({
+            "ek_hash": EK_HASH, "username_hash_len": declared
+        }));
+        let (status, code) = refusal(h.post_node(&node_svid(), &body).await).await;
+        assert_eq!(
+            (status, code.error.as_str()),
+            (400, mediatore_proto::error_code::INVALID_USERNAME_HASH_LEN),
+            "declared {declared}"
+        );
+    }
+    assert_eq!(h.me_status(&node_svid()).await, 403, "nothing registered");
 }
 
 #[tokio::test]

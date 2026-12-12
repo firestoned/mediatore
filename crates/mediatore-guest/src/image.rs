@@ -1266,9 +1266,11 @@ fn build_client(
         .build()?)
 }
 
-/// The client for the claim's egress proxy on loopback (ADR-0043 decision 3): no TLS, no redirect, the pull's bounds.
+/// The client for the claim's egress proxy on loopback (ADR-0043 decision 3): no TLS, no redirect, the pull's bounds,
+/// and no proxy from the environment between the guest and its own loopback.
 fn placed_client(bounds: PullBounds) -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(bounds.connect)
         .read_timeout(bounds.idle)

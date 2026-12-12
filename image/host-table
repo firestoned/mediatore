@@ -105,7 +105,10 @@ fi
 url=$(sed -n 's/^MEDIATORE_URL=//p' "$guest_env" | tail -1)
 [ -n "$url" ] || die "$guest_env: no MEDIATORE_URL"
 hostport=${url#*://}; hostport=${hostport%%/*}
-case $hostport in *:*) ;; *) case $url in https://*) hostport="$hostport:443" ;; http://*) hostport="$hostport:80" ;; *) die "MEDIATORE_URL $url: unknown scheme" ;; esac ;; esac
+# https:// alone: the guest reaches the broker over mTLS and refuses any other scheme at start, so the table
+# opens no port for one.
+case $url in https://*) ;; *) die "MEDIATORE_URL $url: not https:// (the guest reaches the broker over mTLS alone)" ;; esac
+case $hostport in *:*) ;; *) hostport="$hostport:443" ;; esac
 add "MEDIATORE_URL" "$hostport"
 
 [ -f "$agent_conf" ] || die "$agent_conf: no agent configuration (server_address and server_port name the control relay's SPIRE port)"

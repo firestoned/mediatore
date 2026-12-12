@@ -907,6 +907,7 @@ mod tripped {
                 dmi_uuid: uuid::Uuid::new_v4(),
                 hostname: "member-1".into(),
                 provider: None,
+                username_hash_len: Some(mediatore_proto::USERNAME_HASH_LEN_DECLARED),
             })
             .send()
             .await
@@ -923,6 +924,7 @@ mod tripped {
                     },
                 )
                 .expect("a TPM identity"),
+                Some(mediatore_proto::USERNAME_HASH_LEN_DECLARED),
             )
             .await
             .expect("the claim watcher binds the record");
@@ -1114,6 +1116,7 @@ mod tripped {
                 dmi_uuid: uuid::Uuid::new_v4(),
                 hostname: "member-1".into(),
                 provider: None,
+                username_hash_len: Some(mediatore_proto::USERNAME_HASH_LEN_DECLARED),
             })
             .send()
             .await
@@ -1130,6 +1133,7 @@ mod tripped {
                     },
                 )
                 .expect("a TPM identity"),
+                Some(mediatore_proto::USERNAME_HASH_LEN_DECLARED),
             )
             .await
             .expect("bound");

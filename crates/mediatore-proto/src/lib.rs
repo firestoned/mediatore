@@ -11,6 +11,7 @@ pub mod cert;
 pub mod ek;
 pub mod hex;
 pub mod image;
+pub mod output;
 pub mod tls;
 pub mod trip;
 pub mod x509pop;
@@ -29,8 +30,30 @@ pub const API_VERSION: &str = "v1";
 /// path it happens to run from, into the jail at the same place.
 pub const AGENT_BINARY_PATH: &str = "/usr/bin/mediatore";
 
-/// Length of the hex suffix in a derived sandbox username (`sb-` + this many hex chars).
-pub const USERNAME_HASH_LEN: usize = 12;
+/// Length of the hex suffix in a derived sandbox username (`sb-` + this many hex chars):
+/// 96 bits of the subject hash (ADR-0101).
+pub const USERNAME_HASH_LEN: usize = 24;
+
+/// [`USERNAME_HASH_LEN`] as a guest declares it in [`NodeRegistration::username_hash_len`].
+pub const USERNAME_HASH_LEN_DECLARED: u8 = 24;
+
+/// The suffix length before ADR-0101 (48 bits): the name a guest that declares no width
+/// creates, and an older broker selects. Accepted for one release (ADR-0101 decision 3), then
+/// refused.
+pub const LEGACY_USERNAME_HASH_LEN: usize = 12;
+
+/// The hash length of the sandbox usernames a node's claim entries select, from what its guest
+/// declared at registration (ADR-0101 decision 3): [`USERNAME_HASH_LEN`] for a guest that
+/// declared it, [`LEGACY_USERNAME_HASH_LEN`] for one that declared nothing (it predates the
+/// field and creates the legacy name). Any other declaration is `None`: refused.
+#[must_use]
+pub fn username_hash_len(declared: Option<u8>) -> Option<usize> {
+    match declared {
+        None => Some(LEGACY_USERNAME_HASH_LEN),
+        Some(USERNAME_HASH_LEN_DECLARED) => Some(USERNAME_HASH_LEN),
+        Some(_) => None,
+    }
+}
 
 /// Which hypervisor a node runs on. Recorded for audit; identity does not depend on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +125,12 @@ pub struct NodeRegistration {
     /// Hypervisor, if the guest can tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<Provider>,
+    /// The hash length of the sandbox usernames this guest creates (ADR-0101 decision 3):
+    /// [`USERNAME_HASH_LEN_DECLARED`] from a guest of this release. Absent from an older
+    /// guest, which creates the [`LEGACY_USERNAME_HASH_LEN`] name; the broker then selects
+    /// that name on the node's claim entries. Any other value is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username_hash_len: Option<u8>,
 }
 
 impl NodeRegistration {
@@ -114,6 +143,7 @@ impl NodeRegistration {
             dmi_uuid,
             hostname,
             provider: None,
+            username_hash_len: None,
         }
     }
 
@@ -134,6 +164,7 @@ impl NodeRegistration {
             dmi_uuid,
             hostname,
             provider: None,
+            username_hash_len: None,
         }
     }
 
@@ -187,15 +218,28 @@ pub struct Subject {
 impl Subject {
     /// Derive the deterministic, valid Linux username for this subject:
     /// `sb-` followed by the first [`USERNAME_HASH_LEN`] hex characters of
-    /// `sha256(issuer || "|" || id)`.
+    /// `sha256(issuer || "|" || id)` (ADR-0004, widened by ADR-0101).
     #[must_use]
     pub fn sandbox_username(&self) -> String {
+        self.username_of(USERNAME_HASH_LEN)
+    }
+
+    /// The same derivation at `hash_len` hex characters, for the two widths this release
+    /// accepts ([`USERNAME_HASH_LEN`] and [`LEGACY_USERNAME_HASH_LEN`], ADR-0101 decision 3);
+    /// `None` for any other.
+    #[must_use]
+    pub fn sandbox_username_of_width(&self, hash_len: usize) -> Option<String> {
+        (hash_len == USERNAME_HASH_LEN || hash_len == LEGACY_USERNAME_HASH_LEN)
+            .then(|| self.username_of(hash_len))
+    }
+
+    fn username_of(&self, hash_len: usize) -> String {
         let mut h = Sha256::new();
         h.update(self.issuer.as_bytes());
         h.update(b"|");
         h.update(self.id.as_bytes());
         let digest = crate::hex::encode(h.finalize());
-        format!("sb-{}", &digest[..USERNAME_HASH_LEN])
+        format!("sb-{}", &digest[..hash_len])
     }
 }
 
@@ -1529,6 +1573,36 @@ pub struct Me {
     /// from an older broker: the guest then arms nothing and changes nothing of the jail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traps: Option<trip::TrapsPolicy>,
+    /// The sandbox user the claim entry selects (ADR-0101 decision 3): the subject's name at
+    /// the width the node declared when it registered. The guest creates exactly this user,
+    /// once [`Me::sandbox_username`] has checked it is the subject's. Absent from an older
+    /// broker, which selects the [`LEGACY_USERNAME_HASH_LEN`] name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_user: Option<String>,
+}
+
+impl Me {
+    /// The sandbox user the guest creates for this claim: [`Self::sandbox_user`] when it is
+    /// the subject's name at a width this release accepts, the legacy name when the broker
+    /// named none (it predates ADR-0101 and selects that one).
+    ///
+    /// # Errors
+    /// The broker named a user that is not the subject's: the claim is refused rather than
+    /// run as a user no entry of the subject selects, or as one that is not a sandbox user.
+    pub fn sandbox_username(&self) -> Result<String, String> {
+        let Some(named) = &self.sandbox_user else {
+            return Ok(self.subject.username_of(LEGACY_USERNAME_HASH_LEN));
+        };
+        [USERNAME_HASH_LEN, LEGACY_USERNAME_HASH_LEN]
+            .into_iter()
+            .map(|len| self.subject.username_of(len))
+            .find(|derived| derived == named)
+            .ok_or_else(|| {
+                format!(
+                    "the broker named the sandbox user {named:?}, which is not the subject's at {USERNAME_HASH_LEN} or {LEGACY_USERNAME_HASH_LEN} hex characters (ADR-0101)"
+                )
+            })
+    }
 }
 
 /// `GET /v1/gateway/claims/{uid}` response (ADR-0028 decision 4): what a gateway may let
@@ -1641,6 +1715,8 @@ pub mod error_code {
     /// with the top-level `ek_hash`, an `x509pop` one beside an `ek_hash`, or a common name
     /// outside the path-segment alphabet.
     pub const INVALID_ATTESTATION: &str = "invalid_attestation";
+    /// `POST /v1/nodes`: `username_hash_len` is not a width this release takes (ADR-0101).
+    pub const INVALID_USERNAME_HASH_LEN: &str = "invalid_username_hash_len";
     /// `POST /v1/nodes` for a node key already registered under another agent ID than this
     /// registration derives (`409`, ADR-0049 decision 8): the key was first presented under
     /// another attestor. Nothing is changed; an operator deletes the node's record.
@@ -2550,6 +2626,132 @@ mod tests {
             mk("https://a").sandbox_username(),
             mk("https://b").sandbox_username()
         );
+    }
+
+    fn octocat() -> Subject {
+        Subject {
+            issuer: "https://dex.home.example".into(),
+            id: "octocat".into(),
+            display: None,
+        }
+    }
+
+    #[test]
+    fn the_username_carries_96_bits_and_the_legacy_one_is_its_prefix() {
+        let s = octocat();
+        let wide = s.sandbox_username();
+        assert_eq!(wide.len(), 27, "sb- and 24 hex characters (ADR-0101)");
+        let legacy = s
+            .sandbox_username_of_width(LEGACY_USERNAME_HASH_LEN)
+            .unwrap();
+        assert_eq!(legacy.len(), 15);
+        assert!(wide.starts_with(&legacy));
+        assert_eq!(
+            s.sandbox_username_of_width(USERNAME_HASH_LEN).as_deref(),
+            Some(wide.as_str())
+        );
+        for other in [0, 8, 16, 32, 64, 65] {
+            assert_eq!(s.sandbox_username_of_width(other), None, "width {other}");
+        }
+        assert_eq!(usize::from(USERNAME_HASH_LEN_DECLARED), USERNAME_HASH_LEN);
+    }
+
+    #[test]
+    fn a_node_s_width_is_the_wide_one_it_declared_or_the_legacy_one() {
+        assert_eq!(username_hash_len(None), Some(LEGACY_USERNAME_HASH_LEN));
+        assert_eq!(
+            username_hash_len(Some(USERNAME_HASH_LEN_DECLARED)),
+            Some(USERNAME_HASH_LEN)
+        );
+        // Declaring the legacy width, or anything else, is not a declaration this release
+        // takes: only a guest that says nothing creates the legacy name.
+        for other in [0u8, 12, 16, 32, 255] {
+            assert_eq!(username_hash_len(Some(other)), None, "declared {other}");
+        }
+    }
+
+    #[test]
+    fn a_registration_declares_its_width_and_an_older_one_reads_as_none() {
+        let older =
+            r#"{"ek_hash":"ab","dmi_uuid":"1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a","hostname":"h"}"#;
+        let reg: NodeRegistration = serde_json::from_str(older).unwrap();
+        assert_eq!(reg.username_hash_len, None);
+        let json = serde_json::to_value(&reg).unwrap();
+        assert!(json.get("username_hash_len").is_none(), "left off the wire");
+        let current = NodeRegistration {
+            username_hash_len: Some(USERNAME_HASH_LEN_DECLARED),
+            ..reg
+        };
+        let json = serde_json::to_value(&current).unwrap();
+        assert_eq!(json["username_hash_len"], 24);
+    }
+
+    fn me_naming(sandbox_user: Option<String>) -> Me {
+        Me {
+            claim_uid: Uuid::nil(),
+            subject: octocat(),
+            expires_at: Timestamp::UNIX_EPOCH,
+            workload: Workload::default(),
+            egress: vec![],
+            routes: vec![],
+            registry_credential: None,
+            gateways: vec![],
+            traps: None,
+            sandbox_user,
+        }
+    }
+
+    #[test]
+    fn the_guest_creates_the_user_the_broker_named_when_it_is_the_subject_s() {
+        let s = octocat();
+        let wide = s.sandbox_username();
+        let legacy = s
+            .sandbox_username_of_width(LEGACY_USERNAME_HASH_LEN)
+            .unwrap();
+        assert_eq!(
+            me_naming(Some(wide.clone())).sandbox_username().unwrap(),
+            wide
+        );
+        // A node registered by an older guest: its entry selects the legacy name.
+        assert_eq!(
+            me_naming(Some(legacy.clone())).sandbox_username().unwrap(),
+            legacy
+        );
+        // A broker that predates the field selects the legacy name.
+        assert_eq!(me_naming(None).sandbox_username().unwrap(), legacy);
+    }
+
+    #[test]
+    fn a_name_that_is_not_the_subject_s_is_refused() {
+        let other = Subject {
+            id: "hexley".into(),
+            ..octocat()
+        };
+        let names = [
+            other.sandbox_username(),
+            "root".to_owned(),
+            "sb-".to_owned(),
+            octocat().sandbox_username()[..20].to_owned(),
+            format!("{}0", octocat().sandbox_username()),
+            octocat().sandbox_username().to_uppercase(),
+        ];
+        for (i, name) in names.iter().enumerate() {
+            assert!(
+                me_naming(Some(name.clone())).sandbox_username().is_err(),
+                "candidate {i} accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn me_carries_the_name_and_an_older_answer_reads_as_none() {
+        let me = me_naming(Some(octocat().sandbox_username()));
+        let json = serde_json::to_value(&me).unwrap();
+        assert_eq!(json["sandbox_user"], octocat().sandbox_username());
+        let mut older = json;
+        older.as_object_mut().unwrap().remove("sandbox_user");
+        let back: Me = serde_json::from_value(older).unwrap();
+        assert_eq!(back.sandbox_user, None);
     }
 
     #[test]

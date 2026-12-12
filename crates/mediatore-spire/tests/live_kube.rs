@@ -42,7 +42,10 @@ use uuid::Uuid;
 
 /// The RSA fixture's hash from `mediatore_proto::ek`; no real TPM has this key.
 const EK: &str = "72c566555391e835a15c522680b51ec3b840561ed70af5605a5ae4835f040ee8";
-const UNIX_USER: &str = "sb-0123456789ab";
+/// The sandbox user of this release: `sb-` and 24 hex (ADR-0101).
+const UNIX_USER: &str = "sb-0123456789abcdef01234567";
+/// The 12-hex name an older guest creates, admitted for the release that takes both.
+const LEGACY_UNIX_USER: &str = "sb-0123456789ab";
 const SERVICE_ACCOUNT: &str = "system:serviceaccount:mediatore-system:mediatore";
 /// An account of the broker's name in another namespace, the one the broker ran in before
 /// ADR-0056: what a policy matching on the `ServiceAccount`'s name alone would take for it.
@@ -325,6 +328,42 @@ async fn run(
         "exactly one unix:user:sb-",
     )
     .await;
+    // ADR-0101: 24 hex (or 12 for one release), nothing between or beyond.
+    for user in ["sb-0123456789abcdef", "sb-0123456789abcdef012345678"] {
+        expect_admission_denied(
+            api,
+            BAD_NAME,
+            ClusterStaticEntrySpec {
+                spiffe_id: naming.claim_id(claim_uid),
+                selectors: vec![format!("unix:user:{user}")],
+                ..base.clone()
+            },
+            "exactly one unix:user:sb-",
+        )
+        .await;
+    }
+    let legacy_uid = Uuid::new_v4();
+    let legacy = ClusterStaticEntry {
+        metadata: ObjectMeta {
+            name: Some(claim_entry_name(legacy_uid)),
+            ..ObjectMeta::default()
+        },
+        spec: ClusterStaticEntrySpec {
+            spiffe_id: naming.claim_id(legacy_uid),
+            selectors: vec![format!("unix:user:{LEGACY_UNIX_USER}")],
+            // A claim entry carries its SVID bound, as the broker's do (ADR-0095).
+            x509_svid_ttl: Some("900s".into()),
+            ..base.clone()
+        },
+        status: None,
+    };
+    let dry_run = PostParams {
+        dry_run: true,
+        ..PostParams::default()
+    };
+    api.create(&dry_run, &legacy)
+        .await
+        .map_err(|e| format!("the legacy claim selector was refused: {e}"))?;
     expect_admission_denied(
         api,
         BAD_NAME,

@@ -30,7 +30,10 @@ pub const SOCK_TYPE_MASK: u64 = 0xf;
 /// Syscalls refused outright with `EPERM`. Each is already refused by a dropped capability
 /// or by Landlock; listing it makes the refusal independent of both (ADR-0051 decision 2).
 /// `ptrace` is not here: a filter cannot tell the jail's own processes from others, and the
-/// `subset=pid` `/proc` (ADR-0036) with Yama's scope carries it.
+/// `subset=pid` `/proc` (ADR-0036) with Yama's scope carries it. The three key-management
+/// calls are here because nothing else refuses them: a key linked to the uid's user keyring
+/// outlives the jail, the claim and the user, and the next user given the same uid would find
+/// it. No workload in the jail has a use for the kernel keyring.
 pub const DENIED_SYSCALLS: &[&str] = &[
     "io_uring_setup",
     "io_uring_enter",
@@ -48,7 +51,16 @@ pub const DENIED_SYSCALLS: &[&str] = &[
     "setns",
     "unshare",
     "open_by_handle_at",
+    "add_key",
+    "keyctl",
+    "request_key",
 ];
+
+/// The bit that marks a syscall number of the x32 ABI on `x86_64` (`__X32_SYSCALL_BIT`). An
+/// x32 call arrives with the `x86_64` audit architecture and its own number with this bit
+/// set, so a rule on a plain number never matches it: every number at or above it is
+/// refused by a filter of its own ([`x32_filter`]), on a kernel built with x32 or not.
+pub const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
 /// How a syscall argument is compared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,6 +225,9 @@ fn syscall_nr(name: &str) -> Option<i64> {
         "setns" => libc::SYS_setns,
         "unshare" => libc::SYS_unshare,
         "open_by_handle_at" => libc::SYS_open_by_handle_at,
+        "add_key" => libc::SYS_add_key,
+        "keyctl" => libc::SYS_keyctl,
+        "request_key" => libc::SYS_request_key,
         _ => return None,
     })
 }
@@ -265,9 +280,103 @@ fn compile(filter: &Filter) -> anyhow::Result<seccompiler::BpfProgram> {
     Ok(program)
 }
 
+/// `AUDIT_ARCH_X86_64`, what `seccomp_data.arch` holds for a native and for an x32 call.
+const AUDIT_ARCH_X86_64: u32 = 0x3e | 0x8000_0000 | 0x4000_0000;
+/// `SECCOMP_RET_ERRNO`, the action whose low 16 bits are the errno.
+const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+/// `SECCOMP_RET_ALLOW`.
+const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+
+/// One classic BPF instruction as plain numbers, the shape `struct sock_filter` has, so the
+/// x32 program is data the tests read on every platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Insn {
+    /// The opcode.
+    pub code: u16,
+    /// Jump offset when the test holds.
+    pub jt: u8,
+    /// Jump offset when it does not.
+    pub jf: u8,
+    /// The operand.
+    pub k: u32,
+}
+
+/// The filter that refuses every x32 syscall with `EPERM` (ADR-0051 decision 2: a rule is
+/// on the call, not on a number the caller picks). Six instructions: load the architecture;
+/// anything but `x86_64` is the other filters' to judge (seccompiler's own architecture
+/// check ends it); load the number; at or above [`X32_SYSCALL_BIT`] return `EPERM`; else
+/// allow. Built for every architecture as data; installed on `x86_64` alone.
+#[must_use]
+pub fn x32_filter() -> [Insn; 6] {
+    // BPF_LD | BPF_W | BPF_ABS, BPF_JMP | BPF_JEQ | BPF_K, BPF_JMP | BPF_JGE | BPF_K, BPF_RET | BPF_K.
+    const LD_ABS: u16 = 0x20;
+    const JEQ: u16 = 0x15;
+    const JGE: u16 = 0x35;
+    const RET: u16 = 0x06;
+    // Offsets into `struct seccomp_data`: `nr` at 0, `arch` at 4.
+    const NR: u32 = 0;
+    const ARCH: u32 = 4;
+    let errno = SECCOMP_RET_ERRNO | EPERM.unsigned_abs();
+    [
+        Insn {
+            code: LD_ABS,
+            jt: 0,
+            jf: 0,
+            k: ARCH,
+        },
+        Insn {
+            code: JEQ,
+            jt: 0,
+            jf: 3,
+            k: AUDIT_ARCH_X86_64,
+        },
+        Insn {
+            code: LD_ABS,
+            jt: 0,
+            jf: 0,
+            k: NR,
+        },
+        Insn {
+            code: JGE,
+            jt: 0,
+            jf: 1,
+            k: X32_SYSCALL_BIT,
+        },
+        Insn {
+            code: RET,
+            jt: 0,
+            jf: 0,
+            k: errno,
+        },
+        Insn {
+            code: RET,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        },
+    ]
+}
+
+/// [`x32_filter`] as the kernel takes it; `None` off `x86_64`, where there is no x32 ABI.
+#[cfg(target_os = "linux")]
+fn x32_program() -> Option<seccompiler::BpfProgram> {
+    cfg!(target_arch = "x86_64").then(|| {
+        x32_filter()
+            .iter()
+            .map(|i| seccompiler::sock_filter {
+                code: i.code,
+                jt: i.jt,
+                jf: i.jf,
+                k: i.k,
+            })
+            .collect()
+    })
+}
+
 /// Install the policy on this process and everything it will exec or fork (irreversible),
 /// returning how many filters are now installed (the caller logs it, so an operator can see
-/// from the guest's journal that the layer is on). `apply_filter` sets `no_new_privs` itself.
+/// from the guest's journal that the layer is on): three on `x86_64` ([`x32_filter`] and the
+/// two of [`filters`]), two elsewhere. `apply_filter` sets `no_new_privs` itself.
 /// A filter that cannot be compiled or loaded is an error the caller turns into a refusal
 /// (ADR-0051 decision 4).
 ///
@@ -279,6 +388,10 @@ pub fn apply() -> anyhow::Result<usize> {
     use anyhow::Context as _;
 
     let mut installed = 0;
+    if let Some(program) = x32_program() {
+        seccompiler::apply_filter(&program).context("loading the x32 seccomp filter")?;
+        installed += 1;
+    }
     for filter in &filters() {
         let program = compile(filter)?;
         seccompiler::apply_filter(&program)
@@ -298,8 +411,8 @@ pub fn apply() -> anyhow::Result<usize> {
     anyhow::bail!("seccomp needs Linux, not {}", std::env::consts::OS)
 }
 
-/// Install [`family_filter`] on every thread of this process (irreversible, inherited by
-/// anything it starts), then prove it is in force by asking for two sockets it must refuse:
+/// Install [`family_filter`], behind [`x32_filter`] on `x86_64`, on every thread of this
+/// process (irreversible, inherited by anything it starts), then prove it is in force by asking for two sockets it must refuse:
 /// a filter that loaded and does not answer is not one to run behind. Sets `no_new_privs`.
 ///
 /// # Errors
@@ -310,6 +423,10 @@ pub fn apply() -> anyhow::Result<usize> {
 pub fn restrict_families() -> anyhow::Result<()> {
     use anyhow::Context as _;
 
+    if let Some(program) = x32_program() {
+        seccompiler::apply_filter_all_threads(&program)
+            .context("loading the x32 seccomp filter")?;
+    }
     let program = compile(&family_filter())?;
     seccompiler::apply_filter_all_threads(&program)
         .context("loading the address-family seccomp filter")?;
@@ -492,6 +609,83 @@ mod tests {
             verdict("ptrace", [0; 6]),
             None,
             "left to the pid namespace and Yama"
+        );
+    }
+
+    #[test]
+    fn the_kernel_keyring_calls_are_refused_with_eperm() {
+        for name in ["add_key", "keyctl", "request_key"] {
+            assert!(DENIED_SYSCALLS.contains(&name), "{name}");
+            assert_eq!(verdict(name, [0; 6]), Some(EPERM), "{name}");
+        }
+        // Not the proxy's: it runs beside the jail and is refused the families alone.
+        assert_eq!(family_filter().verdict("keyctl", [0; 6]), None);
+    }
+
+    /// The x32 program run as the kernel runs a classic BPF filter over `seccomp_data`, for
+    /// the four instructions it uses: what it returns for this architecture and number.
+    fn run_x32(arch: u32, nr: u32) -> u32 {
+        let program = x32_filter();
+        let (mut pc, mut acc) = (0usize, 0u32);
+        loop {
+            let i = program[pc];
+            match i.code {
+                0x20 => {
+                    acc = match i.k {
+                        0 => nr,
+                        4 => arch,
+                        k => panic!("load at offset {k}"),
+                    };
+                    pc += 1;
+                }
+                0x15 | 0x35 => {
+                    let hit = if i.code == 0x15 {
+                        acc == i.k
+                    } else {
+                        acc >= i.k
+                    };
+                    pc += 1 + usize::from(if hit { i.jt } else { i.jf });
+                }
+                0x06 => return i.k,
+                code => panic!("opcode {code:#x}"),
+            }
+        }
+    }
+
+    #[test]
+    fn every_x32_syscall_is_refused_with_eperm_and_nothing_native_is_touched() {
+        let refused = SECCOMP_RET_ERRNO + 1;
+        for nr in [0, 1, 39, 41, 248, 250, 425, 547, 0x3fff_ffff] {
+            assert_eq!(
+                run_x32(AUDIT_ARCH_X86_64, nr),
+                SECCOMP_RET_ALLOW,
+                "native {nr}"
+            );
+            assert_eq!(
+                run_x32(AUDIT_ARCH_X86_64, X32_SYSCALL_BIT | (nr & 0x3fff_ffff)),
+                refused,
+                "x32 {nr}"
+            );
+        }
+        assert_eq!(run_x32(AUDIT_ARCH_X86_64, u32::MAX), refused);
+        // Another architecture (i386 through int 0x80) is not this filter's: seccompiler's
+        // own architecture check in the other filters ends it.
+        let i386 = 0x03 | 0x4000_0000;
+        assert_eq!(run_x32(i386, X32_SYSCALL_BIT + 41), SECCOMP_RET_ALLOW);
+        // The first instruction loads the architecture, so no number is judged before it.
+        assert_eq!(x32_filter()[0].k, 4);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_x32_constants_are_the_kernels() {
+        assert_eq!(SECCOMP_RET_ERRNO, libc::SECCOMP_RET_ERRNO);
+        assert_eq!(SECCOMP_RET_ALLOW, libc::SECCOMP_RET_ALLOW);
+        // EM_X86_64 (62), 64-bit, little-endian: linux/audit.h.
+        assert_eq!(AUDIT_ARCH_X86_64, 0xc000_003e);
+        assert_eq!(
+            x32_program().map(|p| p.len()),
+            cfg!(target_arch = "x86_64").then_some(6)
         );
     }
 

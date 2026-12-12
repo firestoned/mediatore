@@ -12,7 +12,9 @@
 [ADR-0053](0053-the-gateways-authorizer-has-an-identity-of-its-own.md) (a sixth
 identity, `spiffe://<td>/gateway/authorizer`, so `/gateway` is no longer a leaf); 2026-12-04 by
 [ADR-0086](0086-telemetry-exported-over-otlp-http-on-the-brokers-svid-a-closed-schema-off-by-default.md)
-(the operator's collector identity, pinned by the broker)
+(the operator's collector identity, pinned by the broker); 2026-12-12 by
+[ADR-0101](0101-the-sandbox-username-carries-96-bits-of-the-subject-hash.md) (the username
+carries 24 hex characters, 96 bits)
 
 ## Context
 
@@ -73,7 +75,8 @@ the identities above (`/mediatore`, `/gateway`, anything under `/gateway/`, `/ba
 (`check_collector_id` in `crates/mediatore-telemetry/src/lib.rs`).
 
 **Username derivation**, implemented in `mediatore-proto::Subject::sandbox_username`:
-`sb-` followed by the first 12 lowercase hex characters of
+`sb-` followed by the first 12 lowercase hex characters (24 since
+[ADR-0101](0101-the-sandbox-username-carries-96-bits-of-the-subject-hash.md)) of
 `sha256(issuer || "|" || subject.id)`, where `subject.id` is `oid` on Entra and
 `preferred_username` (the GitHub login) on Dex. The human-readable name (UPN or login)
 goes in GECOS, never in the username. 15 characters total, always a valid username,

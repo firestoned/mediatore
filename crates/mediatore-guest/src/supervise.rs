@@ -207,16 +207,31 @@ fn nsjail_args(spec: &JailSpec, quiet: bool) -> Vec<String> {
     args
 }
 
+/// `program`'s environment: the guest's own cleared, `PATH` kept (so `nsjail` is found where
+/// the guest finds it), then `vars`. `nsjail` passes nothing of its environment to the jail
+/// but what `--env` names; clearing it here keeps that so whatever nsjail's own defaults are.
+fn with_clean_env(
+    program: &str,
+    vars: impl IntoIterator<Item = (String, String)>,
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(program);
+    command.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    command.envs(vars);
+    command
+}
+
 /// Spawn `nsjail` for the spec with both of its output streams as pipes, always (the jail
 /// never inherits the guest's stdout or stderr), and start whoever reads them.
 fn spawn_jail(
     spec: &JailSpec,
     capture: Option<&Arc<Capture>>,
 ) -> anyhow::Result<(tokio::process::Child, Output)> {
-    let mut command = tokio::process::Command::new("nsjail");
+    let mut command = with_clean_env("nsjail", spec.env());
     command
         .args(nsjail_args(spec, capture.is_some()))
-        .envs(spec.env())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut child = command.spawn()?;
@@ -658,6 +673,35 @@ mod tests {
     use std::os::unix::process::ExitStatusExt as _;
     use std::process::ExitStatus;
 
+    #[tokio::test]
+    async fn nsjail_is_started_with_the_guests_environment_cleared_but_path_and_the_specs() {
+        // `env` in nsjail's place prints what nsjail would have been given. The test runner's
+        // own variables (HOME, CARGO_*) are the guest's here and must not reach it.
+        let out = with_clean_env(
+            "env",
+            [(
+                "MEDIATORE_TOKEN".to_owned(),
+                "phantom-test-value".to_owned(),
+            )],
+        )
+        .output()
+        .await
+        .unwrap();
+        assert!(out.status.success());
+        let mut names: Vec<String> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|l| l.split_once('=').map(|(k, _)| k.to_owned()))
+            .collect();
+        names.sort();
+        let mut want = vec!["MEDIATORE_TOKEN".to_owned()];
+        if std::env::var_os("PATH").is_some() {
+            want.push("PATH".to_owned());
+        }
+        want.sort();
+        assert_eq!(names, want);
+    }
+
     #[test]
     fn quiet_is_nsjails_flag_and_never_one_of_the_workloads_arguments() {
         let spec = JailSpec {
@@ -943,7 +987,7 @@ os._exit(0 if os.read(r, 1) == b"x" else 4)
             id: format!("teardown-live-{}", uuid::Uuid::new_v4()),
             display: None,
         };
-        let name = user::ensure(&subject)
+        let name = user::ensure(&subject, &subject.sandbox_username())
             .await
             .expect("create the sandbox user");
         let uid = user::uid(&name).await.expect("the user's uid");

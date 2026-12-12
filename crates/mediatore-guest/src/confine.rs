@@ -135,7 +135,10 @@ impl JailExecError {
 
 /// The plan as nono capabilities: the root readable and executable, the writable
 /// directories read-write, the ports connectable. No bind port is ever added, so Landlock
-/// denies every TCP `bind()` once the set handles the network.
+/// denies every TCP `bind()` once the set handles the network. Signals and abstract unix
+/// sockets are scoped to the jail's own Landlock domain, named here rather than left to
+/// nono's defaults: `AllowSameSandbox` is what `Isolated` enforces on ABI V6, and nono
+/// refuses it outright below V6 instead of dropping it.
 ///
 /// # Errors
 ///
@@ -145,6 +148,8 @@ pub fn capability_set(plan: &Plan) -> anyhow::Result<nono::CapabilitySet> {
     use anyhow::Context as _;
 
     let mut caps = nono::CapabilitySet::new()
+        .set_signal_mode(nono::SignalMode::AllowSameSandbox)
+        .set_ipc_mode(nono::IpcMode::SharedMemoryOnly)
         .allow_path(&plan.readable_root, nono::AccessMode::Read)
         .with_context(|| format!("granting read on {}", plan.readable_root.display()))?;
     for dir in &plan.writable {
@@ -179,6 +184,17 @@ pub fn run(args: &JailExecArgs) -> JailExecError {
         Ok(caps) => caps,
         Err(e) => return JailExecError::Refused(e),
     };
+    let landlock_abi = match nono::landlock_scope_policy(&caps) {
+        Ok(p) => match require_scopes(
+            p.abi_version,
+            p.signal_enforced,
+            p.abstract_unix_socket_enforced,
+        ) {
+            Ok(()) => p.abi_version,
+            Err(e) => return JailExecError::Refused(e),
+        },
+        Err(e) => return JailExecError::Refused(anyhow::anyhow!("{e}")),
+    };
     if let Err(e) = nono::Sandbox::apply_landlock(&caps) {
         return JailExecError::Refused(anyhow::anyhow!("{e}"));
     }
@@ -189,6 +205,7 @@ pub fn run(args: &JailExecArgs) -> JailExecError {
         Err(e) => return JailExecError::Refused(e),
     };
     tracing::info!(
+        landlock_abi,
         writable = ?plan.writable,
         connect_ports = %logged_ports(&plan.connect_ports),
         seccomp_filters,
@@ -199,6 +216,21 @@ pub fn run(args: &JailExecArgs) -> JailExecError {
         .args(&args.argv[1..])
         .exec();
     JailExecError::Exec { argv0, source }
+}
+
+/// Refuse a kernel whose Landlock cannot scope signals and abstract unix sockets to the
+/// jail (ABI V6, Linux 6.12): the same refusal as a Landlock that cannot enforce the network
+/// rules (ADR-0024 decision 4), never a jail with those two layers silently missing.
+///
+/// # Errors
+///
+/// Either scope is not enforced on this kernel.
+pub fn require_scopes(abi: &str, signal: bool, abstract_unix_socket: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        signal && abstract_unix_socket,
+        "Landlock ABI {abi} cannot scope signals and abstract unix sockets to the jail (ABI V6, Linux 6.12, is required); refusing to run the workload with those layers missing"
+    );
+    Ok(())
 }
 
 /// The connect ports as the `confinement applied` line shows them. That line is written on
@@ -296,6 +328,24 @@ mod tests {
         assert_eq!(exec.exit_code(), EXIT_EXEC_FAILED);
         assert_ne!(EXIT_CONFINEMENT_REFUSED, EXIT_EXEC_FAILED);
         assert!(refused.to_string().contains("confinement refused"));
+    }
+
+    #[test]
+    fn a_kernel_without_both_landlock_scopes_is_a_refusal() {
+        assert!(require_scopes("V6", true, true).is_ok());
+        for (signal, abstract_socket) in [(false, false), (true, false), (false, true)] {
+            let err = require_scopes("V5", signal, abstract_socket).unwrap_err();
+            assert!(err.to_string().contains("ABI V5"), "{err}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_capability_set_asks_for_both_scopes_by_name() {
+        let plan = Plan::from_args(&args(&["/tmp"], &[443])).unwrap();
+        let caps = capability_set(&plan).unwrap();
+        assert_eq!(caps.signal_mode(), nono::SignalMode::AllowSameSandbox);
+        assert_eq!(caps.ipc_mode(), nono::IpcMode::SharedMemoryOnly);
     }
 
     #[test]

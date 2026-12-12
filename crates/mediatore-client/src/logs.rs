@@ -60,10 +60,11 @@ impl LogsQuery {
     }
 }
 
-/// Whether `c` is written out as an escape: every C0 control but tab, DEL, and the C1 range
-/// (U+0080 to U+009F). That is Unicode's `Cc` category less the tab.
+/// Whether `c` is written out as an escape: every control but the tab, the line and
+/// paragraph separators, and the format characters that reorder or hide text
+/// ([`mediatore_proto::output::is_escaped`], the guest's predicate too).
 fn is_escaped(c: char) -> bool {
-    c != '\t' && c.is_control()
+    mediatore_proto::output::is_escaped(c)
 }
 
 /// `text` with every control character but the tab replaced by its visible spelling, the one
@@ -660,6 +661,30 @@ mod tests {
             assert!(matches!(got, Cow::Borrowed(_)), "{kept:?} was rewritten");
             assert_eq!(got, kept);
         }
+    }
+
+    #[test]
+    fn bidirectional_overrides_separators_and_invisible_characters_are_escaped() {
+        // A line that would show as "ok: deploy" while holding something else, and one that
+        // a reader would break in two.
+        assert_eq!(
+            escape_controls("ok\u{202e}yolped :\u{202c}"),
+            "ok\\u{202e}yolped :\\u{202c}"
+        );
+        assert_eq!(
+            escape_controls("a\u{2028}b\u{2029}c"),
+            "a\\u{2028}b\\u{2029}c"
+        );
+        assert_eq!(
+            escape_controls("in\u{200b}visible\u{2066}x\u{2069}\u{e0041}"),
+            "in\\u{200b}visible\\u{2066}x\\u{2069}\\u{e0041}"
+        );
+        // The joiners stay: emoji sequences and scripts need them.
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        assert!(matches!(escape_controls(family), Cow::Borrowed(_)));
+        // The guest's escaping and the CLI's agree, so a second pass changes nothing.
+        let once = escape_controls("x\u{202e}y").into_owned();
+        assert!(matches!(escape_controls(&once), Cow::Borrowed(_)));
     }
 
     #[test]

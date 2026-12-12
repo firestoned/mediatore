@@ -227,6 +227,12 @@ pub struct NodeRecord {
     pub banned: bool,
     /// First registration time.
     pub registered_at: Timestamp,
+    /// The sandbox username width the node's guest declared at its first registration
+    /// (ADR-0101 decision 3): what its claim entries select and `GET /v1/me` names. `None`
+    /// for a guest that declared nothing, and on a record an older broker wrote: the legacy
+    /// width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username_hash_len: Option<u8>,
 }
 
 impl NodeRecord {

@@ -195,10 +195,12 @@ spec:
     - expression: "!variables.isNode || object.spec.selectors.exists(s, s == 'unix:uid:0')"
       message: "a node entry must select unix:uid:0"
       reason: Forbidden
+    # ADR-0101: 24 hex. The 12-hex name an older guest image creates is admitted for the one
+    # release that takes both, and refused by the next.
     - expression: >-
         !variables.isClaim ||
-        (size(object.spec.selectors) == 1 && object.spec.selectors[0].matches('^unix:user:sb-[0-9a-f]{12}$'))
-      message: "a claim entry must select exactly one unix:user:sb-<12 hex> (ADR-0004)"
+        (size(object.spec.selectors) == 1 && object.spec.selectors[0].matches('^unix:user:sb-([0-9a-f]{24}|[0-9a-f]{12})$'))
+      message: "a claim entry must select exactly one unix:user:sb-<24 hex> (or, for one release, sb-<12 hex>; ADR-0101)"
       reason: Forbidden
     - expression: "!has(object.spec.admin) || !object.spec.admin"
       message: "mediatore entries are never admin"

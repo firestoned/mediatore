@@ -19,9 +19,11 @@ const KILL_BOUND: Duration = Duration::from_secs(5);
 /// The pause between a kill and the next look at the process table.
 const KILL_POLL: Duration = Duration::from_millis(50);
 
-/// Create the sandbox user for `subject`. Idempotent: an existing user of that name is kept.
-pub async fn ensure(subject: &Subject) -> anyhow::Result<String> {
-    let name = subject.sandbox_username();
+/// Create the sandbox user `name` for `subject`: the name the claim entry selects, which
+/// `Me::sandbox_username` checked is the subject's (ADR-0101). Idempotent: an existing user
+/// of that name is kept.
+pub async fn ensure(subject: &Subject, name: &str) -> anyhow::Result<String> {
+    let name = name.to_owned();
     let exists = tokio::process::Command::new("id")
         .arg(&name)
         .output()
@@ -31,10 +33,7 @@ pub async fn ensure(subject: &Subject) -> anyhow::Result<String> {
     if exists {
         return Ok(name);
     }
-    let gecos = subject
-        .display
-        .clone()
-        .unwrap_or_else(|| subject.id.clone());
+    let gecos = gecos_of(subject.display.as_deref().unwrap_or(&subject.id));
     let status = tokio::process::Command::new("useradd")
         .args([
             "--system",
@@ -51,6 +50,26 @@ pub async fn ensure(subject: &Subject) -> anyhow::Result<String> {
     anyhow::ensure!(status.success(), "useradd {name} failed: {status}");
     tracing::info!(user = %name, "sandbox user created");
     Ok(name)
+}
+
+/// The longest comment [`gecos_of`] returns.
+const GECOS_MAX: usize = 64;
+
+/// The user's comment field from a name the identity provider chose: printable ASCII alone,
+/// with `:` (the passwd field separator, which `useradd` refuses), `,` (the GECOS
+/// sub-field separator) and anything else replaced by `?`, at most [`GECOS_MAX`] characters.
+/// It is informational: a name `useradd` refused would fail every claim of that subject.
+fn gecos_of(name: &str) -> String {
+    name.chars()
+        .take(GECOS_MAX)
+        .map(|c| {
+            if (c.is_ascii_graphic() || c == ' ') && c != ':' && c != ',' {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect()
 }
 
 /// The uid of `name`, what the ruleset keys on (ADR-0020).
@@ -225,6 +244,19 @@ mod tests {
     use std::path::PathBuf;
 
     const UID: u32 = 993;
+
+    #[test]
+    fn the_comment_is_printable_ascii_without_a_field_separator_and_bounded() {
+        assert_eq!(gecos_of("octocat@example.com"), "octocat@example.com");
+        assert_eq!(gecos_of("Hexley Q. Octocat"), "Hexley Q. Octocat");
+        assert_eq!(gecos_of("a:b\nc,d\u{202e}e\u{7f}"), "a?b?c?d?e?");
+        assert_eq!(gecos_of("Jos\u{e9}"), "Jos?");
+        let long = "x".repeat(500);
+        assert_eq!(gecos_of(&long).len(), GECOS_MAX);
+        for c in gecos_of("\0\t\r:,\u{2028}").chars() {
+            assert_eq!(c, '?');
+        }
+    }
 
     /// A `status` file as the kernel writes it, for a process of these four ids.
     fn status(state: &str, uids: [u32; 4]) -> String {

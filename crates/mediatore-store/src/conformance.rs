@@ -142,6 +142,7 @@ pub(crate) fn node(ek: &str, dmi: Uuid) -> NodeRecord {
         provider: Some(Provider::Libvirt),
         banned: false,
         registered_at: at(0),
+        username_hash_len: Some(mediatore_proto::USERNAME_HASH_LEN_DECLARED),
     }
 }
 
@@ -428,6 +429,9 @@ pub(crate) async fn a_node_round_trips_and_registers_once(s: &dyn ClaimStore) {
     let mut again = node("ek1", dmi);
     again.hostname = "renamed".into();
     again.registered_at = at(99);
+    // The width too (ADR-0101): `GET /v1/me` names the user from the record, so the guest
+    // creates what the record's entries select whatever it declared the second time.
+    again.username_hash_len = None;
     s.put_node(again).await.unwrap();
 
     for got in [
@@ -441,11 +445,14 @@ pub(crate) async fn a_node_round_trips_and_registers_once(s: &dyn ClaimStore) {
         assert_eq!(got.provider, Some(Provider::Libvirt));
         assert!(!got.banned);
         assert_eq!(got.registered_at, at(0));
+        assert_eq!(got.username_hash_len, Some(24));
     }
     let mut bare = node("ek2", Uuid::new_v4());
     bare.provider = None;
+    bare.username_hash_len = None;
     s.put_node(bare).await.unwrap();
     assert_eq!(s.get_node("ek2").await.unwrap().provider, None);
+    assert_eq!(s.get_node("ek2").await.unwrap().username_hash_len, None);
     assert_eq!(s.list_nodes().await.unwrap().len(), 2);
     assert!(matches!(
         s.get_node("ek3").await,

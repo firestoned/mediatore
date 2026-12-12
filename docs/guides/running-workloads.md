@@ -344,11 +344,15 @@ What it looks like from inside, and what to do:
 | `Operation not permitted` (`EPERM`) opening a UDP or raw socket, or a name that will not resolve (`getaddrinfo`, `Temporary failure in name resolution`) | The jail refuses every inet socket that is not a stream, so the libc resolver, which speaks UDP to port 53, cannot run | Use numeric addresses or `/etc/hosts`. Name the proxy by its loopback address (`$MEDIATORE_EGRESS_PROXY`); the proxy resolves hosts for you, outside the jail |
 | `io_uring_setup: Operation not permitted` | `io_uring` is refused | Runtimes that probe for it (libuv, tokio, recent Node and Python event loops) fall back to `epoll` by themselves; one that requires `io_uring` cannot run here |
 | `mount`, `unshare`, `setns`, `bpf`, `perf_event_open` or `userfaultfd` fail with `EPERM` | Refused; already out of reach without capabilities, now independently of them | Not available to a workload |
+| `add_key`, `request_key` or `keyctl` fail with `EPERM` (`keyctl: Operation not permitted`) | The kernel keyring is refused: a key in a user's keyring outlives the claim | Keep secrets in files under `/work` or in the environment; nothing in the jail can use the keyring |
+| Any call made through the x32 ABI fails with `EPERM` | The x32 entry point is refused | Build for `x86_64` (the default) |
 
 To confirm the filter is the cause, ask the operator for the member's journal
 (`journalctl -u mediatore-guest`): the jail's line reads `confinement applied; exec ...
-seccomp_filters=2` when the filter is on. On the VM, `grep Seccomp /proc/<workload pid>/status`
-shows `Seccomp: 2` and `Seccomp_filters: 2` for the workload and every process it starts. A claim
+seccomp_filters=3` when the filter is on (two off `x86_64`). On the VM, `grep Seccomp /proc/<workload pid>/status`
+shows `Seccomp: 2` and a `Seccomp_filters:` count of at least that for the workload and every
+process it starts (the guest's unit adds filters of its own, `SystemCallArchitectures=native`
+among them). A claim
 whose filter cannot load ends with exit 125 and the output `confinement refused`; it never runs
 without it.
 

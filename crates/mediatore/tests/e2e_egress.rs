@@ -415,6 +415,7 @@ impl Harness {
                 dmi_uuid: uuid::Uuid::new_v4(),
                 hostname: "pool-a-7".into(),
                 provider: None,
+                username_hash_len: Some(mediatore_proto::USERNAME_HASH_LEN_DECLARED),
             })
             .send()
             .await

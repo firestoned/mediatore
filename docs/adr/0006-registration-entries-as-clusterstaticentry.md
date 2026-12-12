@@ -12,7 +12,7 @@ the admission policy, `make kind-e2e-mtls`) · **Amended:** 2026-10-15 by
 signs the EKs); 2026-10-27 by [ADR-0023](0023-sandbox-vm-image-kairos-derivative.md)
 decision 2 (the pinned path is `/usr/bin/mediatore`); 2026-10-30 by
 [ADR-0027](0027-control-plane-relay-on-the-egress-gateway.md) decision 7 (the claim
-entry's `x509SVIDTTL` is at most 15 minutes, never more than the claim has left) · **Amended:** 2026-11-26 and 2026-11-27 by [ADR-0056](0056-the-broker-in-a-namespace-of-its-own.md) (decision 6: the entries policy claims an entry by what it is as well as by its sender, names its one sender, and reads the broker's username, now `system:serviceaccount:mediatore-system:mediatore`, from a parameter)
+entry's `x509SVIDTTL` is at most 15 minutes, never more than the claim has left) · **Amended:** 2026-11-26 and 2026-11-27 by [ADR-0056](0056-the-broker-in-a-namespace-of-its-own.md) (decision 6: the entries policy claims an entry by what it is as well as by its sender, names its one sender, and reads the broker's username, now `system:serviceaccount:mediatore-system:mediatore`, from a parameter) · **Amended:** 2026-12-12 by [ADR-0101](0101-the-sandbox-username-carries-96-bits-of-the-subject-hash.md) (the claim entry selects `sb-<24 hex>`, at the width the node's guest declared)
 
 Amends [ADR-0005](0005-spire-topology.md) (the entry transport only; the topology stands).
 Companion: [ADR-0007](0007-broker-identity-and-spiffe-mtls.md) (how mediatore gets its own
@@ -166,7 +166,9 @@ bound to requests from `system:serviceaccount:banlieue-system:mediatore`, reject
   entry the same hash as the `spiffeID` (a node entry can only be parented to its own
   agent);
 - selectors are all `unix:*`; a node entry contains `unix:uid:0`; a claim entry is exactly
-  one `unix:user:sb-<12 hex>`;
+  one `unix:user:sb-<12 hex>` (`sb-<24 hex>` since
+  [ADR-0101](0101-the-sandbox-username-carries-96-bits-of-the-subject-hash.md), which admits
+  both for one release);
 - `admin`, `downstream`, `storeSVID` absent or false; `federatesWith`, `dnsNames` absent or
   empty; `className` present; `x509SVIDTTL`, when set, at most 4 h.
 

@@ -549,8 +549,28 @@ async fn tear_down(sandbox_root: &std::path::Path, me: &Me, username: &str, trip
 
 /// The sandbox user the claim's subject runs as: created if it is not there, and its uid and gid.
 async fn sandbox_user(me: &Me, username: &str) -> anyhow::Result<(u32, u32)> {
-    user::ensure(&me.subject).await?;
+    user::ensure(&me.subject, username).await?;
     Ok((user::uid(username).await?, user::gid(username).await?))
+}
+
+/// What this guest registers: how its agent attested, the VM's DMI UUID, the hostname and
+/// the hypervisor, and the width of the sandbox usernames it creates (ADR-0101 decision 3),
+/// so the broker selects that name on the node's claim entries.
+fn registration(
+    ek_hash: String,
+    attestation: Option<Attestation>,
+    dmi_uuid: Uuid,
+    hostname: String,
+    provider: Option<mediatore_proto::Provider>,
+) -> NodeRegistration {
+    NodeRegistration {
+        ek_hash,
+        attestation,
+        dmi_uuid,
+        hostname,
+        provider,
+        username_hash_len: Some(mediatore_proto::USERNAME_HASH_LEN_DECLARED),
+    }
 }
 
 /// Run the guest role: register, wait for a claim, set up the user and the jail, supervise
@@ -568,15 +588,15 @@ pub async fn run(args: GuestArgs) -> anyhow::Result<()> {
         Some(u) => u,
         None => identity::dmi_uuid()?,
     };
-    let reg = NodeRegistration {
+    let reg = registration(
         ek_hash,
         attestation,
         dmi_uuid,
-        hostname: identity::hostname().unwrap_or_else(|_| "unknown".into()),
-        provider: args.provider.map(Into::into).or_else(|| {
+        identity::hostname().unwrap_or_else(|_| "unknown".into()),
+        args.provider.map(Into::into).or_else(|| {
             ready::provider_of(&std::fs::read_to_string(ready::DMI_SYS_VENDOR).unwrap_or_default())
         }),
-    };
+    );
     match &reg.attestation {
         Some(Attestation::X509pop {
             issuer_cn,
@@ -607,7 +627,9 @@ pub async fn run(args: GuestArgs) -> anyhow::Result<()> {
 
     // 3. Wait for a claim, then learn who the sandbox is for.
     let me = wait_for_subject(&client).await?;
-    let username = me.subject.sandbox_username();
+    // The name the claim entry selects, as the broker names it (ADR-0101 decision 3), once
+    // it is checked to be the subject's.
+    let username = me.sandbox_username().map_err(anyhow::Error::msg)?;
     tracing::info!(
         claim_uid = %me.claim_uid,
         subject = %me.subject.id,
@@ -1444,13 +1466,13 @@ mod tests {
         ])
         .unwrap();
         let (ek_hash, attestation) = super::node_attestation(&args).await.unwrap();
-        let mut reg = NodeRegistration {
+        let mut reg = super::registration(
             ek_hash,
             attestation,
-            dmi_uuid: uuid::Uuid::nil(),
-            hostname: "member".into(),
-            provider: None,
-        };
+            uuid::Uuid::nil(),
+            "member".into(),
+            None,
+        );
         let names = |reg: &NodeRegistration| match &reg.attestation {
             Some(Attestation::X509pop {
                 issuer_cn,
@@ -1476,6 +1498,18 @@ mod tests {
         let mut reg = NodeRegistration::tpm(EK.into(), uuid::Uuid::nil(), "member".into());
         super::refresh_attestation(&tpm, &mut reg).unwrap();
         assert_eq!((reg.ek_hash.as_str(), &reg.attestation), (EK, &None));
+    }
+
+    #[test]
+    fn the_guest_registers_declaring_the_wide_sandbox_username() {
+        // ADR-0101 decision 3: the broker selects the name a guest says it creates.
+        let reg = super::registration(EK.into(), None, uuid::Uuid::nil(), "member".into(), None);
+        assert_eq!(
+            reg.username_hash_len,
+            Some(mediatore_proto::USERNAME_HASH_LEN_DECLARED)
+        );
+        let json = serde_json::to_value(&reg).unwrap();
+        assert_eq!(json["username_hash_len"], 24);
     }
 
     #[test]

@@ -287,7 +287,11 @@ pub const HOME_DIR: &str = "home";
 /// claim's tmpfs, so it goes with the claim; unlike the tmpfs home it lasts across restarts of
 /// the workload within the claim.
 ///
-/// Called before anything runs as the sandbox user, so nothing can have put a link in the way.
+/// Armed, it is called before anything runs as the sandbox user. Unarmed, it is called once
+/// the egress proxy (a process of the sandbox uid) is running, with no file to plant: the
+/// sandbox root is root's, mode 0711, so the proxy cannot put a link at `home/`, and the
+/// directory is root's until its last step hands it over. Either way a home that already
+/// exists, link or not, is an error, never followed.
 ///
 /// # Errors
 /// The home already exists (a claim's tmpfs is fresh, so something is wrong), a path that is

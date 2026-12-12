@@ -235,6 +235,10 @@ pub struct SandboxNodeSpec {
     pub banned: bool,
     /// First registration time.
     pub registered_at: Time,
+    /// The sandbox username width the node's guest declared (ADR-0101): absent for a guest
+    /// that declared none, whose claim entries select the legacy name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username_hash_len: Option<u8>,
 }
 
 /// The version floor of one notaio policy (ADR-0026 decision 5, ADR-0034 decision 3),
@@ -2134,6 +2138,7 @@ fn node_record_of(n: &SandboxNode) -> Result<NodeRecord, StoreError> {
         }),
         banned: n.spec.banned,
         registered_at: n.spec.registered_at.0,
+        username_hash_len: n.spec.username_hash_len,
     })
 }
 
@@ -2153,6 +2158,7 @@ fn sandbox_node_of(rec: &NodeRecord) -> SandboxNode {
             provider,
             banned: rec.banned,
             registered_at: time_of(rec.registered_at),
+            username_hash_len: rec.username_hash_len,
         },
     );
     node.metadata.labels = Some(BTreeMap::from([(
@@ -4932,10 +4938,12 @@ mod tests {
             provider: Some(Provider::Libvirt),
             banned: false,
             registered_at: Timestamp::from_second(1_700_000_000).unwrap(),
+            username_hash_len: Some(24),
         };
         let res = sandbox_node_of(&node);
         assert_eq!(res.metadata.name.as_deref(), Some(node.ek_hash.as_str()));
         assert_eq!(res.spec.provider.as_deref(), Some("libvirt"));
+        assert_eq!(res.spec.username_hash_len, Some(24));
         assert_eq!(
             res.metadata.labels.as_ref().unwrap()[DMI_LABEL],
             node.dmi_uuid.to_string()
@@ -4945,6 +4953,13 @@ mod tests {
         assert_eq!(back.dmi_uuid, node.dmi_uuid);
         assert_eq!(back.provider, Some(Provider::Libvirt));
         assert_eq!(back.registered_at, node.registered_at);
+        assert_eq!(back.username_hash_len, Some(24));
+        // A record an older broker wrote has no width: the legacy name (ADR-0101).
+        let mut older = res.clone();
+        older.spec.username_hash_len = None;
+        assert_eq!(node_record_of(&older).unwrap().username_hash_len, None);
+        let json = serde_json::to_value(&res.spec).unwrap();
+        assert_eq!(json["usernameHashLen"], 24);
 
         let floor = mediatore_store::PolicyFloor {
             namespace: "sandboxes".into(),
@@ -4982,6 +4997,7 @@ mod tests {
             provider: Some(Provider::CloudHypervisor),
             banned: false,
             registered_at: Timestamp::from_second(1_700_000_000).unwrap(),
+            username_hash_len: None,
         };
         let res = sandbox_node_of(&node);
         assert_eq!(res.metadata.name.as_deref(), Some(node.ek_hash.as_str()));

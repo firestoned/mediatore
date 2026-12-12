@@ -7,7 +7,7 @@
 [ADR-0025](0025-phantom-token-egress-proxy.md) (decision 2: the workload connects to the
 proxy port only); 2026-11-12 by
 [ADR-0036](0036-proc-inside-the-jail-the-workloads-own-processes-only.md) (decision 1: a
-`subset=pid` `/proc`)
+`subset=pid` `/proc`); 2026-12-11 (decision 4: ABI 6 required, the scopes never dropped)
 
 Roadmap 06, the confinement item (listed until now as "a real seccomp policy for
 nsjail"). Adds an inner layer to the jail of
@@ -116,6 +116,15 @@ of this workspace ([the broker identity and mutual TLS](0007-broker-identity-and
    claim stays bound with no workload until its deadline, as a claim whose image never
    pulls does ([the sandbox filesystem](0021-sandbox-filesystem-tmpfs-and-rootfs-from-the-registry.md)). Any other exit is the workload's and is restarted as before.
    On a platform without Landlock the role refuses outright; it is not a dev-mode path.
+
+   *Amended 2026-12-11: the same refusal when the kernel cannot scope signals and abstract
+   Unix sockets to the jail (ABI below 6, Linux 6.12). Until then those two scopes were
+   added where the ABI had them and dropped silently where it did not, so a base image on
+   an older kernel ran the jail without them and said nothing. The capability set names
+   both (`SignalMode::AllowSameSandbox`, which nono refuses below ABI 6, and
+   `IpcMode::SharedMemoryOnly`), `jail-exec` checks nono's scope policy before applying
+   it, and the `confinement applied` line carries `landlock_abi`. The reference image runs
+   6.12, so nothing changes there.*
 
 5. **No seccomp allowlist, no cgroups, no nono supervisor.** Landlock is the answer to
    roadmap 06's confinement item: it is path- and port-based, which is what the threat
