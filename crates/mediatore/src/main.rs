@@ -3,9 +3,10 @@
 
 //! mediatore: identity broker for banlieue sandbox VMs. One binary, every role a subcommand
 //! (ADR-0014): `serve` is the broker, `guest`, `egress-proxy`, `jail-exec` and `token` are
-//! the VM side, `login`, `sandbox` and `session` are the user's tools, `revoke` the admin stub.
+//! the VM side, `login`, `sandbox` and `session` are the user's tools, `revoke` the responder's cuts (ADR-0099).
 
 mod config;
+mod revoke;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use mediatore_claims::Reconciler;
 use mediatore_claims::audience::AudienceReflector;
 use mediatore_claims::credential::{CredentialCache, CredentialReader, Readers};
 use mediatore_claims::kubestore::KubeStore;
-use mediatore_claims::lease::LeaseConfig;
+use mediatore_claims::lease::{LeaseConfig, LeaseObserved};
 use mediatore_claims::policy::{BundleCache, BundleReflector};
 use mediatore_claims::sandbox::{KubeSandboxes, SandboxFrontDoor};
 use mediatore_claims::shadow::Audience;
@@ -76,15 +77,8 @@ enum Cmd {
     /// The user's tools: `login`, `sandbox create|get|delete`, `session`.
     #[command(flatten)]
     User(mediatore_client::cli::UserCmd),
-    /// Revoke a claim immediately: delete its SPIRE entry, stop issuing, optionally ban the node.
-    Revoke {
-        /// Claim name
-        #[arg(long)]
-        claim: String,
-        /// Also ban the bound node's EK hash
-        #[arg(long)]
-        ban_node: bool,
-    },
+    /// For a responder, with their own kubeconfig: end a claim, ban a node, end a subject's claims and block its next ones, list and lift blocks (ADR-0099).
+    Revoke(revoke::RevokeArgs),
 }
 
 /// `mediatore x509pop-bundle`.
@@ -173,10 +167,7 @@ async fn main() -> anyhow::Result<()> {
             std::process::exit(err.exit_code());
         }
         Cmd::User(cmd) => mediatore_client::cli::run(cmd).await,
-        Cmd::Revoke { claim, ban_node } => {
-            tracing::warn!(claim, ban_node, "revoke: admin client not wired yet");
-            anyhow::bail!("not implemented: revoke needs the admin endpoint")
-        }
+        Cmd::Revoke(args) => revoke::run(args).await,
     }
 }
 
@@ -185,9 +176,18 @@ async fn main() -> anyhow::Result<()> {
 fn sandbox_front(
     cfg: &Config,
     client: Option<&kube::Client>,
+    lease: &Arc<LeaseObserved>,
 ) -> anyhow::Result<Option<Arc<dyn SandboxFrontDoor>>> {
-    let front =
-        client.map(|c| Arc::new(KubeSandboxes::new(c.clone())) as Arc<dyn SandboxFrontDoor>);
+    // ADR-0099 decision 3: new claims are refused once the watcher's Lease has gone unrenewed
+    // past the threshold; never readiness.
+    let front = client.map(|c| {
+        let front = KubeSandboxes::new(c.clone());
+        let front = match cfg.watcher.stale_lease_refusal() {
+            Some(after) => front.with_stale_lease_refusal(lease.clone(), after),
+            None => front,
+        };
+        Arc::new(front) as Arc<dyn SandboxFrontDoor>
+    });
     cfg.check_front(front.is_some())?;
     cfg.log_startup();
     Ok(front)
@@ -205,7 +205,16 @@ async fn serve(path: &std::path::Path, slot: &LayerSlot) -> anyhow::Result<()> {
     let spire = proven_entries(&cfg, naming.clone(), client.as_ref()).await?;
     let sealer = sealer(&cfg).await?;
     let store = store(&cfg, client.as_ref(), sealer.clone())?;
-    let sandboxes = sandbox_front(&cfg, client.as_ref())?;
+    // What this replica reads of the watcher's Lease (ADR-0099 decision 3): the stale-Lease
+    // refusal of new claims and the two Lease gauges read it, the Lease loop writes it.
+    let lease = Arc::new(LeaseObserved::new(jiff::Timestamp::now()));
+    if client.is_some() {
+        let seen = lease.clone();
+        telemetry.observe_lease(Arc::new(move || {
+            (seen.held(), seen.renewal_age(jiff::Timestamp::now()))
+        }));
+    }
+    let sandboxes = sandbox_front(&cfg, client.as_ref(), &lease)?;
     prove_front_door(&cfg, client.as_ref()).await?;
 
     // The reflector needs the store the state is about to own, and the state needs the
@@ -269,14 +278,24 @@ async fn serve(path: &std::path::Path, slot: &LayerSlot) -> anyhow::Result<()> {
     let sandbox = tokio::net::TcpListener::bind(&cfg.listen.sandbox).await?;
     tracing::info!(user = %cfg.listen.user, sandbox = %cfg.listen.sandbox, "listening");
 
-    let u = axum::serve(user, mediatore_api::user_router(state.clone()))
-        .with_graceful_shutdown(close_follows_at_shutdown(state.clone()));
     let sandbox_router = mediatore_api::sandbox_router(state.clone());
     if let (Some(spire), Some(client)) = (
         (!cfg.dev_mode).then_some(cfg.spire.as_ref()).flatten(),
         client,
     ) {
         let configs = broker_identity(&spire.workload_api_socket, &state, early_identity).await?;
+        // The probe follows the broker's own SVID: not ready once its updates ended and it is
+        // about to expire, before every guest and gateway is refused at the handshake.
+        let svid = configs.clone();
+        let user_router = mediatore_api::with_readiness(
+            mediatore_api::user_router(state.clone()),
+            Arc::new(move || {
+                svid.readiness(std::time::SystemTime::now())
+                    .map_err(|e| e.to_string())
+            }),
+        );
+        let u = axum::serve(user, user_router)
+            .with_graceful_shutdown(close_follows_at_shutdown(state.clone()));
         let s = mediatore_tls::serve(sandbox, configs, sandbox_router, shutdown());
         // One cache: the reflector fills it on this replica, the watcher reads it when it
         // creates a record (ADR-0026 decision 6). Empty, and never filled, without a
@@ -290,7 +309,7 @@ async fn serve(path: &std::path::Path, slot: &LayerSlot) -> anyhow::Result<()> {
         let aud = own_task(run_audience_definitions(audience_client, audiences));
         let machines_client = client.clone();
         let w = async {
-            claim_watcher(&cfg, client, &state, bundles)
+            claim_watcher(&cfg, client, &state, bundles, lease)
                 .await
                 .map_err(std::io::Error::other)
         };
@@ -306,6 +325,8 @@ async fn serve(path: &std::path::Path, slot: &LayerSlot) -> anyhow::Result<()> {
         if cfg.policy.is_some() {
             tracing::warn!("policy configured but no cluster client (dev_mode): no bundle is read");
         }
+        let u = axum::serve(user, mediatore_api::user_router(state.clone()))
+            .with_graceful_shutdown(close_follows_at_shutdown(state.clone()));
         let s = axum::serve(sandbox, sandbox_router).with_graceful_shutdown(shutdown());
         until_drained(async { tokio::try_join!(u, s) }).await?;
     }
@@ -532,6 +553,7 @@ fn serving_catalog(
         .map(|a| mediatore_api::AudienceCatalogSource {
             live: a.reflector.live(),
             credentials: a.credentials.clone(),
+            sessionless: cfg.bundle_sessionless(),
         })
 }
 
@@ -589,6 +611,7 @@ async fn claim_watcher(
     client: kube::Client,
     state: &Arc<AppState>,
     bundles: Option<Arc<BundleCache>>,
+    observed: Arc<LeaseObserved>,
 ) -> anyhow::Result<()> {
     let reconciler = Reconciler {
         store: state.store.clone(),
@@ -667,7 +690,7 @@ async fn claim_watcher(
         duration: std::time::Duration::from_secs(cfg.watcher.lease_duration_secs),
     };
     let work_client = client.clone();
-    let leader = mediatore_claims::lease::run_as_leader(client, lease, move || {
+    let leader = mediatore_claims::lease::run_as_leader(client, lease, observed, move || {
         mediatore_claims::watch::run(work_client.clone(), watcher.clone())
     });
     tokio::select! {
@@ -851,6 +874,9 @@ fn audience_secrets(
                 header: a.secret_header.clone(),
                 extra_headers: a.secret_extra_headers.clone(),
                 ttl: jiff::SignedDuration::from_secs(a.max_ttl),
+                // Stated wherever an issuer is session-less (`Config::check_sessionless`); with
+                // none it is never asked.
+                sessionless: a.sessionless.unwrap_or(mediatore_api::Sessionless::Refuse),
             },
         );
     }
@@ -1501,10 +1527,126 @@ mod tests {
             parse(&["mediatore", "session"]),
             Ok(Cmd::User(mediatore_client::cli::UserCmd::Session(_)))
         ));
+    }
+
+    /// ADR-0099 decision 4: the responder's cuts, each its own subcommand, in the broker's
+    /// namespace unless told otherwise.
+    #[test]
+    fn the_revoke_cuts_are_subcommands() {
+        assert!(matches!(
+            parse(&["mediatore", "revoke", "claim", "sandboxes/sandbox-3f9a1c2e"]),
+            Ok(Cmd::Revoke(revoke::RevokeArgs { cmd: Some(revoke::RevokeCmd::Claim { ref target }), .. }))
+                if target == "sandboxes/sandbox-3f9a1c2e"
+        ));
+        assert!(matches!(
+            parse(&["mediatore", "revoke", "subject", "https://dex.example.com", "octocat", "--for", "3d"]),
+            Ok(Cmd::Revoke(revoke::RevokeArgs { cmd: Some(revoke::RevokeCmd::Subject { duration, .. }), .. }))
+                if duration == jiff::SignedDuration::from_hours(72)
+        ));
+        assert!(matches!(
+            parse(&["mediatore", "revoke", "blocks", "--namespace", "broker"]),
+            Ok(Cmd::Revoke(revoke::RevokeArgs { cmd: Some(revoke::RevokeCmd::Blocks), ref namespace, .. }))
+                if namespace == "broker"
+        ));
+        assert!(matches!(
+            parse(&["mediatore", "revoke", "lift", "https://dex.example.com", "octocat"]),
+            Ok(Cmd::Revoke(revoke::RevokeArgs { cmd: Some(revoke::RevokeCmd::Lift { .. }), ref namespace, .. }))
+                if namespace == "mediatore-system"
+        ));
+        assert!(
+            parse(&[
+                "mediatore",
+                "revoke",
+                "subject",
+                "https://dex.example.com",
+                "octocat",
+                "--for",
+                "91d"
+            ])
+            .is_err(),
+            "a block lasts 90 days at most"
+        );
+    }
+
+    /// ADR-0099 decision 4: the flag form of the stub (`--claim <name>`, `--ban-node`) and
+    /// `--subject <id>` parse for one more release as hidden aliases of the subcommands;
+    /// `revoke` alone prints the help, which shows none of the old flags (an old flag beside a
+    /// subcommand, or `--namespace` with no cut, is refused by `RevokeArgs::cut`, since
+    /// `--namespace` must still go before a subcommand).
+    #[test]
+    fn the_old_revoke_flags_are_hidden_aliases() {
         assert!(matches!(
             parse(&["mediatore", "revoke", "--claim", "sandbox-3f9a1c2e"]),
-            Ok(Cmd::Revoke { .. })
+            Ok(Cmd::Revoke(revoke::RevokeArgs { cmd: None, old: revoke::OldForm { ref claim, ban_node: false, .. }, .. }))
+                if claim.as_deref() == Some("sandbox-3f9a1c2e")
         ));
+        assert!(matches!(
+            parse(&[
+                "mediatore",
+                "revoke",
+                "--claim",
+                "sandboxes/sandbox-3f9a1c2e",
+                "--ban-node"
+            ]),
+            Ok(Cmd::Revoke(revoke::RevokeArgs {
+                cmd: None,
+                old: revoke::OldForm { ban_node: true, .. },
+                ..
+            }))
+        ));
+        assert!(matches!(
+            parse(&[
+                "mediatore", "revoke", "--subject", "octocat", "--issuer", "https://dex.example.com",
+                "--for", "3d", "--reason", "ticket 1234", "--namespace", "broker"
+            ]),
+            Ok(Cmd::Revoke(revoke::RevokeArgs { cmd: None, ref namespace, old: revoke::OldForm { ref subject, old_duration: Some(d), .. } }))
+                if subject.as_deref() == Some("octocat")
+                    && d == jiff::SignedDuration::from_hours(72)
+                    && namespace == "broker"
+        ));
+        for bad in [
+            &["mediatore", "revoke"][..],
+            &["mediatore", "revoke", "--ban-node"],
+            &["mediatore", "revoke", "--subject", "octocat"],
+            &["mediatore", "revoke", "--issuer", "https://dex.example.com"],
+            &[
+                "mediatore",
+                "revoke",
+                "--claim",
+                "a/b",
+                "--subject",
+                "octocat",
+                "--issuer",
+                "https://dex.example.com",
+            ],
+            &[
+                "mediatore",
+                "revoke",
+                "--subject",
+                "octocat",
+                "--issuer",
+                "https://dex.example.com",
+                "--for",
+                "91d",
+            ],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(matches!(
+            parse(&["mediatore", "revoke", "--namespace", "broker", "blocks"]),
+            Ok(Cmd::Revoke(revoke::RevokeArgs {
+                cmd: Some(revoke::RevokeCmd::Blocks),
+                ..
+            }))
+        ));
+        let help = Cli::command()
+            .find_subcommand_mut("revoke")
+            .expect("revoke")
+            .render_long_help()
+            .to_string();
+        for hidden in ["--claim", "--ban-node", "--subject", "--issuer"] {
+            assert!(!help.contains(hidden), "{hidden} is hidden: {help}");
+        }
     }
 
     /// ADR-0044 decision 3: `--pool` names one pool, `--pool-selector` selects among them,

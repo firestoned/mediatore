@@ -258,6 +258,6 @@ What roadmap 08 fixed within the decisions above, so a reader of the code finds 
   delete (the user API, decisions 4 and 5), plus `agentsandboxes/status` and
   `agentsandboxes/finalizers` (the claim's `ownerReference` sets `blockOwnerDeletion`,
   which the API server's owner-references admission plugin checks against the latter).
-- **Finalizer** `mediatore.io/sandbox`. Deletion releases the record (entry first), deletes
+- **Finalizer** `mediatore.io/sandbox`. Deletion releases the record (the record revoked first, then the entry retracted, as amended in [ADR-0006](0006-registration-entries-as-clusterstaticentry.md) on 2026-12-11), deletes
   the claim and removes the finalizer only on a later pass that finds no claim.
 

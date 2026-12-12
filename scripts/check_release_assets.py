@@ -17,14 +17,14 @@ import yaml
 
 # deploy/base, as kustomize renders it. The overlay (config, Secrets, ingress) is the
 # operator's and deliberately not in the manifest. Three CRDs since ADR-0034 (AgentSandbox,
-# SandboxNode, PolicyFloor); the broker's own Namespace and three Roles in it since ADR-0056
+# SandboxNode, PolicyFloor) and a fourth since ADR-0099 (SubjectBlock); the broker's own Namespace and three Roles in it since ADR-0056
 # (the watcher Lease, the session Secrets, the store's two kinds); the one NetworkPolicy,
 # whose placeholder peers admit nothing until an overlay patches them. Five admission
 # policies, each with its binding: the subject, status and two entries policies, and the
 # ClusterSPIFFEID policy since ADR-0075.
 EXPECTED_KINDS = {
     "Namespace": 1,
-    "CustomResourceDefinition": 3,
+    "CustomResourceDefinition": 4,
     "ServiceAccount": 1,
     "ClusterRole": 1,
     "ClusterRoleBinding": 1,

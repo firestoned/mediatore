@@ -371,6 +371,39 @@ fn every_instruments_series_count_is_known_and_under_the_ceiling() {
 }
 
 #[test]
+fn the_lease_gauges_carry_no_label_and_read_the_replicas_view_at_each_collection() {
+    // ADR-0099 decision 3: two gauges, under the closed schema, labelled by nothing.
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let cap = Capture::new();
+    let held = Arc::new(AtomicBool::new(false));
+    let read = held.clone();
+    cap.telemetry.observe_lease(Arc::new(move || {
+        (
+            read.load(Ordering::SeqCst),
+            std::time::Duration::from_secs(42),
+        )
+    }));
+    let points = cap.points_of("mediatore.lease.held");
+    assert_eq!(points.len(), 1, "{points:?}");
+    assert!(points[0].labels.is_empty() && points[0].value.abs() < f64::EPSILON);
+    let age = cap.points_of("mediatore.lease.renewal.age");
+    assert_eq!(age.len(), 1, "{age:?}");
+    assert!(age[0].labels.is_empty() && (age[0].value - 42.0).abs() < f64::EPSILON);
+    held.store(true, Ordering::SeqCst);
+    assert!((cap.points_of("mediatore.lease.held")[0].value - 1.0).abs() < f64::EPSILON);
+    for name in ["mediatore.lease.held", "mediatore.lease.renewal.age"] {
+        let domains = mediatore_telemetry::signals::SERIES
+            .iter()
+            .find(|(n, _)| *n == name)
+            .unwrap()
+            .1;
+        assert!(domains.is_empty(), "{name} has no label");
+    }
+    // Disabled, nothing is registered and nothing is read.
+    mediatore_telemetry::Telemetry::disabled().observe_lease(Arc::new(|| unreachable!()));
+}
+
+#[test]
 fn no_propagator_is_installed_so_an_incoming_traceparent_starts_nothing() {
     // I-6, I-7: building the pipeline installs no global propagator.
     use opentelemetry::trace::TraceContextExt as _;

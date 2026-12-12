@@ -129,6 +129,28 @@ rotated Secret (edit it, restart the broker) is everywhere within that bound. Th
 sees one key for every subject; who acted is in the broker's log, so use a key the upstream
 lets you scope and cap, and keep the `rules` to the calls the agent needs.
 
+For an issuer with a `session` (or `entra`) block, every issue of a `secret` or `delegated`
+credential waits for the session to be refreshed and gated again, as an STS issue does; a check
+that passed stands for the claim's next `secret` or `delegated` issue for 60 seconds, a failed
+one for nothing. A person disabled at the identity provider therefore stops receiving the
+credential within the proxy's hold time (`max_ttl`) plus 60 seconds (more details
+[here](../adr/0099-cutting-a-running-claim-without-waiting-for-its-deadline.md)). An issuer with
+neither block re-checks nothing after the claim is made, so when you configure one, each `secret`
+audience must say whether its claims may have the credential:
+
+```yaml
+  - name: anthropic
+    via: secret
+    secret_file: /etc/mediatore-audience-secrets/anthropic
+    sessionless: refuse   # or allow; required while any issuer has no session
+```
+
+`refuse` answers such a claim `403 sessionless_refused` for this audience (its other audiences
+are served); `allow` serves it as before. Missing, the broker does not start and names the
+audience. Under `policy.audience_definitions.mode: bundles` the bundle-defined `secret`
+audiences take `policy.audience_definitions.sessionless` instead, the same two values. A
+`delegated` audience needs neither: its own upstream revokes the credential.
+
 `via: delegated` is the requester's own credential for the audience (more details [here](../adr/0035-a-requesters-own-session-delegated-at-claim-time.md)): nothing is
 held between claims; the caller sends it with the claim (`mediatore sandbox create
 --delegate anthropic=claude-code`, which reads Claude Code's own session; `env:<NAME>` for a

@@ -1322,6 +1322,39 @@ impl Watcher {
     }
 
     /// The SPIRE agent ID of every node a claim that has not ended is bound to.
+    /// Release the claim bound to each banned node, returning how many were released. A ban
+    /// refuses a node's next bind at resolution; this ends the claim it already holds, so its
+    /// entry is retracted and the broker issues nothing more for it. On the replica holding the
+    /// Lease, on a timer of its own ([`BAN_SWEEP_SECS`]). One failed release is logged and the
+    /// pass goes on; the next pass retries it.
+    ///
+    /// # Errors
+    /// The nodes could not be listed.
+    pub async fn release_banned(&self) -> Result<usize, WatchError> {
+        let store = &self.reconciler.store;
+        let mut released = 0;
+        for n in store.list_nodes().await?.iter().filter(|n| n.banned) {
+            let rec = match store.get_claim_by_node(&n.node_id).await {
+                Ok(rec) => rec,
+                Err(StoreError::NotFound(_)) => continue,
+                Err(e) => {
+                    tracing::warn!(node_key = %n.ek_hash, error = %e, "banned node's claim not read; the next pass retries");
+                    continue;
+                }
+            };
+            match self.reconciler.release(rec.uid).await {
+                Ok(()) => {
+                    tracing::warn!(node_key = %n.ek_hash, agent_id = %n.node_id, claim_uid = %rec.uid, "node banned: the claim bound to it is released");
+                    released += 1;
+                }
+                Err(e) => {
+                    tracing::warn!(node_key = %n.ek_hash, claim_uid = %rec.uid, error = %e, "banned node's claim not released yet; the next pass retries");
+                }
+            }
+        }
+        Ok(released)
+    }
+
     async fn busy_node_ids(&self, now: jiff::Timestamp) -> Result<HashSet<String>, WatchError> {
         Ok(self
             .reconciler
@@ -1487,6 +1520,11 @@ const SESSION_GRACE_SECS: i64 = 3600;
 /// stored longer than its claim's TTL). A timer of its own, because the resync's interval is minutes, and a secret
 /// stored past its expiry until the next resync would be stored longer than the rule allows.
 pub const ENVELOPE_SWEEP_SECS: u64 = 15;
+
+/// How often the claims bound to banned nodes are released ([`Watcher::release_banned`]). A
+/// timer of its own for the same reason: a ban is an operator's response, and the resync's
+/// interval is minutes.
+pub const BAN_SWEEP_SECS: u64 = 5;
 
 /// The endorsement certificates banlieue mirrored onto a claim.
 fn claim_certificates(claim: &VirtualMachineClaim) -> &[String] {
@@ -1683,6 +1721,18 @@ async fn collect_gone(watcher: &Watcher) {
     }
 }
 
+/// [`Watcher::release_banned`] every [`BAN_SWEEP_SECS`], each failure logged, until dropped.
+async fn release_banned_every(watcher: &Watcher) {
+    let mut tick = tokio::time::interval(Duration::from_secs(BAN_SWEEP_SECS));
+    tick.tick().await;
+    loop {
+        tick.tick().await;
+        if let Err(e) = watcher.release_banned().await {
+            tracing::warn!(error = %e, "banned nodes not read; nothing released");
+        }
+    }
+}
+
 /// The three controllers (claims, pool members, sandboxes) and the resync ticker, until
 /// the first one ends (they do not end on their own). Run this on the Lease holder only.
 pub async fn run(client: Client, watcher: Arc<Watcher>) -> anyhow::Result<()> {
@@ -1773,6 +1823,7 @@ pub async fn run(client: Client, watcher: Arc<Watcher>) -> anyhow::Result<()> {
             }
         }
     };
+    let bans = release_banned_every(&watcher);
     tracing::info!("claim watcher running");
     tokio::select! {
         () = claims => {}
@@ -1780,6 +1831,7 @@ pub async fn run(client: Client, watcher: Arc<Watcher>) -> anyhow::Result<()> {
         () = sandboxes => {}
         () = resync => {}
         () = envelopes => {}
+        () = bans => {}
     }
     anyhow::bail!("claim watcher stopped")
 }
@@ -2042,6 +2094,7 @@ mod tests {
             report: None,
             exit: None,
             delegations: std::collections::BTreeMap::new(),
+            deleting_since: None,
             version: None,
         }
     }
@@ -2251,6 +2304,41 @@ mod tests {
                 "release never deletes the claim"
             );
         }
+    }
+
+    /// A ban ends the claim already bound to the node, not only its next bind: the record is
+    /// revoked and the entry retracted on the next pass, and a node not banned keeps its claim.
+    #[tokio::test]
+    async fn banning_a_node_releases_the_claim_bound_to_it() {
+        let r = rig(WatcherConfig::default());
+        r.store.put_claim(record(uid())).await.unwrap();
+        r.store.put_node(node(RSA_EK_HASH, false)).await.unwrap();
+        r.watcher
+            .reconcile_claim(&claim("Bound", &[RSA_EK_PEM], false))
+            .await
+            .unwrap();
+        assert_eq!(r.entries.names().len(), 1);
+        assert_eq!(
+            r.watcher.release_banned().await.unwrap(),
+            0,
+            "no node is banned: nothing is released"
+        );
+        assert!(r.store.get_claim(uid()).await.unwrap().revoked_at.is_none());
+
+        r.store.ban_node(RSA_EK_HASH).await.unwrap();
+        assert_eq!(r.watcher.release_banned().await.unwrap(), 1);
+        let rec = r.store.get_claim(uid()).await.unwrap();
+        assert!(rec.revoked_at.is_some(), "the running claim is released");
+        assert_eq!(
+            r.entries.names(),
+            Vec::<String>::new(),
+            "its entry retracted"
+        );
+        assert_eq!(
+            r.watcher.release_banned().await.unwrap(),
+            0,
+            "a released claim is not released again"
+        );
     }
 
     #[tokio::test]

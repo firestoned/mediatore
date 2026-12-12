@@ -128,6 +128,7 @@ pub(crate) fn claim(uid: Uuid) -> ClaimRecord {
         exit: None,
         tripped: None,
         delegations: BTreeMap::new(),
+        deleting_since: None,
         version: None,
     }
 }

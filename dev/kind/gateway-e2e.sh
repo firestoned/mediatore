@@ -1117,6 +1117,9 @@ YAML
   AUD_CFG=$(cat <<CFG
   audience_definitions:
     mode: bundles
+    # The placeholder issuer has no session, so bundle-defined via: secret audiences need an
+    # explicit choice (ADR-0099 decision 2); allow keeps the claims this tier makes served.
+    sessionless: allow
     platform_namespace: $NSPLAT
     credential_refresh_secs: 5
     openbao:

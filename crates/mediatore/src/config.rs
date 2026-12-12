@@ -147,6 +147,12 @@ pub struct AudienceConfig {
     /// this file; a bundle-defined audience carries notaio's signed `keyExchange` (ADR-0089).
     #[serde(default)]
     pub key_exchange: mediatore_proto::tls::KeyExchange,
+    /// `via: secret` (ADR-0099 decision 2): what the audience answers a claim made at an issuer
+    /// with no `session` or `entra` block, whose subject nothing re-checks after the claim is
+    /// made: `allow` (the earlier behaviour) or `refuse` (`403 sessionless_refused`). Required
+    /// when any configured issuer is session-less; refused with any other backend.
+    #[serde(default)]
+    pub sessionless: Option<mediatore_api::Sessionless>,
 }
 
 /// One namespace of an audience's `namespaces` (ADR-0053 decision 1). A typo in the field is a
@@ -469,6 +475,11 @@ pub struct WatcherSection {
     /// machines of `x509pop_pools`.
     #[serde(default)]
     pub provider_namespace: Option<String>,
+    /// Seconds the watcher's Lease may go unrenewed before `POST /v1/claims` refuses new claims
+    /// with `503 lease_stale` (ADR-0099 decision 3): nothing would bind them. Default 300; `0`
+    /// turns the refusal off; otherwise at least twice `lease_duration_secs`.
+    #[serde(default = "default_refuse_claims_after_stale_lease_secs")]
+    pub refuse_claims_after_stale_lease_secs: u64,
 }
 
 impl WatcherSection {
@@ -495,7 +506,21 @@ impl WatcherSection {
         {
             anyhow::bail!("watcher.provider_namespace: {namespace:?} is not a namespace name");
         }
+        let stale = self.refuse_claims_after_stale_lease_secs;
+        if stale != 0 && stale < self.lease_duration_secs.saturating_mul(2) {
+            anyhow::bail!(
+                "watcher.refuse_claims_after_stale_lease_secs ({stale}) must be 0 (off) or at least twice lease_duration_secs ({}): below it a renewal's normal jitter refuses claims (ADR-0099 decision 3)",
+                self.lease_duration_secs
+            );
+        }
         Ok(())
+    }
+
+    /// The stale-Lease threshold as the front door reads it: `None` when off.
+    #[must_use]
+    pub fn stale_lease_refusal(&self) -> Option<std::time::Duration> {
+        (self.refuse_claims_after_stale_lease_secs != 0)
+            .then(|| std::time::Duration::from_secs(self.refuse_claims_after_stale_lease_secs))
     }
 
     /// `x509pop_pools` as the watcher reads it.
@@ -525,6 +550,9 @@ fn default_resolve_timeout_secs() -> u64 {
 fn default_lease_duration_secs() -> u64 {
     15
 }
+const fn default_refuse_claims_after_stale_lease_secs() -> u64 {
+    300
+}
 
 impl Default for WatcherSection {
     fn default() -> Self {
@@ -534,6 +562,7 @@ impl Default for WatcherSection {
             lease_duration_secs: default_lease_duration_secs(),
             x509pop_pools: Vec::new(),
             provider_namespace: None,
+            refuse_claims_after_stale_lease_secs: default_refuse_claims_after_stale_lease_secs(),
         }
     }
 }
@@ -1067,6 +1096,11 @@ pub struct AudienceDefinitionsSection {
     /// no credential and says so in the log.
     #[serde(default)]
     pub openbao: Option<mediatore_openbao::KvConfig>,
+    /// What every bundle-defined `secret` audience answers a claim made at an issuer with no
+    /// session (ADR-0099 decision 2): `allow` or `refuse`. Required under `mode: bundles` when
+    /// any configured issuer is session-less; a bundle carries no such field.
+    #[serde(default)]
+    pub sessionless: Option<mediatore_api::Sessionless>,
 }
 
 const fn default_credential_refresh_secs() -> u64 {
@@ -1891,6 +1925,7 @@ impl Config {
         cfg.check_key_exchange()?;
         cfg.check_entra()?;
         cfg.check_gates()?;
+        cfg.check_sessionless()?;
         cfg.check_issuer_urls()?;
         cfg.check_subject_prefixes()?;
         if !cfg.dev_mode && cfg.spire.is_none() {
@@ -2307,6 +2342,62 @@ impl Config {
 
     /// ADR-0046 decision 19: every issuer carries exactly one written gate. Refused at start
     /// with the issuer's `url` and the keys, never read as "no gate".
+    /// ADR-0099 decision 2: `sessionless` belongs to `via: secret` alone, and wherever an issuer
+    /// has no session (nothing re-checks its subjects after a claim is made), every `secret`
+    /// audience states it: each of the file's, and under `mode: bundles` the section's key for
+    /// the bundle-defined ones. Refused at start, naming what is missing, never defaulted.
+    fn check_sessionless(&self) -> anyhow::Result<()> {
+        for a in &self.audiences {
+            if a.sessionless.is_some() && a.via != Backend::Secret {
+                anyhow::bail!(
+                    "audience {}: sessionless applies to via: secret only (ADR-0099 decision 2)",
+                    a.name
+                );
+            }
+        }
+        let sessionless: Vec<&str> = self
+            .issuers
+            .iter()
+            .filter(|i| i.session.is_none() && i.entra.is_none())
+            .map(|i| i.url.as_str())
+            .collect();
+        if sessionless.is_empty() {
+            return Ok(());
+        }
+        let issuers = sessionless.join(", ");
+        for a in &self.audiences {
+            if a.via == Backend::Secret && a.sessionless.is_none() {
+                anyhow::bail!(
+                    "audience {}: via: secret needs sessionless: allow or refuse, because issuer(s) {issuers} have no session and nothing re-checks their subjects after a claim is made (ADR-0099 decision 2)",
+                    a.name
+                );
+            }
+        }
+        let bundles_unstated = self
+            .policy
+            .as_ref()
+            .and_then(|p| p.audience_definitions.as_ref())
+            .is_some_and(|d| d.mode == AudienceMode::Bundles && d.sessionless.is_none());
+        if bundles_unstated {
+            anyhow::bail!(
+                "policy.audience_definitions.sessionless: allow or refuse is required under mode: bundles, because issuer(s) {issuers} have no session and a bundle-defined via: secret audience would otherwise be served to their claims unchecked (ADR-0099 decision 2)"
+            );
+        }
+        Ok(())
+    }
+
+    /// What every bundle-defined `secret` audience answers a session-less issuer's claim
+    /// (ADR-0099 decision 2): the section's `sessionless`, `refuse` when unstated (then no
+    /// issuer is session-less, [`Self::check_sessionless`], and it is never asked).
+    #[must_use]
+    pub fn bundle_sessionless(&self) -> mediatore_api::Sessionless {
+        self.policy
+            .as_ref()
+            .and_then(|p| p.audience_definitions.as_ref())
+            .and_then(|d| d.sessionless)
+            .unwrap_or(mediatore_api::Sessionless::Refuse)
+    }
+
     fn check_gates(&self) -> anyhow::Result<()> {
         for issuer in &self.issuers {
             issuer.gate()?;
@@ -4907,6 +4998,112 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
 
     fn audience_definitions(body: &str) -> String {
         policy_reading("sandboxes", &format!("  audience_definitions:\n{body}"))
+    }
+
+    /// ADR-0099 decision 2: the base of the `sessionless` cases, one issuer with or without a
+    /// session.
+    fn sessionless_cfg(session: bool, rest: &str) -> anyhow::Result<Config> {
+        let session = if session {
+            "    session: { client_id: m }\n"
+        } else {
+            ""
+        };
+        Config::parse(&format!(
+            "trust_domain: sandbox.test\nlisten: {{ user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }}\ndev_mode: true\nstore: {{ sealing: {{ key_file: /k }} }}\nissuers:\n  - url: https://idp.example\n    backend: sts\n    client_id: m\n    subject_claim: sub\n    allow_any_authenticated: true\n{session}{rest}"
+        ))
+    }
+
+    const SECRET_AUDIENCE: &str =
+        "audiences:\n  - name: grafana\n    via: secret\n    secret_file: /s\n";
+
+    #[test]
+    fn a_secret_audience_states_sessionless_when_an_issuer_has_no_session() {
+        let err = sessionless_cfg(false, SECRET_AUDIENCE)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("grafana")
+                && err.contains("sessionless")
+                && err.contains("https://idp.example")
+                && err.contains("ADR-0099"),
+            "{err}"
+        );
+        for (value, expected) in [
+            ("allow", mediatore_api::Sessionless::Allow),
+            ("refuse", mediatore_api::Sessionless::Refuse),
+        ] {
+            let cfg = sessionless_cfg(
+                false,
+                &format!("{SECRET_AUDIENCE}    sessionless: {value}\n"),
+            )
+            .unwrap();
+            assert_eq!(cfg.audiences[0].sessionless, Some(expected));
+        }
+        // Every issuer re-checks its subjects: the key may be left out.
+        assert!(sessionless_cfg(true, SECRET_AUDIENCE).is_ok());
+        // A typo is a start error, never a default.
+        assert!(
+            sessionless_cfg(false, &format!("{SECRET_AUDIENCE}    sessionless: allw\n")).is_err()
+        );
+    }
+
+    #[test]
+    fn sessionless_belongs_to_a_secret_audience_alone() {
+        let err = sessionless_cfg(
+            true,
+            "audiences:\n  - name: repo\n    via: none\n    egress: [\"repo.example.test:443\"]\n    sessionless: allow\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("via: secret only"), "{err}");
+    }
+
+    #[test]
+    fn bundle_defined_secret_audiences_state_sessionless_once_under_bundles() {
+        let bundles = |extra: &str| {
+            format!(
+                "audiences: []\n{}",
+                policy_reading(
+                    "sandboxes",
+                    &format!(
+                        "  audience_definitions:\n    mode: bundles\n    platform_namespace: sandbox-platform\n{extra}"
+                    ),
+                )
+            )
+        };
+        let err = sessionless_cfg(false, &bundles(""))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("policy.audience_definitions.sessionless") && err.contains("ADR-0099"),
+            "{err}"
+        );
+        let cfg = sessionless_cfg(false, &bundles("    sessionless: allow\n")).unwrap();
+        assert_eq!(cfg.bundle_sessionless(), mediatore_api::Sessionless::Allow);
+        let cfg = sessionless_cfg(true, &bundles("")).unwrap();
+        assert_eq!(
+            cfg.bundle_sessionless(),
+            mediatore_api::Sessionless::Refuse,
+            "unstated reads as refuse, and no issuer is session-less to ask"
+        );
+    }
+
+    #[test]
+    fn the_stale_lease_refusal_defaults_to_five_minutes_and_is_off_at_zero() {
+        let cfg = with("").unwrap();
+        assert_eq!(cfg.watcher.refuse_claims_after_stale_lease_secs, 300);
+        assert_eq!(
+            cfg.watcher.stale_lease_refusal(),
+            Some(std::time::Duration::from_secs(300))
+        );
+        let off = with("watcher: { refuse_claims_after_stale_lease_secs: 0 }\n").unwrap();
+        assert_eq!(off.watcher.stale_lease_refusal(), None);
+        let err = refused("watcher: { refuse_claims_after_stale_lease_secs: 29 }\n");
+        assert!(
+            err.contains("twice lease_duration_secs") && err.contains("(15)"),
+            "{err}"
+        );
+        assert!(with("watcher: { refuse_claims_after_stale_lease_secs: 30 }\n").is_ok());
     }
 
     #[test]

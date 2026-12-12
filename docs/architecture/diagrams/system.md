@@ -25,6 +25,7 @@ marked today, if any:
 ```mermaid
 flowchart LR
     actor-sandbox-user["Sandbox User"]
+    actor-responder["Responder (operator)"]
     system-mediatore["mediatore"]
     service-mediatore-user-api["User API (bearer)"]
     service-mediatore-sandbox-api["Sandbox API (SPIFFE mTLS)"]
@@ -105,6 +106,7 @@ flowchart LR
     actor-sandbox-user -->|HTTPS| service-mediatore-user-api
     service-mediatore-user-api -->|HTTPS| ecosystem-idp
     service-mediatore-user-api -->|HTTPS| service-kubernetes-api
+    actor-responder -->|HTTPS| service-kubernetes-api
     service-mediatore-watcher -->|HTTPS| service-kubernetes-api
     service-mediatore-watcher -->|HTTPS| service-kubernetes-api
     service-mediatore-watcher -->|HTTPS| service-kubernetes-api
@@ -182,6 +184,7 @@ rows of roadmap 19's register of classical exceptions that apply to it
 | `rel-user-mediatore-claims` | hybrid-first from the CLI; terminated by the operator's ingress, which chooses | the ingress certificate (classical); the IdP token's signature | K-2 S-2 S-9  |
 | `rel-mediatore-idp` | hybrid-first (mediatore_proto::tls), classical fallback; key_exchange per issuer (ADR-0087 decision 4) | IdP tokens verified by key type: ES256, ES384 or RS256 (algorithm_of); the IdP's certificate | K-2 S-2 S-9  |
 | `rel-mediatore-kube-api` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | the API server's certificate from the cluster CA, classical | K-2 S-9  |
+| `rel-responder-kube-api` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | the API server's certificate from the cluster CA, classical | K-2 S-9  |
 | `rel-watcher-kube-api` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | the API server's certificate from the cluster CA, classical | K-2 S-9  |
 | `rel-watcher-agentsandboxes` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | the API server's certificate from the cluster CA, classical | K-2 S-9  |
 | `rel-watcher-node-gc` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | the API server's certificate from the cluster CA, classical | K-2 S-9  |

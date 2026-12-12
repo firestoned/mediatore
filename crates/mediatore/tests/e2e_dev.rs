@@ -126,6 +126,8 @@ fn delegated_map() -> std::collections::BTreeMap<String, mediatore_api::Delegate
 
 struct Harness {
     idp: FakeIdp,
+    /// The broker's store, where a test writes what a responder would (ADR-0099 decision 4).
+    store: Arc<MemoryStore>,
     user_url: String,
     sandbox_url: String,
     /// The entries the broker declared, to see what a claim's entry is parented to.
@@ -301,6 +303,7 @@ impl Harness {
         let entries = Arc::new(mediatore_spire::MemoryEntries::in_trust_domain(
             TRUST_DOMAIN,
         ));
+        let store = MemoryStore::shared();
         let state = Arc::new(AppState {
             key_exchanges: std::collections::BTreeMap::new(),
             tripwires,
@@ -312,7 +315,7 @@ impl Harness {
             log_limiter: Limiter::per_second(2),
             log_wakes: mediatore_api::LogWakes::default(),
             scopes,
-            store: MemoryStore::shared(),
+            store: store.clone(),
             spire: entries.clone(),
             naming: Naming {
                 trust_domain: TRUST_DOMAIN.into(),
@@ -393,6 +396,7 @@ impl Harness {
 
         Self {
             idp,
+            store,
             user_url,
             sandbox_url,
             entries,
@@ -2768,6 +2772,7 @@ async fn two_namespace_catalog() -> mediatore_api::AudienceCatalogSource {
         credentials: Arc::new(mediatore_claims::credential::CredentialCache::new(
             SignedDuration::from_secs(60),
         )),
+        sessionless: mediatore_api::Sessionless::Allow,
     }
 }
 
@@ -2855,6 +2860,7 @@ async fn a_signed_registry_audience_is_granted_pulled_from_and_kept_from_the_wor
         credentials: Arc::new(mediatore_claims::credential::CredentialCache::new(
             SignedDuration::from_secs(60),
         )),
+        sessionless: mediatore_api::Sessionless::Allow,
     };
     let h = Harness::start_catalog_with_gateways(tenant_map(), catalog).await;
     h.register_node().await;
@@ -5037,4 +5043,70 @@ async fn an_issuer_set_hybrid_only_refuses_a_classical_only_identity_provider() 
             "pinned {pinned}: hybrid-first falls back to X25519 (register row K-2): {err}"
         );
     }
+}
+
+/// A block on `id` at `issuer` from an hour ago to `until`.
+fn subject_block(issuer: &str, id: &str, until: jiff::Timestamp) -> mediatore_store::SubjectBlock {
+    mediatore_store::SubjectBlock {
+        issuer: issuer.into(),
+        subject: id.into(),
+        blocked_at: jiff::Timestamp::now() - SignedDuration::from_hours(1),
+        expires_at: until,
+        reason: Some("incident 42".into()),
+    }
+}
+
+/// ADR-0099 decision 4, the negatives over the dev loop: a blocked subject's running claim gets
+/// no token and is released, its next claim is refused; an expired block and a block on the same
+/// id at another issuer refuse nothing.
+#[tokio::test]
+async fn a_blocked_subject_is_refused_its_token_and_its_next_claim() {
+    use mediatore_store::ClaimStore as _;
+    let h = Harness::start().await;
+    h.register_node().await;
+    let token = h.login("octocat");
+    let (status, claim) = h.create_claim(&token).await;
+    assert_eq!(status, 201);
+    let uid = claim.uid.expect("bound at once");
+    assert_eq!(h.token_for(&claim_svid(&uid), AUDIENCE).await.status(), 200);
+
+    let later = jiff::Timestamp::now() + SignedDuration::from_hours(1);
+    h.store
+        .put_subject_block(subject_block("https://other.example.com", "octocat", later))
+        .await
+        .unwrap();
+    assert_eq!(
+        h.token_for(&claim_svid(&uid), AUDIENCE).await.status(),
+        200,
+        "the same id at another issuer is another subject"
+    );
+    h.store
+        .put_subject_block(subject_block(&h.idp.issuer, "octocat", later))
+        .await
+        .unwrap();
+    let resp = h.token_for(&claim_svid(&uid), AUDIENCE).await;
+    assert_eq!(resp.status(), 403);
+    let body: ErrorBody = resp.json().await.unwrap();
+    assert_eq!(body.error, "subject_blocked");
+    assert!(
+        h.store.get_claim(uid).await.unwrap().revoked_at.is_some(),
+        "the claim is released"
+    );
+    let resp = h
+        .create_claim_with_image(&token, "registry.internal:5000/sandbox:latest")
+        .await;
+    assert_eq!(resp.status(), 403);
+    let body: ErrorBody = resp.json().await.unwrap();
+    assert_eq!(body.error, "subject_blocked");
+
+    // An expired block refuses nothing.
+    let earlier = jiff::Timestamp::now() - SignedDuration::from_mins(1);
+    h.store
+        .put_subject_block(subject_block(&h.idp.issuer, "hexley", earlier))
+        .await
+        .unwrap();
+    let resp = h
+        .create_claim_with_image(&h.login("hexley"), "registry.internal:5000/sandbox:latest")
+        .await;
+    assert_eq!(resp.status(), 201, "{}", resp.text().await.unwrap());
 }

@@ -1,0 +1,10 @@
+# Copyright (c) 2026 Erick Bourgeois, mediatore
+# SPDX-License-Identifier: Apache-2.0
+#
+# The grants of `mediatore revoke` (ADR-0099 decision 4), bound to nobody: apply them, then
+# bind them to the responders' group (see rbac.yaml). The broker's own grants are in
+# deploy/base and are not changed by these.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - rbac.yaml

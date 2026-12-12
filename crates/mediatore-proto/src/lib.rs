@@ -1644,6 +1644,18 @@ pub mod error_code {
     /// registration derives (`409`, ADR-0049 decision 8): the key was first presented under
     /// another attestor. Nothing is changed; an operator deletes the node's record.
     pub const NODE_IDENTITY_CONFLICT: &str = "node_identity_conflict";
+    /// `POST /v1/claims`, `POST /v1/token` or the gateway's credential route for a subject under
+    /// an active block (`403`, ADR-0099 decision 4): a responder's `mediatore revoke subject`.
+    /// A running claim of the subject is released at that issue.
+    pub const SUBJECT_BLOCKED: &str = "subject_blocked";
+    /// `POST /v1/token` or the gateway's credential route for a `via: secret` audience set
+    /// `sessionless: refuse`, by a claim made at an issuer with no session (`403`, ADR-0099
+    /// decision 2). Nothing is released.
+    pub const SESSIONLESS_REFUSED: &str = "sessionless_refused";
+    /// `POST /v1/claims` once the watcher's Lease has gone unrenewed past
+    /// `watcher.refuse_claims_after_stale_lease_secs` (`503`, ADR-0099 decision 3): nothing
+    /// would bind the claim. Ask again once a replica holds the Lease.
+    pub const LEASE_STALE: &str = "lease_stale";
 }
 
 /// An RFC 1123 label, which is what a namespace name must be (ADR-0046 decision 4). The

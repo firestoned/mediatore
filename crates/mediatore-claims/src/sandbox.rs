@@ -951,6 +951,13 @@ pub fn crd_yamls() -> Result<Vec<(&'static str, String)>, serde_saphyr::ser::Err
                 "PolicyFloor is the version floor of one notaio policy (ADR-0026 decision 5, ADR-0034 decision 3): the incarnation, the highest bundle version accepted for it and that bundle's issuedAt; moved by compare-and-set on resourceVersion.",
             )?,
         ),
+        (
+            crate::kubestore::BLOCK_CRD_FILE_NAME,
+            render_crd(
+                crate::kubestore::SubjectBlock::crd(),
+                "SubjectBlock refuses one subject's next claims until expiresAt (ADR-0099 decision 4): the issuer and the subject id a claim records, named sb- and a digest of the two. Written and lifted by a responder's mediatore revoke with their own kubeconfig; the broker reads it at claim creation and on every issue and never writes one.",
+            )?,
+        ),
     ])
 }
 
@@ -1198,6 +1205,7 @@ pub fn record_for(
         report: None,
         exit: None,
         delegations: std::collections::BTreeMap::new(),
+        deleting_since: None,
         version: None,
     }
 }
@@ -1571,10 +1579,23 @@ impl Watcher {
             tracing::info!(sandbox = %sb.name_any(), %namespace, "audience definitions not all read yet; holding the sandbox (ADR-0055)");
             return Ok(Some(Action::requeue(self.cfg.requeue)));
         }
-        let Some(reason) = self
+        let reason = match self
             .refuse(&sb.spec, &namespace)
             .or_else(|| self.refuse_declarative_issuer(sb))
-        else {
+        {
+            Some(reason) => Some(reason),
+            // ADR-0099 decision 4: a subject a responder blocked gets no claim, whichever way
+            // the sandbox was made. A block that cannot be read is an error and the pass is
+            // retried: never read as no block.
+            None => mediatore_store::active_block(
+                self.reconciler.store.as_ref(),
+                &Subject::from(&sb.spec.subject),
+                jiff::Timestamp::now(),
+            )
+            .await?
+            .map(|b| subject_blocked_reason(&b)),
+        };
+        let Some(reason) = reason else {
             return self.refuse_unresolved_policy(sb, current).await;
         };
         tracing::warn!(sandbox = %sb.name_any(), %namespace, %reason, "sandbox refused; no claim created");
@@ -2589,17 +2610,41 @@ pub trait SandboxFrontDoor: Send + Sync + 'static {
     ) -> Result<Option<AgentSandbox>, FrontDoorError>;
     /// Delete; the finalizer does the rest. One already gone is success.
     async fn delete(&self, namespace: &str, name: &str) -> Result<(), FrontDoorError>;
+    /// Why a new claim is refused now, if it is (ADR-0099 decision 3): the watcher's Lease has
+    /// gone unrenewed past the configured threshold, so nothing would bind it. `None` by
+    /// default and for a front door that watches no Lease.
+    fn refuse_new_claims(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The real thing, as the broker `ServiceAccount`.
 pub struct KubeSandboxes {
     client: Client,
+    /// What this replica last read of the watcher's Lease, and how long it may go unrenewed
+    /// before new claims are refused (ADR-0099 decision 3). `None`: never refused.
+    stale_lease: Option<(Arc<crate::lease::LeaseObserved>, std::time::Duration)>,
 }
 
 impl KubeSandboxes {
     /// Over this client.
     pub fn new(client: Client) -> Self {
-        Self { client }
+        Self {
+            client,
+            stale_lease: None,
+        }
+    }
+
+    /// Refuse new claims once the Lease `observed` reads has gone unrenewed for `after`
+    /// (ADR-0099 decision 3).
+    #[must_use]
+    pub fn with_stale_lease_refusal(
+        mut self,
+        observed: Arc<crate::lease::LeaseObserved>,
+        after: std::time::Duration,
+    ) -> Self {
+        self.stale_lease = Some((observed, after));
+        self
     }
 
     fn api(&self, namespace: &str) -> Api<AgentSandbox> {
@@ -2943,6 +2988,37 @@ impl SandboxFrontDoor for KubeSandboxes {
             Err(e) => Err(front_door_error(e)),
         }
     }
+
+    fn refuse_new_claims(&self) -> Option<String> {
+        let (observed, after) = self.stale_lease.as_ref()?;
+        stale_lease_refusal(observed, *after, jiff::Timestamp::now())
+    }
+}
+
+/// The `status.reason` of a sandbox refused because its subject is blocked (ADR-0099 decision 4).
+#[must_use]
+pub fn subject_blocked_reason(block: &mediatore_store::SubjectBlock) -> String {
+    format!(
+        "subject_blocked: the subject is blocked by an operator until {}",
+        block.expires_at
+    )
+}
+
+/// Why a new claim is refused at `now` (ADR-0099 decision 3): the Lease `observed` reads has
+/// gone unrenewed for `after` or longer. `None` while it is renewed in time.
+#[must_use]
+pub fn stale_lease_refusal(
+    observed: &crate::lease::LeaseObserved,
+    after: std::time::Duration,
+    now: jiff::Timestamp,
+) -> Option<String> {
+    let age = observed.renewal_age(now);
+    (age >= after).then(|| {
+        format!(
+            "no replica has renewed the watcher's Lease for {} s, so nothing would bind a new claim; ask again once one does",
+            age.as_secs()
+        )
+    })
 }
 
 #[cfg(test)]
@@ -3950,6 +4026,9 @@ mod tests {
             json!([
                 {"apiGroups": ["mediatore.io"], "resources": ["sandboxnodes", "policyfloors"],
                  "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"]},
+                // ADR-0099 decision 4: the broker reads blocks and never writes one.
+                {"apiGroups": ["mediatore.io"], "resources": ["subjectblocks"],
+                 "verbs": ["get", "list"]},
             ]),
         );
         let names: std::collections::BTreeSet<&str> = roles
@@ -4016,7 +4095,13 @@ mod tests {
             for list in [&groups, &resources, &verbs] {
                 assert!(!list.contains(&"*"), "a wildcard: {rule}");
             }
-            for kind in ["secrets", "configmaps", "sandboxnodes", "policyfloors"] {
+            for kind in [
+                "secrets",
+                "configmaps",
+                "sandboxnodes",
+                "policyfloors",
+                "subjectblocks",
+            ] {
                 assert!(!resources.contains(&kind), "{kind}: {rule}");
             }
         }
@@ -4045,6 +4130,56 @@ mod tests {
             spec["spiffeIDTemplate"],
             "spiffe://{{ .TrustDomain }}/mediatore"
         );
+    }
+
+    /// ADR-0099 decision 4: the responder's grants are bound to nobody, write no block from the
+    /// broker's identity, reach Secrets nowhere, and are exactly what `mediatore revoke` calls.
+    #[test]
+    fn the_responder_grants_are_unbound_and_pinned() {
+        let docs = deploy_docs("responder/rbac.yaml");
+        let kinds: Vec<&str> = docs.iter().filter_map(|d| d["kind"].as_str()).collect();
+        assert_eq!(kinds, ["ClusterRole", "Role"], "nothing is bound");
+        assert_eq!(
+            docs[0]["rules"],
+            json!([{"apiGroups": ["mediatore.io"], "resources": ["agentsandboxes"],
+                    "verbs": ["get", "list", "delete"]}])
+        );
+        assert_eq!(docs[1]["metadata"]["namespace"], HOME);
+        assert_eq!(
+            docs[1]["rules"],
+            json!([
+                {"apiGroups": ["mediatore.io"], "resources": ["subjectblocks"],
+                 "verbs": ["get", "list", "create", "update", "delete"]},
+                {"apiGroups": ["mediatore.io"], "resources": ["sandboxnodes"],
+                 "verbs": ["get", "list", "update", "patch"]},
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn new_claims_are_refused_once_the_lease_has_gone_unrenewed_for_the_threshold() {
+        let at = |secs: i64| jiff::Timestamp::from_second(1_700_000_000 + secs).unwrap();
+        let seen = crate::lease::LeaseObserved::new(at(0));
+        let after = Duration::from_secs(300);
+        assert_eq!(stale_lease_refusal(&seen, after, at(299)), None);
+        let why = stale_lease_refusal(&seen, after, at(300)).expect("refused at the threshold");
+        assert!(why.contains("300 s") && why.contains("Lease"), "{why}");
+        seen.renewed(at(400));
+        assert_eq!(
+            stale_lease_refusal(&seen, after, at(401)),
+            None,
+            "a renewal lifts it"
+        );
+        // The front door without a threshold refuses nothing, whatever the Lease.
+        let client = kube::Client::new(
+            mediatore_testkit::mock_service::pair::<
+                http::Request<kube::client::Body>,
+                http::Response<kube::client::Body>,
+            >()
+            .0,
+            "infra",
+        );
+        assert_eq!(KubeSandboxes::new(client).refuse_new_claims(), None);
     }
 
     #[test]
@@ -5977,6 +6112,53 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
             "the same words as an audience that does not exist"
         );
         assert!(r.claims.claim("sandboxes", "sb-1").is_none(), "no claim");
+    }
+
+    /// ADR-0099 decision 4: a sandbox of a blocked subject is failed before any claim exists,
+    /// whichever way it was made; an expired or lifted block refuses nothing.
+    #[tokio::test]
+    async fn a_sandbox_of_a_blocked_subject_is_refused_before_any_claim_exists() {
+        let r = rig(cfg());
+        let now = jiff::Timestamp::now();
+        r.store
+            .put_subject_block(mediatore_store::SubjectBlock {
+                issuer: ISSUER.into(),
+                subject: "octocat".into(),
+                blocked_at: now,
+                expires_at: now + jiff::SignedDuration::from_hours(1),
+                reason: None,
+            })
+            .await
+            .unwrap();
+        let sb = sandbox(true, false);
+        r.claims.put_sandbox(sb.clone());
+        r.watcher.reconcile_sandbox(&sb).await.unwrap();
+        let st = r
+            .claims
+            .sandbox("sandboxes", "sb-1")
+            .unwrap()
+            .status
+            .unwrap();
+        assert_eq!(st.phase, SandboxPhase::Failed);
+        assert!(
+            st.reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("subject_blocked")),
+            "{:?}",
+            st.reason
+        );
+        assert!(r.claims.claim("sandboxes", "sb-1").is_none(), "no claim");
+
+        // Lifted: a new sandbox of the subject is served.
+        r.store.lift_subject_block(ISSUER, "octocat").await.unwrap();
+        let r2 = rig(cfg());
+        let sb = sandbox(true, false);
+        r2.claims.put_sandbox(sb.clone());
+        r2.watcher.reconcile_sandbox(&sb).await.unwrap();
+        assert!(
+            r2.claims.claim("sandboxes", "sb-1").is_some(),
+            "without a block the claim is created"
+        );
     }
 
     #[tokio::test]

@@ -26,6 +26,10 @@ pub struct AudienceCatalogSource {
     pub live: Arc<LiveCatalog>,
     /// Their credentials, as last read.
     pub credentials: Arc<CredentialCache>,
+    /// What every bundle-defined `secret` audience answers a claim made at an issuer with no
+    /// session (`policy.audience_definitions.sessionless`, ADR-0099 decision 2): a bundle carries
+    /// no such field.
+    pub sessionless: crate::Sessionless,
 }
 
 /// The audiences of one namespace, from one snapshot of the catalog.
@@ -101,6 +105,16 @@ impl CatalogView {
         v
     }
 
+    /// Every `secret` audience of the view answers a session-less issuer's claim as `sessionless`
+    /// says (ADR-0099 decision 2).
+    #[must_use]
+    pub fn with_sessionless(mut self, sessionless: crate::Sessionless) -> Self {
+        for secret in self.secrets.values_mut() {
+            secret.sessionless = sessionless;
+        }
+        self
+    }
+
     fn add(&mut self, a: &Audience, credentials: &CredentialCache, now: Timestamp) {
         let name = a.name.clone();
         let ttl = i64::from(a.definition.max_ttl_seconds);
@@ -162,6 +176,9 @@ impl CatalogView {
                             header: header.clone(),
                             extra_headers: extra_headers.clone(),
                             ttl: SignedDuration::from_secs(ttl),
+                            // Refused until the source's own setting is applied
+                            // ([`CatalogView::with_sessionless`]).
+                            sessionless: crate::Sessionless::Refuse,
                         },
                     );
                 }
@@ -209,12 +226,15 @@ impl AppState {
     pub fn view(&self, namespace: &str) -> AudienceView<'_> {
         let source = match &self.audience_catalog {
             None => Source::File(self),
-            Some(c) => Source::Catalog(Box::new(CatalogView::build(
-                &c.live.snapshot(),
-                &c.credentials,
-                namespace,
-                Timestamp::now(),
-            ))),
+            Some(c) => Source::Catalog(Box::new(
+                CatalogView::build(
+                    &c.live.snapshot(),
+                    &c.credentials,
+                    namespace,
+                    Timestamp::now(),
+                )
+                .with_sessionless(c.sessionless),
+            )),
         };
         AudienceView {
             namespace: namespace.to_owned(),

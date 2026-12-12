@@ -156,6 +156,7 @@ nav:
       - The store: guides/the-store.md
       - Tripwires: guides/tripwires.md
       - Observability (OpenTelemetry): guides/observability.md
+      - Incident response: guides/incident-response.md
       - The Entra path: guides/the-entra-path.md
       - Enterprise SPIRE topology: guides/enterprise-spire-topology.md
       - Testing tiers: guides/testing.md
@@ -275,6 +276,7 @@ nav:
       - "ADR-0092: A guest waits for its claim on one held request, not by polling": adr/0092-a-guest-waits-for-its-claim-on-one-held-request.md
       - "ADR-0094: The guest says where a claim's setup time went, on the claim's own output": adr/0094-the-guest-says-where-a-claims-setup-time-went-on-the-claims-output.md
       - "ADR-0095: Admission holds what the broker reads back from a sandbox and its entries, and the broker proves it": adr/0095-admission-holds-what-the-broker-reads-back-from-a-sandbox-and-its-entries.md
+      - "ADR-0099: Cutting a running claim without waiting for its deadline": adr/0099-cutting-a-running-claim-without-waiting-for-its-deadline.md
   - Security:
       - Threat model: security/threat-model.md
       - NIST AI 800-1 crosswalk: security/nist-ai-800-1.md

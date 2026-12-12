@@ -157,6 +157,12 @@ pub struct ClaimRecord {
     /// record is still at it. `None` on a record built for [`ClaimStore::put_claim`].
     #[serde(skip)]
     pub version: Option<RecordVersion>,
+    /// When the object that carries the record was asked to be deleted, set by the store on
+    /// every read and never stored: a claim whose sandbox is being deleted issues nothing from
+    /// that moment, before its release lands, whichever replica holds the Lease and whether
+    /// or not one does. `None` for a store with no such object.
+    #[serde(skip)]
+    pub deleting_since: Option<Timestamp>,
 }
 
 /// One delegated credential on a record (ADR-0035 decision 3): its envelope, and when the
@@ -181,6 +187,15 @@ impl ClaimRecord {
     #[must_use]
     pub fn is_live(&self, now: Timestamp) -> bool {
         self.revoked_at.is_none() && self.expires_at.is_none_or(|e| e > now)
+    }
+
+    /// True when anything may still be handed out for this claim (a token, a credential, a
+    /// gateway route): it is live, no trap ended it, and its sandbox is not being deleted.
+    /// [`Self::is_live`] alone still decides what the claim holds (its node, its retention),
+    /// because a sandbox being deleted keeps its node until its release lands.
+    #[must_use]
+    pub fn issues(&self, now: Timestamp) -> bool {
+        self.tripped.is_none() && self.deleting_since.is_none() && self.is_live(now)
     }
 
     /// When the claim ended: its revocation, or its deadline once that has passed. `None`
@@ -285,6 +300,81 @@ pub struct PolicyFloor {
     pub version: u64,
     /// `issuedAt` of the bundle the floor was last moved by, kept to the nanosecond.
     pub issued_at: Timestamp,
+}
+
+/// A block on one subject's next claims (ADR-0099 decision 4): written by a responder's
+/// `mediatore revoke subject`, read at claim creation and on every issue. Keyed on the
+/// issuer-qualified subject, the `(issuer, id)` pair a claim records. A block past its
+/// `expires_at` blocks nothing and stays until it is lifted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubjectBlock {
+    /// The issuer the subject logged in at, as the claim records it.
+    pub issuer: String,
+    /// The subject id at that issuer, as the claim records it.
+    pub subject: String,
+    /// When the block was written.
+    pub blocked_at: Timestamp,
+    /// When it stops blocking.
+    pub expires_at: Timestamp,
+    /// What the responder said, printed by `revoke blocks`; never a credential.
+    pub reason: Option<String>,
+}
+
+/// The longest reason a block keeps, in characters.
+pub const BLOCK_REASON_MAX: usize = 256;
+
+impl SubjectBlock {
+    /// Whether the block refuses the subject at `now`.
+    #[must_use]
+    pub fn is_active(&self, now: Timestamp) -> bool {
+        now < self.expires_at
+    }
+
+    /// Whether `subject` is the one this block names.
+    #[must_use]
+    pub fn names(&self, subject: &Subject) -> bool {
+        self.issuer == subject.issuer && self.subject == subject.id
+    }
+
+    /// What every store refuses to write, the same way: no issuer or id, no time left, a reason
+    /// too long or with a control character (it is printed on a terminal).
+    ///
+    /// # Errors
+    /// `Backend` naming what is wrong.
+    pub fn check(&self) -> Result<(), StoreError> {
+        let refuse = |why: &str| Err(StoreError::Backend(format!("subject block refused: {why}")));
+        if self.issuer.is_empty() || self.subject.is_empty() {
+            return refuse("the issuer and the subject id are required");
+        }
+        if self.expires_at <= self.blocked_at {
+            return refuse("it expires before it starts");
+        }
+        if let Some(reason) = &self.reason {
+            if reason.chars().count() > BLOCK_REASON_MAX {
+                return refuse("the reason is longer than 256 characters");
+            }
+            if reason.chars().any(char::is_control) {
+                return refuse("the reason carries a control character");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The block that refuses `subject` at `now`, if one does (ADR-0099 decision 4). A store that
+/// cannot be read is an error, never "no block": the caller refuses with `503`.
+///
+/// # Errors
+/// The store's.
+pub async fn active_block(
+    store: &dyn ClaimStore,
+    subject: &Subject,
+    now: Timestamp,
+) -> Result<Option<SubjectBlock>, StoreError> {
+    Ok(store
+        .get_subject_block(&subject.issuer, &subject.id)
+        .await?
+        .filter(|b| b.is_active(now)))
 }
 
 /// What bounds a claim's stored output (ADR-0045 decision 4): the caller's configuration,
@@ -513,6 +603,20 @@ pub trait ClaimStore: LogStore {
         next: PolicyFloor,
     ) -> Result<(), StoreError>;
 
+    /// Write a block on a subject's next claims (ADR-0099 decision 4), replacing any block
+    /// of the same subject. Refused as [`SubjectBlock::check`] refuses.
+    async fn put_subject_block(&self, block: SubjectBlock) -> Result<(), StoreError>;
+    /// The block of `subject` at `issuer`, expired or not, if one is held.
+    async fn get_subject_block(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<SubjectBlock>, StoreError>;
+    /// Every block held, expired ones included.
+    async fn list_subject_blocks(&self) -> Result<Vec<SubjectBlock>, StoreError>;
+    /// Remove the block of `subject` at `issuer`; `NotFound` when there is none.
+    async fn lift_subject_block(&self, issuer: &str, subject: &str) -> Result<(), StoreError>;
+
     /// A round trip to the backend; what `/healthz` reports.
     async fn ping(&self) -> Result<(), StoreError>;
 }
@@ -592,6 +696,8 @@ pub struct MemoryStore {
     nodes: RwLock<HashMap<String, NodeRecord>>,
     sessions: RwLock<HashMap<(Uuid, Option<String>), SessionRecord>>,
     floors: RwLock<HashMap<(String, String), PolicyFloor>>,
+    /// Subject blocks by `(issuer, subject id)` (ADR-0099 decision 4).
+    blocks: RwLock<HashMap<(String, String), SubjectBlock>>,
     logs: RwLock<HashMap<Uuid, LogRing>>,
     /// Each claim's trip summary (ADR-0069 decision 9), apart from its record as
     /// `status.tripwires` is on the cluster: kept while the record is, bounded by the fold.
@@ -745,6 +851,22 @@ impl MemoryStore {
         Arc::new(Self::default())
     }
 
+    /// What a store over sandbox objects reads once the claim's sandbox is asked to be
+    /// deleted and its release has not landed: [`ClaimRecord::deleting_since`] set on every
+    /// later read, the record otherwise as it was. Nothing in the memory store deletes, so
+    /// tests say when it happened.
+    ///
+    /// # Errors
+    /// `NotFound` for a claim the store does not hold.
+    pub async fn mark_deleting(&self, uid: Uuid, at: Timestamp) -> Result<(), StoreError> {
+        let mut m = self.claims.write().await;
+        let rec = m
+            .get_mut(&uid)
+            .ok_or_else(|| StoreError::NotFound(uid.to_string()))?;
+        rec.deleting_since.get_or_insert(at);
+        Ok(())
+    }
+
     /// The version the next write of a record leaves on it.
     fn next_version(&self) -> RecordVersion {
         let n = self.versions.fetch_add(1, Ordering::Relaxed) + 1;
@@ -761,6 +883,8 @@ impl ClaimStore for MemoryStore {
         }
         let mut rec = rec;
         rec.version = Some(self.next_version());
+        // Read from the object, never stored: a new record is never being deleted.
+        rec.deleting_since = None;
         m.insert(rec.uid, rec);
         Ok(())
     }
@@ -818,6 +942,8 @@ impl ClaimStore for MemoryStore {
         }
         let mut rec = rec;
         rec.version = Some(self.next_version());
+        // Never written by an update: a delete, once asked, stays asked.
+        rec.deleting_since = held.deleting_since;
         m.insert(rec.uid, rec);
         Ok(())
     }
@@ -1070,6 +1196,43 @@ impl ClaimStore for MemoryStore {
         Ok(())
     }
 
+    async fn put_subject_block(&self, block: SubjectBlock) -> Result<(), StoreError> {
+        block.check()?;
+        self.blocks
+            .write()
+            .await
+            .insert((block.issuer.clone(), block.subject.clone()), block);
+        Ok(())
+    }
+
+    async fn get_subject_block(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<SubjectBlock>, StoreError> {
+        Ok(self
+            .blocks
+            .read()
+            .await
+            .get(&(issuer.to_owned(), subject.to_owned()))
+            .cloned())
+    }
+
+    async fn list_subject_blocks(&self) -> Result<Vec<SubjectBlock>, StoreError> {
+        let mut all: Vec<SubjectBlock> = self.blocks.read().await.values().cloned().collect();
+        all.sort_by(|a, b| (&a.issuer, &a.subject).cmp(&(&b.issuer, &b.subject)));
+        Ok(all)
+    }
+
+    async fn lift_subject_block(&self, issuer: &str, subject: &str) -> Result<(), StoreError> {
+        self.blocks
+            .write()
+            .await
+            .remove(&(issuer.to_owned(), subject.to_owned()))
+            .map(|_| ())
+            .ok_or_else(|| StoreError::NotFound(format!("no block of {subject} at {issuer}")))
+    }
+
     async fn ping(&self) -> Result<(), StoreError> {
         Ok(())
     }
@@ -1176,5 +1339,12 @@ mod tests {
         use super::*;
 
         crate::shared_trip_suite!(MemoryStore::default());
+    }
+
+    /// ADR-0099 decision 4: the subject blocks, held to the same cases as the Kubernetes store.
+    mod shared_blocks_memory {
+        use super::*;
+
+        crate::shared_block_suite!(MemoryStore::default());
     }
 }

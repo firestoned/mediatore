@@ -8,8 +8,8 @@
 //! and the store record keyed by the claim's UID. On `Bound`: resolve the node by its node
 //! key (the EK hash of the certificate banlieue mirrored onto the claim, or for a machine of
 //! an `x509pop` pool the key of its agent ID, ADR-0049), declare the claim's registration
-//! entry (ADR-0006) under that node's stored agent ID and record it. On `Releasing`/`Failed`/deletion: retract
-//! the entry and revoke the record. Order: entry first, then refresh material. The state
+//! entry (ADR-0006) under that node's stored agent ID and record it. On `Releasing`/`Failed`/deletion: revoke
+//! the record, then retract the entry: a refused delete never leaves the claim issuing. The state
 //! machine and the [`Reconciler`] are here; the typed watches over `banlieue-api` are
 //! [`watch`], and [`lease`] elects the replica that runs them.
 
@@ -42,7 +42,7 @@ pub mod watch;
 pub enum Action {
     /// Create the SPIRE entry and store its id.
     Bind,
-    /// Delete the entry, revoke the record.
+    /// Revoke the record, delete the entry.
     Release,
     /// Nothing to do.
     Hold,
@@ -135,23 +135,40 @@ impl Reconciler {
         }
     }
 
-    /// Handle a release: entry first, then refresh material.
+    /// Handle a release: the record first, then the entry.
+    ///
+    /// The record is revoked before the entry is retracted, so the broker stops issuing for
+    /// the claim even when the entries API refuses the delete (an upgrade, a webhook timing
+    /// out, RBAC drift). That case is an error, so the caller retries the release; the entry
+    /// stays declared until a retry or the orphan sweep ([`Self::sweep_orphans`]) retracts
+    /// it, and the claim SVID it keeps renewing is refused everywhere a record is read.
     pub async fn release(&self, claim_uid: Uuid) -> anyhow::Result<()> {
         let rec = match self.store.get_claim(claim_uid).await {
             Ok(r) => r,
             Err(StoreError::NotFound(_)) => return Ok(()),
             Err(e) => return Err(e.into()),
         };
-        if let Some(entry) = &rec.entry_id {
-            self.spire.delete_entry(entry).await?;
-        }
         self.store.revoke_claim(claim_uid, Timestamp::now()).await?;
+        let retracted = match &rec.entry_id {
+            Some(entry) => self.spire.delete_entry(entry).await,
+            None => Ok(()),
+        };
         // Every caller releases (the trip route, each pass of the sandbox reconciler, its
         // finalizer, the claim watcher): said by the call that revoked the record, once.
-        if rec.revoked_at.is_none() {
-            tracing::info!(%claim_uid, "claim released: entry retracted, tokens cut off");
-        } else {
-            tracing::debug!(%claim_uid, "claim already released; entry and record checked again");
+        match (rec.revoked_at.is_none(), retracted) {
+            (true, Ok(())) => {
+                tracing::info!(%claim_uid, "claim released: entry retracted, tokens cut off");
+            }
+            (false, Ok(())) => {
+                tracing::debug!(%claim_uid, "claim already released; entry and record checked again");
+            }
+            (first, Err(e)) => {
+                if first {
+                    tracing::info!(%claim_uid, "claim released: tokens cut off");
+                }
+                tracing::warn!(%claim_uid, error = %e, "claim released but its entry is not retracted yet; retrying");
+                return Err(e.into());
+            }
         }
         Ok(())
     }
@@ -248,6 +265,7 @@ mod tests {
             report: None,
             exit: None,
             delegations: std::collections::BTreeMap::new(),
+            deleting_since: None,
             version: None,
         }
     }
@@ -489,7 +507,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn release_retracts_then_revokes() {
+    async fn release_revokes_and_retracts() {
         let (r, entries, store) = reconciler();
         let uid = Uuid::new_v4();
         store.put_claim(record(uid)).await.unwrap();
@@ -499,6 +517,37 @@ mod tests {
         assert!(store.get_claim(uid).await.unwrap().revoked_at.is_some());
         r.release(uid).await.unwrap(); // idempotent
         r.release(Uuid::new_v4()).await.unwrap(); // unknown claim is fine
+    }
+
+    /// The entries API refusing deletes (RBAC drift, a webhook timing out, an upgrade) must not
+    /// keep a released claim live: the record is revoked first, so tokens stop at once, and the
+    /// release is still an error so the caller retries the delete.
+    #[tokio::test]
+    async fn a_release_whose_entry_delete_fails_still_revokes_the_record() {
+        let (r, entries, store) = reconciler();
+        let uid = Uuid::new_v4();
+        store.put_claim(record(uid)).await.unwrap();
+        r.bind(uid, &node()).await.unwrap();
+        entries.refuse_deletes_with(Some("clusterstaticentries: forbidden"));
+        assert!(
+            r.release(uid).await.is_err(),
+            "a refused delete is an error, so the caller retries it"
+        );
+        let rec = store.get_claim(uid).await.unwrap();
+        assert!(
+            rec.revoked_at.is_some(),
+            "the record is revoked all the same"
+        );
+        assert!(!rec.is_live(Timestamp::now()), "and issues nothing");
+        assert_eq!(
+            entries.names(),
+            vec![claim_entry_name(uid)],
+            "the entry is still declared"
+        );
+        // Deletes work again: the retry retracts the entry, and the sweep would have too.
+        entries.refuse_deletes_with(None);
+        r.release(uid).await.unwrap();
+        assert_eq!(entries.names(), Vec::<String>::new());
     }
 
     /// Every release is idempotent and many callers make one (the trip route, the sandbox

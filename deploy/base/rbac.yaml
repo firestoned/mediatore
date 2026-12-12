@@ -142,8 +142,10 @@ subjects:
     name: mediatore
     namespace: mediatore-system
 ---
-# The store's two namespaced kinds (ADR-0034 decision 3): attested nodes and the policy
-# version floors, read and written in the broker's own namespace only. A Role here, not a
+# The store's namespaced kinds (ADR-0034 decision 3): attested nodes and the policy
+# version floors, read and written in the broker's own namespace only, and the subject blocks
+# (ADR-0099 decision 4), read only: a responder's `mediatore revoke` writes and lifts them with
+# its own grants (deploy/responder), and the broker never writes one. A Role here, not a
 # ClusterRole rule (ADR-0056 open question 5): the grant covers the namespace the code
 # uses and no other.
 apiVersion: rbac.authorization.k8s.io/v1
@@ -155,6 +157,9 @@ rules:
   - apiGroups: ["mediatore.io"]
     resources: ["sandboxnodes", "policyfloors"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["mediatore.io"]
+    resources: ["subjectblocks"]
+    verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
