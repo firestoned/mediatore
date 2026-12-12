@@ -734,6 +734,7 @@ is not ended for discovering it; its headers, path and query are still matched:
 audiences:
   - name: anthropic
     via: secret
+    allow_long_lived_on_vm: true
     traps_body: skip
     # ...
 policy:

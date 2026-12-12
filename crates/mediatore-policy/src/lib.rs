@@ -47,8 +47,10 @@ pub const MAX_SIGNATURES: usize = 4;
 /// is refused before any signature is checked.
 pub const MAX_PAYLOAD_BYTES: usize = 512 * 1024;
 
-/// One key notaio signs bundles with, as configured under `policy.trusted_keys`.
+/// One key notaio signs bundles with, as configured under `policy.trusted_keys`. An unknown
+/// key stops the start: a misspelled `algorithm` would otherwise read as the default.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrustedKey {
     /// notaio's key id, `<transit key>:v<version>`, as the envelope's signature names it.
     pub id: String,
@@ -1262,6 +1264,23 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn a_misspelled_trusted_key_field_is_refused() {
+        let err = serde_json::from_value::<TrustedKey>(serde_json::json!({
+            "id": "notaio:v1", "algoritm": "ml-dsa-65", "public_key": "AAAA",
+        }))
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field `algoritm`"),
+            "{err}"
+        );
+        let read: TrustedKey = serde_json::from_value(serde_json::json!({
+            "id": "notaio:v1", "algorithm": "ml-dsa-65", "public_key": "AAAA",
+        }))
+        .unwrap();
+        assert_ne!(read.algorithm, SignatureAlgorithm::Ed25519);
     }
 
     fn key(id: &str, public_key: &str) -> TrustedKey {

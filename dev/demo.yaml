@@ -12,6 +12,7 @@ issuers:
     backend: sts
     client_id: mediatore
     subject_claim: preferred_username
+    single_account_system: true    # the fake IdP is one account system (ADR-0097)
     required_group: firestoned:sandbox-users
 audiences:
   - name: grafana.home.example

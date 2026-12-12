@@ -62,6 +62,8 @@ fn app_state(idp: &FakeIdp, sandboxes: &Arc<MemorySandboxes>, front_door: bool) 
             entra: None,
             groups_claim: None,
             subject_prefix: None,
+            subject_qualifier: None,
+            single_account_system: false,
         }]),
         sts: None,
         audiences: vec![AUDIENCE.into()],

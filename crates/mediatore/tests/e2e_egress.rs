@@ -205,7 +205,7 @@ fn keyed_secrets() -> std::collections::BTreeMap<String, mediatore_api::Audience
     .collect()
 }
 
-#[allow(clippy::too_many_lines)] // every field of the state, one a line
+#[allow(clippy::too_many_lines)] // every AppState and IssuerConfig field, listed in full
 fn state(
     idp: &FakeIdp,
     upstream: &TlsUpstream,
@@ -245,6 +245,8 @@ fn state(
             entra: None,
             groups_claim: None,
             subject_prefix: None,
+            subject_qualifier: None,
+            single_account_system: false,
         }]),
         sts: Some(sts),
         audiences: vec![AUDIENCE.into(), PUBLIC.into(), KEYED.into()],

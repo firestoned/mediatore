@@ -12,6 +12,9 @@ issuers:
     backend: sts
     client_id: mediatore
     subject_claim: preferred_username
+    # Dex's connector id in front of the name, `github/octocat` (ADR-0097); `mediatore login`
+    # asks Dex for the federated:id scope that carries it.
+    subject_qualifier: federated_claims.connector_id
     required_group: firestoned:sandbox-users
 audiences:
   - name: grafana.home.example

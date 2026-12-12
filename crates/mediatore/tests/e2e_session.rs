@@ -207,6 +207,8 @@ impl Harness {
                 entra: None,
                 groups_claim: None,
                 subject_prefix: subject_prefix.map(ToOwned::to_owned),
+                subject_qualifier: None,
+                single_account_system: false,
             }]),
             sts: Some(sts),
             audiences: vec![AUDIENCE.into(), SECRET_AUDIENCE.into()],

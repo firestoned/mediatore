@@ -359,7 +359,7 @@ CREATED=$(claim_via_cli cli-1)
 NAME=$(echo "$CREATED" | jq -r .name)
 [ -n "$NAME" ] && [ "$NAME" != null ] || fail "no sandbox name in: $CREATED"
 pod_logs cli-1 | grep -qF "logged in as octocat at $ISSUER" || fail "the CLI did not report octocat's login"
-wait_for "$TIMEOUT" "'session parked' in the broker log" log_has "session parked" "subject=octocat"
+wait_for "$TIMEOUT" "'session parked' in the broker log" log_has "session parked" "subject=ldap/octocat"
 TOKENS=$(dex_tokens)
 [ "$(echo "$TOKENS" | jq length)" -eq 1 ] || fail "expected one refresh token at Dex after the login, found: $TOKENS"
 echo "sandbox $NAME created for octocat; one refresh token at Dex, delegated and parked"
@@ -373,7 +373,7 @@ BEFORE=$(dex_tokens | jq -r '.[0].lastUsed')
 token_pod token-1
 wait_for "$TIMEOUT" "a token in the token-1 pod log" has_token token-1
 CLAIMS=$(payload "$(token_line token-1)")
-echo "$CLAIMS" | jq -e --arg uid "$CLAIM_UID" --arg aud "$AUDIENCE" '.sub == "dex:octocat" and .aud == $aud and .claim_uid == $uid and .iss == "https://mediatore.sandbox.test"' >/dev/null \
+echo "$CLAIMS" | jq -e --arg uid "$CLAIM_UID" --arg aud "$AUDIENCE" '.sub == "dex:ldap/octocat" and .aud == $aud and .claim_uid == $uid and .iss == "https://mediatore.sandbox.test"' >/dev/null \
   || fail "unexpected token claims: $CLAIMS"
 # ADR-0073: each group behind the issuer's subject_prefix, as sub is.
 echo "$CLAIMS" | jq -e '(.groups | length) > 0 and all(.groups[]; startswith("dex:")) and any(.groups[]; . == "dex:sandbox-users")' >/dev/null \
@@ -400,7 +400,7 @@ else
   token_pod token-5
   wait_for "$TIMEOUT" "a token in the token-5 pod log" has_token token-5
   CLAIMS=$(payload "$(token_line token-5)")
-  echo "$CLAIMS" | jq -e --arg uid "$CLAIM_UID" --arg aud "$AUDIENCE" '.sub == "dex:octocat" and .aud == $aud and .claim_uid == $uid' >/dev/null \
+  echo "$CLAIMS" | jq -e --arg uid "$CLAIM_UID" --arg aud "$AUDIENCE" '.sub == "dex:ldap/octocat" and .aud == $aud and .claim_uid == $uid' >/dev/null \
     || fail "unexpected token claims after the move: $CLAIMS"
   AFTER=$(dex_tokens | jq -r '.[0].lastUsed')
   [ "$AFTER" != "$BEFORE" ] || fail "Dex's refresh token was not used before the issue after the move: the copied session did not open (lastUsed $BEFORE)"

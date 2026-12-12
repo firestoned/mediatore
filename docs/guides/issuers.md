@@ -48,6 +48,7 @@ issuers:
     backend: sts
     client_id: mediatore
     subject_claim: preferred_username
+    subject_qualifier: federated_claims.connector_id   # the id is github/<login>
     required_group: firestoned:sandbox-users    # a GitHub org:team, as Dex names it
     session: { client_id: mediatore }
     ca_file: /etc/mediatore-dex/ca.pem          # if Dex is on a private PKI
@@ -56,6 +57,24 @@ issuers:
 ```sh
 mediatore login --issuer https://dex.home.example
 ```
+
+`preferred_username` is the GitHub login, unique among GitHub accounts and not beyond them: a
+second connector behind the same Dex (LDAP, Google) can issue the same name to someone else.
+An issuer keyed on a name therefore says how its subjects stay unique, or the broker does not
+start
+([ADR-0097](../adr/0097-a-subject-is-keyed-on-an-id-one-upstream-account-system-keeps-unique.md)):
+
+- `subject_qualifier: federated_claims.connector_id` (above, and the recommended form): the
+  subject id is Dex's connector id, a `/`, then the name, `github/octocat`. It is what the
+  broker compares for ownership, what the STS puts in `sub` (behind any `subject_prefix`,
+  `dex:github/octocat`) and what policy subjects name. A login without the connector id is
+  refused. `mediatore login` asks Dex for the `federated:id` scope that carries it on its own:
+  it sees `federated_claims` in Dex's discovery document.
+- `single_account_system: true`: the operator's statement that this Dex has one connector and
+  always will. The id stays the bare name. Adding a connector later is then an identity
+  migration (every id changes), not a one-line change.
+- `subject_claim: sub`: Dex's own opaque id, unique by construction and unreadable in logs,
+  `sub` and policy subjects. Needs neither key.
 
 The kind tier `make kind-e2e-dex` runs exactly this against a real Dex (with an LDAP
 directory behind it instead of GitHub) and is where a change to the session path is
