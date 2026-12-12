@@ -18,9 +18,11 @@ use mediatore_claims::audience::AudienceReflector;
 use mediatore_claims::credential::{CredentialCache, CredentialReader, Readers};
 use mediatore_claims::kubestore::KubeStore;
 use mediatore_claims::lease::{LeaseConfig, LeaseObserved};
+use mediatore_claims::nodeindex::NodeIndex;
 use mediatore_claims::policy::{BundleCache, BundleReflector};
 use mediatore_claims::sandbox::{KubeSandboxes, SandboxFrontDoor};
 use mediatore_claims::shadow::Audience;
+use mediatore_claims::subjectindex::SubjectIndex;
 use mediatore_claims::watch::{KubeClaimsApi, Watcher, WatcherConfig};
 use mediatore_entra::{Backend, ClientAssertion, Validator};
 use mediatore_spire::{EntryManager, KubeEntryManager, MemoryEntries, Naming};
@@ -173,38 +175,53 @@ async fn main() -> anyhow::Result<()> {
 
 /// The Kubernetes front door of the user API, and the ADR-0046 start checks and log that depend
 /// on it: a namespace map this build cannot honour is refused, and what was resolved is logged.
+///
+/// With a cluster, also the index of each subject's live sandboxes the front door counts from
+/// (ADR-0100 decision 9), for the caller to run beside the listeners on every replica.
 fn sandbox_front(
     cfg: &Config,
     client: Option<&kube::Client>,
     lease: &Arc<LeaseObserved>,
-) -> anyhow::Result<Option<Arc<dyn SandboxFrontDoor>>> {
-    // ADR-0099 decision 3: new claims are refused once the watcher's Lease has gone unrenewed
-    // past the threshold; never readiness.
-    let front = client.map(|c| {
-        let front = KubeSandboxes::new(c.clone());
-        let front = match cfg.watcher.stale_lease_refusal() {
-            Some(after) => front.with_stale_lease_refusal(lease.clone(), after),
-            None => front,
-        };
-        Arc::new(front) as Arc<dyn SandboxFrontDoor>
-    });
+) -> anyhow::Result<FrontAndIndex> {
+    let (front, index) = match client {
+        Some(c) => {
+            let index = Arc::new(SubjectIndex::new());
+            let front = KubeSandboxes::new(c.clone()).with_subject_index(index.clone());
+            // ADR-0099 decision 3: new claims are refused once the watcher's Lease has gone
+            // unrenewed past the threshold; never readiness.
+            let front = match cfg.watcher.stale_lease_refusal() {
+                Some(after) => front.with_stale_lease_refusal(lease.clone(), after),
+                None => front,
+            };
+            (
+                Some(Arc::new(front) as Arc<dyn SandboxFrontDoor>),
+                Some(index),
+            )
+        }
+        None => (None, None),
+    };
     cfg.check_front(front.is_some())?;
     cfg.log_startup();
-    Ok(front)
+    Ok((front, index))
 }
+
+/// What [`sandbox_front`] returns: the front door, and the subject index it counts from.
+type FrontAndIndex = (Option<Arc<dyn SandboxFrontDoor>>, Option<Arc<SubjectIndex>>);
 
 #[allow(clippy::too_many_lines)] // the broker's start, every step in the order it runs
 async fn serve(path: &std::path::Path, slot: &LayerSlot) -> anyhow::Result<()> {
     let cfg = Config::load(path)?;
     // ADR-0086: the SVID fetched early only with a `telemetry` section; else as before.
     let (telemetry, early_identity) = telemetry(&cfg, slot).await?;
+    // ADR-0100, amending ADR-0086: the posture gauge, the same pairs the start logged.
+    telemetry.posture(&cfg.posture());
     let naming = Naming {
         trust_domain: cfg.trust_domain.clone(),
     };
     let client = kube_client(&cfg).await?;
     let spire = proven_entries(&cfg, naming.clone(), client.as_ref()).await?;
     let sealer = sealer(&cfg).await?;
-    let store = store(&cfg, client.as_ref(), sealer.clone())?;
+    let (store, node_index) = store(&cfg, client.as_ref(), sealer.clone())?;
     // What this replica reads of the watcher's Lease (ADR-0099 decision 3): the stale-Lease
     // refusal of new claims and the two Lease gauges read it, the Lease loop writes it.
     let lease = Arc::new(LeaseObserved::new(jiff::Timestamp::now()));
@@ -214,7 +231,7 @@ async fn serve(path: &std::path::Path, slot: &LayerSlot) -> anyhow::Result<()> {
             (seen.held(), seen.renewal_age(jiff::Timestamp::now()))
         }));
     }
-    let sandboxes = sandbox_front(&cfg, client.as_ref(), &lease)?;
+    let (sandboxes, subject_index) = sandbox_front(&cfg, client.as_ref(), &lease)?;
     prove_front_door(&cfg, client.as_ref()).await?;
 
     // The reflector needs the store the state is about to own, and the state needs the
@@ -244,6 +261,8 @@ async fn serve(path: &std::path::Path, slot: &LayerSlot) -> anyhow::Result<()> {
         logs: cfg.log_limits(),
         log_limiter: mediatore_api::Limiter::per_second(2),
         log_wakes: mediatore_api::LogWakes::default(),
+        // ADR-0100: the per-subject caps, which the API answers at the request in every mode.
+        load: mediatore_api::Load::with_subject_caps(cfg.sandboxes.subject_caps()),
         store,
         spire,
         naming: naming.clone(),
@@ -272,6 +291,8 @@ async fn serve(path: &std::path::Path, slot: &LayerSlot) -> anyhow::Result<()> {
 
     // The classified refusals of ADR-0070, written as audit lines once a minute.
     mediatore_api::spawn_flush(state.clone(), mediatore_api::tripwires::FOLD_FLUSH_EVERY);
+    // ADR-0100 decision 7: the weakening switches, said at start, said again every hour.
+    repeat_weakened(cfg.weakened());
     // The deployment's trap catalogue (ADR-0080), read again while the broker runs.
     state.tripwires.watch_catalogue();
     let user = tokio::net::TcpListener::bind(&cfg.listen.user).await?;
@@ -296,7 +317,18 @@ async fn serve(path: &std::path::Path, slot: &LayerSlot) -> anyhow::Result<()> {
         );
         let u = axum::serve(user, user_router)
             .with_graceful_shutdown(close_follows_at_shutdown(state.clone()));
-        let s = mediatore_tls::serve(sandbox, configs, sandbox_router, shutdown());
+        // ADR-0100 decision 8: the gateway authorizer's one ID is every gateway's, so it is
+        // held to the larger per-peer cap of connections.
+        let wide_naming = state.naming.clone();
+        let wide: mediatore_tls::WidePeers =
+            Arc::new(move |id: &str| wide_naming.is_gateway_authorizer(id));
+        let s = mediatore_tls::serve_with_wide_peers(
+            sandbox,
+            configs,
+            sandbox_router,
+            shutdown(),
+            wide,
+        );
         // One cache: the reflector fills it on this replica, the watcher reads it when it
         // creates a record (ADR-0026 decision 6). Empty, and never filled, without a
         // `policy` section.
@@ -307,6 +339,24 @@ async fn serve(path: &std::path::Path, slot: &LayerSlot) -> anyhow::Result<()> {
         // loops: verifying a delivery never holds up accepting a connection.
         let p = own_task(policy_reflector(policy_client, reflector));
         let aud = own_task(run_audience_definitions(audience_client, audiences));
+        let index_client = client.clone();
+        let ni = async {
+            match node_index {
+                Some(index) => mediatore_claims::nodeindex::run(index_client, index)
+                    .await
+                    .map_err(std::io::Error::other),
+                None => std::future::pending().await,
+            }
+        };
+        let subjects_client = client.clone();
+        let si = async {
+            match subject_index {
+                Some(index) => mediatore_claims::subjectindex::run(subjects_client, index)
+                    .await
+                    .map_err(std::io::Error::other),
+                None => std::future::pending().await,
+            }
+        };
         let machines_client = client.clone();
         let w = async {
             claim_watcher(&cfg, client, &state, bundles, lease)
@@ -314,7 +364,10 @@ async fn serve(path: &std::path::Path, slot: &LayerSlot) -> anyhow::Result<()> {
                 .map_err(std::io::Error::other)
         };
         let cache = machine_cache(machines_client, state.tripwires.machines.clone());
-        until_drained(async { tokio::try_join!(u, s, w, p, aud, cache) }).await?;
+        Box::pin(until_drained(async {
+            tokio::try_join!(u, s, w, p, aud, cache, ni, si)
+        }))
+        .await?;
         // The last batches, sent before the process ends (ADR-0086); a no-op when disabled.
         tokio::task::spawn_blocking(move || telemetry.shutdown()).await?;
     } else {
@@ -668,6 +721,9 @@ async fn claim_watcher(
             provider_namespace: cfg.watcher.provider_namespace.clone(),
             // ADR-0079: how long a VM that contained its own trip is held, and how many at once.
             quarantine: cfg.tripwires.quarantine.watcher(),
+            // ADR-0100: what one subject may hold, and how long a claim may wait for a VM.
+            subject_caps: cfg.sandboxes.subject_caps(),
+            pending: cfg.sandboxes.pending_timeouts(),
             ..WatcherConfig::default()
         },
     );
@@ -777,17 +833,44 @@ async fn telemetry(
     Ok((telemetry, Some(source)))
 }
 
+/// How often the weakening switches are said again while the broker runs (ADR-0100 decision 7).
+const WEAKENED_REPEAT: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Say `weakened` again every [`WEAKENED_REPEAT`], so a log kept for less than the broker's
+/// uptime still holds the posture it runs under. Nothing when nothing is weakened.
+fn repeat_weakened(weakened: Vec<config::Weakening>) {
+    if weakened.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(WEAKENED_REPEAT);
+        // The first tick is now, and the start has just said them.
+        every.tick().await;
+        loop {
+            every.tick().await;
+            config::log_weakened(&weakened);
+        }
+    });
+}
+
+/// What [`store`] returns: the store, and the node index it reads through when it has one.
+type StoreAndIndex = (Arc<dyn ClaimStore>, Option<Arc<NodeIndex>>);
+
 /// The claim store: the Kubernetes API with a cluster client (ADR-0034: the `AgentSandbox`
 /// the record, wherever the sandbox lives; the Secrets, `SandboxNode` and `PolicyFloor` in
 /// the broker's own namespace); in memory under `dev_mode`, where there is no cluster and
 /// nothing survives a restart.
+///
+/// With a cluster, also the node index the store finds a node's sandboxes through (ADR-0100
+/// decision 1), for the caller to run beside the listeners.
 fn store(
     cfg: &Config,
     client: Option<&kube::Client>,
     sealer: Option<Arc<dyn Sealer>>,
-) -> anyhow::Result<Arc<dyn ClaimStore>> {
+) -> anyhow::Result<StoreAndIndex> {
     if let Some(client) = client {
-        let mut store = KubeStore::new(client.clone());
+        let index = Arc::new(NodeIndex::new());
+        let mut store = KubeStore::new(client.clone()).with_node_index(index.clone());
         // A workload's stored output is sealed per batch with the same sealer as the sessions
         // (ADR-0052); without one the store refuses to keep any.
         if let Some(sealer) = sealer {
@@ -798,14 +881,14 @@ fn store(
             retention_secs = cfg.store.retention_secs,
             "store: the Kubernetes API (ADR-0034)"
         );
-        return Ok(Arc::new(store));
+        return Ok((Arc::new(store), Some(index)));
     }
     anyhow::ensure!(
         cfg.dev_mode,
         "no cluster client outside dev_mode: the store is the Kubernetes API (ADR-0034)"
     );
     tracing::warn!("store: in-memory (dev_mode); nothing survives a restart");
-    Ok(MemoryStore::shared())
+    Ok((MemoryStore::shared(), None))
 }
 
 /// One value per audience, by name.

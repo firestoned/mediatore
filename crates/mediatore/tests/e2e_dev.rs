@@ -314,6 +314,7 @@ impl Harness {
             logs,
             log_limiter: Limiter::per_second(2),
             log_wakes: mediatore_api::LogWakes::default(),
+            load: mediatore_api::Load::default(),
             scopes,
             store: store.clone(),
             spire: entries.clone(),
@@ -499,6 +500,13 @@ impl Harness {
         let status = resp.status();
         let body = resp.json::<ClaimResponse>().await.expect("claim body");
         (status, body)
+    }
+
+    /// [`Self::create_claim_logs`] without logs, for its status and error body alone.
+    async fn create_claim_status(&self, token: &str) -> (u16, serde_json::Value) {
+        let resp = self.create_claim_logs(token, false).await;
+        let status = resp.status().as_u16();
+        (status, resp.json().await.unwrap_or(serde_json::Value::Null))
     }
 
     /// `POST /v1/claims` with `workload.logs` as given and `restart: never` (ADR-0045 decision 1).
@@ -5109,4 +5117,145 @@ async fn a_blocked_subject_is_refused_its_token_and_its_next_claim() {
         .create_claim_with_image(&h.login("hexley"), "registry.internal:5000/sandbox:latest")
         .await;
     assert_eq!(resp.status(), 201, "{}", resp.text().await.unwrap());
+}
+
+/// ADR-0100 decision 4: one sandbox's output holds at most ten followers on a replica; the
+/// eleventh is `429 too_many_followers` before anything is read, and a read that does not
+/// follow is not counted.
+#[tokio::test]
+async fn the_eleventh_follower_of_one_sandbox_is_refused() {
+    let h = Harness::start_with_logs().await;
+    h.register_node().await;
+    let user_token = h.login("octocat");
+    let resp = h.create_claim_logs(&user_token, true).await;
+    assert_eq!(resp.status(), 201);
+    let claim: ClaimResponse = resp.json().await.expect("claim body");
+    let url = format!("{}/v1/claims/{}/logs?follow=true", h.user_url, claim.name);
+    let mut held = Vec::new();
+    for i in 0..10 {
+        let resp = h
+            .http
+            .get(&url)
+            .bearer_auth(&user_token)
+            .send()
+            .await
+            .expect("follow");
+        assert_eq!(resp.status(), 200, "follower {i}");
+        held.push(resp);
+    }
+    let refused = h
+        .http
+        .get(&url)
+        .bearer_auth(&user_token)
+        .send()
+        .await
+        .expect("the eleventh");
+    assert_eq!(refused.status(), 429);
+    let body: serde_json::Value = refused.json().await.expect("an error body");
+    assert_eq!(body["error"], "too_many_followers");
+    // A read that does not follow holds no place.
+    let (status, _) = h.read_logs(&user_token, &claim.name, "").await;
+    assert_eq!(status, 200);
+    drop(held);
+}
+
+/// ADR-0100 decision 5: one subject's sandbox requests past the minute's bucket are
+/// `429 rate_limited`, before anything is read or written; another subject's are not.
+#[tokio::test]
+async fn a_subjects_creates_past_its_bucket_are_refused_and_anothers_are_not() {
+    let h = Harness::start().await;
+    h.register_node().await;
+    let octocat = h.login("octocat");
+    for i in 0..mediatore_api::Load::CREATES_PER_MINUTE {
+        // Past ten the subject's cap answers (`too_many_sandboxes`), never the bucket.
+        let (_, body) = h.create_claim_status(&octocat).await;
+        assert_ne!(
+            body["error"], "rate_limited",
+            "create {i} is inside the bucket"
+        );
+    }
+    let (status, body) = h.create_claim_status(&octocat).await;
+    assert_eq!(status, 429);
+    assert_eq!(body["error"], "rate_limited");
+    let (status, _) = h.create_claim_status(&h.login("hexley")).await;
+    assert_ne!(status, 429, "another subject has its own bucket");
+}
+
+/// ADR-0100: a request refused for the subject's cap writes nothing that counts. After three
+/// refusals and one sandbox ended, exactly one more is admitted, and the next is refused again.
+#[tokio::test]
+async fn a_request_refused_for_the_cap_leaves_nothing_that_counts() {
+    let h = Harness::start().await;
+    let octocat = h.login("octocat");
+    let mut names = Vec::new();
+    for i in 0..10 {
+        let (status, body) = h.create_claim_status(&octocat).await;
+        assert_eq!(status, 201, "sandbox {i}: {body}");
+        names.push(body["name"].as_str().expect("a name").to_owned());
+    }
+    for i in 0..3 {
+        let (status, body) = h.create_claim_status(&octocat).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (429, Some("too_many_sandboxes")),
+            "refusal {i}"
+        );
+        assert!(
+            body.get("name").is_none(),
+            "a refusal names no claim: {body}"
+        );
+    }
+    let resp = h
+        .http
+        .delete(format!("{}/v1/claims/{}", h.user_url, names[0]))
+        .bearer_auth(&octocat)
+        .send()
+        .await
+        .expect("delete");
+    assert!(resp.status().is_success(), "{}", resp.status());
+    let (status, body) = h.create_claim_status(&octocat).await;
+    assert_eq!(status, 201, "the freed place: {body}");
+    let (status, body) = h.create_claim_status(&octocat).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (429, Some("too_many_sandboxes")),
+        "and no more"
+    );
+}
+
+/// ADR-0100: a subject holding ten live sandboxes has its eleventh refused
+/// (`429 too_many_sandboxes` at the request, in every mode; the reconciler also fails a
+/// sandbox created through the Kubernetes API past it); another subject is not counted against it, and a sandbox released gives its
+/// place back.
+#[tokio::test]
+async fn a_subjects_eleventh_live_sandbox_is_refused_until_one_ends() {
+    let h = Harness::start().await;
+    h.register_node().await;
+    let octocat = h.login("octocat");
+    let mut names = Vec::new();
+    for i in 0..10 {
+        let (status, body) = h.create_claim_status(&octocat).await;
+        assert_eq!(status, 201, "sandbox {i}: {body}");
+        names.push(body["name"].as_str().expect("a name").to_owned());
+    }
+    let (status, body) = h.create_claim_status(&octocat).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (429, Some("too_many_sandboxes"))
+    );
+    let (status, _) = h.create_claim_status(&h.login("hexley")).await;
+    assert_eq!(status, 201, "another subject is not counted");
+    let resp = h
+        .http
+        .delete(format!("{}/v1/claims/{}", h.user_url, names[0]))
+        .bearer_auth(&octocat)
+        .send()
+        .await
+        .expect("delete");
+    assert!(resp.status().is_success(), "{}", resp.status());
+    let (status, body) = h.create_claim_status(&octocat).await;
+    assert_eq!(
+        status, 201,
+        "a released sandbox gives its place back: {body}"
+    );
 }

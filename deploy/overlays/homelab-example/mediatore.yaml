@@ -70,6 +70,18 @@ sandboxes:
   # policy's lease only narrows it). The default is one day, the gateways' TUNNEL_MAX_SECS
   # default: raise the two together. Above it: `400 ttl_exceeds_maximum`.
   # max_ttl_seconds: 86400
+  # The live sandboxes (Pending and Bound) one subject may hold at once, in every
+  # namespace (ADR-0100). Past it POST /v1/claims answers 429 too_many_sandboxes, and a
+  # sandbox created through the Kubernetes API is Failed with too_many_sandboxes. With
+  # `namespaces`, an entry may set its own value and `max_live_per_service_account`.
+  # max_live_per_subject: 10
+  # How long a claim may wait for a VM, from its creation, before it is released and
+  # its sandbox Failed with PendingTimeout (ADR-0100), and never longer than the claim's
+  # own ttlSeconds. Below max_ttl_seconds. A pool
+  # sets its own under `pools`, keyed <namespace>/<pool>.
+  # pending_timeout_secs: 600
+  # pools:
+  #   sandboxes/fast-pool: { pending_timeout_secs: 60 }
 # notaio's signed policy bundles, read and compared with each sandbox in shadow: nothing
 # is refused on their account (ADR-0026). Leave the section out to read none. The key is
 # notaio's OpenBao transit public key, `notaio:v<N>` and its base64; list two versions

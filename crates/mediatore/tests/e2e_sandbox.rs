@@ -41,6 +41,7 @@ fn app_state(idp: &FakeIdp, sandboxes: &Arc<MemorySandboxes>, front_door: bool) 
         logs: None,
         log_limiter: Limiter::per_second(2),
         log_wakes: mediatore_api::LogWakes::default(),
+        load: mediatore_api::Load::default(),
         scopes: std::collections::BTreeMap::new(),
         store: MemoryStore::shared(),
         spire: Arc::new(mediatore_spire::MemoryEntries::default()),
@@ -205,6 +206,43 @@ async fn post_creates_an_agentsandbox_with_the_callers_subject() {
         sb.status.is_none(),
         "the reconciler writes the status, not the API"
     );
+}
+
+/// ADR-0100 decision 9 outside `dev_mode`: a subject holding its cap of live sandboxes has
+/// the next request answered `429 too_many_sandboxes` at the API, and no sandbox is created;
+/// another subject is not counted against it, and a sandbox that ended gives its place back.
+/// The reconciler's own count stays the backstop for the declarative front door.
+#[tokio::test]
+async fn a_subject_at_its_cap_is_answered_429_at_the_request_and_nothing_is_created() {
+    let h = Harness::start(true).await;
+    let octocat = h.login("octocat");
+    let mut names = Vec::new();
+    for i in 0..mediatore_claims::limits::DEFAULT_MAX_LIVE_PER_SUBJECT {
+        let resp = h.create(&octocat, &[]).await;
+        assert_eq!(resp.status(), 201, "sandbox {i}");
+        let body: ClaimResponse = resp.json().await.expect("body");
+        names.push(body.name);
+    }
+    let refused = h.create(&octocat, &[]).await;
+    assert_eq!(refused.status(), 429);
+    let body: ErrorBody = refused.json().await.expect("an error body");
+    assert_eq!(body.error, "too_many_sandboxes");
+    assert_eq!(h.sandboxes.all().len(), names.len(), "nothing created");
+
+    let resp = h.create(&h.login("hexley"), &[]).await;
+    assert_eq!(resp.status(), 201, "another subject is not counted");
+
+    // One ends (the reconciler failed it): its place is free again.
+    h.sandboxes.set_status(
+        NAMESPACE,
+        &names[0],
+        AgentSandboxStatus {
+            phase: SandboxPhase::Failed,
+            ..AgentSandboxStatus::default()
+        },
+    );
+    let resp = h.create(&octocat, &[]).await;
+    assert_eq!(resp.status(), 201, "an ended sandbox gives its place back");
 }
 
 #[tokio::test]

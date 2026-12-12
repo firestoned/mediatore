@@ -120,4 +120,18 @@ impl SandboxFrontDoor for MemorySandboxes {
             .remove(&(namespace.to_owned(), name.to_owned()));
         Ok(())
     }
+
+    /// Counted as the broker's index counts (`mediatore_claims::subjectindex::counts`), over
+    /// what is stored now: the fake has no watch to trail.
+    fn live_of(&self, issuer: &str, subject: &str) -> Option<usize> {
+        Some(
+            self.items
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|sb| sb.spec.subject.issuer == issuer && sb.spec.subject.id == subject)
+                .filter(|sb| mediatore_claims::subjectindex::counts(sb))
+                .count(),
+        )
+    }
 }

@@ -35,6 +35,30 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Connections the listener holds at once, handshaking ones included. One more is accepted
 /// and closed at once, so the accept loop never waits on a slot.
 const MAX_CONNECTIONS: usize = 4096;
+/// Handshakes one source address may hold at once (ADR-0100 decision 8). Relayed connections
+/// arrive from a gateway's address, so this is a bound on one host that reaches the listener,
+/// not on one VM: well above what a gateway relays at once, well below [`MAX_CONNECTIONS`].
+const MAX_HANDSHAKES_PER_SOURCE: usize = 256;
+/// Connections one verified SPIFFE ID may hold at once on one replica (ADR-0100 decision 8).
+/// A node or a claim holds a handful (a held `GET /v1/me`, a batch, a token); past this one
+/// more is closed after its handshake.
+const MAX_CONNECTIONS_PER_PEER: usize = 256;
+/// The same for a peer the caller names as shared by many hosts ([`WidePeers`]): the gateway
+/// authorizer, whose one ID every gateway presents and which opens a connection per ask. Half
+/// the listener, so the fleet's gateways cannot take the places of the nodes.
+const MAX_CONNECTIONS_PER_WIDE_PEER: usize = 2048;
+/// How long a verified connection may go with nothing read or written before it is closed
+/// (ADR-0100 decision 8). Above the longest silence a served request keeps (a held `GET
+/// /v1/me` is 25 seconds) and above a client pool's idle timeout, so a client closes an idle
+/// connection before the listener does. The sandbox listener carries no stream that is silent
+/// longer; the follow stream of a claim's output is on the user listener, which this does not
+/// bound, and sends a keepalive line every 15 seconds all the same.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Which verified SPIFFE IDs are shared by many hosts and get
+/// [`MAX_CONNECTIONS_PER_WIDE_PEER`] in place of [`MAX_CONNECTIONS_PER_PEER`] (ADR-0100
+/// decision 8). The broker names the gateway authorizer's.
+pub type WidePeers = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// At most one warning per this long while the listener is at [`MAX_CONNECTIONS`].
 const CAP_WARN_INTERVAL: Duration = Duration::from_secs(10);
 /// How long the drain waits for open connections once `shutdown` resolved.
@@ -64,6 +88,10 @@ pub enum SvidUnready {
 struct Limits {
     handshake_timeout: Duration,
     max_connections: usize,
+    max_handshakes_per_source: usize,
+    max_connections_per_peer: usize,
+    max_connections_per_wide_peer: usize,
+    idle_timeout: Duration,
 }
 
 impl Default for Limits {
@@ -71,6 +99,205 @@ impl Default for Limits {
         Self {
             handshake_timeout: HANDSHAKE_TIMEOUT,
             max_connections: MAX_CONNECTIONS,
+            max_handshakes_per_source: MAX_HANDSHAKES_PER_SOURCE,
+            max_connections_per_peer: MAX_CONNECTIONS_PER_PEER,
+            max_connections_per_wide_peer: MAX_CONNECTIONS_PER_WIDE_PEER,
+            idle_timeout: IDLE_TIMEOUT,
+        }
+    }
+}
+
+/// A count per key with a cap (ADR-0100 decision 8): the handshakes of each source address,
+/// the connections of each verified peer. An entry is removed when its count returns to zero,
+/// so the table is as large as what is held now, never larger than the listener's cap.
+struct Caps<K> {
+    cap: usize,
+    held: std::sync::Mutex<std::collections::HashMap<K, usize>>,
+}
+
+impl<K: std::hash::Hash + Eq + Clone> Caps<K> {
+    fn new(cap: usize) -> Arc<Self> {
+        Arc::new(Self {
+            cap,
+            held: std::sync::Mutex::default(),
+        })
+    }
+
+    /// One place for `key`, or `None` when `key` holds the cap.
+    fn take(self: &Arc<Self>, key: K) -> Option<CapSlot<K>> {
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n = held.entry(key.clone()).or_default();
+        if *n >= self.cap {
+            if *n == 0 {
+                held.remove(&key);
+            }
+            return None;
+        }
+        *n += 1;
+        Some(CapSlot {
+            caps: self.clone(),
+            key,
+        })
+    }
+}
+
+/// The per-peer caps of the listener: one table for every peer, one for the [`WidePeers`].
+#[derive(Clone)]
+struct PeerCaps {
+    each: Arc<Caps<String>>,
+    wide: Arc<Caps<String>>,
+    is_wide: Option<WidePeers>,
+}
+
+impl PeerCaps {
+    fn new(limits: &Limits, is_wide: Option<WidePeers>) -> Self {
+        Self {
+            each: Caps::new(limits.max_connections_per_peer),
+            wide: Caps::new(limits.max_connections_per_wide_peer),
+            is_wide,
+        }
+    }
+
+    /// A place for `spiffe_id` under its cap, and that cap; `None` with the cap when it holds it.
+    fn take(&self, spiffe_id: &str) -> (Option<CapSlot<String>>, usize) {
+        let caps = if self.is_wide.as_ref().is_some_and(|w| w(spiffe_id)) {
+            &self.wide
+        } else {
+            &self.each
+        };
+        (caps.take(spiffe_id.to_owned()), caps.cap)
+    }
+}
+
+/// A place in a [`Caps`], given back when dropped.
+struct CapSlot<K: std::hash::Hash + Eq + Clone> {
+    caps: Arc<Caps<K>>,
+    key: K,
+}
+
+impl<K: std::hash::Hash + Eq + Clone> Drop for CapSlot<K> {
+    fn drop(&mut self) {
+        let mut held = self
+            .caps
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(n) = held.get_mut(&self.key) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                held.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// A stream that notes when a byte last moved through it, for the idle bound of ADR-0100
+/// decision 8.
+struct Activity<S> {
+    inner: S,
+    last: Arc<std::sync::atomic::AtomicU64>,
+    epoch: Instant,
+}
+
+impl<S> Activity<S> {
+    fn new(inner: S) -> (Self, IdleClock) {
+        let epoch = Instant::now();
+        let last = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let clock = IdleClock {
+            last: last.clone(),
+            epoch,
+        };
+        (Self { inner, last, epoch }, clock)
+    }
+
+    fn touch(&self) {
+        let ms = u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last.store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Activity<S> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let polled = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+        if matches!(polled, std::task::Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            this.touch();
+        }
+        polled
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Activity<S> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let polled = std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
+        if matches!(polled, std::task::Poll::Ready(Ok(n)) if n > 0) {
+            this.touch();
+        }
+        polled
+    }
+
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let polled = std::pin::Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        if matches!(polled, std::task::Poll::Ready(Ok(n)) if n > 0) {
+            this.touch();
+        }
+        polled
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// When an [`Activity`] stream last moved a byte.
+struct IdleClock {
+    last: Arc<std::sync::atomic::AtomicU64>,
+    epoch: Instant,
+}
+
+impl IdleClock {
+    /// Resolves once `idle` has passed with nothing read or written.
+    async fn idle_for(&self, idle: Duration) {
+        loop {
+            let last = self.epoch
+                + Duration::from_millis(self.last.load(std::sync::atomic::Ordering::Relaxed));
+            let due = last + idle;
+            if Instant::now() >= due {
+                return;
+            }
+            tokio::time::sleep_until(due).await;
         }
     }
 }
@@ -245,7 +472,27 @@ pub async fn serve(
     router: Router,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
-    serve_with(listener, configs, router, shutdown, Limits::default()).await
+    serve_with(listener, configs, router, shutdown, Limits::default(), None).await
+}
+
+/// [`serve`], with the peers `wide` names held to the larger per-peer cap of connections
+/// (ADR-0100 decision 8).
+pub async fn serve_with_wide_peers(
+    listener: TcpListener,
+    configs: Arc<TlsConfigs>,
+    router: Router,
+    shutdown: impl Future<Output = ()>,
+    wide: WidePeers,
+) -> std::io::Result<()> {
+    serve_with(
+        listener,
+        configs,
+        router,
+        shutdown,
+        Limits::default(),
+        Some(wide),
+    )
+    .await
 }
 
 /// [`serve`] with its bounds given.
@@ -255,10 +502,16 @@ async fn serve_with(
     router: Router,
     shutdown: impl Future<Output = ()>,
     limits: Limits,
+    wide: Option<WidePeers>,
 ) -> std::io::Result<()> {
     let graceful = GracefulShutdown::new();
     let mut shutdown = std::pin::pin!(shutdown);
     let slots = Arc::new(Semaphore::new(limits.max_connections));
+    let sources = Caps::<std::net::IpAddr>::new(limits.max_handshakes_per_source);
+    let peers = PeerCaps::new(&limits, wide);
+    // Handshakes refused for their source since the last warning, and when that was.
+    let mut refused_source: u64 = 0;
+    let mut warned_source: Option<Instant> = None;
     // Connections closed at the cap since the last warning, and when that was.
     let mut refused: u64 = 0;
     let mut warned: Option<Instant> = None;
@@ -290,11 +543,29 @@ async fn serve_with(
             }
             continue;
         };
+        // ADR-0100 decision 8: a source holding its share of handshakes has the next closed,
+        // so one host cannot take every slot with handshakes it never finishes.
+        let Some(handshaking) = sources.take(addr.ip()) else {
+            refused_source += 1;
+            let now = Instant::now();
+            if warned_source.is_none_or(|at| now.duration_since(at) >= CAP_WARN_INTERVAL) {
+                tracing::warn!(
+                    peer = %addr,
+                    refused = refused_source,
+                    max_handshakes_per_source = limits.max_handshakes_per_source,
+                    "sandbox listener: a source holds its share of handshakes; new connections from it are closed"
+                );
+                warned_source = Some(now);
+                refused_source = 0;
+            }
+            continue;
+        };
         // A failure only costs latency (Nagle against delayed ACKs on a streamed answer).
         let _ = tcp.set_nodelay(true);
         let acceptor = TlsAcceptor::from(configs.current());
         let router = router.clone();
         let watcher = graceful.watcher();
+        let peers = peers.clone();
         tokio::spawn(async move {
             connection(
                 tcp,
@@ -302,7 +573,9 @@ async fn serve_with(
                 &acceptor,
                 router,
                 watcher,
-                limits.handshake_timeout,
+                &limits,
+                handshaking,
+                &peers,
             )
             .await;
             // Held for the connection's life, however it ended.
@@ -316,17 +589,28 @@ async fn serve_with(
 
 /// One accepted connection, from the handshake to its end: the handshake within
 /// `handshake_timeout`, then HTTP with the verified peer attached to every request, until
-/// the peer or the drain ends it or the peer certificate's `notAfter` passes, whichever
-/// comes first.
+/// the peer or the drain ends it, the peer certificate's `notAfter` passes, or nothing moves
+/// on it for `idle_timeout`, whichever comes first. `handshaking` is the source's place among
+/// the handshakes, given back once the handshake ends; a peer holding its cap of connections
+/// has this one closed after its handshake.
+#[allow(clippy::too_many_arguments)] // the accept loop's state, handed to one task
 async fn connection(
     tcp: TcpStream,
     addr: SocketAddr,
     acceptor: &TlsAcceptor,
     router: Router,
     watcher: Watcher,
-    handshake_timeout: Duration,
+    limits: &Limits,
+    handshaking: CapSlot<std::net::IpAddr>,
+    peers: &PeerCaps,
 ) {
+    let handshake_timeout = limits.handshake_timeout;
     let handshake = tokio::time::timeout(handshake_timeout, acceptor.accept(tcp));
+    let handshake = async {
+        let done = handshake.await;
+        drop(handshaking);
+        done
+    };
     let tls = match handshake.await {
         Ok(Ok(t)) => t,
         Ok(Err(e)) => {
@@ -360,16 +644,32 @@ async fn connection(
         "mtls connection"
     );
     let spiffe_id = peer.0.clone();
+    let (held, cap) = peers.take(&spiffe_id);
+    let Some(_held) = held else {
+        tracing::info!(
+            peer = %addr,
+            %spiffe_id,
+            max_connections_per_peer = cap,
+            "sandbox listener: the peer holds its cap of connections; this one is closed"
+        );
+        return;
+    };
+    let (io, clock) = Activity::new(tls);
     let service = TowerToHyperService::new(router.layer(Extension(peer)));
     let builder = auto::Builder::new(TokioExecutor::new());
-    let served = watcher.watch(builder.serve_connection(TokioIo::new(tls), service));
+    let served = watcher.watch(builder.serve_connection(TokioIo::new(io), service));
     // Dropping `served` closes the connection: nothing is answered under a certificate
-    // that is no longer valid.
-    match tokio::time::timeout(left, served).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => tracing::debug!(peer = %addr, error = %e, "connection ended"),
-        Err(_) => {
-            tracing::info!(peer = %addr, %spiffe_id, "the peer certificate's notAfter passed; connection closed");
+    // that is no longer valid, nor kept for a peer that has gone quiet.
+    tokio::select! {
+        ended = tokio::time::timeout(left, served) => match ended {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::debug!(peer = %addr, error = %e, "connection ended"),
+            Err(_) => {
+                tracing::info!(peer = %addr, %spiffe_id, "the peer certificate's notAfter passed; connection closed");
+            }
+        },
+        () = clock.idle_for(limits.idle_timeout) => {
+            tracing::debug!(peer = %addr, %spiffe_id, idle_secs = limits.idle_timeout.as_secs(), "connection idle; closed");
         }
     }
 }
@@ -444,6 +744,7 @@ mod tests {
                 Router::new(),
                 std::future::pending(),
                 limits,
+                None,
             )
             .await;
         });
@@ -584,6 +885,109 @@ mod tests {
         let limits = Limits::default();
         assert_eq!(limits.handshake_timeout, Duration::from_secs(10));
         assert_eq!(limits.max_connections, 4096);
+        assert_eq!(limits.max_handshakes_per_source, 256);
+        assert_eq!(limits.max_connections_per_peer, 256);
+        assert_eq!(limits.max_connections_per_wide_peer, 2048);
+        assert!(limits.max_connections_per_wide_peer <= limits.max_connections / 2);
+        assert_eq!(limits.idle_timeout, Duration::from_secs(300));
+    }
+
+    #[tokio::test]
+    async fn a_source_holding_its_share_of_handshakes_has_the_next_closed_and_others_do_not() {
+        // A handshake timeout far longer than the test: only the per-source cap closes here.
+        let (addr, task) = listen(Limits {
+            handshake_timeout: Duration::from_secs(120),
+            max_connections: 64,
+            max_handshakes_per_source: 2,
+            ..Limits::default()
+        })
+        .await;
+        let mut first = TcpStream::connect(addr).await.expect("connect");
+        let mut second = TcpStream::connect(addr).await.expect("connect");
+        let mut third = TcpStream::connect(addr).await.expect("connect");
+        assert!(
+            closed_within(&mut third, Duration::from_secs(10)).await,
+            "a third handshake from one source was kept"
+        );
+        assert!(!closed_within(&mut first, Duration::from_millis(200)).await);
+        assert!(!closed_within(&mut second, Duration::from_millis(200)).await);
+        // A source leaving gives its place back.
+        drop(first);
+        let mut kept = false;
+        for _ in 0..50 {
+            let mut next = TcpStream::connect(addr).await.expect("connect");
+            if !closed_within(&mut next, Duration::from_millis(200)).await {
+                kept = true;
+                break;
+            }
+        }
+        assert!(kept, "the place of a handshake that ended never came back");
+        task.abort();
+    }
+
+    #[test]
+    fn a_peer_takes_its_cap_of_places_and_one_given_back_is_taken_again() {
+        let caps = Caps::<String>::new(2);
+        let a = caps.take("spiffe://sandbox.test/a".into()).expect("first");
+        let _b = caps.take("spiffe://sandbox.test/a".into()).expect("second");
+        assert!(caps.take("spiffe://sandbox.test/a".into()).is_none());
+        assert!(caps.take("spiffe://sandbox.test/b".into()).is_some());
+        drop(a);
+        assert!(caps.take("spiffe://sandbox.test/a".into()).is_some());
+        let zero = Caps::<String>::new(0);
+        assert!(zero.take("x".into()).is_none());
+        assert!(
+            zero.held.lock().unwrap().is_empty(),
+            "a refusal leaves no entry"
+        );
+    }
+
+    #[test]
+    fn a_wide_peer_is_held_to_its_own_larger_cap_and_every_other_peer_to_the_common_one() {
+        let limits = Limits {
+            max_connections_per_peer: 1,
+            max_connections_per_wide_peer: 3,
+            ..Limits::default()
+        };
+        let wide: WidePeers = Arc::new(|id: &str| id.ends_with("/gateway/authorizer"));
+        let caps = PeerCaps::new(&limits, Some(wide));
+        let gw = "spiffe://sandbox.test/gateway/authorizer";
+        let held: Vec<_> = (0..3).filter_map(|_| caps.take(gw).0).collect();
+        assert_eq!(held.len(), 3);
+        assert_eq!(caps.take(gw).1, 3);
+        assert!(caps.take(gw).0.is_none());
+        let node = "spiffe://sandbox.test/banlieue/node/ab";
+        let _one = caps.take(node).0.expect("the first");
+        assert!(caps.take(node).0.is_none(), "a node keeps the common cap");
+        let without = PeerCaps::new(&limits, None);
+        let _first = without.take(gw).0.expect("the first");
+        assert!(
+            without.take(gw).0.is_none(),
+            "without a predicate, no peer is wide"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_idle_stream_is_seen_idle_after_the_timeout_and_traffic_puts_it_off() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let idle = Duration::from_millis(300);
+        let (ours, mut theirs) = tokio::io::duplex(64);
+        let (mut io, clock) = Activity::new(ours);
+        let began = Instant::now();
+        // Traffic at 200 ms puts the idle point at 500 ms.
+        let talk = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            theirs.write_all(b"x").await.expect("write");
+            let mut byte = [0u8; 1];
+            io.read_exact(&mut byte).await.expect("read");
+        };
+        let ((), ()) = tokio::join!(talk, clock.idle_for(idle));
+        let took = began.elapsed();
+        assert!(
+            took >= Duration::from_millis(480),
+            "seen idle at {took:?}, before the traffic's idle point"
+        );
+        assert!(took < Duration::from_secs(5), "never seen idle: {took:?}");
     }
 
     #[tokio::test]
@@ -592,6 +996,7 @@ mod tests {
         let (addr, task) = listen(Limits {
             handshake_timeout: timeout,
             max_connections: 8,
+            ..Limits::default()
         })
         .await;
         let mut peer = TcpStream::connect(addr).await.expect("connect");
@@ -613,6 +1018,7 @@ mod tests {
         let (addr, task) = listen(Limits {
             handshake_timeout: Duration::from_millis(300),
             max_connections: 8,
+            ..Limits::default()
         })
         .await;
         let mut peer = TcpStream::connect(addr).await.expect("connect");
@@ -633,6 +1039,7 @@ mod tests {
         let (addr, task) = listen(Limits {
             handshake_timeout: Duration::from_secs(120),
             max_connections: 1,
+            ..Limits::default()
         })
         .await;
         let mut first = TcpStream::connect(addr).await.expect("connect");

@@ -16,7 +16,8 @@ use std::time::Duration;
 
 use mediatore_proto::trip::{TripEvent, TripKind, TripMode, TripSource, TripTarget};
 use mediatore_telemetry::{
-    AllowlistLayer, Api, Method, Settings, Telemetry, TripRefusal, TripResult, series_count,
+    AllowlistLayer, Api, Method, PostureControl, PostureMode, Settings, Telemetry, TripRefusal,
+    TripResult, series_count,
 };
 use mediatore_testkit::svid::{MemoryMaterial, TestCa};
 use mediatore_testkit::telemetry::{CANARIES, Capture, settings};
@@ -401,6 +402,55 @@ fn the_lease_gauges_carry_no_label_and_read_the_replicas_view_at_each_collection
     }
     // Disabled, nothing is registered and nothing is read.
     mediatore_telemetry::Telemetry::disabled().observe_lease(Arc::new(|| unreachable!()));
+}
+
+#[test]
+fn the_posture_gauge_is_one_point_per_control_with_its_mode_and_no_other_label() {
+    // ADR-0100, amending ADR-0086: value 1, two labels, both closed enums.
+    let cap = Capture::new();
+    let posture = [
+        (PostureControl::PolicyEgress, PostureMode::Shadow),
+        (PostureControl::Traps, PostureMode::Enforce),
+        (PostureControl::PolicySignatures, PostureMode::Hybrid),
+    ];
+    cap.telemetry.posture(&posture);
+    let points = cap.points_of("mediatore.posture");
+    assert_eq!(points.len(), posture.len(), "{points:?}");
+    for (control, mode) in posture {
+        let p = points
+            .iter()
+            .find(|p| {
+                p.labels
+                    .iter()
+                    .any(|(k, v)| k == "mediatore.posture.control" && v == control.as_str())
+            })
+            .unwrap_or_else(|| panic!("{control:?}"));
+        assert!((p.value - 1.0).abs() < f64::EPSILON);
+        let mut keys: Vec<&str> = p.labels.iter().map(|(k, _)| k.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["mediatore.posture.control", "mediatore.posture.mode"]
+        );
+        assert!(
+            p.labels
+                .iter()
+                .any(|(k, v)| k == "mediatore.posture.mode" && v == mode.as_str())
+        );
+    }
+    // Every key is in the closed schema: `scan` fails on any other.
+    cap.scan(&CANARIES);
+    let posture_series = mediatore_telemetry::signals::SERIES
+        .iter()
+        .find(|(n, _)| *n == "mediatore.posture")
+        .unwrap()
+        .1;
+    assert_eq!(
+        posture_series,
+        &[PostureControl::ALL.len(), PostureMode::ALL.len()]
+    );
+    // Disabled, nothing is registered and nothing fails.
+    Telemetry::disabled().posture(&posture);
 }
 
 #[test]

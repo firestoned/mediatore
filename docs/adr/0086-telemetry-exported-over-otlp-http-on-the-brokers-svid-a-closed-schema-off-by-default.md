@@ -3,7 +3,7 @@
 
 # ADR-0086: Telemetry exported over OTLP/HTTP on the broker's SVID, a closed schema, off by default
 
-**Status:** Accepted 2026-12-04; implemented 2026-12-04 for the broker (roadmap 15 phases 0 to 2 in part, see *What is built*) · **Date:** 2026-12-04
+**Status:** Accepted 2026-12-04; implemented 2026-12-04 for the broker (roadmap 15 phases 0 to 2 in part, see *What is built*) · **Date:** 2026-12-04 · **Amended:** 2026-12-11 by [ADR-0100](0100-bounds-on-what-one-caller-can-make-the-broker-do.md) (the posture gauge, see *Amendment 2026-12-11*)
 
 Roadmap 15. Adds the first exporter of the project, one crate (`mediatore-telemetry`), one optional
 section of the broker's configuration (`telemetry`), one outbound call from the broker (to an
@@ -158,6 +158,29 @@ refresh, OBO, STS, OpenBao and Kubernetes client spans, reconciler, Lease, sweep
 metrics, the bundle reflector's metrics (phase 2), everything on the gateway (phase 3, including
 the Envoy spike), in the guest and the egress proxy (phase 4, including the summary route's own
 ADR), the reference collector and its kind tier (phase 5) and the live proof (phase 6).
+
+## Amendment 2026-12-11: the posture gauge (ADR-0100)
+
+[ADR-0100](0100-bounds-on-what-one-caller-can-make-the-broker-do.md) decision 11 adds one
+instrument and two keys to what decision 13 exports, under decisions 7 and 11 as they stand.
+
+- **The instrument**: `mediatore.posture`, an observable gauge of value 1, one point per control
+  the broker's configuration sets, read at every collection. The posture is the configuration's
+  and fixed for the life of the process; the broker registers it once, at start, and only when
+  the `telemetry` section is present.
+- **The keys**: `mediatore.posture.control` and `mediatore.posture.mode`, variants of
+  `mediatore_telemetry::Key`. Their values are two closed enums of the crate,
+  `PostureControl` (ten controls) and `PostureMode` (`off`, `shadow`, `enforce`, `hybrid`),
+  taken as `&'static str` from their own `as_str`. Neither key is a field the allowlist layer
+  maps (decision 8), so no `tracing` field can become one.
+- **Cardinality** (decision 11): the gauge's series are the product of the two enums, forty,
+  listed in `SERIES` with the other instruments; the series test counts them under the ceiling.
+- **What stays out**: a configuration hash, a policy name, a namespace name, an issuer or an
+  audience. The posture says which controls are weakened, never where.
+- **Tests**: the schema test enumerates both enums exhaustively (a new variant fails it until
+  the count is revisited) and holds that neither key is a mapped field; the pipeline test holds
+  that every point carries exactly the two keys, each value from its enum, and the canary scan
+  (an attribute key outside the schema fails it) passes over the export.
 
 ## Consequences
 

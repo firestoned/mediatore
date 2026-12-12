@@ -359,7 +359,59 @@ to a private CA` when `ca_file` is set), the listeners (`listening`), `broker id
 from the Workload API`, `claim watcher running` on the replica that holds the Lease.
 
 `/healthz` on the user API answers true only while the API server answers the store;
-the Ingress routes to it.
+the Ingress routes to it. A replica asks the API server at most once every five seconds
+however often `/healthz` is called, so an outage or a recovery shows up to five seconds late.
+
+**Weakened controls are `warn` lines.** Each switch that turns a control off or leaves it
+recording without acting is one line, `posture: a control is weakened by configuration`,
+with `switch`, `value` and `effect`, at start and again every hour: `dev_mode`, an issuer's
+`allow_any_authenticated`, `policy.signatures: any`, any of
+`policy.egress`, `policy.audiences`, `policy.follow` and `policy.traps` short of `enforce`,
+and an audience's `traps_body: skip`. Alert on the message: a line that appears after a
+change of configuration is a posture that moved
+([more details here](../adr/0100-bounds-on-what-one-caller-can-make-the-broker-do.md)).
+
+The start also says the posture once, `posture at start`, one `control=mode` pair per control,
+the same pairs the `mediatore.posture` gauge exports when telemetry is on
+([observability](observability.md)).
+
+**What one caller can make a replica do** is bounded, each replica on its own: twenty calls
+a second per node on the node routes with a burst of forty, five hundred a second for the
+gateway authorizer on the gateway routes with a burst of three thousand, thirty sandbox
+requests a minute per subject, ten followers of one sandbox's output and 1,024 in all, 256
+handshakes at once per source address and 256 connections per SPIFFE ID on the sandbox
+listener (2,048 for the gateway authorizer, whose one ID every gateway presents), which also
+closes a connection idle for five minutes. Past a bound the answer is `429`, and a token
+refused for an ended, tripped or rate-limited claim is one `info` line, `token request
+refused`, with the claim's UID, the route and the reason.
+
+**What one subject may hold, and how long a claim waits.** A subject holds at most ten live
+sandboxes (`Pending` and `Bound`) at once, across namespaces and through either front door;
+`POST /v1/claims` answers the eleventh `429 too_many_sandboxes`, on every replica, and a
+sandbox created through the Kubernetes API past it is `Failed` with `too_many_sandboxes`
+before it gets a claim. A claim still `Pending` ten minutes after its creation (or after its
+own `ttlSeconds`, when that is shorter) is released and its sandbox `Failed` with
+`PendingTimeout:` and banlieue's last reason. Before you upgrade an existing install, check
+both against what runs today:
+
+- a CI `ServiceAccount` that creates more than ten sandboxes at once needs
+  `max_live_per_service_account` on its namespace's `sandboxes.namespaces` entry;
+- a pool whose VMs take longer than ten minutes to bind (a clone, a slow image pull) needs its
+  own `pending_timeout_secs` under `sandboxes.pools`; a pool that boots in seconds may set a
+  shorter one.
+
+```yaml
+sandboxes:
+  pools:
+    sandboxes/vsphere-clones: { pending_timeout_secs: 900 }
+  namespaces:
+    ci:
+      groups: [CI_RUNNERS]
+      max_live_per_service_account: 200
+```
+
+The keys are in the [configuration reference](../design/configuration.md), and the reasons
+for each value in [ADR-0100](../adr/0100-bounds-on-what-one-caller-can-make-the-broker-do.md).
 
 **A restart.** On SIGTERM (a rollout, a drain) the broker tells every `sandbox logs -f`
 stream it serves to end: each gets its end line with `"reason": "client"`, which the CLI

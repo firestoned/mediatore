@@ -34,7 +34,7 @@ use opentelemetry_sdk::trace::{
 };
 
 pub use layer::{AllowlistLayer, LayerSlot};
-pub use schema::{Api, Method};
+pub use schema::{Api, Method, PostureControl, PostureMode};
 pub use signals::{
     LeaseReading, Request, TripChild, TripRefusal, TripResult, TripSpan, series_count,
 };
@@ -206,6 +206,8 @@ pub(crate) struct Inner {
     pub(crate) instruments: signals::Instruments,
     /// The Lease gauges once registered (ADR-0099 decision 3), kept for the pipeline's life.
     pub(crate) lease: std::sync::Mutex<Option<signals::LeaseGauges>>,
+    /// The meter, for the instruments registered after start (the posture gauge).
+    pub(crate) meter: opentelemetry::metrics::Meter,
 }
 
 impl Telemetry {
@@ -334,6 +336,7 @@ impl Telemetry {
             tracer,
             tracer_provider,
             instruments: signals::Instruments::new(&meter),
+            meter,
             meter_provider,
             include_subject: settings.include_subject,
             lease: std::sync::Mutex::new(None),

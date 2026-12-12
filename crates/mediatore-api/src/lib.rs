@@ -29,11 +29,11 @@ use axum::{Extension, Json, Router};
 use banlieue_api::common::LocalObjectReference;
 use base64::Engine as _;
 use jiff::{SignedDuration, Timestamp};
-use mediatore_claims::Reconciler;
 use mediatore_claims::sandbox::{
     AgentSandbox, AgentSandboxSpec, FRONT_DOOR_ANNOTATION, FRONT_DOOR_API, FrontDoorError,
     SandboxFrontDoor, SandboxSubject, SandboxWorkload, claim_selection_of, label_selector_of,
 };
+use mediatore_claims::{Reconciler, Release};
 use mediatore_entra::{IdpError, Validated, Validator};
 use mediatore_proto::ek::is_ek_hash;
 use mediatore_proto::image::ImageReference;
@@ -59,6 +59,7 @@ use uuid::Uuid;
 mod audiences;
 mod classify;
 mod follow;
+mod load;
 pub mod openapi;
 mod telemetry;
 pub mod trapslice;
@@ -66,6 +67,7 @@ mod trip;
 pub mod tripwires;
 pub use audiences::{AudienceCatalogSource, AudienceView, CatalogView};
 pub use classify::{flush as flush_classified, sandbox_authorizer_classified, spawn_flush};
+pub use load::Load;
 pub use mediatore_telemetry::Telemetry;
 pub use tripwires::Tripwires;
 
@@ -87,6 +89,12 @@ mod route {
 
 /// Hex characters of the claim UID used in the generated object name.
 const CLAIM_NAME_SUFFIX_LEN: usize = 8;
+
+// ADR-0100: a follow stream's keepalive line comes well inside the idle bound of a listener
+// (the sandbox listener's, and the 30 s a front end commonly allows), so a workload silent for
+// minutes keeps its follower connected. Checked at compile time.
+const _: () = assert!(LOG_KEEPALIVE_SECS <= 30);
+const _: () = assert!(LOG_KEEPALIVE_SECS * 2 <= mediatore_tls::IDLE_TIMEOUT.as_secs());
 
 /// Everything a handler needs.
 pub struct AppState {
@@ -196,6 +204,10 @@ pub struct AppState {
     /// What wakes the followers of a claim's output when a batch for it is stored (ADR-0045
     /// decision 9, amended 2026-11-20). Starts empty: [`LogWakes::default`].
     pub log_wakes: LogWakes,
+    /// What one caller can make this replica do (ADR-0100): a bucket per node on the node
+    /// routes, a bucket per subject on `POST /v1/claims`, the follower caps, and the line a
+    /// refused token request leaves. [`Load::default`] holds the shipped bounds.
+    pub load: Load,
     /// Tripwires (ADR-0069, ADR-0070): the mode, what each class does, the limiter of
     /// `POST /v1/me/trip` and the two bounded tables. [`Tripwires::default`] is `off` with
     /// every class at `report`: the trip route answers `501` and `GET /v1/me` carries no traps.
@@ -638,6 +650,15 @@ impl Limiter {
         Self::with_period(per_second, 1.0)
     }
 
+    /// `per_second` calls a second sustained (at least 1), and a burst of `burst` (at least
+    /// `per_second`): a bucket of `burst` refilled at `per_second` (ADR-0100 decision 3).
+    #[must_use]
+    pub fn with_burst(per_second: u32, burst: u32) -> Self {
+        let rate = per_second.max(1);
+        let burst = burst.max(rate);
+        Self::with_period(burst, f64::from(burst) / f64::from(rate))
+    }
+
     fn with_period(cap: u32, period_secs: f64) -> Self {
         let now = std::time::Instant::now();
         Self {
@@ -1055,6 +1076,21 @@ pub fn sandbox_authorizer(naming: Naming) -> mediatore_tls::Authorizer {
     })
 }
 
+/// ADR-0100 decision 3: the gateway identity's own bucket, far larger than a node's, spent once
+/// the identity is accepted and before anything is read. Every gateway's authorizer presents one
+/// ID, so this is the fleet's budget on this replica.
+fn gateway_bucket(st: &Shared, peer: &str, route: &'static str) -> Result<(), ApiError> {
+    if st.load.gateway.allow(load::key_of(&[peer])) {
+        return Ok(());
+    }
+    tracing::warn!(%peer, route, per_second = load::GATEWAY_CALLS_PER_SECOND, burst = load::GATEWAY_BURST, "gateway call rate-limited");
+    Err(ApiError::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate_limited",
+        Some("too many calls from the gateway authorizer".to_owned()),
+    ))
+}
+
 /// The guard of the two gateway routes (ADR-0053 decision 3): the peer must be the gateway
 /// authorizer's identity, exactly. Anything else, the listeners' `spiffe://<td>/gateway`
 /// included, is `403 forbidden`, and the caller runs this before it parses or looks up the
@@ -1065,7 +1101,7 @@ fn require_gateway_authorizer(
     route: &'static str,
 ) -> Result<(), ApiError> {
     if st.naming.is_gateway_authorizer(peer) {
-        return Ok(());
+        return gateway_bucket(st, peer, route);
     }
     // ADR-0070: a node or a claim on a gateway route. The answer below is the same either way.
     classify::foreign_route(st, peer, route);
@@ -1150,6 +1186,25 @@ fn phase_of(rec: &ClaimRecord) -> ClaimPhase {
     }
 }
 
+/// The ADR-0099 refusals of a new claim: nothing would bind one while no replica renews the
+/// watcher's Lease (decision 3), and a subject a responder blocked claims nothing until the
+/// block ends (decision 4).
+async fn refuse_while_stale_or_blocked(st: &Shared, validated: &Validated) -> Result<(), ApiError> {
+    if let Some(why) = st.sandboxes.as_ref().and_then(|f| f.refuse_new_claims()) {
+        tracing::warn!(subject = %validated.subject.id, %why, "claim refused: the watcher's Lease is stale (ADR-0099)");
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_code::LEASE_STALE,
+            Some(why),
+        ));
+    }
+    if let Some(block) = active_block_of(st, &validated.subject).await? {
+        tracing::warn!(issuer = %validated.subject.issuer, subject = %validated.subject.id, expires_at = %block.expires_at, "claim refused: the subject is blocked (ADR-0099)");
+        return Err(subject_blocked(&block));
+    }
+    Ok(())
+}
+
 #[utoipa::path(
     post,
     path = "/v1/claims",
@@ -1165,6 +1220,7 @@ fn phase_of(rec: &ClaimRecord) -> ClaimPhase {
         (status = 403, description = "The caller's groups do not admit the request (the group gate, the namespace, the policy), or an operator blocked the subject (`subject_blocked`).", body = ErrorBody),
         (status = 404, description = "The pool, the policy or the namespace is not found.", body = ErrorBody),
         (status = 422, description = "A field is not acceptable (for example ttl_exceeds_maximum or an unknown issuer).", body = ErrorBody),
+        (status = 429, description = "The caller asked for more sandboxes a minute than one subject may (rate_limited), or already holds as many live sandboxes as one subject may in that namespace (too_many_sandboxes; the sandbox reconciler applies the same cap to sandboxes created through the Kubernetes API).", body = ErrorBody),
         (status = 501, description = "A path this broker does not implement; never a permissive default.", body = ErrorBody),
         (status = 503, description = "The store or the Kubernetes API cannot be reached, or no replica has renewed the watcher's Lease for `watcher.refuse_claims_after_stale_lease_secs` (`lease_stale`).", body = ErrorBody),
     )
@@ -1176,24 +1232,26 @@ async fn create_claim(
 ) -> Result<(StatusCode, Json<ClaimResponse>), ApiError> {
     let bearer_token = bearer(&headers)?.to_owned();
     let validated = caller(&st, &headers).await?;
-    // ADR-0099 decision 3: nothing would bind a claim while no replica renews the Lease.
-    if let Some(why) = st.sandboxes.as_ref().and_then(|f| f.refuse_new_claims()) {
-        tracing::warn!(subject = %validated.subject.id, %why, "claim refused: the watcher's Lease is stale (ADR-0099)");
+    // ADR-0100 decision 5: a bucket per subject before anything else is read or written.
+    let subject_key = load::key_of(&[&validated.subject.issuer, &validated.subject.id]);
+    if !st.load.creates.allow(subject_key) {
+        tracing::info!(subject = %validated.subject.id, per_minute = load::CREATES_PER_MINUTE, "sandbox create rate-limited");
         return Err(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            error_code::LEASE_STALE,
-            Some(why),
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            Some(format!(
+                "more than {} sandbox requests a minute from this subject",
+                load::CREATES_PER_MINUTE
+            )),
         ));
     }
-    // ADR-0099 decision 4: a subject a responder blocked claims nothing until the block ends.
-    if let Some(block) = active_block_of(&st, &validated.subject).await? {
-        tracing::warn!(issuer = %validated.subject.issuer, subject = %validated.subject.id, expires_at = %block.expires_at, "claim refused: the subject is blocked (ADR-0099)");
-        return Err(subject_blocked(&block));
-    }
+    refuse_while_stale_or_blocked(&st, &validated).await?;
     // The namespace first (ADR-0046 decision 4): nothing is parked or written for a refusal.
     // In `dev_mode` the same check runs on the dev token's groups (decision 12): the testkit's
     // fake IdP puts the groups it was given in the token, and no header supplies any.
     let namespace = resolve_create(&st, &validated, req.namespace.as_deref())?;
+    // ADR-0100 decision 9: the subject's cap, once the namespace that sets it is known.
+    subject_cap(&st, &validated, &namespace).await?;
     audiences_ready(&st, &namespace)?;
     // Exactly one of pool_ref and pool_selector (ADR-0044 decision 2): the CRD would refuse
     // the sandbox; say so now, and never read "neither" as "any pool".
@@ -1432,6 +1490,53 @@ fn pool_of(req: &ClaimRequest) -> String {
 fn strategy_of(req: &ClaimRequest) -> String {
     req.selection
         .map_or_else(|| "default".to_owned(), |s| s.strategy.to_string())
+}
+
+/// ADR-0100 decision 9, at the request, in every mode: a subject holding its cap of live
+/// sandboxes is answered `429 too_many_sandboxes` before anything is parked or created. Under
+/// `dev_mode`, where no reconciler runs, the count is the store's live records of the subject;
+/// outside it, the front door's cache of the sandboxes ([`SandboxFrontDoor::live_of`]), so the
+/// answer costs the API server nothing. Until that cache has listed once the request goes on
+/// and the sandbox reconciler, which counts for both front doors, decides alone.
+async fn subject_cap(
+    st: &AppState,
+    validated: &Validated,
+    namespace: &str,
+) -> Result<(), ApiError> {
+    let subject = &validated.subject;
+    let cap = st.load.subject_caps.cap_for(namespace, &subject.id);
+    let live = if st.dev_mode {
+        let now = Timestamp::now();
+        st.store
+            .list_claims()
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .iter()
+            .filter(|r| r.subject.issuer == subject.issuer && r.subject.id == subject.id)
+            .filter(|r| r.revoked_at.is_none() && r.expires_at.is_none_or(|e| e > now))
+            .count()
+    } else {
+        let counted = st
+            .sandboxes
+            .as_ref()
+            .and_then(|f| f.live_of(&subject.issuer, &subject.id));
+        let Some(live) = counted else {
+            tracing::debug!(subject = %subject.id, %namespace, "live sandboxes not counted yet at the API; the reconciler applies the cap (ADR-0100)");
+            return Ok(());
+        };
+        live
+    };
+    if live < usize::try_from(cap).unwrap_or(usize::MAX) {
+        return Ok(());
+    }
+    tracing::info!(subject = %subject.id, %namespace, live, cap, "sandbox refused: its subject holds its cap of live sandboxes (ADR-0100)");
+    Err(ApiError::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        "too_many_sandboxes",
+        Some(format!(
+            "this subject holds {live} live sandboxes, and this namespace allows {cap}; end one and retry"
+        )),
+    ))
 }
 
 /// `dev_mode`: the record written by the API itself and bound by the dev binder, no
@@ -2054,7 +2159,7 @@ async fn delete_claim(
     }
     let rec = owned_claim(&st, &headers, q.namespace.as_deref(), &name).await?;
     reconciler(&st)
-        .release(rec.uid)
+        .release(rec.uid, Release::new("deleted", "subject"))
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
     tracing::info!(uid = %rec.uid, namespace = %rec.namespace, "claim released by its subject");
@@ -2257,6 +2362,7 @@ impl Outgoing {
         (status = 200, description = "The workload's redacted output as NDJSON: a header, the records and gaps in sequence, an end line.", body = mediatore_proto::LogLine, content_type = "application/x-ndjson"),
         (status = 401, description = "No bearer token, or one that does not validate.", body = ErrorBody),
         (status = 404, description = "No such sandbox, or one the caller may not read.", body = ErrorBody),
+        (status = 429, description = "A follow past the followers one sandbox's output, or the broker, holds at once.", body = ErrorBody),
         (status = 501, description = "The broker's logs.enabled is off.", body = ErrorBody),
         (status = 503, description = "The store cannot be read.", body = ErrorBody),
     )
@@ -2283,6 +2389,22 @@ async fn read_logs(
         };
     let claim_uid = rec.as_ref().map(|r| r.uid);
     let shown_uid = claim_uid.map_or_else(|| "-".to_owned(), |u| u.to_string());
+    // ADR-0100 decision 4: a follower holds a place from here to the end of its stream, and a
+    // claim or a replica that holds the most refuses the next before anything is read.
+    let slot = match (q.follow, claim_uid) {
+        (true, Some(uid)) => {
+            let Some(slot) = st.load.follows.admit(uid) else {
+                tracing::warn!(claim_uid = %shown_uid, subject = %subject.id, %name, reason = "too_many_followers", "workload output read refused");
+                return Err(ApiError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too_many_followers",
+                    Some("this sandbox's output has as many followers as the broker holds; close one and retry".to_owned()),
+                ));
+            };
+            Some(slot)
+        }
+        _ => None,
+    };
     let started = std::time::Instant::now();
     tracing::info!(
         claim_uid = %shown_uid,
@@ -2307,6 +2429,7 @@ async fn read_logs(
     let state = st.clone();
     tokio::spawn(async move {
         let (reason, out) = stream_logs(&state, tx, rec, phase, first, &q).await;
+        drop(slot);
         tracing::info!(
             claim_uid = %shown_uid,
             subject = %subject.id,
@@ -2721,6 +2844,17 @@ async fn node_of_peer(
         classify::foreign_route(st, &peer, route);
         return Err(ApiError::forbidden("peer is not a node identity"));
     };
+    // ADR-0100 decision 3: a bucket per node before the register is read, so a node asking in
+    // a loop costs the API server nothing past it. The exit is sent once and must land, as on
+    // the per-claim bucket (`node_report_allowed`).
+    if route != route::ME_EXIT && !st.load.node.allow(load::key_of(&[node_key.as_str()])) {
+        tracing::debug!(%node_key, route, "node call rate-limited");
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            Some("too many calls from this node".to_owned()),
+        ));
+    }
     st.store.get_node(&node_key).await.map_err(|e| {
         // Only a node the register does not hold: a store that failed says nothing of it.
         if matches!(e, StoreError::NotFound(_)) {
@@ -2912,7 +3046,7 @@ async fn exit(
     }
     if st.dev_mode {
         reconciler(&st)
-            .release(rec.uid)
+            .release(rec.uid, Release::new("workload_exited", "guest"))
             .await
             .map_err(|e| ApiError::internal(e.to_string()))?;
     } else {
@@ -3775,6 +3909,7 @@ async fn checked_session(
     audience: &str,
     obo: bool,
     reuses: bool,
+    route: &'static str,
 ) -> Result<Fresh, ApiError> {
     if reuses && st.limiter.session_checked_recently(claim_uid) {
         return Ok(Fresh::default());
@@ -3786,7 +3921,8 @@ async fn checked_session(
         .get_claim(claim_uid)
         .await
         .map_err(|_| ApiError::forbidden("unknown claim"))?;
-    if !rec.issues(Timestamp::now()) {
+    if let Some(why) = load::Refusal::of(&rec, Timestamp::now()) {
+        st.load.refused(claim_uid, route, why);
         return Err(ApiError::forbidden("claim revoked or expired"));
     }
     if reuses && st.limiter.session_checked_recently(claim_uid) {
@@ -3890,7 +4026,10 @@ fn session_revoked() -> ApiError {
 /// `403` either way, and a store or entry error here must not hide the revocation.
 async fn release_quietly(st: &AppState, claim_uid: Uuid) {
     st.limiter.session_unchecked(claim_uid);
-    if let Err(e) = reconciler(st).release(claim_uid).await {
+    if let Err(e) = reconciler(st)
+        .release(claim_uid, Release::new("session_refused", "broker"))
+        .await
+    {
         tracing::error!(%claim_uid, error = %e, "release after an upstream refusal failed");
     }
 }
@@ -3969,6 +4108,16 @@ async fn token(
 enum Placement {
     Proxy,
     Gateway,
+}
+
+impl Placement {
+    /// The route a credential so placed is asked on, for the refusal line (ADR-0100 decision 6).
+    const fn route(self) -> &'static str {
+        match self {
+            Self::Proxy => route::TOKEN,
+            Self::Gateway => route::GATEWAY_CREDENTIAL,
+        }
+    }
 }
 
 /// The backend that serves `audience`, for the audit line, in the order `issue_token` tries them.
@@ -4123,7 +4272,8 @@ async fn issue_token_capped(
     // the lock is held: the previous one may have rotated the envelope, or released the claim.
     let reuses = delegated.is_some() || secret.is_some();
     let fresh = if has_session {
-        checked_session(st, claim_uid, issuer, &audience, obo, reuses).await?
+        let route = placement.route();
+        checked_session(st, claim_uid, issuer, &audience, obo, reuses, route).await?
     } else {
         Fresh::default()
     };
@@ -4175,6 +4325,8 @@ async fn issue_token_capped(
         ttl = ttl.min(end.duration_since(now));
     }
     if ttl <= SignedDuration::ZERO {
+        st.load
+            .refused(claim_uid, placement.route(), load::Refusal::Expired);
         return Err(ApiError::forbidden("claim revoked or expired"));
     }
     let minted = sts
@@ -4229,8 +4381,9 @@ async fn token_claim(
     // A claim a trap ended issues nothing from the moment `tripped` is on its record, before
     // its release lands (ADR-0069 decision 9): the answer a released claim gets. The same
     // for a claim whose sandbox is being deleted: its release waits for the Lease holder,
-    // and this answer does not.
-    if !rec.issues(Timestamp::now()) {
+    // and this answer does not. Each such refusal is a line (ADR-0100 decision 6).
+    if let Some(why) = load::Refusal::of(&rec, Timestamp::now()) {
+        st.load.refused(claim_uid, route::TOKEN, why);
         return Err(ApiError::forbidden("claim revoked or expired"));
     }
     audiences_ready(st, &rec.namespace)?;
@@ -4267,6 +4420,8 @@ async fn token_claim(
         ));
     }
     if !st.limiter.allow(claim_uid) {
+        st.load
+            .refused(claim_uid, route::TOKEN, load::Refusal::RateLimited);
         return Err(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",
@@ -4415,6 +4570,10 @@ async fn gateway_credential(
         other => ApiError::internal(other.to_string()),
     })?;
     if rec.expires_at.is_none() || !rec.issues(Timestamp::now()) {
+        // An ended claim is a refusal line (ADR-0100 decision 6); one never bound is not.
+        if let Some(why) = load::Refusal::of(&rec, Timestamp::now()) {
+            st.load.refused(claim_uid, route::GATEWAY_CREDENTIAL, why);
+        }
         tracing::debug!(%claim_uid, "gateway asked for a credential of a claim that is not live");
         return Err(unknown());
     }
@@ -4439,6 +4598,11 @@ async fn gateway_credential(
     }
     policy_admits(&st, &rec, &audience)?;
     if !st.limiter.allow(claim_uid) {
+        st.load.refused(
+            claim_uid,
+            route::GATEWAY_CREDENTIAL,
+            load::Refusal::RateLimited,
+        );
         return Err(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",
@@ -4725,6 +4889,7 @@ mod tests {
             logs: None,
             log_limiter: Limiter::per_second(2),
             log_wakes: LogWakes::default(),
+            load: Load::default(),
             scopes: std::collections::BTreeMap::new(),
         }
     }
@@ -7270,6 +7435,9 @@ mod tests {
         fn refuse_new_claims(&self) -> Option<String> {
             self.stale.lock().unwrap().clone()
         }
+        fn live_of(&self, issuer: &str, subject: &str) -> Option<usize> {
+            self.inner.live_of(issuer, subject)
+        }
     }
 
     struct Broker {
@@ -7831,6 +7999,9 @@ mod tests {
         }
         async fn delete(&self, _: &str, _: &str) -> Result<(), FrontDoorError> {
             Ok(())
+        }
+        fn live_of(&self, _: &str, _: &str) -> Option<usize> {
+            Some(0)
         }
     }
 
@@ -11365,5 +11536,206 @@ mod tests {
             let after = record(&st, &rec).await;
             assert!(after.rendered.is_none() && after.follow.is_none());
         }
+    }
+
+    // ----- what one caller can make the broker do (ADR-0100) -----
+
+    /// A node registered as `ek1`, the fixture the node-route tests share.
+    async fn registered_node(st: &Shared) -> String {
+        st.store
+            .put_node(NodeRecord {
+                ek_hash: "ek1".into(),
+                node_id: st.naming.agent_id("ek1"),
+                dmi_uuid: Uuid::new_v4(),
+                hostname: "pool-1".into(),
+                provider: None,
+                banned: false,
+                registered_at: Timestamp::now(),
+            })
+            .await
+            .unwrap();
+        st.naming.node_id("ek1")
+    }
+
+    #[tokio::test]
+    async fn a_node_asking_past_its_bucket_is_refused_before_the_register_and_its_exit_is_not() {
+        let st: Shared = Arc::new(placed_state());
+        let node = registered_node(&st).await;
+        let start = std::time::Instant::now();
+        // The burst, not the sustained rate, is what a node may spend at once.
+        for i in 0..load::NODE_BURST {
+            let (status, ..) =
+                call(&st, "GET", "/v1/me", Some(&node), serde_json::Value::Null).await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "call {i}: no claim, inside the bucket"
+            );
+        }
+        // Past the burst only the sustained rate refills it: on a slow or busy runner a token
+        // may have come back meanwhile, so the refusal comes within that many more calls.
+        let mut extra = 0_u32;
+        let (status, body) = loop {
+            let (status, body, _) =
+                call(&st, "GET", "/v1/me", Some(&node), serde_json::Value::Null).await;
+            if status != StatusCode::NOT_FOUND || extra >= 1000 {
+                break (status, body);
+            }
+            extra += 1;
+        };
+        let refilled = start.elapsed().as_secs_f64() * f64::from(load::NODE_CALLS_PER_SECOND) + 1.0;
+        assert!(
+            f64::from(extra) <= refilled,
+            "{extra} calls past the burst, {refilled} tokens refilled"
+        );
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::TOO_MANY_REQUESTS, "rate_limited")
+        );
+        let (status, ..) = call(
+            &st,
+            "POST",
+            "/v1/me/exit",
+            Some(&node),
+            serde_json::json!({ "code": 0, "restarts": 0 }),
+        )
+        .await;
+        assert_ne!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "the exit spends nothing"
+        );
+    }
+
+    #[test]
+    fn the_node_bucket_is_twenty_a_second_with_a_burst_of_forty_and_the_gateways_is_far_larger() {
+        assert_eq!((load::NODE_CALLS_PER_SECOND, load::NODE_BURST), (20, 40));
+        const { assert!(load::GATEWAY_CALLS_PER_SECOND >= 20 * load::NODE_CALLS_PER_SECOND) };
+        // One ask per claim of 3,000 sandboxes.
+        const { assert!(load::GATEWAY_BURST >= 3000) };
+        // A burst of 40 refilled at 20 a second: empty, then two tokens 100 ms later.
+        let l = Limiter::with_burst(20, 40);
+        let k = Uuid::new_v4();
+        let t0 = std::time::Instant::now();
+        assert_eq!((0..50).filter(|_| l.allow_at(k, t0)).count(), 40);
+        let t1 = t0 + std::time::Duration::from_millis(100);
+        assert_eq!((0..5).filter(|_| l.allow_at(k, t1)).count(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_gateway_authorizer_is_not_held_to_a_nodes_bucket_but_has_one_of_its_own() {
+        // Past a node's burst, the gateway's asks are answered on their merits (here 404).
+        let st: Shared = Arc::new(placed_state());
+        let uri = format!("/v1/gateway/claims/{}", Uuid::new_v4());
+        for i in 0..(load::NODE_BURST * 3) {
+            let (status, ..) = call(
+                &st,
+                "GET",
+                &uri,
+                Some(&gateway_peer()),
+                serde_json::Value::Null,
+            )
+            .await;
+            assert_ne!(status, StatusCode::TOO_MANY_REQUESTS, "ask {i}");
+        }
+        // Its own bucket, made small here, refuses past it with `429 rate_limited`.
+        let mut small = placed_state();
+        small.load = Load::with_gateway_rate(1, 2);
+        let st: Shared = Arc::new(small);
+        let mut last = StatusCode::OK;
+        let mut code_seen = String::new();
+        for _ in 0..3 {
+            let (status, body, _) = call(
+                &st,
+                "GET",
+                &uri,
+                Some(&gateway_peer()),
+                serde_json::Value::Null,
+            )
+            .await;
+            last = status;
+            code_seen = code(&body).to_owned();
+        }
+        assert_eq!(
+            (last, code_seen.as_str()),
+            (StatusCode::TOO_MANY_REQUESTS, "rate_limited")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_token_refused_for_a_tripped_claim_is_one_info_line_with_the_claim_and_the_reason() {
+        capture_logs();
+        let st: Shared = Arc::new(placed_state());
+        let mut rec = claim(&["grafana"], None);
+        rec.tripped = Some(mediatore_proto::trip::Tripped {
+            id: Uuid::new_v4(),
+            at: Timestamp::now(),
+            recorded_at: Timestamp::now(),
+            kind: mediatore_proto::trip::TripKind::Port,
+            trap: Some("redis".into()),
+            class: None,
+            target: Some(mediatore_proto::trip::TripTarget::Port(6379)),
+            source: mediatore_proto::trip::TripSource::Drawn,
+            contained: false,
+            process: None,
+        });
+        let rec = stored(&st, rec).await;
+        let peer = st.naming.claim_id(rec.uid);
+        let (status, ..) = call(
+            &st,
+            "POST",
+            "/v1/token",
+            Some(&peer),
+            serde_json::json!({ "audience": "grafana" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let logs = captured();
+        let lines: Vec<&str> = logs
+            .lines()
+            .filter(|l| l.contains("token request refused"))
+            .collect();
+        assert_eq!(lines.len(), 1, "one line for one refusal");
+        let line = lines[0];
+        assert!(line.contains(" INFO "), "at info");
+        assert!(
+            line.contains(&format!("claim_uid={}", rec.uid)),
+            "names the claim"
+        );
+        assert!(
+            line.contains("tripped") && line.contains("/v1/token"),
+            "names the reason and the route"
+        );
+        assert!(
+            !line.contains("Bearer") && !line.contains("access_token"),
+            "and nothing of a token"
+        );
+    }
+
+    #[tokio::test]
+    async fn refusal_lines_of_one_claim_are_bounded_a_minute() {
+        capture_logs();
+        let st: Shared = Arc::new(placed_state());
+        let mut rec = claim(&["grafana"], None);
+        rec.revoked_at = Some(Timestamp::now());
+        let rec = stored(&st, rec).await;
+        let peer = st.naming.claim_id(rec.uid);
+        for _ in 0..20 {
+            let (status, ..) = call(
+                &st,
+                "POST",
+                "/v1/token",
+                Some(&peer),
+                serde_json::json!({ "audience": "grafana" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        let logs = captured();
+        let lines = logs
+            .lines()
+            .filter(|l| l.contains("token request refused") && l.contains("revoked"))
+            .count();
+        assert!((1..20).contains(&lines), "{lines} lines for 20 refusals");
     }
 }
