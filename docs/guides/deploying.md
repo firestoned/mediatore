@@ -397,6 +397,18 @@ Switching `policy.traps` back to `off` on a broker that holds tripped VMs
 any other value refuses the start (ADR-0079 decision 1), the broker crash-loops and serves no claim
 until the config is fixed. The refusal names the key and the fix.
 
+### The responders' grants
+
+`mediatore revoke` acts with the responder's own kubeconfig, never a broker credential.
+`deploy/responder` holds what it needs, bound to nobody; apply it and bind it to your
+responders' group ([incident response](incident-response.md)):
+
+```sh
+kubectl apply -k deploy/responder
+kubectl create clusterrolebinding mediatore-responder --clusterrole mediatore-responder --group <responders group>
+kubectl -n mediatore-system create rolebinding mediatore-responder --role mediatore-responder --group <responders group>
+```
+
 ## 4. Prove the cluster side as the broker's ServiceAccount
 
 Before a single sandbox, run the live admission round trip from your machine, as the
@@ -998,7 +1010,10 @@ cause that happens at the first pass. For a missing one it happens after
 machine yet, when its machine does not exist, and when everything was declared but the
 guest has not registered (`no node registered for the machine's x509pop identity`). A
 banned node, and a node registered under another agent ID than its machine attests as,
-fail the claim at once. A Provider the broker cannot read at all is an error in the log
+fail the claim at once. Banning a node (`spec.banned: true` on its `SandboxNode`) also ends
+the claim already bound to it: the replica holding the Lease releases it within five seconds
+(`node banned: the claim bound to it is released`), its entry retracted and its tokens cut
+off. A Provider the broker cannot read at all is an error in the log
 and not a verdict: nothing is declared, bound or collected until it can be read.
 
 **A node key registered under another agent ID.** The first registration under a node

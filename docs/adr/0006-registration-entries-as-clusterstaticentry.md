@@ -230,7 +230,10 @@ sequenceDiagram
 The SPIFFE ID scheme and selectors ([the SPIFFE identity scheme](0004-spiffe-identity-scheme.md)), the `EntryManager` trait as the single
 boundary in `crates/mediatore-spire` (its implementation changes from "gRPC, planned" to
 `KubeEntryManager`; `Noop` stays for `dev_mode`), the release ordering (entry first, then
-refresh material), and the nested topology ([the SPIRE topology](0005-spire-topology.md)). (As built, the `dev_mode` and test
+refresh material; *amended 2026-12-11:* the record is now revoked first, its refresh material
+with it, and the entry retracted after, so an entries API that refuses the delete leaves the
+claim's entry behind, for the retried release or the orphan sweep, but never a claim that still
+issues), and the nested topology ([the SPIRE topology](0005-spire-topology.md)). (As built, the `dev_mode` and test
 implementation is `MemoryEntries`, which validates like `KubeEntryManager`; there is no
 `Noop`.)
 

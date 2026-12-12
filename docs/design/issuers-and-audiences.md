@@ -45,7 +45,11 @@ and the **group gate** passes (a token carrying one of `required_groups`, or `al
 it and, **before every token issue**, refreshes it upstream and validates the ID token that comes back the same way,
 including the group gate, so a person removed from the group loses the claim's tokens at the next issue. An upstream
 that refuses the refresh (`invalid_grant`, or Entra's `interaction_required` and `consent_required`) is a
-**revocation**, not an outage: the claim is released. An upstream that is down is a `503` and revokes nothing.
+**revocation**, not an outage: the claim is released. An upstream that is down is a `503` and revokes nothing. Since
+ADR-0099 the check comes before every backend, `secret` and `delegated` included; for those two a check that passed
+stands for 60 seconds per claim (`Limiter::session_checked_recently`), a failure for nothing, so an upstream revocation
+reaches them within the proxy's hold time plus 60 seconds. A `secret` audience states `sessionless: allow | refuse`
+for the claims of an issuer with no session, which nothing re-checks.
 
 **Entra.** For `entra-obo` the broker exchanges the caller's access token On-Behalf-Of at claim creation and keeps the
 Entra session, then refreshes it for the audience's resource before each issue. It authenticates to Entra with a signed

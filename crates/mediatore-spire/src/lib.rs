@@ -400,6 +400,9 @@ pub struct MemoryEntries {
     /// What the self-check answers when a test has taken the policy away; `None` is a
     /// server that enforces it.
     self_check_fault: Mutex<Option<SelfCheckError>>,
+    /// The API error every delete answers while a test has the API refuse deletes, as an API
+    /// server does when RBAC drifts or a webhook times out; `None` deletes.
+    delete_fault: Mutex<Option<String>>,
     /// The trust domain entries are held to, as [`KubeEntryManager`] holds them to its own.
     /// `None` (the `Default`): node entries are parented under [`MEMORY_TRUST_DOMAIN`] and a
     /// claim entry's agent may be of any one trust domain.
@@ -420,6 +423,17 @@ impl MemoryEntries {
     /// If the lock is poisoned (a test already failed).
     pub fn answer_self_check_with(&self, fault: Option<SelfCheckError>) {
         *self.self_check_fault.lock().unwrap() = fault;
+    }
+
+    /// Refuse every delete from now on with [`SpireError::Api`] carrying `why` (`Some`), as
+    /// an API server that no longer lets the broker delete entries does, or delete again
+    /// (`None`). The entry stays declared while deletes are refused, as it would on the
+    /// cluster.
+    ///
+    /// # Panics
+    /// If the lock is poisoned (a test already failed).
+    pub fn refuse_deletes_with(&self, why: Option<&str>) {
+        *self.delete_fault.lock().unwrap() = why.map(str::to_owned);
     }
 
     /// Entries held to `trust_domain`, exactly as the Kubernetes manager holds them to the
@@ -507,6 +521,10 @@ impl EntryManager for MemoryEntries {
     }
 
     async fn delete_entry(&self, name: &str) -> Result<(), SpireError> {
+        if let Some(why) = self.delete_fault.lock().unwrap().clone() {
+            tracing::info!(name, "memory: entry delete refused");
+            return Err(SpireError::Api(why));
+        }
         let removed = self.entries.lock().unwrap().remove(name).is_some();
         tracing::info!(name, removed, "memory: entry retracted");
         Ok(())

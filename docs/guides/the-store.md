@@ -19,11 +19,12 @@ a restart.
 | The workload's output, when the requester opted in with `workload.logs` (more details [here](../adr/0045-a-sandbox-workloads-output-streamed-to-its-owner.md)): the redacted stdout and stderr lines, with their sequence numbers, and the gaps where the guest's queue overflowed | Secrets `mediatore-logs-<claim uid>-<segment>` in the broker's own namespace, 64 KiB of text each, sealed per batch (more details [here](../adr/0052-a-sandbox-workloads-stored-output-sealed-per-batch-with-the-transit-key.md)), owned by the `AgentSandbox` when it lives there too, the oldest deleted beyond `logs.max_bytes`; swept `logs.retention_secs` after the claim ended, or with the claim's audit sweep, or at once when the record is gone | the labels `mediatore.io/logs=segment`, `mediatore.io/claim-uid` and `mediatore.io/sandbox-uid` |
 | The claim's trip summary: every tripwire event the broker accepted, folded per effect, kind, trap or class, target and source address, at most 16 entries and an overflow count (more details [here](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md) and [here](../adr/0070-tripwires-beyond-the-sandbox-a-request-no-honest-build-makes.md)) | `AgentSandbox.status.tripwires`, written by the store alone, apart from the record, by compare-and-set on `resourceVersion` in a patch that names nothing else; the mirror never names it and the controller's watch ignores a change there | with the sandbox, like the record |
 | The version floor of each notaio policy (more details [here](../adr/0026-notaio-bundles-verified-in-shadow.md)) | `PolicyFloor` in the broker's namespace, named `<policy namespace>.<policy name>` | its name; moved by compare-and-set on `resourceVersion`, so two replicas cannot move a floor down |
+| A block on one subject's next claims, with its expiry and a reason (more details [here](../adr/0099-cutting-a-running-claim-without-waiting-for-its-deadline.md)) | `SubjectBlock` in the broker's namespace, written and lifted by a responder's `mediatore revoke` ([incident response](incident-response.md)); the broker only reads it, at claim creation and on every issue | its name, `sb-` and a digest of the issuer and the subject id; an expired block is kept, and refuses nothing, until it is lifted |
 
 The request fields (subject, audiences, workload, TTL, policy) are the `AgentSandbox`'s
 spec, frozen at admission; the record keeps no copy. `kubectl get agentsandboxes
--o yaml` shows a sandbox's whole record; `kubectl get sandboxnodes` and `kubectl get
-policyfloors` the other two.
+-o yaml` shows a sandbox's whole record; `kubectl get sandboxnodes`, `kubectl get
+policyfloors` and `kubectl get subjectblocks` the other three.
 
 ```yaml
 store:
@@ -117,7 +118,8 @@ holds `status.tripwires` and the record's `tripped` in both served versions and 
 
 The broker's ServiceAccount patches `agentsandboxes/status` and the resource's labels and
 finalizers (as before), and holds two Roles in its own namespace alone: every verb on
-`sandboxnodes` and `policyfloors` (`mediatore-store`), and `get`, `list`, `create`,
+`sandboxnodes` and `policyfloors`, and `get` and `list` on `subjectblocks`, which it never
+writes (`mediatore-store`), and `get`, `list`, `create`,
 `update`, `patch` and `delete` on Secrets (`mediatore-sessions`): `deploy/base/rbac.yaml`.
 Its ClusterRole holds neither. That namespace is `mediatore-system`, the broker's own (more details [here](../adr/0056-the-broker-in-a-namespace-of-its-own.md)): it holds the broker's
 Secrets and nothing of banlieue's or a tenant's, so the grant on Secrets, which cannot be

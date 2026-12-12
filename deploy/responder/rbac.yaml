@@ -1,0 +1,36 @@
+# Copyright (c) 2026 Erick Bourgeois, mediatore
+# SPDX-License-Identifier: Apache-2.0
+#
+# What a responder's `mediatore revoke` needs (ADR-0099 decision 4). The command acts with the
+# responder's own kubeconfig: no broker route is called, and these grants are the role gate.
+# Nothing here is bound. Bind both to the group your responders are in, for example:
+#
+#   kubectl create clusterrolebinding mediatore-responder \
+#     --clusterrole mediatore-responder --group <responders group>
+#   kubectl -n mediatore-system create rolebinding mediatore-responder \
+#     --role mediatore-responder --group <responders group>
+#
+# `revoke claim` and `revoke subject` delete AgentSandboxes wherever they live (the finalizer
+# releases each claim), so that grant is cluster-wide. Blocks and bans are kept in the broker's
+# namespace, so that grant is a Role there.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: mediatore-responder
+rules:
+  - apiGroups: ["mediatore.io"]
+    resources: ["agentsandboxes"]
+    verbs: ["get", "list", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: mediatore-responder
+  namespace: mediatore-system
+rules:
+  - apiGroups: ["mediatore.io"]
+    resources: ["subjectblocks"]
+    verbs: ["get", "list", "create", "update", "delete"]
+  - apiGroups: ["mediatore.io"]
+    resources: ["sandboxnodes"]
+    verbs: ["get", "list", "update", "patch"]

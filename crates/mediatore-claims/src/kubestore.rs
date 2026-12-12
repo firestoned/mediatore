@@ -106,6 +106,8 @@ const LOCATED_MAX: usize = 4096;
 pub const NODE_CRD_FILE_NAME: &str = "mediatore.io_sandboxnodes.yaml";
 /// See [`NODE_CRD_FILE_NAME`].
 pub const FLOOR_CRD_FILE_NAME: &str = "mediatore.io_policyfloors.yaml";
+/// See [`NODE_CRD_FILE_NAME`].
+pub const BLOCK_CRD_FILE_NAME: &str = "mediatore.io_subjectblocks.yaml";
 
 /// What the claim record keeps beyond the spec and the mirrored status (ADR-0034 decision
 /// 1): the store's part of `AgentSandbox.status`, written by [`KubeStore`] alone. The
@@ -266,6 +268,37 @@ pub struct PolicyFloorSpec {
     pub issued_at: String,
 }
 
+/// A block on one subject's next claims (ADR-0099 decision 4), named by [`block_name`]: written
+/// and lifted by a responder's `mediatore revoke`, read by the broker, which never writes one.
+#[derive(CustomResource, Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[kube(
+    group = "mediatore.io",
+    version = "v1alpha1",
+    kind = "SubjectBlock",
+    plural = "subjectblocks",
+    shortname = "sbk",
+    namespaced,
+    derive = "PartialEq",
+    printcolumn = r#"{"name":"Issuer","type":"string","jsonPath":".spec.issuer"}"#,
+    printcolumn = r#"{"name":"Subject","type":"string","jsonPath":".spec.subject"}"#,
+    printcolumn = r#"{"name":"Expires","type":"string","jsonPath":".spec.expiresAt"}"#,
+    printcolumn = r#"{"name":"Reason","type":"string","jsonPath":".spec.reason"}"#
+)]
+#[serde(rename_all = "camelCase")]
+pub struct SubjectBlockSpec {
+    /// The issuer the subject logged in at, as a claim records it.
+    pub issuer: String,
+    /// The subject id at that issuer, as a claim records it.
+    pub subject: String,
+    /// When the block was written, RFC 3339.
+    pub blocked_at: String,
+    /// When it stops blocking, RFC 3339. Past it the block refuses nothing.
+    pub expires_at: String,
+    /// What the responder said; never a credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// The store over the API server, as the broker's `ServiceAccount`: the record on the
 /// `AgentSandbox` wherever the sandbox lives (the controller watches every namespace),
 /// everything else in the broker's own namespace.
@@ -407,6 +440,10 @@ impl KubeStore {
     }
 
     fn floors(&self) -> Api<PolicyFloor> {
+        Api::namespaced(self.client.clone(), &self.home)
+    }
+
+    fn blocks(&self) -> Api<SubjectBlock> {
         Api::namespaced(self.client.clone(), &self.home)
     }
 
@@ -1791,6 +1828,7 @@ fn record_from(sb: &AgentSandbox, status: &RecordStatus) -> Result<ClaimRecord, 
             .clone()
             .and_then(|v| serde_json::from_value::<WorkloadExit>(v).ok()),
         delegations: BTreeMap::new(),
+        deleting_since: sb.metadata.deletion_timestamp.as_ref().map(|t| t.0),
         version: sb
             .metadata
             .resource_version
@@ -2057,6 +2095,43 @@ pub fn floor_name(namespace: &str, name: &str) -> String {
         return format!("aud-{}", &mediatore_proto::hex::encode(digest)[..40]);
     }
     format!("{namespace}.{name}")
+}
+
+/// The `SubjectBlock` name of a subject (ADR-0099 decision 4): `sb-` and 40 hex digits of
+/// SHA-256 over the issuer, a NUL and the id. Any issuer and id give a valid resource name, and
+/// the NUL keeps `a` + `b/c` apart from `a/b` + `c`. The spec carries both, and a read checks
+/// them.
+#[must_use]
+pub fn block_name(issuer: &str, subject: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(issuer.as_bytes());
+    h.update([0]);
+    h.update(subject.as_bytes());
+    format!("sb-{}", &mediatore_proto::hex::encode(h.finalize())[..40])
+}
+
+fn block_of(b: &SubjectBlock) -> Result<mediatore_store::SubjectBlock, StoreError> {
+    let at = |v: &str, field: &str| {
+        v.parse::<Timestamp>()
+            .map_err(|e| StoreError::Backend(format!("subjectblock {field}: {e}")))
+    };
+    Ok(mediatore_store::SubjectBlock {
+        issuer: b.spec.issuer.clone(),
+        subject: b.spec.subject.clone(),
+        blocked_at: at(&b.spec.blocked_at, "blockedAt")?,
+        expires_at: at(&b.spec.expires_at, "expiresAt")?,
+        reason: b.spec.reason.clone(),
+    })
+}
+
+fn block_spec_of(b: &mediatore_store::SubjectBlock) -> SubjectBlockSpec {
+    SubjectBlockSpec {
+        issuer: b.issuer.clone(),
+        subject: b.subject.clone(),
+        blocked_at: b.blocked_at.to_string(),
+        expires_at: b.expires_at.to_string(),
+        reason: b.reason.clone(),
+    }
 }
 
 fn floor_of(f: &PolicyFloor) -> Result<mediatore_store::PolicyFloor, StoreError> {
@@ -2895,6 +2970,83 @@ impl ClaimStore for KubeStore {
         }
     }
 
+    async fn put_subject_block(
+        &self,
+        block: mediatore_store::SubjectBlock,
+    ) -> Result<(), StoreError> {
+        block.check()?;
+        let name = block_name(&block.issuer, &block.subject);
+        let api = self.blocks();
+        let mut fresh = SubjectBlock::new(&name, block_spec_of(&block));
+        // Created, or the one held replaced as it was read: a block is the responder's latest
+        // statement, so a replace that lost to another writer is tried again from a fresh read.
+        for _ in 0..MODIFY_ATTEMPTS {
+            let written = match api.get_opt(&name).await.map_err(|e| backend(&e))? {
+                None => api.create(&PostParams::default(), &fresh).await,
+                Some(held) => {
+                    fresh.metadata.resource_version = held.metadata.resource_version;
+                    api.replace(&name, &PostParams::default(), &fresh).await
+                }
+            };
+            match written {
+                Ok(_) => return Ok(()),
+                Err(e) if is_conflict(&e) => {}
+                Err(e) => return Err(backend(&e)),
+            }
+        }
+        Err(StoreError::Conflict(name))
+    }
+
+    async fn get_subject_block(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<mediatore_store::SubjectBlock>, StoreError> {
+        let Some(held) = self
+            .blocks()
+            .get_opt(&block_name(issuer, subject))
+            .await
+            .map_err(|e| backend(&e))?
+        else {
+            return Ok(None);
+        };
+        let block = block_of(&held)?;
+        if block.issuer != issuer || block.subject != subject {
+            // Never read another subject's block as this one's, nor drop it as none.
+            return Err(StoreError::Backend(format!(
+                "subjectblock {} names another subject",
+                held.name_any()
+            )));
+        }
+        Ok(Some(block))
+    }
+
+    async fn list_subject_blocks(&self) -> Result<Vec<mediatore_store::SubjectBlock>, StoreError> {
+        let list = self
+            .blocks()
+            .list(&ListParams::default())
+            .await
+            .map_err(|e| backend(&e))?;
+        let mut all = list
+            .items
+            .iter()
+            .map(block_of)
+            .collect::<Result<Vec<_>, _>>()?;
+        all.sort_by(|a, b| (&a.issuer, &a.subject).cmp(&(&b.issuer, &b.subject)));
+        Ok(all)
+    }
+
+    async fn lift_subject_block(&self, issuer: &str, subject: &str) -> Result<(), StoreError> {
+        let name = block_name(issuer, subject);
+        match self.blocks().delete(&name, &DeleteParams::default()).await {
+            Ok(_) => Ok(()),
+            Err(e) if is_not_found(&e) => Err(StoreError::NotFound(format!(
+                "no block of {subject} at {issuer}"
+            ))),
+            Err(e) => Err(backend(&e)),
+        }
+    }
+
     async fn ping(&self) -> Result<(), StoreError> {
         self.all_sandboxes()
             .list(&ListParams::default().limit(1))
@@ -2995,6 +3147,8 @@ mod tests {
         pub struct State {
             pub sandboxes: Vec<serde_json::Value>,
             pub secrets: Vec<serde_json::Value>,
+            /// `SubjectBlock` objects in the home namespace (ADR-0099 decision 4).
+            pub blocks: Vec<serde_json::Value>,
             /// Every request, in order: the verb and the path.
             pub log: Vec<(String, String)>,
             /// The paths of the lists that asked for metadata only.
@@ -3174,6 +3328,8 @@ mod tests {
             }
             if call.path.contains("/agentsandboxes") {
                 answer_sandbox(st, call, selector, &sent)
+            } else if call.path.contains("/subjectblocks") {
+                answer_block(st, call, sent)
             } else {
                 answer_secret(st, call, selector, sent)
             }
@@ -3248,6 +3404,61 @@ mod tests {
                     }
                 }
                 _ => status(500, "InternalError", "unexpected request on a sandbox"),
+            }
+        }
+
+        /// `SubjectBlock` in the home namespace, as the API server answers: a create of a name
+        /// held is `409`, a replace is conditional on the `resourceVersion` it names, a read
+        /// or delete of a name not held is `404`.
+        fn answer_block(
+            st: &mut State,
+            call: &Call<'_>,
+            sent: serde_json::Value,
+        ) -> (u16, serde_json::Value) {
+            let (_, tail) = call
+                .path
+                .split_once("/subjectblocks")
+                .unwrap_or((call.path, ""));
+            let name = tail.trim_start_matches('/');
+            let at = st
+                .blocks
+                .iter()
+                .position(|b| !name.is_empty() && b["metadata"]["name"] == name);
+            match (call.method, at) {
+                ("GET", _) if name.is_empty() => (
+                    200,
+                    serde_json::json!({"apiVersion": "mediatore.io/v1alpha1",
+                        "kind": "SubjectBlockList", "metadata": {"resourceVersion": "1"},
+                        "items": st.blocks}),
+                ),
+                ("POST", _) => {
+                    let named = sent["metadata"]["name"].clone();
+                    if st.blocks.iter().any(|b| b["metadata"]["name"] == named) {
+                        return status(409, "AlreadyExists", "already exists");
+                    }
+                    let mut b = sent;
+                    b["metadata"]["namespace"] = HOME.into();
+                    b["metadata"]["resourceVersion"] = "1".into();
+                    st.blocks.push(b.clone());
+                    (201, b)
+                }
+                ("GET", Some(i)) => (200, st.blocks[i].clone()),
+                ("PUT", Some(i)) => {
+                    if sent["metadata"]["resourceVersion"]
+                        != st.blocks[i]["metadata"]["resourceVersion"]
+                    {
+                        return conflict("the object has been modified");
+                    }
+                    let mut b = sent;
+                    b["metadata"]["namespace"] = HOME.into();
+                    b["metadata"]["resourceVersion"] =
+                        st.blocks[i]["metadata"]["resourceVersion"].clone();
+                    move_version(&mut b);
+                    st.blocks[i] = b.clone();
+                    (200, b)
+                }
+                ("DELETE", Some(i)) => (200, st.blocks.remove(i)),
+                _ => not_found(),
             }
         }
 
@@ -4535,6 +4746,7 @@ mod tests {
                 },
             }),
             delegations: BTreeMap::new(),
+            deleting_since: None,
             version: None,
         };
         let status = record_status_from(&rec);
@@ -4820,6 +5032,7 @@ mod tests {
             report: None,
             exit: None,
             delegations: BTreeMap::new(),
+            deleting_since: None,
             version: None,
         }
     }
@@ -6844,5 +7057,23 @@ mod tests {
         use super::*;
 
         mediatore_store::shared_trip_suite!(OnFake::new());
+    }
+
+    /// The subject blocks (ADR-0099 decision 4) over this store: the cases `MemoryStore` takes.
+    mod shared_blocks_over_the_fake_api_server {
+        use super::*;
+
+        mediatore_store::shared_block_suite!(OnFake::new());
+    }
+
+    #[test]
+    fn a_block_is_named_by_a_digest_any_subject_fits_and_the_nul_keeps_pairs_apart() {
+        let a = block_name("https://issuer.example.com", "octocat");
+        assert!(a.starts_with("sb-") && a.len() == 43, "{a}");
+        assert!(a[3..].bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(block_name("a", "b/c"), block_name("a/b", "c"));
+        assert_ne!(a, block_name("https://issuer.example.com", "hexley"));
+        let odd = block_name("https://issuer.example.com", "github/Octo Cat@x");
+        assert_eq!(odd.len(), 43);
     }
 }

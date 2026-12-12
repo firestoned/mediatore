@@ -10,7 +10,7 @@ covers operating it; this page is how it is built.
 
 ## The contract
 
-The broker talks to one trait, `ClaimStore` (`crates/mediatore-store/src/lib.rs`). Its methods fall in four groups:
+The broker talks to one trait, `ClaimStore` (`crates/mediatore-store/src/lib.rs`). Its methods fall in five groups:
 
 | Group | Methods |
 | --- | --- |
@@ -18,6 +18,7 @@ The broker talks to one trait, `ClaimStore` (`crates/mediatore-store/src/lib.rs`
 | nodes | `put_node`, `get_node`, `get_node_by_dmi`, `ban_node`, `list_nodes`, `delete_node` |
 | sessions (sealed secrets) | `put_session`, `take_session`, `take_delegations`, `delete_session`, `sweep_sessions` |
 | policy floors | `get_policy_floor`, `advance_policy_floor` (a compare and set) |
+| subject blocks (ADR-0099) | `put_subject_block`, `get_subject_block`, `list_subject_blocks`, `lift_subject_block`; `active_block` reads one as of a time |
 
 Plus `sweep` (archive claims past retention) and `ping`.
 

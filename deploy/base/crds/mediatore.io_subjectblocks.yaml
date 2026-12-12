@@ -1,0 +1,71 @@
+# Copyright (c) 2026 Erick Bourgeois, mediatore
+# SPDX-License-Identifier: Apache-2.0
+#
+# Generated from crates/mediatore-claims/src/kubestore.rs by `make crds` (ADR-0034
+# decision 3). Do not edit: the unit test `the_crds_in_deploy_are_what_the_types_render`
+# fails on a stale file.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: subjectblocks.mediatore.io
+spec:
+  group: mediatore.io
+  names:
+    kind: SubjectBlock
+    plural: subjectblocks
+    shortNames:
+    - sbk
+    singular: subjectblock
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.issuer
+      name: Issuer
+      type: string
+    - jsonPath: .spec.subject
+      name: Subject
+      type: string
+    - jsonPath: .spec.expiresAt
+      name: Expires
+      type: string
+    - jsonPath: .spec.reason
+      name: Reason
+      type: string
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: "SubjectBlock refuses one subject's next claims until expiresAt (ADR-0099 decision 4): the issuer and the subject id a claim records, named sb- and a digest of the two. Written and lifted by a responder's mediatore revoke with their own kubeconfig; the broker reads it at claim creation and on every issue and never writes one."
+        properties:
+          spec:
+            description: |-
+              A block on one subject's next claims (ADR-0099 decision 4), named by [`block_name`]: written
+              and lifted by a responder's `mediatore revoke`, read by the broker, which never writes one.
+            properties:
+              blockedAt:
+                description: When the block was written, RFC 3339.
+                type: string
+              expiresAt:
+                description: When it stops blocking, RFC 3339. Past it the block refuses nothing.
+                type: string
+              issuer:
+                description: The issuer the subject logged in at, as a claim records it.
+                type: string
+              reason:
+                description: What the responder said; never a credential.
+                nullable: true
+                type: string
+              subject:
+                description: The subject id at that issuer, as a claim records it.
+                type: string
+            required:
+            - blockedAt
+            - expiresAt
+            - issuer
+            - subject
+            type: object
+        required:
+        - spec
+        title: SubjectBlock
+        type: object
+    served: true
+    storage: true
