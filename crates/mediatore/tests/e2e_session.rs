@@ -183,6 +183,7 @@ impl Harness {
             logs: None,
             log_limiter: Limiter::per_second(2),
             log_wakes: mediatore_api::LogWakes::default(),
+            load: mediatore_api::Load::default(),
             scopes: std::collections::BTreeMap::new(),
             store: store.clone(),
             spire: entries.clone(),

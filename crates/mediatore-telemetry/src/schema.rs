@@ -55,11 +55,15 @@ pub enum Key {
     TelemetrySignal,
     /// The exporter's own counter: `queue_full` or `export_failed`.
     TelemetryReason,
+    /// ADR-0100, amending this ADR: which control a `mediatore.posture` point is about.
+    PostureControl,
+    /// ADR-0100, amending this ADR: the mode that control runs in.
+    PostureMode,
 }
 
 impl Key {
     /// Every key, for the tests that hold the schema closed.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 22] = [
         Self::ClaimUid,
         Self::SpiffeId,
         Self::Namespace,
@@ -80,6 +84,8 @@ impl Key {
         Self::TripRefusal,
         Self::TelemetrySignal,
         Self::TelemetryReason,
+        Self::PostureControl,
+        Self::PostureMode,
     ];
 
     /// The exported name.
@@ -106,6 +112,8 @@ impl Key {
             Self::TripRefusal => "mediatore.trip.refusal",
             Self::TelemetrySignal => "mediatore.telemetry.signal",
             Self::TelemetryReason => "mediatore.telemetry.reason",
+            Self::PostureControl => "mediatore.posture.control",
+            Self::PostureMode => "mediatore.posture.mode",
         }
     }
 
@@ -243,6 +251,96 @@ impl Api {
         match self {
             Self::User => "user",
             Self::Sandbox => "sandbox",
+        }
+    }
+}
+
+/// A control whose mode the `mediatore.posture` gauge reports (ADR-0100, amending ADR-0086).
+/// Closed: a control the broker gains is a new variant, and the series count moves with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PostureControl {
+    /// `policy.egress` (ADR-0030).
+    PolicyEgress,
+    /// `policy.audiences` (ADR-0053).
+    PolicyAudiences,
+    /// `policy.follow` (ADR-0061).
+    PolicyFollow,
+    /// `policy.signatures` (ADR-0085).
+    PolicySignatures,
+    /// `policy.traps` (ADR-0069).
+    Traps,
+    /// Every audience's `traps_body` (ADR-0069).
+    TrapsBody,
+    /// The key exchange of the issuers and audiences of the file (roadmap 19).
+    KeyExchange,
+    /// The gateway authorizer's compartment (ADR-0053); since its transition switch is gone,
+    /// always `enforce`.
+    GatewayCompartment,
+    /// Every issuer's group gate, `allow_any_authenticated` (ADR-0046).
+    GroupGate,
+    /// The peer identity read from the mTLS certificate, not a header (`dev_mode`, ADR-0007).
+    PeerIdentity,
+}
+
+impl PostureControl {
+    /// Every control.
+    pub const ALL: [Self; 10] = [
+        Self::PolicyEgress,
+        Self::PolicyAudiences,
+        Self::PolicyFollow,
+        Self::PolicySignatures,
+        Self::Traps,
+        Self::TrapsBody,
+        Self::KeyExchange,
+        Self::GatewayCompartment,
+        Self::GroupGate,
+        Self::PeerIdentity,
+    ];
+
+    /// As exported.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PolicyEgress => "policy_egress",
+            Self::PolicyAudiences => "policy_audiences",
+            Self::PolicyFollow => "policy_follow",
+            Self::PolicySignatures => "policy_signatures",
+            Self::Traps => "traps",
+            Self::TrapsBody => "traps_body",
+            Self::KeyExchange => "key_exchange",
+            Self::GatewayCompartment => "gateway_compartment",
+            Self::GroupGate => "group_gate",
+            Self::PeerIdentity => "peer_identity",
+        }
+    }
+}
+
+/// The mode of a [`PostureControl`] (ADR-0100, amending ADR-0086). Closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PostureMode {
+    /// Not in force.
+    Off,
+    /// Recorded, not acted on.
+    Shadow,
+    /// Acted on.
+    Enforce,
+    /// Post-quantum and classical together: both signatures required, or the hybrid key
+    /// exchange offered first with a classical fallback.
+    Hybrid,
+}
+
+impl PostureMode {
+    /// Every mode.
+    pub const ALL: [Self; 4] = [Self::Off, Self::Shadow, Self::Enforce, Self::Hybrid];
+
+    /// As exported.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Shadow => "shadow",
+            Self::Enforce => "enforce",
+            Self::Hybrid => "hybrid",
         }
     }
 }
@@ -521,6 +619,54 @@ mod tests {
         // Roadmap 15 I-13.
         assert_eq!(Key::Subject.checked("octocat", false), None);
         assert!(Key::Subject.checked("octocat", true).is_some());
+    }
+
+    /// ADR-0100, amending ADR-0086 decisions 7 and 11: the posture gauge's two labels are keys
+    /// of the schema, and their values are the closed enums' names alone. A variant added to
+    /// either enum fails the match below until the series count and this test are revisited.
+    #[test]
+    fn the_posture_labels_are_two_keys_of_the_schema_over_closed_enums() {
+        fn controls(c: PostureControl) -> usize {
+            match c {
+                PostureControl::PolicyEgress
+                | PostureControl::PolicyAudiences
+                | PostureControl::PolicyFollow
+                | PostureControl::PolicySignatures
+                | PostureControl::Traps
+                | PostureControl::TrapsBody
+                | PostureControl::KeyExchange
+                | PostureControl::GatewayCompartment
+                | PostureControl::GroupGate
+                | PostureControl::PeerIdentity => 10,
+            }
+        }
+        fn modes(m: PostureMode) -> usize {
+            match m {
+                PostureMode::Off
+                | PostureMode::Shadow
+                | PostureMode::Enforce
+                | PostureMode::Hybrid => 4,
+            }
+        }
+        assert_eq!(controls(PostureControl::Traps), PostureControl::ALL.len());
+        assert_eq!(modes(PostureMode::Off), PostureMode::ALL.len());
+        assert!(Key::ALL.contains(&Key::PostureControl) && Key::ALL.contains(&Key::PostureMode));
+        let mut names: Vec<_> = PostureControl::ALL.iter().map(|c| c.as_str()).collect();
+        names.extend(PostureMode::ALL.iter().map(|m| m.as_str()));
+        for n in &names {
+            assert!(
+                n.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+                "{n}"
+            );
+        }
+        let total = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), total, "every value names one thing");
+        // Neither label is a field the allowlist layer maps: a `tracing` field can never
+        // become one.
+        assert_eq!(Key::of_field("control"), None);
+        assert_eq!(Key::of_field("mode"), None);
     }
 
     #[test]

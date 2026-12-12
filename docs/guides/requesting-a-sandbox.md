@@ -306,10 +306,25 @@ and the claim leaves `Bound`. From the deadline (`status.expiresAt`) the sandbox
 it goes `Releasing`, then `Failed` with that reason once the claim is deleted. `Failed` is
 how every sandbox ends, a deadline included: read `reason` for why (on the status, and on
 `GET /v1/claims/{name}` too, which `mediatore sandbox get` prints as a `reason=` line: `deadline_reached`,
-`tripped: <kind>`, `delegation_required`, `claim gone` for a claim that went otherwise). Up
+`tripped: <kind>`, `delegation_required`, `claim gone` for a claim that went otherwise,
+`PendingTimeout` and `too_many_sandboxes`, below). Up
 to v0.5.5 a sandbox with a delegated audience could end at its deadline as
 `delegation_required`, its claim deleted by the reconciler a few seconds after the deadline:
 that was the deadline, not a lost credential. It is never rebound: a new VM is a new request.
+
+Two limits end a sandbox before it ever runs
+([more details here](../adr/0100-bounds-on-what-one-caller-can-make-the-broker-do.md)):
+
+- `too_many_sandboxes: the subject holds 10 live sandboxes ...`: you already hold as many
+  `Pending` and `Bound` sandboxes as your namespace allows (ten unless the operator set
+  another); the sandbox gets no claim. End one and create the sandbox again. Through
+  `POST /v1/claims` (and `mediatore sandbox create`) the request is answered
+  `429 too_many_sandboxes` instead, and no sandbox is created; the reason above is what a
+  sandbox created with `kubectl` shows.
+- `PendingTimeout: no VM was bound within 600s of the claim's creation ...; banlieue's last
+  reason: <reason>`: no VM reached the claim in time (ten minutes unless the pool sets its
+  own, and never longer than the sandbox's own `ttlSeconds`). The text after `banlieue's last reason` says why it waited, for example a pool with
+  no Ready member.
 
 ## Deleting
 

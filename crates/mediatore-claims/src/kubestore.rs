@@ -317,7 +317,18 @@ pub struct KubeStore {
     /// What seals a claim's stored output (ADR-0052). Without one the store refuses to write
     /// or read output: it is never kept in clear.
     log_sealer: Option<Arc<dyn Sealer>>,
+    /// Which sandboxes carry each node label (ADR-0100 decision 1), when the broker runs the
+    /// watch that fills it. A node lookup then reads the sandboxes it names by name, and lists
+    /// nothing; without one, or before its first list, the lookup lists by label.
+    node_index: Option<Arc<crate::nodeindex::NodeIndex>>,
+    /// The last [`ClaimStore::ping`] and when it was made (ADR-0100 decision 2): pings within
+    /// [`PING_FRESH`] of it are answered with its outcome, and concurrent ones wait for the one
+    /// in flight, so `/healthz` costs the API server one list per [`PING_FRESH`] at most.
+    pinged: tokio::sync::Mutex<Option<(tokio::time::Instant, Result<(), String>)>>,
 }
+
+/// How long a [`ClaimStore::ping`] outcome answers the pings after it (ADR-0100 decision 2).
+const PING_FRESH: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl KubeStore {
     /// Over `client`, keeping what is not a sandbox in the client's default namespace.
@@ -328,7 +339,75 @@ impl KubeStore {
             home,
             located: std::sync::Mutex::new(HashMap::new()),
             log_sealer: None,
+            node_index: None,
+            pinged: tokio::sync::Mutex::new(None),
         }
+    }
+
+    /// Find a node's sandboxes through `index` (ADR-0100 decision 1), which
+    /// [`crate::nodeindex::run`] fills.
+    #[must_use]
+    pub fn with_node_index(mut self, index: Arc<crate::nodeindex::NodeIndex>) -> Self {
+        self.node_index = Some(index);
+        self
+    }
+
+    /// The sandboxes labelled for `node_id`: through the node index when it is ready, each
+    /// read by name and kept only while it still carries the label; else (`listed`, or no
+    /// ready index) one list by label.
+    async fn sandboxes_of_node(
+        &self,
+        node_id: &str,
+        listed: bool,
+    ) -> Result<Vec<AgentSandbox>, StoreError> {
+        let label = node_label(node_id);
+        let indexed = if listed {
+            None
+        } else {
+            self.node_index.as_ref().and_then(|i| i.candidates(&label))
+        };
+        let Some(places) = indexed else {
+            return Ok(self
+                .all_sandboxes()
+                .list(&ListParams::default().labels(&format!("{NODE_LABEL}={label}")))
+                .await
+                .map_err(|e| backend(&e))?
+                .items);
+        };
+        let mut found = Vec::with_capacity(places.len());
+        for (namespace, name) in places {
+            if let Some(sb) = self
+                .sandboxes_in(&namespace)
+                .get_opt(&name)
+                .await
+                .map_err(|e| backend(&e))?
+                && sb.labels().get(NODE_LABEL) == Some(&label)
+            {
+                found.push(sb);
+            }
+        }
+        Ok(found)
+    }
+
+    /// The newest live claim among `sandboxes` bound to `node_id`.
+    async fn live_claim_among(
+        &self,
+        sandboxes: &[AgentSandbox],
+        node_id: &str,
+    ) -> Result<ClaimRecord, StoreError> {
+        let now = Timestamp::now();
+        let mut live: Vec<ClaimRecord> = Vec::new();
+        for sb in sandboxes {
+            if let Ok(rec) = self.record_of(sb).await
+                && rec.node_id.as_deref() == Some(node_id)
+                && rec.is_live(now)
+            {
+                live.push(rec);
+            }
+        }
+        live.into_iter()
+            .max_by_key(|c| c.created_at)
+            .ok_or_else(|| StoreError::NotFound(node_id.to_owned()))
     }
 
     /// Seal the claims' stored output with `sealer` (ADR-0052 decision 1).
@@ -2400,24 +2479,8 @@ impl ClaimStore for KubeStore {
     }
 
     async fn get_claim_by_node(&self, node_id: &str) -> Result<ClaimRecord, StoreError> {
-        let now = Timestamp::now();
-        let list = self
-            .all_sandboxes()
-            .list(&ListParams::default().labels(&format!("{NODE_LABEL}={}", node_label(node_id))))
-            .await
-            .map_err(|e| backend(&e))?;
-        let mut live: Vec<ClaimRecord> = Vec::new();
-        for sb in &list.items {
-            if let Ok(rec) = self.record_of(sb).await
-                && rec.node_id.as_deref() == Some(node_id)
-                && rec.is_live(now)
-            {
-                live.push(rec);
-            }
-        }
-        live.into_iter()
-            .max_by_key(|c| c.created_at)
-            .ok_or_else(|| StoreError::NotFound(node_id.to_owned()))
+        let sandboxes = self.sandboxes_of_node(node_id, false).await?;
+        self.live_claim_among(&sandboxes, node_id).await
     }
 
     /// ADR-0092 decision 3: `get_claim_by_node`, then, while the node has none, one watch of the
@@ -2426,6 +2489,8 @@ impl ClaimStore for KubeStore {
     /// bind between the first read and the watch is not missed; the label lands one patch before
     /// the record (`write_record`), so the first event may find no record and the second does.
     /// A watch the server ends (its `timeoutSeconds`) is opened again until the hold is over.
+    /// On an event the claim is read by the list, not through the node index (ADR-0100
+    /// decision 1): the event says the label is there, which the index may not show yet.
     async fn wait_for_claim_by_node(
         &self,
         node_id: &str,
@@ -2463,7 +2528,8 @@ impl ClaimStore for KubeStore {
                 };
                 match next.map_err(|e| backend(&e))? {
                     Some(WatchEvent::Added(_) | WatchEvent::Modified(_)) => {
-                        match self.get_claim_by_node(node_id).await {
+                        let listed = self.sandboxes_of_node(node_id, true).await?;
+                        match self.live_claim_among(&listed, node_id).await {
                             Err(StoreError::NotFound(_)) => {}
                             found => return found,
                         }
@@ -2486,15 +2552,11 @@ impl ClaimStore for KubeStore {
     }
 
     async fn last_claim_by_node(&self, node_id: &str) -> Result<ClaimRecord, StoreError> {
-        // The list of `get_claim_by_node`, without its test for a live claim: a trip report
-        // can arrive after its claim ended (ADR-0069 decision 9).
-        let list = self
-            .all_sandboxes()
-            .list(&ListParams::default().labels(&format!("{NODE_LABEL}={}", node_label(node_id))))
-            .await
-            .map_err(|e| backend(&e))?;
+        // The sandboxes of `get_claim_by_node`, without its test for a live claim: a trip
+        // report can arrive after its claim ended (ADR-0069 decision 9).
+        let sandboxes = self.sandboxes_of_node(node_id, false).await?;
         let mut bound: Vec<ClaimRecord> = Vec::new();
-        for sb in &list.items {
+        for sb in &sandboxes {
             if let Ok(rec) = self.record_of(sb).await
                 && rec.node_id.as_deref() == Some(node_id)
             {
@@ -3048,11 +3110,21 @@ impl ClaimStore for KubeStore {
     }
 
     async fn ping(&self) -> Result<(), StoreError> {
-        self.all_sandboxes()
+        // Held across the list: a ping that arrives while one is in flight takes its outcome.
+        let mut pinged = self.pinged.lock().await;
+        if let Some((at, outcome)) = pinged.as_ref()
+            && at.elapsed() < PING_FRESH
+        {
+            return outcome.clone().map_err(StoreError::Backend);
+        }
+        let outcome = self
+            .all_sandboxes()
             .list(&ListParams::default().limit(1))
             .await
             .map(|_| ())
-            .map_err(|e| backend(&e))
+            .map_err(|e| e.to_string());
+        *pinged = Some((tokio::time::Instant::now(), outcome.clone()));
+        outcome.map_err(StoreError::Backend)
     }
 }
 
@@ -6966,6 +7038,87 @@ mod tests {
             serde_json::json!({ "entries": [{ "effect": "a-later-builds-word" }] });
         assert!(store.get_claim(claim).await.is_ok());
         assert!(store.trips(claim).await.unwrap().is_none());
+    }
+
+    /// The lists of every sandbox (`GET .../agentsandboxes`, no name) the fake has answered.
+    fn sandbox_lists(state: &Arc<Mutex<fake::State>>) -> usize {
+        state
+            .lock()
+            .unwrap()
+            .log
+            .iter()
+            .filter(|(m, p)| m == "GET" && p.ends_with("/agentsandboxes"))
+            .count()
+    }
+
+    /// ADR-0100 decision 1: with the node index warm, a node's lookups read its sandbox by name
+    /// and list nothing, bound or not; a sandbox the index names that lost its label is not an
+    /// answer.
+    #[tokio::test]
+    async fn with_a_warm_node_index_a_nodes_lookups_list_nothing() {
+        let (state, claim) = fake::seed(false);
+        let index = Arc::new(crate::nodeindex::NodeIndex::new());
+        let store = fake::store(&state).with_node_index(index.clone());
+        let node = "spiffe://sandbox.test/spire/agent/tpm/ek-1";
+        let mut rec = store.get_claim(claim).await.unwrap();
+        rec.node_id = Some(node.into());
+        rec.expires_at = Some(Timestamp::now() + jiff::SignedDuration::from_hours(1));
+        store.update_claim(rec).await.unwrap();
+        let meta: ObjectMeta =
+            serde_json::from_value(state.lock().unwrap().sandboxes[0]["metadata"].clone()).unwrap();
+        index.init();
+        index.init_apply(&meta);
+        index.init_done();
+        let before = sandbox_lists(&state);
+        for _ in 0..100 {
+            assert_eq!(store.get_claim_by_node(node).await.unwrap().uid, claim);
+            assert!(matches!(
+                store
+                    .get_claim_by_node("spiffe://sandbox.test/spire/agent/tpm/ek-2")
+                    .await,
+                Err(StoreError::NotFound(_))
+            ));
+        }
+        assert_eq!(store.last_claim_by_node(node).await.unwrap().uid, claim);
+        assert_eq!(
+            sandbox_lists(&state),
+            before,
+            "no list after the index is warm"
+        );
+        // The label is gone from the object and the index has not heard yet: not an answer.
+        state.lock().unwrap().sandboxes[0]["metadata"]["labels"]
+            .as_object_mut()
+            .unwrap()
+            .remove(NODE_LABEL);
+        assert!(matches!(
+            store.get_claim_by_node(node).await,
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    /// Without a ready index the lookup lists, as before there was one.
+    #[tokio::test]
+    async fn without_a_ready_node_index_a_nodes_lookup_lists() {
+        let (state, _) = fake::seed(false);
+        let store =
+            fake::store(&state).with_node_index(Arc::new(crate::nodeindex::NodeIndex::new()));
+        let before = sandbox_lists(&state);
+        let _ = store
+            .get_claim_by_node("spiffe://sandbox.test/spire/agent/tpm/ek-1")
+            .await;
+        assert_eq!(sandbox_lists(&state), before + 1);
+    }
+
+    /// ADR-0100 decision 2: a hundred pings in the freshness window cost one list.
+    #[tokio::test]
+    async fn pings_within_the_freshness_window_cost_one_list() {
+        let (state, _) = fake::seed(false);
+        let store = fake::store(&state);
+        let before = sandbox_lists(&state);
+        for _ in 0..100 {
+            store.ping().await.unwrap();
+        }
+        assert_eq!(sandbox_lists(&state), before + 1);
     }
 
     #[tokio::test]

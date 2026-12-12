@@ -42,6 +42,13 @@ is never a label.
 | `mediatore.telemetry.dropped` | counter | `mediatore.telemetry.signal`, `mediatore.telemetry.reason` (`queue_full`, `export_failed`) |
 | `mediatore.lease.held` | gauge, 1 or 0 | none: 1 on the replica holding the watcher's Lease, 0 on every other |
 | `mediatore.lease.renewal.age` | gauge, s | none: how long ago the Lease was last renewed, as this replica last read it (each third of `watcher.lease_duration_secs`); it keeps growing while the reads fail |
+| `mediatore.posture` | gauge, value 1, one point per control | `mediatore.posture.control` (`policy_egress`, `policy_audiences`, `policy_follow`, `policy_signatures`, `traps`, `traps_body`, `key_exchange`, `gateway_compartment`, `group_gate`, `peer_identity`), `mediatore.posture.mode` (`off`, `shadow`, `enforce`, `hybrid`) |
+
+The posture gauge answers "is any control still in shadow, or off?" from the metrics: a query for
+`mediatore.posture{mediatore.posture.mode=~"off|shadow"}` lists the controls each broker runs
+turned off or recording only (`hybrid` is the post-quantum mode of `policy_signatures` and
+`key_exchange`, not a weakening). It is the configuration the broker started with, the same pairs as its `posture at
+start` log line ([more details here](../adr/0100-bounds-on-what-one-caller-can-make-the-broker-do.md)).
 
 ## What is never exported
 

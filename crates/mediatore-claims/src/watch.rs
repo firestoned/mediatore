@@ -46,7 +46,7 @@ use crate::sandbox::{
     AgentSandbox, AgentSandboxStatus, FINALIZER, KubeSandboxes, SandboxAdmissionError,
 };
 use crate::shadow::Audience;
-use crate::{Action as Intent, Reconciler, next_action};
+use crate::{Action as Intent, Reconciler, Release, next_action};
 
 /// Label mediatore puts on every object it creates; the watcher looks at nothing else.
 pub const MANAGED_BY_SELECTOR: &str = "app.kubernetes.io/managed-by=mediatore";
@@ -136,6 +136,12 @@ pub struct WatcherConfig {
     /// `tripwires.quarantine` (ADR-0079): how long a VM that contained its own trip is held
     /// for the operator before its claim is deleted, and how many at once. Off by default.
     pub quarantine: QuarantineConfig,
+    /// `sandboxes.max_live_per_subject` and the namespaces' values (ADR-0100): a sandbox whose
+    /// subject holds this many live sandboxes already is failed before its claim.
+    pub subject_caps: crate::limits::SubjectCaps,
+    /// `sandboxes.pending_timeout_secs` and the pools' values (ADR-0100): a claim `Pending`
+    /// this long after its creation is released and its sandbox failed.
+    pub pending: crate::limits::PendingTimeouts,
 }
 
 /// The hold of ADR-0079 as the reconciler takes it.
@@ -342,6 +348,8 @@ impl Default for WatcherConfig {
             x509pop_pools: std::collections::BTreeSet::new(),
             provider_namespace: None,
             quarantine: QuarantineConfig::default(),
+            subject_caps: crate::limits::SubjectCaps::default(),
+            pending: crate::limits::PendingTimeouts::default(),
         }
     }
 }
@@ -733,6 +741,9 @@ pub struct Watcher {
     /// status write of a new hold are one step, so two trips reconciled at once cannot both
     /// take the last place.
     pub(crate) quarantine_lock: tokio::sync::Mutex<()>,
+    /// The sandbox controller's cache, once it runs (ADR-0100): what the per-subject cap counts
+    /// from, without a list per new sandbox. Until it has listed once, the cap lists.
+    pub(crate) seen: std::sync::OnceLock<Store<AgentSandbox>>,
 }
 
 impl Watcher {
@@ -747,6 +758,7 @@ impl Watcher {
             declared: Mutex::new(HashSet::new()),
             withheld: Mutex::new(HashSet::new()),
             quarantine_lock: tokio::sync::Mutex::new(()),
+            seen: std::sync::OnceLock::new(),
         }
     }
 
@@ -796,7 +808,9 @@ impl Watcher {
                 Ok(Action::await_change())
             }
             Intent::Release => {
-                self.reconciler.release(uid).await?;
+                self.reconciler
+                    .release(uid, Release::new("claim_ended", "watcher"))
+                    .await?;
                 self.forget(uid);
                 Ok(Action::await_change())
             }
@@ -1103,7 +1117,9 @@ impl Watcher {
         let name = claim.name_any();
         let namespace = claim.namespace().unwrap_or_default();
         tracing::warn!(%uid, %name, %namespace, reason, "claim failed: record revoked, claim deleted");
-        self.reconciler.release(uid).await?;
+        self.reconciler
+            .release(uid, Release::new("claim_failed", "watcher"))
+            .await?;
         self.claims.delete_claim(&namespace, &name).await?;
         self.forget(uid);
         Ok(Action::await_change())
@@ -1342,7 +1358,11 @@ impl Watcher {
                     continue;
                 }
             };
-            match self.reconciler.release(rec.uid).await {
+            match self
+                .reconciler
+                .release(rec.uid, Release::new("node_banned", "watcher"))
+                .await
+            {
                 Ok(()) => {
                     tracing::warn!(node_key = %n.ek_hash, agent_id = %n.node_id, claim_uid = %rec.uid, "node banned: the claim bound to it is released");
                     released += 1;
@@ -1474,7 +1494,9 @@ impl Watcher {
             let bound = rec.entry_id.is_some() && rec.revoked_at.is_none();
             if bound && !existing.contains(&rec.uid) {
                 tracing::warn!(uid = %rec.uid, "claim object gone; releasing its record");
-                self.reconciler.release(rec.uid).await?;
+                self.reconciler
+                    .release(rec.uid, Release::new("claim_gone", "watcher"))
+                    .await?;
                 released += 1;
             }
         }
@@ -1693,7 +1715,7 @@ where
 /// over the watch, the applied objects as the trigger), with the events that carry only a new
 /// trip summary taken out of the trigger (ADR-0069 decision 9). The reflector's store still
 /// holds every object as last seen, so a pass reads the latest whatever triggered it.
-fn sandbox_controller(client: Client) -> Controller<AgentSandbox> {
+fn sandbox_controller(client: Client) -> (Controller<AgentSandbox>, Store<AgentSandbox>) {
     let writer = reflector::store::Writer::<AgentSandbox>::default();
     let held = writer.as_reader();
     let objects = reflector(
@@ -1701,7 +1723,13 @@ fn sandbox_controller(client: Client) -> Controller<AgentSandbox> {
         watcher(Api::<AgentSandbox>::all(client), watcher::Config::default()),
     )
     .applied_objects();
-    Controller::for_stream(without_tripwire_only_events(objects, held.clone()), held)
+    (
+        Controller::for_stream(
+            without_tripwire_only_events(objects, held.clone()),
+            held.clone(),
+        ),
+        held,
+    )
 }
 
 /// After each resync: the nodes of VMs that are gone, then their node entries (ADR-0039,
@@ -1737,7 +1765,10 @@ async fn release_banned_every(watcher: &Watcher) {
 /// the first one ends (they do not end on their own). Run this on the Lease holder only.
 pub async fn run(client: Client, watcher: Arc<Watcher>) -> anyhow::Result<()> {
     let requeue = watcher.config().requeue;
-    let sandboxes = sandbox_controller(client.clone())
+    let (sandboxes, seen) = sandbox_controller(client.clone());
+    // The per-subject cap counts from the controller's own cache (ADR-0100).
+    let _ = watcher.seen.set(seen);
+    let sandboxes = sandboxes
         // A change to the owned claim (banlieue's status writes, its deletion) reconciles the
         // sandbox that owns it.
         .owns(

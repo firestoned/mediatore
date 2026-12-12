@@ -16,7 +16,7 @@ use opentelemetry::{Context, KeyValue};
 use uuid::Uuid;
 
 use crate::Inner;
-use crate::schema::{self, Api, Attr, Key, Method, status_class};
+use crate::schema::{self, Api, Attr, Key, Method, PostureControl, PostureMode, status_class};
 
 /// Seconds, OpenTelemetry's HTTP semantic conventions' boundaries.
 const REQUEST_BOUNDS: [f64; 14] = [
@@ -83,7 +83,7 @@ impl Instruments {
 /// Every instrument and the sizes of its label domains, the route's being the routers' list,
 /// given by the caller. The product is the instrument's series count; it is known before the
 /// process starts (I-14).
-pub const SERIES: [(&str, &[usize]); 9] = [
+pub const SERIES: [(&str, &[usize]); 10] = [
     // api, method, route (given), status class
     (
         "http.server.request.duration",
@@ -109,6 +109,11 @@ pub const SERIES: [(&str, &[usize]); 9] = [
     // no label (ADR-0099 decision 3)
     ("mediatore.lease.held", &[]),
     ("mediatore.lease.renewal.age", &[]),
+    // control, mode (ADR-0100, amending ADR-0086)
+    (
+        "mediatore.posture",
+        &[PostureControl::ALL.len(), PostureMode::ALL.len()],
+    ),
 ];
 
 /// The series count of every instrument, with `routes` route templates (one more for the
@@ -164,6 +169,39 @@ impl crate::Telemetry {
                 _age: age,
             });
         }
+    }
+}
+
+// ---------- posture ----------
+
+impl crate::Telemetry {
+    /// The `mediatore.posture` gauge (ADR-0100, amending ADR-0086): one point of value 1 per
+    /// control in `posture`, labelled by the control and its mode, read at every collection.
+    /// The posture is the configuration's, fixed for the life of the process. Disabled, it
+    /// registers nothing.
+    pub fn posture(&self, posture: &[(PostureControl, PostureMode)]) {
+        let Some(inner) = self.inner() else { return };
+        let points: Vec<[KeyValue; 2]> = posture
+            .iter()
+            .map(|(c, m)| {
+                [
+                    Attr::enumerated(Key::PostureControl, c.as_str()).into_key_value(),
+                    Attr::enumerated(Key::PostureMode, m.as_str()).into_key_value(),
+                ]
+            })
+            .collect();
+        let _gauge = inner
+            .meter
+            .u64_observable_gauge("mediatore.posture")
+            .with_description(
+                "The mode each control runs in, from the configuration (ADR-0100); value 1",
+            )
+            .with_callback(move |o| {
+                for labels in &points {
+                    o.observe(1, labels);
+                }
+            })
+            .build();
     }
 }
 

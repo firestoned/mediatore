@@ -205,6 +205,7 @@ fn keyed_secrets() -> std::collections::BTreeMap<String, mediatore_api::Audience
     .collect()
 }
 
+#[allow(clippy::too_many_lines)] // every field of the state, one a line
 fn state(
     idp: &FakeIdp,
     upstream: &TlsUpstream,
@@ -223,6 +224,7 @@ fn state(
         logs: None,
         log_limiter: Limiter::per_second(2),
         log_wakes: mediatore_api::LogWakes::default(),
+        load: mediatore_api::Load::default(),
         scopes: std::collections::BTreeMap::new(),
         store: MemoryStore::shared(),
         spire: Arc::new(mediatore_spire::MemoryEntries::default()),

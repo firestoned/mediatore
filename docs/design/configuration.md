@@ -22,7 +22,7 @@ Every value in the example is a placeholder.
 | `sts` | `issuer`, `kid`, `signing_key_file` | the token service |
 | `registries[]` | `host`, `username`, `password_file`, `reach` (`segment` or `relay`) | the pull ([The guest](guest.md)) |
 | `gateways`, `gateway_inject_port` | each gateway's sandbox address and data-plane port; the inject listener's own port | [The gateway](gateway.md), [Broker API](broker-api.md) |
-| `sandboxes` | `namespace`: where `POST /v1/claims` creates `AgentSandbox` resources; or `namespaces`: a map from a namespace to the groups whose members may claim there, and the issuers those groups are read from (the two are exclusive); `max_ttl_seconds`: the longest lifetime a claim may ask for (default `86400`, one day; positive); `declarative_issuers`: the issuers an `AgentSandbox` created through the Kubernetes API may name (default the one issuer, or none with two or more) | [Claims and reconcilers](claims-and-reconcilers.md) |
+| `sandboxes` | `namespace`: where `POST /v1/claims` creates `AgentSandbox` resources; or `namespaces`: a map from a namespace to the groups whose members may claim there, and the issuers those groups are read from (the two are exclusive); `max_ttl_seconds`: the longest lifetime a claim may ask for (default `86400`, one day; positive); `declarative_issuers`: the issuers an `AgentSandbox` created through the Kubernetes API may name (default the one issuer, or none with two or more); `max_live_per_subject`: the live sandboxes one subject may hold (default `10`; a `namespaces` entry may set its own, and `max_live_per_service_account` for a `ServiceAccount` subject); `pending_timeout_secs`: how long a claim may stay `Pending` (default `600`), and `pools`, a map from `<namespace>/<pool>` to a pool's own `pending_timeout_secs` | [Claims and reconcilers](claims-and-reconcilers.md) |
 | `watcher` | `resync_secs`, `resolve_timeout_secs`, `lease_duration_secs`; `x509pop_pools`: the pools, each as `<namespace>/<pool>`, whose machines attest with `x509pop` and never with a TPM (empty by default, every machine is `tpm`; an entry of another shape, or one listed twice, is a start error); `provider_namespace`: where a machine's `Provider` is read when the machine's own namespace holds none (decision 10; unset by default, read only for the machines of `x509pop_pools`). With `x509pop_pools` set, the Providers of every namespace are listed once per pass, two of them asserting different host CAs under one common name give neither's machines an entry, and every `Bound` claim is resolved through the machine its `status.virtualMachineRef` names; with it empty no machine and no Provider is read for a claim. The files of the SPIRE server's host CA bundle are checked with `mediatore x509pop-bundle check <file>...`, a subcommand of the same binary that needs no configuration | [Claims and reconcilers](claims-and-reconcilers.md), [the deploying guide](../guides/deploying.md#pools-whose-guests-have-no-vtpm-x509pop) |
 | `store` | `retention_secs` (at 900 or less the `no_record` tripwire class is not judged), `node_grace_secs`, `sealing` (`key_file` or `transit`; `transit.key_exchange`, as below) | [The store and the sealing](store-and-sealing.md) |
 | `token` | `rate_per_minute`: the per-claim limit on `POST /v1/token` | [Broker API](broker-api.md) |
@@ -155,6 +155,32 @@ sandboxes:
   number of seconds is a start error. The default is the gateways' `TUNNEL_MAX_SECS` default, and the two are raised
   together. It is read when a claim is created: lowering it leaves the claims already bound to run to their TTL
   (more details [here](../adr/0008-agentsandbox-crd-owned-by-mediatore.md)).
+- `sandboxes.max_live_per_subject` (default `10`) bounds the sandboxes one issuer-qualified subject holds at once,
+  `Pending` and `Bound`, counted in every namespace, through either front door. `POST /v1/claims` past it answers
+  `429 too_many_sandboxes` and creates nothing; a sandbox created through the Kubernetes API past it is `Failed` with
+  `too_many_sandboxes` before any claim exists. An entry of
+  `sandboxes.namespaces` may set `max_live_per_subject` for that namespace and `max_live_per_service_account` for a
+  subject that is a Kubernetes `ServiceAccount` (`system:serviceaccount:<namespace>:<name>`), such as a CI identity
+  creating sandboxes for a team; the value of the namespace the sandbox is created in applies. Zero is a start error.
+  It is a soft cap: sandboxes of one subject reconciled at the same moment can overshoot it by about one each
+  (more details [here](../adr/0100-bounds-on-what-one-caller-can-make-the-broker-do.md)).
+- `sandboxes.pending_timeout_secs` (default `600`) is how long a claim may stay `Pending`, counted from its creation,
+  and never longer than the claim's own `ttlSeconds`: a claim of five minutes waits five minutes at most. Past it the broker releases the claim and sets the sandbox `Failed` with `PendingTimeout:` and banlieue's last
+  reason. `sandboxes.pools` gives a pool its own value, keyed `<namespace>/<pool>`: `60` suits a pool that boots in a
+  second, a pool that clones a VM in minutes needs more. A claim that selects its pool by label takes the default
+  until a pool is chosen. Every value must be positive and below `sandboxes.max_ttl_seconds`, or the broker does not
+  start.
+
+  ```yaml
+  sandboxes:
+    pending_timeout_secs: 600
+    pools:
+      team-a/firecracker: { pending_timeout_secs: 60 }
+    namespaces:
+      ci:
+        groups: [CI_RUNNERS]
+        max_live_per_service_account: 200
+  ```
 
 ## The TLS key exchange of an outbound endpoint
 
