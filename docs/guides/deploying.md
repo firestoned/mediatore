@@ -421,6 +421,45 @@ released on its account. The check is asked again before each declaration, so bi
 resumes as soon as the policy answers. A replica that does not hold the Lease runs the
 check at its start only.
 
+The two policies on `AgentSandbox` are proven the same way, at every start and at each resync
+(more details [here](../adr/0095-admission-holds-what-the-broker-reads-back-from-a-sandbox-and-its-entries.md)):
+a dry-run create of a sandbox carrying a forged `mediatore.io/front-door`, which the subject
+policy must refuse, and one carrying `mediatore.io/selfcheck`, which the status policy must
+refuse. Apply both files from the release before the broker that expects them. A start error
+saying `the status admission policy is not in force` or `does not reserve the annotation
+mediatore.io/front-door` names the file to apply; at a resync the same failure is logged as
+`the sandbox admission self-check failed at resync`.
+
+The subject policy reserves to the broker its finalizer `mediatore.io/sandbox` and the labels
+`mediatore.io/claim-uid` and `mediatore.io/node`: nobody else, an administrator included, may
+add, change or remove them. To clear the finalizer of a sandbox whose broker will not come
+back, delete the binding `mediatore-agentsandbox-subject` for the time it takes and apply it
+again; the API server's audit log records both.
+
+The broker's two ConfigMaps, `mediatore-agentsandbox-subject-policy` and `mediatore-config`,
+are the platform team's, kept in git and applied by Flux alone (more details
+[here](../adr/0095-admission-holds-what-the-broker-reads-back-from-a-sandbox-and-its-entries.md),
+decision 5). The policy `mediatore-configmap-guard` refuses a create, change or delete of either
+from anyone but the usernames in the key `configWriters` of
+`mediatore-agentsandbox-subject-policy`; left empty, that is Flux's reconciler,
+`system:serviceaccount:flux-system:kustomize-controller`. The broker, a namespace admin and a
+cluster administrator are refused alike: change the file in the repository and let Flux apply
+it. Where something else applies the base (a hand `kubectl apply`, another reconciler), put its
+username in `configWriters` in the same apply that first installs the guard, or the next apply
+of either ConfigMap is refused. The list is read from the stored ConfigMap, so moving to another
+reconciler is one commit applied by the old one. To edit either by hand when Flux is gone,
+delete the binding `mediatore-configmap-guard`, make the change, and apply the binding again.
+
+To hold the broker's entries to one SPIRE controller manager, set the key `className` of
+`mediatore-agentsandbox-subject-policy` to that manager's class, the same value as the broker's
+`spire.entries.class_name` (more details
+[here](../adr/0095-admission-holds-what-the-broker-reads-back-from-a-sandbox-and-its-entries.md),
+decision 6). The entries policy then refuses any entry it claims whose `spec.className` is
+another, the broker's included. The base ships the key blank, which pins nothing. Set it in the
+same commit that sets `class_name`, or change both together: with the two apart, every bind
+fails with `className is <class>, and the key className ... pins every broker entry to
+<class>` in the broker's log, and the start self-check does not catch it.
+
 ## 5. Log in and request a sandbox
 
 ```sh

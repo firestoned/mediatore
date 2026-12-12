@@ -50,6 +50,10 @@ pub(crate) struct FakeClaims {
     provider_reads: Mutex<usize>,
     /// How many times one machine was fetched.
     machine_reads: Mutex<usize>,
+    /// How many times the sandbox admission self-checks were asked for.
+    admission_checks: Mutex<usize>,
+    /// Make those self-checks fail, as a cluster without the status policy does.
+    fail_admission: Mutex<bool>,
 }
 
 fn key(namespace: &str, name: &str) -> Key {
@@ -57,6 +61,16 @@ fn key(namespace: &str, name: &str) -> Key {
 }
 
 impl FakeClaims {
+    /// How many times the sandbox admission self-checks were asked for.
+    pub(crate) fn admission_checks(&self) -> usize {
+        *self.admission_checks.lock().unwrap()
+    }
+
+    /// Make the sandbox admission self-checks fail from now on.
+    pub(crate) fn fail_admission_checks(&self) {
+        *self.fail_admission.lock().unwrap() = true;
+    }
+
     pub(crate) fn sandbox(&self, namespace: &str, name: &str) -> Option<AgentSandbox> {
         self.sandboxes
             .lock()
@@ -331,6 +345,16 @@ impl ClaimsApi for FakeClaims {
             return Err(WatchError::Api("the API server is unreachable".into()));
         }
         Ok(self.sandboxes.lock().unwrap().values().cloned().collect())
+    }
+
+    async fn prove_sandbox_admission(&self) -> Result<(), crate::sandbox::SandboxAdmissionError> {
+        *self.admission_checks.lock().unwrap() += 1;
+        if *self.fail_admission.lock().unwrap() {
+            return Err(
+                crate::sandbox::StatusCheckError::Admitted("mediatore-selfcheck-0".into()).into(),
+            );
+        }
+        Ok(())
     }
 }
 

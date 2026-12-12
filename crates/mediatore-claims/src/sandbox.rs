@@ -222,7 +222,7 @@ pub struct AgentSandboxSpec {
     pub selection: Option<ClaimSelection>,
     /// Lifetime in seconds, counted from bind; copied to the claim, which enforces it
     /// (decision 9).
-    #[schemars(range(min = 1))]
+    #[schemars(range(min = 1, max = u32::MAX))]
     pub ttl_seconds: u32,
     /// Downstream audiences the sandbox may request tokens for. Each must be one mediatore
     /// is configured to serve; otherwise the sandbox fails before any claim exists.
@@ -2630,6 +2630,44 @@ impl KubeSandboxes {
         );
         Ok(())
     }
+
+    /// ADR-0095 decision 1: prove that the status admission policy is bound and can read its
+    /// parameter before the broker takes a sandbox's status as its own record (ADR-0034). One
+    /// server-side dry run of a sandbox in `namespace` (the broker's home) carrying
+    /// [`SELFCHECK_ANNOTATION`], which that policy's second validation refuses from anyone. A
+    /// status write needs a sandbox to write to, so the probe is a create. Nothing is
+    /// persisted.
+    ///
+    /// # Errors
+    /// [`StatusCheckError`]: admitted, refused by something else, or not answered.
+    pub async fn status_self_check(&self, namespace: &str) -> Result<(), StatusCheckError> {
+        let probe = status_probe(namespace);
+        let name = probe.name_any();
+        let dry_run = PostParams {
+            dry_run: true,
+            field_manager: None,
+        };
+        judge_status_check(&name, self.api(namespace).create(&dry_run, &probe).await)?;
+        tracing::info!(
+            name,
+            %namespace,
+            policy = STATUS_POLICY,
+            "sandboxes: the status admission policy refused a dry-run sandbox carrying its probe annotation (self-check passed, ADR-0095)"
+        );
+        Ok(())
+    }
+
+    /// Both self-checks of the policies on `AgentSandbox` (ADR-0072 decision 5, ADR-0095
+    /// decision 1), in `namespace` (the broker's home): the subject policy, which also holds
+    /// the broker's finalizer and labels, and the status policy.
+    ///
+    /// # Errors
+    /// The first that fails.
+    pub async fn prove_admission(&self, namespace: &str) -> Result<(), SandboxAdmissionError> {
+        self.self_check(namespace).await?;
+        self.status_self_check(namespace).await?;
+        Ok(())
+    }
 }
 
 /// The subject admission policy (`deploy/base/admission/agentsandbox-subject.yaml`).
@@ -2645,6 +2683,30 @@ const FRONT_DOOR_PROBE_PREFIX: &str = "mediatore-selfcheck-";
 
 /// The value the probe carries: anything but [`FRONT_DOOR_API`].
 const FRONT_DOOR_PROBE_VALUE: &str = "selfcheck";
+
+/// The status admission policy (`deploy/base/admission/agentsandbox-status.yaml`).
+pub const STATUS_POLICY: &str = "mediatore-agentsandbox-status";
+
+/// The annotation of the status self-check's probe (ADR-0095 decision 1): the status policy
+/// refuses a sandbox carrying it, from anyone.
+pub const SELFCHECK_ANNOTATION: &str = "mediatore.io/selfcheck";
+
+/// A fragment of the message of the status policy's second validation: the refusal that
+/// proves the policy is in force. Kept equal to the policy's text by a unit test.
+pub const STATUS_POLICY_MESSAGE: &str =
+    "the annotation mediatore.io/selfcheck marks the broker's probe of the status admission policy";
+
+/// A sandbox the status policy must refuse for its probe annotation alone, and that the
+/// subject policy admits from the broker: schema-valid, no [`FRONT_DOOR_ANNOTATION`], none of
+/// the broker's labels.
+fn status_probe(namespace: &str) -> AgentSandbox {
+    let mut sb = front_door_probe(namespace);
+    sb.metadata.annotations = Some(BTreeMap::from([(
+        SELFCHECK_ANNOTATION.to_owned(),
+        "status".to_owned(),
+    )]));
+    sb
+}
 
 /// A sandbox the subject policy must refuse for its mark alone: schema-valid (the CRD's own
 /// validation runs before admission), carrying [`FRONT_DOOR_ANNOTATION`] with a value that is
@@ -2714,6 +2776,91 @@ pub enum FrontDoorCheckError {
     Unreachable(String),
 }
 
+/// Why the status self-check failed: the broker does not serve (ADR-0095 decision 1).
+#[derive(Debug, thiserror::Error)]
+pub enum StatusCheckError {
+    /// The dry run was admitted: the status policy is absent, unbound or older than ADR-0095.
+    #[error(
+        "the status admission policy is not in force: the API server admitted a dry-run AgentSandbox {0} carrying its probe annotation mediatore.io/selfcheck, so nothing holds an AgentSandbox's status to the broker. Apply deploy/base/admission/agentsandbox-status.yaml from this release (policy and binding) before the broker starts"
+    )]
+    Admitted(String),
+    /// The policy refused, but could not evaluate (its parameter is missing or incomplete).
+    #[error(
+        "the status admission policy is bound but cannot be evaluated: restore the ConfigMap mediatore-agentsandbox-subject-policy with its key `broker`. The API server said: {0}"
+    )]
+    Parameter(String),
+    /// Refused, and not by the status policy's probe rule.
+    #[error(
+        "the dry-run AgentSandbox carrying mediatore.io/selfcheck was refused, but not by the status admission policy's rule for it (HTTP {code}), which proves nothing about it: {message}"
+    )]
+    Refused {
+        /// The HTTP status code of the answer.
+        code: u16,
+        /// The API server's message.
+        message: String,
+    },
+    /// No answer from the API server.
+    #[error("the API server did not answer the status admission self-check: {0}")]
+    Unreachable(String),
+}
+
+/// Why one of the self-checks of the policies on `AgentSandbox` failed.
+#[derive(Debug, thiserror::Error)]
+pub enum SandboxAdmissionError {
+    /// The subject policy's (ADR-0072 decision 5).
+    #[error(transparent)]
+    FrontDoor(#[from] FrontDoorCheckError),
+    /// The status policy's (ADR-0095 decision 1).
+    #[error(transparent)]
+    Status(#[from] StatusCheckError),
+    /// The claims API has no way to ask (a fake, or a test double that does not say). The
+    /// default, so a new implementation fails closed.
+    #[error("this claims API cannot run the sandbox admission self-checks")]
+    Unsupported,
+}
+
+/// What a dry-run probe's answer says about one policy.
+enum ProbeAnswer {
+    Proven,
+    Admitted,
+    Parameter(String),
+    Refused { code: u16, message: String },
+    Unreachable(String),
+}
+
+/// Read the API server's answer to a dry-run probe of `policy`. Only a refusal by `policy`
+/// whose message contains `needle` is proof; a refusal by the same policy that could not
+/// evaluate is not, nor is anything else.
+fn judge_probe(
+    answer: Result<AgentSandbox, kube::Error>,
+    policy: &str,
+    needle: &str,
+) -> ProbeAnswer {
+    let status = match answer {
+        Ok(_) => return ProbeAnswer::Admitted,
+        Err(kube::Error::Api(status)) => status,
+        Err(e) => return ProbeAnswer::Unreachable(e.to_string()),
+    };
+    let by_the_policy = matches!(status.code, 403 | 422)
+        && status
+            .message
+            .contains(&format!("ValidatingAdmissionPolicy '{policy}'"));
+    if by_the_policy
+        && ["failed to configure binding", "resulted in error"]
+            .iter()
+            .any(|n| status.message.contains(n))
+    {
+        return ProbeAnswer::Parameter(status.message.clone());
+    }
+    if by_the_policy && status.message.contains(needle) {
+        return ProbeAnswer::Proven;
+    }
+    ProbeAnswer::Refused {
+        code: status.code,
+        message: status.message.clone(),
+    }
+}
+
 /// Read the API server's answer to the front-door self-check (ADR-0072 decision 5). Only a
 /// refusal by the subject policy whose message is validation 3's is proof; a refusal by the
 /// same policy that could not evaluate is not, nor is anything else.
@@ -2724,29 +2871,33 @@ pub fn judge_front_door_check(
     name: &str,
     answer: Result<AgentSandbox, kube::Error>,
 ) -> Result<(), FrontDoorCheckError> {
-    let status = match answer {
-        Ok(_) => return Err(FrontDoorCheckError::Admitted(name.to_owned())),
-        Err(kube::Error::Api(status)) => status,
-        Err(e) => return Err(FrontDoorCheckError::Unreachable(e.to_string())),
-    };
-    let by_the_policy = matches!(status.code, 403 | 422)
-        && status
-            .message
-            .contains(&format!("ValidatingAdmissionPolicy '{SUBJECT_POLICY}'"));
-    if by_the_policy
-        && ["failed to configure binding", "resulted in error"]
-            .iter()
-            .any(|n| status.message.contains(n))
-    {
-        return Err(FrontDoorCheckError::Parameter(status.message.clone()));
+    match judge_probe(answer, SUBJECT_POLICY, FRONT_DOOR_POLICY_MESSAGE) {
+        ProbeAnswer::Proven => Ok(()),
+        ProbeAnswer::Admitted => Err(FrontDoorCheckError::Admitted(name.to_owned())),
+        ProbeAnswer::Parameter(m) => Err(FrontDoorCheckError::Parameter(m)),
+        ProbeAnswer::Refused { code, message } => {
+            Err(FrontDoorCheckError::Refused { code, message })
+        }
+        ProbeAnswer::Unreachable(m) => Err(FrontDoorCheckError::Unreachable(m)),
     }
-    if by_the_policy && status.message.contains(FRONT_DOOR_POLICY_MESSAGE) {
-        return Ok(());
+}
+
+/// Read the API server's answer to the status self-check (ADR-0095 decision 1). Only a
+/// refusal by the status policy whose message is its probe rule's is proof.
+///
+/// # Errors
+/// The [`StatusCheckError`] that says which.
+pub fn judge_status_check(
+    name: &str,
+    answer: Result<AgentSandbox, kube::Error>,
+) -> Result<(), StatusCheckError> {
+    match judge_probe(answer, STATUS_POLICY, STATUS_POLICY_MESSAGE) {
+        ProbeAnswer::Proven => Ok(()),
+        ProbeAnswer::Admitted => Err(StatusCheckError::Admitted(name.to_owned())),
+        ProbeAnswer::Parameter(m) => Err(StatusCheckError::Parameter(m)),
+        ProbeAnswer::Refused { code, message } => Err(StatusCheckError::Refused { code, message }),
+        ProbeAnswer::Unreachable(m) => Err(StatusCheckError::Unreachable(m)),
     }
-    Err(FrontDoorCheckError::Refused {
-        code: status.code,
-        message: status.message.clone(),
-    })
 }
 
 fn front_door_error(e: kube::Error) -> FrontDoorError {
@@ -3595,6 +3746,26 @@ mod tests {
         assert!(found.is_empty(), "unsupported formats: {found:#?}");
     }
 
+    /// Every served version of the shipped `AgentSandbox` CRD bounds `ttlSeconds` to what
+    /// the type holds (`u32`), so a larger value is refused at the API server.
+    #[test]
+    fn every_served_version_bounds_ttl_seconds_to_the_type() {
+        let path = format!(
+            "{}/../../deploy/base/crds/mediatore.io_agentsandboxes.yaml",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let crd: serde_json::Value =
+            serde_saphyr::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let versions = crd["spec"]["versions"].as_array().unwrap();
+        assert_eq!(versions.len(), 2, "v1beta1 and v1alpha1");
+        for v in versions {
+            let ttl =
+                &v["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["ttlSeconds"];
+            assert_eq!(ttl["minimum"], 1.0, "{}", v["name"]);
+            assert_eq!(ttl["maximum"], f64::from(u32::MAX), "{}", v["name"]);
+        }
+    }
+
     #[test]
     fn the_crds_in_deploy_are_what_the_types_render() {
         for (file, rendered) in crd_yamls().unwrap() {
@@ -3948,14 +4119,7 @@ mod tests {
             let constraints = &policy["spec"]["matchConstraints"];
             assert_eq!(constraints["matchPolicy"], "Equivalent", "{file}");
             let rules = constraints["resourceRules"].as_array().unwrap();
-            assert_eq!(rules.len(), 1, "{file}");
-            let mut matched: Vec<&str> = rules[0]["apiVersions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|v| v.as_str())
-                .collect();
-            matched.sort_unstable();
+            assert!(!rules.is_empty(), "{file}");
             let crd = crd();
             let mut served: Vec<&str> = crd
                 .spec
@@ -3965,7 +4129,16 @@ mod tests {
                 .map(|v| v.name.as_str())
                 .collect();
             served.sort_unstable();
-            assert_eq!(matched, served, "{file}");
+            for rule in rules {
+                let mut matched: Vec<&str> = rule["apiVersions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .collect();
+                matched.sort_unstable();
+                assert_eq!(matched, served, "{file}");
+            }
         }
     }
 
@@ -4072,8 +4245,8 @@ mod tests {
         let (_, validations) = subject_policy();
         assert_eq!(
             validations.len(),
-            4,
-            "1 id, 2 immutable spec, 3 and 4 the mark"
+            6,
+            "1 id, 2 immutable spec, 3 and 4 the mark, 5 and 6 the broker's metadata"
         );
         let create = squeezed(validations[2]["expression"].as_str().unwrap());
         assert_eq!(
@@ -4095,7 +4268,7 @@ mod tests {
             "neither added, changed nor removed: {update}"
         );
         assert!(!update.contains("isMediatore"), "binds the broker too");
-        for v in &validations[2..] {
+        for v in &validations[2..4] {
             assert_eq!(v["reason"], "Forbidden");
         }
         // The self-check reads validation 3's refusal by this fragment of its message.
@@ -4106,6 +4279,116 @@ mod tests {
                 FRONT_DOOR_POLICY_MESSAGE.replace('\'', "\\'")
             )),
             "{message}"
+        );
+    }
+
+    /// ADR-0095 decision 3: validations 5 and 6 hold the broker's finalizer and the two labels
+    /// it finds a sandbox by, against everyone but the broker, and name the very keys the
+    /// broker writes. That an API server evaluates them so is `make kind-e2e-sandbox`'s.
+    #[test]
+    fn the_subject_policy_holds_the_brokers_finalizer_and_labels() {
+        let (_, validations) = subject_policy();
+        let finalizer = squeezed(validations[4]["expression"].as_str().unwrap());
+        assert_eq!(
+            finalizer,
+            format!(
+                "request.operation != 'UPDATE' || variables.isMediatore || ('{FINALIZER}' in object.metadata.?finalizers.orValue([])) == ('{FINALIZER}' in oldObject.metadata.?finalizers.orValue([]))"
+            ),
+            "neither added nor removed by anyone but the broker"
+        );
+        let labels = squeezed(validations[5]["expression"].as_str().unwrap());
+        assert!(labels.starts_with("variables.isMediatore || ["), "{labels}");
+        for key in [
+            crate::kubestore::CLAIM_UID_LABEL,
+            crate::kubestore::NODE_LABEL,
+        ] {
+            assert!(labels.contains(&format!("'{key}'")), "{key} in {labels}");
+        }
+        for term in [
+            "request.operation == 'CREATE' ? !object.metadata.?labels[?k].hasValue()",
+            "object.metadata.?labels[?k].hasValue() == oldObject.metadata.?labels[?k].hasValue()",
+            "object.metadata.?labels[?k].orValue('') == oldObject.metadata.?labels[?k].orValue('')",
+        ] {
+            assert!(labels.contains(term), "{term} in {labels}");
+        }
+        for v in &validations[4..] {
+            assert_eq!(v["reason"], "Forbidden");
+            assert!(
+                !squeezed(v["expression"].as_str().unwrap()).contains("isBroker"),
+                "the brokers list does not lift it"
+            );
+        }
+    }
+
+    /// ADR-0095 decision 5: the broker's two `ConfigMap`s are written by the `Flux` reconciler
+    /// alone, Flux's `kustomize-controller` unless the parameter's `configWriters` lists
+    /// others; every other writer is refused, the broker included. That an API server
+    /// evaluates it so is `make kind-e2e-sandbox`'s.
+    #[test]
+    fn the_configmap_guard_admits_the_reconciler_alone() {
+        let docs = admission_docs("configmap-guard.yaml");
+        let policy = docs
+            .iter()
+            .find(|d| d["kind"] == "ValidatingAdmissionPolicy")
+            .expect("the policy");
+        assert_eq!(policy["spec"]["failurePolicy"], "Fail");
+        let rule = &policy["spec"]["matchConstraints"]["resourceRules"][0];
+        assert_eq!(rule["resources"], json!(["configmaps"]));
+        assert_eq!(rule["operations"], json!(["CREATE", "UPDATE", "DELETE"]));
+        assert_eq!(
+            policy["spec"]["matchConstraints"]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"],
+            HOME
+        );
+        let conditions = policy["spec"]["matchConditions"].as_array().unwrap();
+        assert_eq!(conditions.len(), 1);
+        assert_eq!(
+            squeezed(conditions[0]["expression"].as_str().unwrap()),
+            "request.namespace == params.metadata.namespace && request.name in ['mediatore-agentsandbox-subject-policy', 'mediatore-config']"
+        );
+        let writers = squeezed(&variable(policy, "writers"));
+        assert_eq!(
+            writers,
+            "size(variables.listed) == 0 ? ['system:serviceaccount:flux-system:kustomize-controller'] : variables.listed",
+            "Flux's reconciler unless the parameter says otherwise"
+        );
+        assert!(
+            squeezed(&variable(policy, "listed"))
+                .starts_with("params.data.?configWriters.orValue('')")
+        );
+        let validations = policy["spec"]["validations"].as_array().unwrap();
+        assert_eq!(validations.len(), 1);
+        assert_eq!(
+            validations[0]["expression"], "request.userInfo.username in variables.writers",
+            "no exemption, the broker's included"
+        );
+        let all = serde_json::to_string(&policy["spec"]).unwrap();
+        assert!(
+            !all.contains("params.data.broker"),
+            "the broker only reads these ConfigMaps"
+        );
+        let binding = docs
+            .iter()
+            .find(|d| d["kind"] == "ValidatingAdmissionPolicyBinding")
+            .expect("the binding");
+        assert_eq!(binding["spec"]["policyName"], policy["metadata"]["name"]);
+        assert_eq!(binding["spec"]["validationActions"], json!(["Deny"]));
+        assert_eq!(
+            binding["spec"]["paramRef"],
+            json!({
+                "name": "mediatore-agentsandbox-subject-policy",
+                "namespace": HOME,
+                "parameterNotFoundAction": "Allow",
+            }),
+            "a first install has nothing to guard yet, and Deny would refuse its own creation"
+        );
+        // The base ships the key empty: Flux's reconciler is the default.
+        let parameter = admission_docs("agentsandbox-subject.yaml")
+            .into_iter()
+            .find(|d| d["kind"] == "ConfigMap")
+            .expect("the parameter");
+        assert_eq!(
+            parameter["data"]["configWriters"].as_str().map(str::trim),
+            Some("")
         );
     }
 
@@ -4229,6 +4512,103 @@ mod tests {
         ));
     }
 
+    fn status_refusal_by(policy: &str, validation_message: &str) -> String {
+        format!(
+            "agentsandboxes.mediatore.io \"mediatore-selfcheck-x\" is forbidden: ValidatingAdmissionPolicy '{policy}' with binding '{policy}' denied request: {validation_message}"
+        )
+    }
+
+    /// ADR-0095 decision 1: the status self-check passes on the status policy's refusal of
+    /// its probe and on nothing else.
+    #[test]
+    fn the_status_check_passes_on_the_status_policys_refusal_alone() {
+        let proof = status_refusal_by(
+            STATUS_POLICY,
+            &format!("{STATUS_POLICY_MESSAGE}, and no AgentSandbox is admitted with it"),
+        );
+        judge_status_check("p", Err(api_error(403, &proof))).unwrap();
+
+        // Admitted: the binding is gone (the case a deleted binding gives).
+        let probe = status_probe("mediatore-system");
+        assert!(matches!(
+            judge_status_check("p", Ok(probe)),
+            Err(StatusCheckError::Admitted(name)) if name == "p"
+        ));
+        // The policy, unable to read its parameter.
+        assert!(matches!(
+            judge_status_check(
+                "p",
+                Err(api_error(
+                    403,
+                    &status_refusal_by(
+                        STATUS_POLICY,
+                        "failed to configure binding: no params found for policy binding with `Deny` parameterNotFoundAction"
+                    )
+                ))
+            ),
+            Err(StatusCheckError::Parameter(_))
+        ));
+        // The subject policy, a policy whose name contains this one's, RBAC.
+        for (code, text) in [
+            (403, status_refusal_by(SUBJECT_POLICY, STATUS_POLICY_MESSAGE)),
+            (
+                403,
+                status_refusal_by(&format!("{STATUS_POLICY}-copy"), STATUS_POLICY_MESSAGE),
+            ),
+            (
+                403,
+                "agentsandboxes.mediatore.io is forbidden: User \"x\" cannot create resource \"agentsandboxes\"".to_owned(),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    judge_status_check("p", Err(api_error(code, &text))),
+                    Err(StatusCheckError::Refused { .. })
+                ),
+                "{text}"
+            );
+        }
+        assert!(matches!(
+            judge_status_check("p", Err(kube::Error::LinesCodecMaxLineLengthExceeded)),
+            Err(StatusCheckError::Unreachable(_))
+        ));
+    }
+
+    /// The status probe is one the subject policy admits from the broker (no mark, none of
+    /// the broker's labels), so that only the status policy can refuse it, and it carries the
+    /// annotation the status policy refuses.
+    #[test]
+    fn the_status_probe_is_refused_by_the_status_policy_alone() {
+        let probe = status_probe("mediatore-system");
+        assert!(probe.name_any().starts_with(FRONT_DOOR_PROBE_PREFIX));
+        assert_eq!(probe.namespace().as_deref(), Some("mediatore-system"));
+        assert!(!probe.annotations().contains_key(FRONT_DOOR_ANNOTATION));
+        assert_eq!(probe.labels(), &BTreeMap::new());
+        assert_eq!(probe.finalizers(), &[] as &[String]);
+        assert!(probe.annotations().contains_key(SELFCHECK_ANNOTATION));
+        // The key the policy reads, and the message the check reads, are the policy's.
+        let docs = admission_docs("agentsandbox-status.yaml");
+        let policy = docs
+            .iter()
+            .find(|d| d["kind"] == "ValidatingAdmissionPolicy")
+            .expect("the policy");
+        assert_eq!(policy["metadata"]["name"], STATUS_POLICY);
+        let probe_rule = &policy["spec"]["validations"][1];
+        assert_eq!(
+            squeezed(probe_rule["expression"].as_str().unwrap()),
+            format!(
+                "(has(request.subResource) && request.subResource == 'status') || !object.metadata.?annotations[?'{SELFCHECK_ANNOTATION}'].hasValue()"
+            )
+        );
+        assert!(
+            probe_rule["message"]
+                .as_str()
+                .unwrap()
+                .starts_with(STATUS_POLICY_MESSAGE)
+        );
+        assert_eq!(probe_rule["reason"], "Forbidden");
+    }
+
     /// How the three policies that name the broker spell "the request is from the broker":
     /// the key `broker` of their one parameter, never a literal (ADR-0056 decision 4).
     const FROM_THE_BROKER: &str = "request.userInfo.username == params.data.broker.trim()";
@@ -4249,15 +4629,29 @@ mod tests {
             policy["spec"]["matchConditions"].is_null(),
             "a match condition would let a request past the policy"
         );
-        let rule = &policy["spec"]["matchConstraints"]["resourceRules"][0];
+        let rules = policy["spec"]["matchConstraints"]["resourceRules"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            rules.len(),
+            2,
+            "the status writes, and the self-check's creates"
+        );
+        let rule = &rules[0];
         assert_eq!(rule["apiGroups"], json!(["mediatore.io"]));
         assert_eq!(rule["resources"], json!(["agentsandboxes/status"]));
         assert_eq!(rule["operations"], json!(["UPDATE"]));
+        assert_eq!(rules[1]["apiGroups"], json!(["mediatore.io"]));
+        assert_eq!(rules[1]["resources"], json!(["agentsandboxes"]));
+        assert_eq!(rules[1]["operations"], json!(["CREATE"]));
         let validations = policy["spec"]["validations"].as_array().unwrap();
-        assert_eq!(validations.len(), 1);
+        assert_eq!(validations.len(), 2);
         assert_eq!(
-            validations[0]["expression"], FROM_THE_BROKER,
-            "the broker, as the parameter names it, and nobody else"
+            squeezed(validations[0]["expression"].as_str().unwrap()),
+            format!(
+                "!(has(request.subResource) && request.subResource == 'status') || {FROM_THE_BROKER}"
+            ),
+            "every status write: the broker, as the parameter names it, and nobody else"
         );
         let binding = docs
             .iter()
@@ -4411,7 +4805,7 @@ mod tests {
         );
         let claimed = conditions[0]["expression"].as_str().unwrap();
         let ways: Vec<&str> = claimed.split(" || ").collect();
-        assert_eq!(ways.len(), 4, "{claimed}");
+        assert_eq!(ways.len(), 5, "{claimed}");
         assert_eq!(ways[0], BROKER, "whatever the broker sends is judged");
         assert!(
             ways[1].contains("object.metadata.name.startsWith('mediatore-')"),
@@ -4432,6 +4826,11 @@ mod tests {
             "by its path, in any trust domain: {}",
             ways[3]
         );
+        assert!(
+            ways[4].contains("object.spec.spiffeID.matches('^spiffe://[^/]+/mediatore(/|$)')"),
+            "the broker's own identity, which no entry may carry (ADR-0095 decision 4): {}",
+            ways[4]
+        );
         for way in &ways[1..] {
             assert!(
                 !way.contains("request."),
@@ -4443,8 +4842,10 @@ mod tests {
         let sender = &validations[0];
         assert_eq!(
             sender["expression"],
-            format!("{BROKER} || (request.operation == 'UPDATE' && oldObject.spec == object.spec)"),
-            "the broker's ServiceAccount, or an update that declares nothing"
+            format!(
+                "{BROKER} || (request.operation == 'UPDATE' && oldObject.spec == object.spec && has(oldObject.metadata.labels) == has(object.metadata.labels) && (!has(object.metadata.labels) || oldObject.metadata.labels == object.metadata.labels))"
+            ),
+            "the broker's ServiceAccount, or an update that declares nothing and leaves the labels the broker lists by"
         );
         assert_eq!(
             sender["message"],
@@ -4459,7 +4860,26 @@ mod tests {
                 "the validation is gone: {kept}"
             );
         }
-        assert_eq!(validations.len(), 16);
+        // ADR-0095 decision 4: a claim entry carries its own X.509 bound, a JWT-SVID none
+        // longer than 4h.
+        let by_message = |m: &str| {
+            validations
+                .iter()
+                .find(|v| v["message"] == m)
+                .unwrap_or_else(|| panic!("no validation {m}"))["expression"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(
+            by_message("a claim entry must carry x509SVIDTTL"),
+            "!variables.isClaim || has(object.spec.x509SVIDTTL)"
+        );
+        assert_eq!(
+            by_message("jwtSVIDTTL must be at most 4h"),
+            "!has(object.spec.jwtSVIDTTL) || duration(object.spec.jwtSVIDTTL) <= duration('4h')"
+        );
+        assert_eq!(validations.len(), 19);
 
         let binding = docs
             .iter()
@@ -4470,6 +4890,94 @@ mod tests {
         // Bound everywhere. Its parameter, and what a missing one does, is held by
         // `the_three_policies_read_the_broker_from_one_parameter_and_deny_without_it`.
         assert!(binding["spec"]["matchResources"].is_null());
+    }
+
+    /// ADR-0095 decision 6: the parameter's optional `className` pins the class of every
+    /// entry the policy claims. Blank or absent, nothing is pinned, as before; set, an entry
+    /// of another class is refused, the broker's included, and an update that declares
+    /// nothing (spec unchanged) is not judged by it. The base ships the key blank; the kind
+    /// overlay sets it to the class its broker writes, so every tier runs with it. That an
+    /// API server evaluates it so is `make kind-e2e-sandbox`'s.
+    #[test]
+    fn the_entries_policy_pins_the_class_the_parameter_names_and_only_then() {
+        let docs = admission_docs("clusterstaticentry-mediatore.yaml");
+        let policy = docs
+            .iter()
+            .find(|d| d["kind"] == "ValidatingAdmissionPolicy")
+            .expect("the policy");
+        assert_eq!(
+            squeezed(&variable(policy, "pinnedClass")),
+            "params.data.?className.orValue('').trim()",
+            "optional: an absent key is the blank one"
+        );
+        let validations = policy["spec"]["validations"].as_array().unwrap();
+        let at = |m: &str| {
+            validations
+                .iter()
+                .position(|v| v["message"] == m)
+                .unwrap_or_else(|| panic!("no validation {m}"))
+        };
+        let required =
+            at("className is required (the controller manager ignores classless resources)");
+        let pinned = at(
+            "className must be the class named by the key className of ConfigMap mediatore-agentsandbox-subject-policy",
+        );
+        assert_eq!(
+            pinned,
+            required + 1,
+            "the pin is judged right after the class is required"
+        );
+        let pin = &validations[pinned];
+        assert_eq!(
+            squeezed(pin["expression"].as_str().unwrap()),
+            "variables.pinnedClass == '' || (request.operation == 'UPDATE' && oldObject.spec == object.spec) || object.spec.?className.orValue('') == variables.pinnedClass"
+        );
+        let says = squeezed(pin["messageExpression"].as_str().unwrap());
+        assert!(
+            says.contains("variables.pinnedClass")
+                && says.contains("object.spec.?className.orValue('')"),
+            "the refusal names both classes: {says}"
+        );
+        assert_eq!(pin["reason"], "Forbidden");
+        assert!(
+            !squeezed(pin["expression"].as_str().unwrap()).contains("request.userInfo"),
+            "the pin holds whoever sends the entry, the broker included"
+        );
+
+        // The base ships the key blank: nothing pinned until the platform team says so.
+        let parameter = admission_docs("agentsandbox-subject.yaml")
+            .into_iter()
+            .find(|d| d["kind"] == "ConfigMap")
+            .expect("the parameter");
+        assert_eq!(
+            parameter["data"]["className"].as_str().map(str::trim),
+            Some("")
+        );
+
+        // The kind overlay pins the class its broker writes, so every tier runs pinned.
+        let dir = format!("{}/../../dev/kind/broker", env!("CARGO_MANIFEST_DIR"));
+        let kustomization: serde_json::Value = serde_saphyr::from_str(
+            &std::fs::read_to_string(format!("{dir}/kustomization.yaml")).unwrap(),
+        )
+        .unwrap();
+        let overlay = kustomization["patches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["patch"].as_str())
+            .map(|p| serde_saphyr::from_str::<serde_json::Value>(p).unwrap())
+            .find(|p| p["metadata"]["name"] == "mediatore-agentsandbox-subject-policy")
+            .expect("the kind overlay patches the parameter");
+        let config: serde_json::Value = serde_saphyr::from_str(
+            &std::fs::read_to_string(format!("{dir}/mediatore.yaml")).unwrap(),
+        )
+        .unwrap();
+        let class = config["spire"]["entries"]["class_name"].as_str().unwrap();
+        assert_eq!(
+            overlay["data"]["className"].as_str().map(str::trim),
+            Some(class),
+            "the kind parameter pins the class the kind broker writes"
+        );
     }
 
     /// ADR-0049 decision 11: the entries policy takes two parent shapes and no third, and
@@ -5050,6 +5558,12 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
             "policyRef names a SandboxPolicy"
         );
         assert_eq!(spec["properties"]["ttlSeconds"]["minimum"], 1.0);
+        // The type's own range: a value the type cannot hold is refused by the API server,
+        // not admitted and then never decoded by the watcher.
+        assert_eq!(
+            spec["properties"]["ttlSeconds"]["maximum"],
+            f64::from(u32::MAX)
+        );
         assert_eq!(
             spec["properties"]["subject"]["properties"]["id"]["minLength"],
             1

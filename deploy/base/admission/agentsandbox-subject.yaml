@@ -51,6 +51,13 @@
 # was authorized then, the rest because the reconciler reads it once, when it
 # creates the claim, so an edit would appear to work and change nothing.
 #
+# Three pieces of metadata are the broker's too (ADR-0095 decision 3): its
+# finalizer mediatore.io/sandbox, which holds a sandbox until its claim and its
+# SPIRE entry are released, and the labels mediatore.io/claim-uid and
+# mediatore.io/node, by which it finds a sandbox from a claim and from a node.
+# Nobody else may add, change or remove them. Other labels, annotations and
+# finalizers stay the owner's.
+#
 # Requires Kubernetes 1.30+ (ValidatingAdmissionPolicy GA) and CEL variables.
 # The ConfigMap comes first: the binding sets parameterNotFoundAction: Deny,
 # so it must exist or every AgentSandbox is rejected.
@@ -126,6 +133,20 @@ data:
   # account as the broker: audit changes to this ConfigMap, and keep `update` on
   # ConfigMaps in this namespace to whoever deploys the broker.
   broker: system:serviceaccount:mediatore-system:mediatore
+
+  # Who may create, change or delete this ConfigMap and mediatore-config
+  # (configmap-guard.yaml, ADR-0095 decision 5): one username per line, as the
+  # API server spells it. Empty means Flux's kustomize-controller,
+  # system:serviceaccount:flux-system:kustomize-controller. Read from the stored
+  # object, so the writers in force decide a change to this list.
+  configWriters: |
+
+  # The class every ClusterStaticEntry the broker declares must carry
+  # (clusterstaticentry-mediatore.yaml, ADR-0095 decision 6): the className of
+  # the SPIRE controller manager that renders them, equal to the broker's
+  # spire.entries.class_name. Blank pins nothing. Set, an entry of another
+  # class is refused, so a value that is not the broker's refuses every bind.
+  className: |
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -278,6 +299,45 @@ spec:
         'the annotation mediatore.io/front-door is immutable: it records how'
         + ' the sandbox was created, and cannot be added, changed or removed'
         + ' (ADR-0072)'
+      reason: Forbidden
+
+    # 5. The broker's finalizer (ADR-0095 decision 3). It holds a sandbox until its
+    #    claim and its SPIRE entry are released, and through an operator hold
+    #    (ADR-0079); removing it deletes the sandbox at once, with its claim. On
+    #    UPDATE only the broker may add or remove it. An administrator who must
+    #    clear it by hand (a broker that will not come back) removes this
+    #    binding for the time it takes, which the API server's audit log records.
+    - expression: >-
+        request.operation != 'UPDATE'
+        || variables.isMediatore
+        || ('mediatore.io/sandbox' in object.metadata.?finalizers.orValue([]))
+             == ('mediatore.io/sandbox' in oldObject.metadata.?finalizers.orValue([]))
+      messageExpression: >-
+        'the finalizer mediatore.io/sandbox is the broker\'s own: it holds the'
+        + ' sandbox until its claim and its identity are released, and only the'
+        + ' broker adds or removes it. Delete the AgentSandbox to release it'
+        + ' (ADR-0095)'
+      reason: Forbidden
+
+    # 6. The broker's labels (ADR-0095 decision 3): mediatore.io/claim-uid and
+    #    mediatore.io/node are how the broker finds a sandbox from its claim and
+    #    from its node (crates/mediatore-claims/src/kubestore.rs). Only the
+    #    broker sets them: on CREATE nobody else may carry them, on UPDATE nobody
+    #    else may add, change or remove them.
+    - expression: >-
+        variables.isMediatore
+        || ['mediatore.io/claim-uid', 'mediatore.io/node'].all(k,
+             request.operation == 'CREATE'
+             ? !object.metadata.?labels[?k].hasValue()
+             : (object.metadata.?labels[?k].hasValue()
+                  == oldObject.metadata.?labels[?k].hasValue()
+                && object.metadata.?labels[?k].orValue('')
+                  == oldObject.metadata.?labels[?k].orValue('')))
+      messageExpression: >-
+        'the labels mediatore.io/claim-uid and mediatore.io/node are the'
+        + ' broker\'s own: they are how it finds a sandbox from its claim and'
+        + ' its node, and only the broker sets, changes or removes them'
+        + ' (ADR-0095)'
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

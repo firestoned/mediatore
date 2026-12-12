@@ -1,0 +1,97 @@
+# Copyright (c) 2026 Erick Bourgeois, mediatore
+# SPDX-License-Identifier: Apache-2.0
+#
+# Who may write the broker's two ConfigMaps (ADR-0095 decision 5): the platform
+# team, through git, so only the GitOps reconciler applies them.
+#
+#   mediatore-agentsandbox-subject-policy  names the broker, the username prefix
+#                                           and the issuers for four policies
+#                                           (agentsandbox-subject.yaml)
+#   mediatore-config                       the broker's own configuration
+#
+# A create, update or delete of either, in the namespace of this policy's
+# parameter, is admitted only from a username listed in the key `configWriters`
+# of the ConfigMap mediatore-agentsandbox-subject-policy, one per line. Absent or
+# blank, the list is Flux's kustomize-controller ServiceAccount,
+# system:serviceaccount:flux-system:kustomize-controller. Every other writer is
+# refused: the broker (it only reads them), a namespace admin, a cluster
+# administrator. Admission applies to every principal, system:masters included.
+#
+# The list is read from the stored ConfigMap, so the writers in force decide who
+# may change it: a change of reconciler is one commit applied by the old one. A
+# cluster administrator who must write either ConfigMap by hand (Flux gone)
+# removes the binding below for the time it takes, which the API server's audit
+# log records, and applies it again.
+#
+# The parameter is the guarded ConfigMap itself. Without it (a first install)
+# the binding admits (parameterNotFoundAction: Allow): there is nothing yet to
+# guard, and every other policy that reads it refuses until it exists. Deny here
+# would refuse its own creation.
+#
+# AN OVERLAY THAT MOVES THE BROKER TO ANOTHER NAMESPACE patches the
+# namespaceSelector and paramRef.namespace below, as for the four other bindings.
+#
+# Requires Kubernetes 1.30+ (ValidatingAdmissionPolicy GA).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mediatore-configmap-guard
+  labels:
+    app.kubernetes.io/name: mediatore
+    app.kubernetes.io/component: admission
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["configmaps"]
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: mediatore-system
+  # The two names, in the parameter's own namespace. request.name is set for a
+  # create by name, an update and a delete alike.
+  matchConditions:
+    - name: is-one-of-the-brokers-configmaps
+      expression: >-
+        request.namespace == params.metadata.namespace &&
+        request.name in ['mediatore-agentsandbox-subject-policy', 'mediatore-config']
+  variables:
+    # One username per line, blanks dropped; none listed is Flux's reconciler.
+    - name: listed
+      expression: >-
+        params.data.?configWriters.orValue('').split('\n')
+          .filter(l, l.trim() != '').map(l, l.trim())
+    - name: writers
+      expression: >-
+        size(variables.listed) == 0
+          ? ['system:serviceaccount:flux-system:kustomize-controller']
+          : variables.listed
+  validations:
+    - expression: "request.userInfo.username in variables.writers"
+      messageExpression: >-
+        'ConfigMap ' + request.name + ' is applied from git by the platform'
+        + ' team\'s reconciler alone (' + variables.writers.join(', ')
+        + '), and you are authenticated as ' + request.userInfo.username
+        + '. Change it in the repository (ADR-0095).'
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mediatore-configmap-guard
+  labels:
+    app.kubernetes.io/name: mediatore
+    app.kubernetes.io/component: admission
+spec:
+  policyName: mediatore-configmap-guard
+  validationActions: ["Deny"]
+  paramRef:
+    name: mediatore-agentsandbox-subject-policy
+    namespace: mediatore-system
+    # First install: nothing to guard yet (header).
+    parameterNotFoundAction: Allow

@@ -1137,26 +1137,30 @@ fn claimable_at_home(home: &str, claimable: &Namespaces) -> Vec<String> {
     .collect()
 }
 
-/// ADR-0072 decision 5: where the rule of decision 4 is in force (some configured issuer may
-/// not be named on the declarative path), the broker relies on its mark and first proves the
-/// subject admission policy guards it, by a dry run in its home namespace the policy must
-/// refuse. Admitted, refused by anything else or unanswered, the broker does not serve. Where
-/// the rule decides nothing no probe is sent, and `dev_mode` has no API server to ask.
+/// ADR-0072 decision 5, ADR-0095 decisions 1 and 2: before it serves, the broker proves the
+/// two admission policies on `AgentSandbox` are in force, each by a dry run in its home
+/// namespace the policy must refuse. The subject policy reserves the front-door mark and holds
+/// the broker's finalizer and labels; the status policy holds the status the reconciler reads
+/// back as its record. Both are relied on whatever the issuers, so both are proven whether or
+/// not the front-door rule decides anything. Admitted, refused by anything else or
+/// unanswered, the broker does not serve. `dev_mode` has no API server to ask.
 async fn prove_front_door(cfg: &Config, client: Option<&kube::Client>) -> anyhow::Result<()> {
     let Some(client) = client else {
         return Ok(());
     };
-    if !cfg.front_door_rule_in_force() {
-        return Ok(());
-    }
     KubeSandboxes::new(client.clone())
-        .self_check(client.default_namespace())
+        .prove_admission(client.default_namespace())
         .await
         .map_err(|e| {
             anyhow::Error::new(e).context(
-                "the broker does not start: the front-door self-check failed (ADR-0072 decision 5)",
+                "the broker does not start: the sandbox admission self-check failed (ADR-0072 decision 5, ADR-0095 decision 1)",
             )
-        })
+        })?;
+    tracing::info!(
+        front_door_rule = cfg.front_door_rule_in_force(),
+        "sandboxes: the subject and status admission policies are in force (ADR-0095 decision 2)"
+    );
+    Ok(())
 }
 
 /// Fail closed on the manager's self-check: an admitted forbidden entry, a refusal that is
