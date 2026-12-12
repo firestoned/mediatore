@@ -95,6 +95,8 @@ PHANTOM=e2e-phantom-0123456789abcdef0123456789abcdef
 # What the authorizer in dev/kind/gateway/gateway.yaml runs with.
 FRESH_SECS=5
 STALE_SECS=120
+# The gateway's name in its authorizer's identity (dev/kind/gateway/gateway.yaml, ADR-0103).
+GATEWAY_NAME=e2e-gateway
 
 command -v jq >/dev/null || { echo "jq is required" >&2; exit 1; }
 command -v openssl >/dev/null || { echo "openssl is required (the classical-client refusal, roadmap 19 K-1)" >&2; exit 1; }
@@ -417,15 +419,17 @@ say "gateway: Envoy on the gateway SVID over SDS, the authorizer beside it on it
 "${K[@]}" -n "$NS" rollout status deploy/destination --timeout=120s >/dev/null
 authz_up() { authz_logs | grep -qF "gateway authorizer listening"; }
 wait_for "$TIMEOUT" "'gateway authorizer listening' in the authorizer log" authz_up
-# ADR-0053 decisions 1 and 2: the authorizer's container holds its own ID, exactly (the
-# line ends there: nothing under it), selected by ID from the Workload API. The Envoy
-# container holds spiffe://<td>/gateway, which is what the forwarder verifies further down
-# (gateway_id=) and what the next stage shows the broker refusing.
-authz_logs | grep -F "the authorizer's SVID from the Workload API" | grep -qE "spiffe_id=spiffe://$TD/gateway/authorizer( |\$)" || fail "the authorizer did not get spiffe://$TD/gateway/authorizer"
+# ADR-0053 decisions 1 and 2, ADR-0103 decision 1: the authorizer's container holds its
+# gateway's own ID, exactly (the line ends there: nothing under it), selected by ID from the
+# Workload API, and reports under the name in it. The Envoy container holds
+# spiffe://<td>/gateway, which is what the forwarder verifies further down (gateway_id=) and
+# what the next stage shows the broker refusing.
+authz_logs | grep -F "the authorizer's SVID from the Workload API" | grep -qE "spiffe_id=spiffe://$TD/gateway/authorizer/$GATEWAY_NAME( |\$)" || fail "the authorizer did not get spiffe://$TD/gateway/authorizer/$GATEWAY_NAME"
+authz_logs | grep -F "under the name in this authorizer's identity" | grep -qE "gateway=$GATEWAY_NAME( |\$)" || fail "the authorizer does not report under its identity's name, $GATEWAY_NAME"
 envoy_ready() { envoy_logs | grep -qE "all dependencies initialized|starting main dispatch loop"; }
 wait_for "$TIMEOUT" "Envoy's main dispatch loop" envoy_ready
 dest_logs | grep -F "destination listening" | grep -qF "tls=true" || fail "the destination is not serving TLS"
-echo "authorizer as spiffe://$TD/gateway/authorizer; Envoy on spiffe://$TD/gateway, up on its bootstrap; the destination on the fixture CA"
+echo "authorizer as spiffe://$TD/gateway/authorizer/$GATEWAY_NAME; Envoy on spiffe://$TD/gateway, up on its bootstrap; the destination on the fixture CA"
 
 say "the data port offers X25519MLKEM768 alone (roadmap 19, K-1): a client offering only classical groups is refused in the handshake"
 # Every client of the listener is built here and offers the hybrid alone, so a classical-only
@@ -552,23 +556,27 @@ gateway_policy_settled() { dry_entry admin gw-probe-settle /gateway/other '["uni
 wait_for 60 "the gateway entry admission policy enforced" gateway_policy_settled
 entry_admitted admin gw-probe-envoy /gateway '["unix:user:envoy"]'
 entry_admitted admin gw-probe-inject /gateway '["unix:user:envoy-inject"]'
-entry_admitted admin gw-probe-authorizer /gateway/authorizer '["unix:user:mediatore-gateway"]'
-entry_refused "its selector is unix:user:mediatore-gateway" admin gw-probe-a /gateway/authorizer '["unix:user:envoy"]'
-entry_refused "its selector is unix:user:mediatore-gateway" admin gw-probe-b /gateway/authorizer '["unix:user:envoy-inject"]'
+entry_admitted admin gw-probe-authorizer /gateway/authorizer/gw-probe '["unix:user:mediatore-gateway"]'
+entry_refused "its selector is unix:user:mediatore-gateway" admin gw-pa-authorizer /gateway/authorizer/gw-pa '["unix:user:envoy"]'
+entry_refused "its selector is unix:user:mediatore-gateway" admin gw-pb-authorizer /gateway/authorizer/gw-pb '["unix:user:envoy-inject"]'
 entry_refused "its selector is unix:user:envoy or unix:user:envoy-inject" admin gw-probe-c /gateway '["unix:user:mediatore-gateway"]'
 entry_refused "exactly one selector" admin gw-probe-d /gateway '["unix:user:envoy", "unix:user:envoy-inject"]'
-entry_refused "exactly one selector" admin gw-probe-e /gateway/authorizer '["unix:user:mediatore-gateway", "unix:uid:0"]'
+entry_refused "exactly one selector" admin gw-pe-authorizer /gateway/authorizer/gw-pe '["unix:user:mediatore-gateway", "unix:uid:0"]'
 entry_refused "its selector is unix:user:envoy or unix:user:envoy-inject" admin gw-probe-f /gateway '["unix:uid:0"]'
 entry_refused "nothing else lives under /gateway" admin gw-probe-g /gateway/gateway-01 '["unix:user:envoy"]'
-entry_refused "nothing else lives under /gateway" admin gw-probe-h /gateway/authorizer/1 '["unix:user:mediatore-gateway"]'
-entry_refused "never admin" admin gw-probe-i /gateway/authorizer '["unix:user:mediatore-gateway"]' 'admin: true'
+entry_refused "nothing else lives under /gateway" admin gw-probe-h /gateway/authorizer/gw/1 '["unix:user:mediatore-gateway"]'
+entry_refused "never admin" admin gw-pi-authorizer /gateway/authorizer/gw-pi '["unix:user:mediatore-gateway"]' 'admin: true'
+# ADR-0103: the shared authorizer ID is no longer admitted, and an authorizer's entry carries
+# its gateway's name in its own object name, so no two entries can hold one gateway's name.
+entry_refused "nothing else lives under /gateway" admin gw-probe-shared /gateway/authorizer '["unix:user:mediatore-gateway"]'
+entry_refused "one entry per gateway name" admin gw-pn-authorizer /gateway/authorizer/gw-other '["unix:user:mediatore-gateway"]'
 entry_refused "at most 4h" admin gw-probe-j /gateway '["unix:user:envoy"]' '' 5h
 entry_refused "no DNS names" admin gw-probe-k /gateway '["unix:user:envoy"]' 'dnsNames: ["gateway.home.example"]'
 # The broker's ServiceAccount, under a name its own policy allows: refused by that policy's
 # spiffeID rule, for both IDs, as before ADR-0053 and still.
 entry_refused "spiffeID must be spiffe://<td>/banlieue/node/" broker mediatore-gw-probe-l /gateway '["unix:user:envoy"]'
-entry_refused "spiffeID must be spiffe://<td>/banlieue/node/" broker mediatore-gw-probe-m /gateway/authorizer '["unix:user:mediatore-gateway"]'
-echo "admitted: the listeners' two entries and the authorizer's; refused: swapped selectors, two selectors, other paths, admin, a long TTL, DNS names; the broker's ServiceAccount: neither ID"
+entry_refused "spiffeID must be spiffe://<td>/banlieue/node/" broker mediatore-gw-m-authorizer /gateway/authorizer/mediatore-gw-m '["unix:user:mediatore-gateway"]'
+echo "admitted: the listeners' two entries and one gateway's authorizer; refused: swapped selectors, two selectors, other paths, the shared authorizer ID, an authorizer entry named for another gateway, admin, a long TTL, DNS names; the broker's ServiceAccount: neither ID"
 
 say "the broker's entries (ADR-0056 decision 4): the entries policy claims an entry by its name, its label or its path whoever sends it, and admits one only from the broker's ServiceAccount"
 # Server-side dry runs again. The administrator stands for any principal that is not the
@@ -626,7 +634,7 @@ own_refused "$NOT_THE_BROKER" admin own-probe-e '{}' "/banlieue/node/$ZEROS" "$A
 own_refused "$NOT_THE_BROKER" admin own-probe-f '{}' /banlieue/other "$AGENT" '["unix:uid:0"]'
 # A gateway ID under one of the broker's signs is claimed by both policies and admitted by neither.
 own_refused "$NOT_THE_BROKER" admin mediatore-own-probe-g '{}' /gateway "$AGENT" '["unix:user:envoy"]'
-own_refused "$NOT_THE_BROKER" admin own-probe-h "$OWN" /gateway/authorizer "$AGENT" '["unix:user:mediatore-gateway"]'
+own_refused "$NOT_THE_BROKER" admin own-probe-h-authorizer "$OWN" /gateway/authorizer/own-probe-h "$AGENT" '["unix:user:mediatore-gateway"]'
 # The broker's ServiceAccount: its two shapes are admitted as before, and what it must not
 # declare is refused by the validation that always refused it.
 own_admitted broker mediatore-own-probe-claim "$OWN" "$CLAIM_ID" "$AGENT" "$CLAIM_SELECTORS"
@@ -1122,6 +1130,8 @@ YAML
     sessionless: allow
     platform_namespace: $NSPLAT
     credential_refresh_secs: 5
+    # The tier's destination is a Service, and its team audience names it.
+    team_internal_endpoints: true
     openbao:
       url: https://mediatore-openbao.$BROKER_NS.svc:8200
       ca_file: /etc/mediatore-openbao/ca.pem

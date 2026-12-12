@@ -1,0 +1,16 @@
+# Copyright (c) 2026 Erick Bourgeois, mediatore
+# SPDX-License-Identifier: Apache-2.0
+
+[Unit]
+Description=Cut a released claim's established tunnels when the authorizer asks (ADR-0102 decision 1)
+ConditionPathExists=|/run/cos/active_mode
+ConditionPathExists=|/run/cos/passive_mode
+
+[Path]
+# The authorizer writes the request beside its final name and renames it into place: a
+# rename into the watched name triggers the unit as a write does.
+PathChanged=/run/mediatore-gateway/cut/request.json
+Unit=mediatore-gateway-cut.service
+
+[Install]
+WantedBy=paths.target

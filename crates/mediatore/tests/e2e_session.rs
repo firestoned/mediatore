@@ -141,6 +141,7 @@ impl Harness {
         )
     }
 
+    #[allow(clippy::too_many_lines)] // every AppState and IssuerConfig field, listed in full
     async fn start_with(
         rate_per_minute: u32,
         sealer: Arc<dyn Sealer>,
@@ -184,6 +185,7 @@ impl Harness {
             log_limiter: Limiter::per_second(2),
             log_wakes: mediatore_api::LogWakes::default(),
             load: mediatore_api::Load::default(),
+            accept_shared_gateway_authorizer: false,
             scopes: std::collections::BTreeMap::new(),
             store: store.clone(),
             spire: entries.clone(),

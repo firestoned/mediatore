@@ -442,6 +442,7 @@ policy:
     mode: shadow                         # config (default) | shadow | bundles
     platform_namespace: sandbox-platform # must match NOTAIO_AUDIENCE_PLATFORM_NAMESPACE
     credential_refresh_secs: 60          # default 60
+    team_internal_endpoints: false       # default false: a team audience may not name a cluster-internal host
     # openbao:                           # only for platform audiences whose credential is in OpenBao KV
     #   url: https://openbao.home.example:8200
     #   role: mediatore                  # the Kubernetes auth role (auth_mount, token_file, ca_file, key_exchange as for transit)
@@ -484,7 +485,10 @@ other namespace is a team audience, usable only by claims in that namespace. The
 namespace, never from a field of the bundle. The broker checks each definition again as notaio does: a
 team audience's backend is `secret` or `none` and its credential is never in OpenBao; no header is
 reserved (`host`, `content-length`, `proxy-authorization` and the rest); every endpoint is an exact DNS
-`host:port`. A name or an endpoint that two audiences share is refused, for both, from every namespace
+`host:port`. A team audience may not name a cluster-internal host (a single label, `localhost`, or a
+name under `.localhost`, `.svc` or `.cluster.local`): such a definition is not taken (`L017`, "a
+cluster-internal name") unless `team_internal_endpoints: true`, which a test cluster whose upstreams
+are Services sets. A platform audience is the operator's and may name one. A name or an endpoint that two audiences share is refused, for both, from every namespace
 that can see both, and nowhere else.
 
 **A registry audience.** Since notaio v0.9.1 a `SandboxAudience` may carry

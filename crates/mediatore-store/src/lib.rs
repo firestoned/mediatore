@@ -548,6 +548,22 @@ pub trait ClaimStore: LogStore {
     /// The claim's trip summary; `None` when nothing was ever folded for it, and when the
     /// claim has no record.
     async fn trips(&self, claim_uid: Uuid) -> Result<Option<TripSummary>, StoreError>;
+    /// Write `cut` as the record's `tripped.gateway_cut` (ADR-0102 decision 2): a gateway's
+    /// confirmation that the tripped claim's established tunnels are cut. The one field a
+    /// released record takes after its release, and only once: `Ok(true)` when written,
+    /// `Ok(false)` when the record has no `tripped` or already a confirmation (nothing moves).
+    /// Two writers that race land one confirmation. `NotFound` when the claim has no record.
+    /// A store that does not implement it says so as an error, so no hold waits on it.
+    async fn confirm_gateway_cut(
+        &self,
+        claim_uid: Uuid,
+        cut: mediatore_proto::trip::GatewayCut,
+    ) -> Result<bool, StoreError> {
+        let _ = (claim_uid, cut);
+        Err(StoreError::Backend(
+            "this store does not record a gateway's confirmed cut".into(),
+        ))
+    }
     /// All claims.
     async fn list_claims(&self) -> Result<Vec<ClaimRecord>, StoreError>;
 
@@ -1023,6 +1039,26 @@ impl ClaimStore for MemoryStore {
 
     async fn trips(&self, claim_uid: Uuid) -> Result<Option<TripSummary>, StoreError> {
         Ok(self.trips.read().await.get(&claim_uid).cloned())
+    }
+
+    async fn confirm_gateway_cut(
+        &self,
+        claim_uid: Uuid,
+        cut: mediatore_proto::trip::GatewayCut,
+    ) -> Result<bool, StoreError> {
+        let mut m = self.claims.write().await;
+        let rec = m
+            .get_mut(&claim_uid)
+            .ok_or_else(|| StoreError::NotFound(claim_uid.to_string()))?;
+        let Some(tripped) = rec.tripped.as_mut() else {
+            return Ok(false);
+        };
+        if tripped.gateway_cut.is_some() {
+            return Ok(false);
+        }
+        tripped.gateway_cut = Some(cut);
+        rec.version = Some(self.next_version());
+        Ok(true)
     }
 
     async fn list_claims(&self) -> Result<Vec<ClaimRecord>, StoreError> {

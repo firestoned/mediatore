@@ -842,6 +842,24 @@ pub struct Tripped {
     /// event's own. Absent from a guest or a broker that predates attribution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<TripProcess>,
+    /// The first gateway that confirmed the claim's established tunnels cut (ADR-0102
+    /// decision 2): its name, from its certificate, and the broker's clock when it was
+    /// recorded. In an environment with gateways a hold is granted only with it. Absent until
+    /// a gateway confirms, and from a broker that predates the confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_cut: Option<GatewayCut>,
+}
+
+/// A gateway's confirmation that a tripped claim's established tunnels are cut (ADR-0102
+/// decision 2): the flows are in its host table's `released_flows` set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct GatewayCut {
+    /// The gateway's name: its certificate's (ADR-0103 decision 2), or under the shared
+    /// identity the name its batch gave.
+    pub gateway: String,
+    /// The broker's clock when the confirmation was recorded.
+    pub at: Timestamp,
 }
 
 impl Tripped {
@@ -860,6 +878,7 @@ impl Tripped {
             source: event.source,
             contained: Self::contained_by_the_vm(event),
             process: event.process.clone(),
+            gateway_cut: None,
         }
     }
 
@@ -2220,6 +2239,7 @@ mod tests {
         );
         let with = |f: &dyn Fn(&mut GatewayDecisions)| {
             let mut b = GatewayDecisions {
+                cut: vec![],
                 gateway: "gateway-02".into(),
                 decisions: vec![],
                 probes: vec![

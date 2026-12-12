@@ -1,15 +1,21 @@
 # Copyright (c) 2026 Erick Bourgeois, mediatore
 # SPDX-License-Identifier: Apache-2.0
 #
-# The gateway's identities (ADR-0028 decision 2, ADR-0053 decision 1), per gateway VM:
+# The gateway's identities (ADR-0028 decision 2, ADR-0053 decision 1, ADR-0103 decision 1),
+# per gateway VM:
 #
-#   spiffe://<td>/gateway             the two listeners, as their server identity: Envoy's
-#                                     data plane (user envoy) and the inject Envoy (user
-#                                     envoy-inject, ADR-0040), each over SDS on the agent's
-#                                     socket. What the forwarder in every sandbox verifies.
-#   spiffe://<td>/gateway/authorizer  the authorizer, mediatore gateway (user
-#                                     mediatore-gateway), as its client identity to the
-#                                     broker. The one gateway identity the broker answers.
+#   spiffe://<td>/gateway                    the two listeners, as their server identity:
+#                                            Envoy's data plane (user envoy) and the inject
+#                                            Envoy (user envoy-inject, ADR-0040), each over SDS
+#                                            on the agent's socket. What the forwarder in every
+#                                            sandbox verifies.
+#   spiffe://<td>/gateway/authorizer/<name>  the authorizer, mediatore gateway (user
+#                                            mediatore-gateway), as its client identity to the
+#                                            broker: one per gateway, <name> the gateway's name
+#                                            (an RFC 1123 label) and the entry's object name
+#                                            <name>-authorizer, which the admission policy
+#                                            requires to agree. The broker takes the gateway's
+#                                            name from it.
 #
 # One entry per user per VM, since a SPIRE entry's selectors are a conjunction; the parent
 # is the VM's own agent, spiffe://<td>/spire/agent/tpm/<sha256 of its EK's DER
@@ -28,6 +34,12 @@
 # boot the image that carries the authorizer's own identity; never leave both entries for
 # one user. The order across the broker, the entries and the image is ADR-0053 decision 7
 # and the deploying guide.
+#
+# Moving from the shared authorizer ID (spiffe://<td>/gateway/authorizer, every VM before
+# ADR-0103): turn the broker's accept_shared_gateway_authorizer on first, boot the image whose
+# authorizer takes either ID, then apply this file with each gateway-NN-authorizer's spiffeID
+# changed in place (the object names stay), and turn the switch off once no ask comes under
+# the shared ID. The order is the deploying guide's.
 ---
 apiVersion: spire.spiffe.io/v1alpha1
 kind: ClusterStaticEntry
@@ -50,9 +62,9 @@ metadata:
   name: gateway-01-authorizer
   labels: { mediatore.io/role: gateway }
 spec:
-  # the authorizer, mediatore gateway on gateway-01.
+  # the authorizer, mediatore gateway on gateway-01: its own ID, named as the object is.
   className: spire-server-spire
-  spiffeID: spiffe://sandbox.home.example/gateway/authorizer
+  spiffeID: spiffe://sandbox.home.example/gateway/authorizer/gateway-01
   parentID: spiffe://sandbox.home.example/spire/agent/tpm/0000000000000000000000000000000000000000000000000000000000000001 # placeholder: gateway-01's EK hash
   selectors:
     - unix:user:mediatore-gateway
@@ -95,9 +107,9 @@ metadata:
   name: gateway-02-authorizer
   labels: { mediatore.io/role: gateway }
 spec:
-  # the authorizer, mediatore gateway on gateway-02.
+  # the authorizer, mediatore gateway on gateway-02: its own ID, named as the object is.
   className: spire-server-spire
-  spiffeID: spiffe://sandbox.home.example/gateway/authorizer
+  spiffeID: spiffe://sandbox.home.example/gateway/authorizer/gateway-02
   parentID: spiffe://sandbox.home.example/spire/agent/tpm/0000000000000000000000000000000000000000000000000000000000000002 # placeholder: gateway-02's EK hash
   selectors:
     - unix:user:mediatore-gateway
@@ -140,9 +152,9 @@ metadata:
   name: gateway-03-authorizer
   labels: { mediatore.io/role: gateway }
 spec:
-  # the authorizer, mediatore gateway on gateway-03.
+  # the authorizer, mediatore gateway on gateway-03: its own ID, named as the object is.
   className: spire-server-spire
-  spiffeID: spiffe://sandbox.home.example/gateway/authorizer
+  spiffeID: spiffe://sandbox.home.example/gateway/authorizer/gateway-03
   parentID: spiffe://sandbox.home.example/spire/agent/tpm/0000000000000000000000000000000000000000000000000000000000000003 # placeholder: gateway-03's EK hash
   selectors:
     - unix:user:mediatore-gateway

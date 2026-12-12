@@ -154,8 +154,9 @@ sandboxes:
 - `sandboxes.max_ttl_seconds` (default `86400`) is the longest lifetime a claim may ask for, with either form of the
   namespaces and with or without a policy: above it `POST /v1/claims` answers `400 ttl_exceeds_maximum` and a declarative
   `AgentSandbox` is `Failed` before any claim exists. A policy's lease only narrows it. Zero or a value that is not a
-  number of seconds is a start error. The default is the gateways' `TUNNEL_MAX_SECS` default, and the two are raised
-  together. It is read when a claim is created: lowering it leaves the claims already bound to run to their TTL
+  number of seconds is a start error. The gateways' `TUNNEL_MAX_SECS` (900 seconds by default, set per gateway in its
+  env file) bounds one tunnel, not a claim: a client opens a new tunnel past it, which is checked again, and a released
+  claim's tunnels are cut at the gateway within one sweep, the cap being the backstop. It is read when a claim is created: lowering it leaves the claims already bound to run to their TTL
   (more details [here](../adr/0008-agentsandbox-crd-owned-by-mediatore.md)).
 - `sandboxes.max_live_per_subject` (default `10`) bounds the sandboxes one issuer-qualified subject holds at once,
   `Pending` and `Bound`, counted in every namespace, through either front door. `POST /v1/claims` past it answers

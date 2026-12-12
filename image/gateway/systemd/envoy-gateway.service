@@ -32,6 +32,9 @@ ExecStartPre=/usr/bin/envoy --mode validate -c /run/mediatore-gateway/gateway.ya
 ExecStart=/usr/bin/envoy -c /run/mediatore-gateway/gateway.yaml --log-level info --disable-hot-restart
 Restart=on-failure
 RestartSec=2
+# Open files, set rather than inherited: above the bootstrap's connection limit
+# (GATEWAY_MAX_CONNECTIONS, 16384 by default) with room for the upstream side of each tunnel.
+LimitNOFILE=65536
 # ADR-0028 decision 8: no new privileges, no capability (the listener's port is
 # unprivileged), a private /tmp, a read-only root. Only the agent's socket and the runtime
 # directory are reached; the logs go to the journal.

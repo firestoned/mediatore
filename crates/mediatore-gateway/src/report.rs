@@ -17,10 +17,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use mediatore_proto::trip::GatewayProbe;
-use mediatore_proto::{GatewayDecision, GatewayDecisions, MAX_GATEWAY_DECISIONS, gateway_name_ok};
+use mediatore_proto::{
+    GatewayDecision, GatewayDecisions, MAX_GATEWAY_CUTS, MAX_GATEWAY_DECISIONS, gateway_name_ok,
+};
 use tokio::sync::mpsc;
 
 use crate::broker::AskError;
+use crate::cut::Outbox;
 use crate::probes::Inbox;
 
 /// Decisions queued and not yet sent; past it a decision is dropped and counted.
@@ -53,9 +56,22 @@ impl Reporter {
         every: Duration,
         probes: Option<Inbox>,
     ) -> (Self, tokio::task::JoinHandle<()>) {
+        Self::spawn_with(name, sink, every, probes, None)
+    }
+
+    /// [`Self::spawn`], and with `cuts`, each batch also carries the claims whose tunnels the
+    /// host table confirmed cut since the last one (ADR-0102 decision 2), at most
+    /// [`MAX_GATEWAY_CUTS`]; a batch that does not go puts them back.
+    pub fn spawn_with(
+        name: String,
+        sink: Arc<dyn Reports>,
+        every: Duration,
+        probes: Option<Inbox>,
+        cuts: Option<Arc<Outbox>>,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
         let (reporter, rx) = Self::queue(QUEUE);
         let dropped = reporter.dropped.clone();
-        let task = tokio::spawn(run(name, sink, rx, dropped, every, probes));
+        let task = tokio::spawn(run(name, sink, rx, dropped, every, probes, cuts));
         (reporter, task)
     }
 
@@ -85,6 +101,7 @@ async fn run(
     dropped: Arc<AtomicU64>,
     every: Duration,
     mut probes: Option<Inbox>,
+    cuts: Option<Arc<Outbox>>,
 ) {
     let mut batch = Vec::new();
     let mut failing = false;
@@ -105,7 +122,23 @@ async fn run(
             _ = tick.tick() => true,
         };
         let found = probes.as_mut().map(Inbox::take).unwrap_or_default();
-        flush(&name, &*sink, &mut batch, found, &dropped, &mut failing).await;
+        let cut = cuts
+            .as_ref()
+            .map(|o| o.take_confirmed(MAX_GATEWAY_CUTS, jiff::Timestamp::now()))
+            .unwrap_or_default();
+        let unsent = flush(
+            &name,
+            &*sink,
+            &mut batch,
+            found,
+            cut,
+            &dropped,
+            &mut failing,
+        )
+        .await;
+        if let (Some(o), false) = (&cuts, unsent.is_empty()) {
+            o.requeue(unsent);
+        }
         if !open {
             return;
         }
@@ -123,6 +156,7 @@ fn checked(name: &str, probes: Vec<GatewayProbe>) -> Vec<GatewayProbe> {
         gateway: name.to_owned(),
         decisions: vec![],
         probes,
+        cut: vec![],
     };
     match alone.check() {
         Ok(()) => alone.probes,
@@ -139,14 +173,16 @@ fn checked(name: &str, probes: Vec<GatewayProbe>) -> Vec<GatewayProbe> {
 
 /// Send what is waiting, once. A failure drops the batch and is logged at the first of a run
 /// of failures only, so a broker that does not know the route is one line, not one per batch.
+/// Returns the confirmed cuts the batch did not deliver, for the next one.
 async fn flush(
     name: &str,
     sink: &dyn Reports,
     batch: &mut Vec<GatewayDecision>,
     probes: Vec<GatewayProbe>,
+    cut: Vec<uuid::Uuid>,
     dropped: &AtomicU64,
     failing: &mut bool,
-) {
+) -> Vec<uuid::Uuid> {
     let lost = dropped.swap(0, Ordering::Relaxed);
     if lost > 0 {
         tracing::warn!(
@@ -155,13 +191,14 @@ async fn flush(
         );
     }
     let probes = checked(name, probes);
-    if batch.is_empty() && probes.is_empty() {
-        return;
+    if batch.is_empty() && probes.is_empty() && cut.is_empty() {
+        return cut;
     }
     let sent = GatewayDecisions {
         gateway: name.to_owned(),
         decisions: std::mem::take(batch),
         probes,
+        cut,
     };
     match sink.report(&sent).await {
         Ok(()) => {
@@ -169,6 +206,7 @@ async fn flush(
                 tracing::info!("reporting decisions to the broker again");
             }
             *failing = false;
+            Vec::new()
         }
         Err(why) => {
             if !*failing {
@@ -180,6 +218,7 @@ async fn flush(
                 );
             }
             *failing = true;
+            sent.cut
         }
     }
 }
@@ -392,6 +431,61 @@ mod tests {
         let got = sent(&sink, 1).await;
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].decisions[0].authority, "pypi.org:443");
+    }
+
+    #[tokio::test]
+    async fn confirmed_cuts_ride_a_batch_alone_and_one_that_did_not_go_puts_them_back() {
+        // ADR-0102 decision 2.
+        let cut_dir = mediatore_testkit::tempdir();
+        let done_dir = mediatore_testkit::tempdir();
+        let outbox = Arc::new(Outbox::open(&cut_dir, &done_dir).unwrap());
+        let uid = uuid::Uuid::new_v4();
+        let until = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(900);
+        outbox.cut(
+            [crate::cut::Flow {
+                claim_uid: uid,
+                address: std::net::Ipv4Addr::new(192, 0, 2, 5),
+                port: 40_000,
+                until,
+            }],
+            jiff::Timestamp::now(),
+        );
+        let sink = Arc::new(Sink::default());
+        sink.fail.store(true, Ordering::Relaxed);
+        let (_r, _task) = Reporter::spawn_with(
+            "gateway-02".into(),
+            sink.clone(),
+            Duration::from_millis(20),
+            None,
+            Some(outbox.clone()),
+        );
+        crate::probes::write_json(
+            &done_dir,
+            crate::cut::DONE,
+            &crate::cut::Done {
+                at: jiff::Timestamp::now(),
+                claims: vec![uid],
+            },
+        )
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            sink.batches.lock().unwrap().is_empty(),
+            "the broker refused every batch"
+        );
+        sink.fail.store(false, Ordering::Relaxed);
+        let mut got = Vec::new();
+        for _ in 0..200 {
+            got = sink.batches.lock().unwrap().clone();
+            if !got.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!((got[0].cut.clone(), got[0].decisions.len()), (vec![uid], 0));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(sink.batches.lock().unwrap().len(), 1, "each claim once");
     }
 
     fn probe(class: TripClass, count: u64) -> GatewayProbe {

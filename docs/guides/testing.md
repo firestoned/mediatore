@@ -457,7 +457,7 @@ The authorizer (more details [here](../adr/0028-egress-gateway-envoy-with-spiffe
 Envoy and no VM: `crates/mediatore/tests/e2e_gateway.rs` runs the fake issuer, the broker's
 sandbox listener over the production mTLS listener under the testkit's `TestCa`, the real
 `Authorizer` with its broker client presenting the authorizer's own SVID
-(`spiffe://<td>/gateway/authorizer`) from that CA, and the check
+(`spiffe://<td>/gateway/authorizer/gateway-02`, its gateway's own) from that CA, and the check
 service Envoy would call, on loopback. A stand-in for Envoy sends Envoy's own `Check` call
 over gRPC with what Envoy fills in from the downstream connection (the peer's SPIFFE ID as
 the principal, the method, the authority). What is proven: a bound claim reaches each

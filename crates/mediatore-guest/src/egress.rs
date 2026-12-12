@@ -2798,6 +2798,11 @@ impl Proxy {
                 query.push_str(&query_encode(value));
             }
         }
+        // The realm's path is held to the token host's rules as any request of the claim is:
+        // the registry chose it, and a route with rules admits only what they name.
+        if !mediatore_proto::path_is_canonical(uri.path()) || !realm.admits("GET", uri.path()) {
+            return Err("the realm's path is outside the rules of its route");
+        }
         let target = if query.is_empty() {
             uri.path().to_owned()
         } else {
@@ -6627,6 +6632,16 @@ mod tests {
     }
 
     async fn anon_harness(mode: RegistryMode, realm_mode: RealmMode, names: Names) -> AnonHarness {
+        anon_harness_ruled(mode, realm_mode, names, &[]).await
+    }
+
+    /// [`anon_harness`] with the token host's route carrying `token_rules`.
+    async fn anon_harness_ruled(
+        mode: RegistryMode,
+        realm_mode: RealmMode,
+        names: Names,
+        token_rules: &[(&str, &str)],
+    ) -> AnonHarness {
         let realm = Arc::new(RealmState {
             mode: realm_mode,
             seen: std::sync::Mutex::default(),
@@ -6662,7 +6677,11 @@ mod tests {
                 audience: None,
                 credential: Credential::None,
                 ca_pem: Some(realm_server.ca_pem()),
-                ..route("-", &format!("127.0.0.1:{}", realm_server.addr.port()), &[])
+                ..route(
+                    "-",
+                    &format!("127.0.0.1:{}", realm_server.addr.port()),
+                    token_rules,
+                )
             },
         ];
         let proxy = Arc::new(
@@ -6767,6 +6786,33 @@ mod tests {
             "the second request carries the token at once: no second 401"
         );
         assert_eq!(h.realm.hits(), 1, "and no second token request");
+    }
+
+    #[tokio::test]
+    async fn a_realm_path_outside_the_token_routes_rules_is_not_contacted() {
+        // The token host is a route of the claim, but its rules admit `/auth/**` alone: the
+        // registry's challenge picks `/token`, which no request of the workload could reach.
+        let h = anon_harness_ruled(
+            RegistryMode::Challenge,
+            RealmMode::Token,
+            Names::Named,
+            &[("GET", "/auth/**")],
+        )
+        .await;
+        let resp = h.get(MANIFEST).await;
+        assert_eq!(resp.status(), 401, "the registry's refusal stands");
+        assert_eq!(h.registry.authorizations(), vec![None]);
+        assert_eq!(h.realm.hits(), 0, "the realm was not contacted");
+        // The same realm inside the rules is contacted.
+        let h = anon_harness_ruled(
+            RegistryMode::Challenge,
+            RealmMode::Token,
+            Names::Named,
+            &[("GET", "/token")],
+        )
+        .await;
+        let _ = h.get(MANIFEST).await;
+        assert_eq!(h.realm.hits(), 1);
     }
 
     #[tokio::test]

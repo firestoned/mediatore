@@ -29,7 +29,7 @@ srcs=(
     dev/kind/spire/server-conf-patch.yaml
     dev/kind/spire/spire.yaml
 )
-for f in "$root"/image/spire/*.conf "$root"/image/cloud-config-deployment*.example.yaml; do
+for f in "$root"/image/spire/*.conf "$root"/image/cloud-config-deployment*.example.yaml "$root"/image/*/cloud-config-deployment*.example.yaml; do
     srcs+=("${f#"$root"/}")
 done
 for f in "${srcs[@]}"; do
@@ -69,6 +69,10 @@ refused "a guest agent.conf setting the key twice" image/spire/agent-x509pop.con
 
 reset; edit image/cloud-config-deployment.example.yaml 's/require_pq_kem = true/require_pq_kem = false/'
 refused "a cloud-config example set to false" image/cloud-config-deployment.example.yaml
+
+# The gateway VM's agent is written by its own example (image/gateway/), and is read too.
+reset; edit image/gateway/cloud-config-deployment.example.yaml '/^[[:space:]]*require_pq_kem/d'
+refused "the gateway's cloud-config example without the key" image/gateway/cloud-config-deployment.example.yaml
 
 reset; edit dev/kind/spire/server-conf-patch.yaml 's/"require_pq_kem": true/"require_pq_kem": false/'
 refused "kind's server.conf set to false" dev/kind/spire/server-conf-patch.yaml

@@ -209,6 +209,12 @@ pub struct AppState {
     /// routes, a bucket per subject on `POST /v1/claims`, the follower caps, and the line a
     /// refused token request leaves. [`Load::default`] holds the shipped bounds.
     pub load: Load,
+    /// `accept_shared_gateway_authorizer` (ADR-0103 decision 1): while gateways move to an
+    /// authorizer identity each, the gateway routes also answer the shared
+    /// `spiffe://<td>/gateway/authorizer`, each ask a `warn` line, and a batch under it names
+    /// its gateway in its body. `false` everywhere but an environment in the middle of moving
+    /// its gateways' entries.
+    pub accept_shared_gateway_authorizer: bool,
     /// Tripwires (ADR-0069, ADR-0070): the mode, what each class does, the limiter of
     /// `POST /v1/me/trip` and the two bounded tables. [`Tripwires::default`] is `off` with
     /// every class at `report`: the trip route answers `501` and `GET /v1/me` carries no traps.
@@ -1060,31 +1066,62 @@ fn peer_spiffe_id(
     ))
 }
 
+/// The transition switch of the gateway identities, as the handshake and the gateway routes
+/// read it: off is the configuration this release is built for. The listeners' ID has no
+/// switch any more (ADR-0053 decision 7).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GatewaySwitches {
+    /// `accept_shared_gateway_authorizer` (ADR-0103 decision 1): the shared authorizer ID too.
+    pub shared: bool,
+}
+
 /// Who may complete a handshake with the sandbox listener: node and claim identities of
-/// this trust domain, parsed by the same rules the handlers apply, and the gateway
-/// authorizer's identity, `spiffe://<td>/gateway/authorizer` (ADR-0053 decision 3, amending
-/// ADR-0028 decision 4 and ADR-0007 decision 2), and nothing else, not even another broker.
-/// The listeners' identity, `spiffe://<td>/gateway`, is a name the sandboxes verify and no
-/// peer of the broker: it is never admitted (the transition switch of ADR-0053 decision 7 is
-/// removed). Which routes each may use is the handlers' business: the authorizer reaches its
-/// own two routes and nothing a node or a claim reaches.
-pub fn sandbox_authorizer(naming: Naming) -> mediatore_tls::Authorizer {
+/// this trust domain, parsed by the same rules the handlers apply, and one gateway's
+/// authorizer identity, `spiffe://<td>/gateway/authorizer/<name>` (ADR-0103 decision 1,
+/// amending ADR-0053 decision 3), and nothing else, not even another broker. The shared
+/// `spiffe://<td>/gateway/authorizer` is admitted only while `switches.shared` is on. The
+/// listeners' identity, `spiffe://<td>/gateway`, is a name the sandboxes verify and no peer of
+/// the broker: it is never admitted (the transition switch of ADR-0053 decision 7 is removed).
+/// Which routes each may use is the handlers' business: the authorizer reaches its own routes
+/// and nothing a node or a claim reaches.
+pub fn sandbox_authorizer(naming: Naming, switches: GatewaySwitches) -> mediatore_tls::Authorizer {
     Arc::new(move |id: &mediatore_tls::SpiffeId| {
         let id = id.to_string();
         naming.node_ek_from(&id).is_some()
             || naming.claim_uid_from(&id).is_some()
             || naming.is_gateway_authorizer(&id)
+            || (switches.shared && naming.is_shared_gateway_authorizer(&id))
     })
 }
 
-/// ADR-0100 decision 3: the gateway identity's own bucket, far larger than a node's, spent once
-/// the identity is accepted and before anything is read. Every gateway's authorizer presents one
-/// ID, so this is the fleet's budget on this replica.
-fn gateway_bucket(st: &Shared, peer: &str, route: &'static str) -> Result<(), ApiError> {
-    if st.load.gateway.allow(load::key_of(&[peer])) {
+/// ADR-0100 decision 3, ADR-0103 decision 3: a gateway identity's own bucket, far larger than a
+/// node's, spent once the identity is accepted and before anything is read. Each gateway's
+/// authorizer ID has a bucket sized for one gateway; the shared ID, accepted only under
+/// `accept_shared_gateway_authorizer`, is every gateway still on it and keeps the fleet's
+/// budget on this replica.
+fn gateway_bucket(
+    st: &Shared,
+    peer: &str,
+    route: &'static str,
+    gateway: &GatewayPeer,
+) -> Result<(), ApiError> {
+    let (bucket, per_second, burst) = if gateway.name.is_some() {
+        (
+            &st.load.gateway,
+            load::GATEWAY_CALLS_PER_SECOND,
+            load::GATEWAY_BURST,
+        )
+    } else {
+        (
+            &st.load.shared_gateway,
+            load::SHARED_GATEWAY_CALLS_PER_SECOND,
+            load::SHARED_GATEWAY_BURST,
+        )
+    };
+    if bucket.allow(load::key_of(&[peer])) {
         return Ok(());
     }
-    tracing::warn!(%peer, route, per_second = load::GATEWAY_CALLS_PER_SECOND, burst = load::GATEWAY_BURST, "gateway call rate-limited");
+    tracing::warn!(%peer, gateway = %gateway.label(), route, per_second, burst, "gateway call rate-limited");
     Err(ApiError::new(
         StatusCode::TOO_MANY_REQUESTS,
         "rate_limited",
@@ -1092,17 +1129,56 @@ fn gateway_bucket(st: &Shared, peer: &str, route: &'static str) -> Result<(), Ap
     ))
 }
 
-/// The guard of the two gateway routes (ADR-0053 decision 3): the peer must be the gateway
-/// authorizer's identity, exactly. Anything else, the listeners' `spiffe://<td>/gateway`
-/// included, is `403 forbidden`, and the caller runs this before it parses or looks up the
-/// claim, so a refusal says nothing about whether a claim exists.
+/// A peer the gateway routes answered: the gateway's name when its certificate carries one
+/// (ADR-0103 decision 2), `None` under the shared identity, which names no gateway.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GatewayPeer {
+    name: Option<String>,
+}
+
+impl GatewayPeer {
+    /// The name for a line: the certificate's, or `-` under the shared identity.
+    fn label(&self) -> &str {
+        self.name.as_deref().unwrap_or("-")
+    }
+}
+
+/// The guard of the gateway routes (ADR-0053 decision 3, ADR-0103 decision 1): the peer must
+/// be one gateway's authorizer identity, `spiffe://<td>/gateway/authorizer/<name>`. Anything
+/// else, the listeners' `spiffe://<td>/gateway` included, is `403 forbidden`, and the caller
+/// runs this before it parses or looks up the claim, so a refusal says nothing about whether a
+/// claim exists. With `accept_shared_gateway_authorizer` on the shared
+/// `spiffe://<td>/gateway/authorizer` is answered too; every such ask is a `warn` line naming
+/// the peer, the route and the claim UID asked about, when the path named one. Either way the
+/// identity's bucket is spent before anything is read (ADR-0100 decision 3).
 fn require_gateway_authorizer(
     st: &Shared,
     peer: &str,
     route: &'static str,
-) -> Result<(), ApiError> {
-    if st.naming.is_gateway_authorizer(peer) {
-        return gateway_bucket(st, peer, route);
+    claim_uid: &str,
+) -> Result<GatewayPeer, ApiError> {
+    if let Some(name) = st.naming.gateway_authorizer_name(peer) {
+        let gateway = GatewayPeer {
+            name: Some(name.to_owned()),
+        };
+        gateway_bucket(st, peer, route, &gateway)?;
+        return Ok(gateway);
+    }
+    if st.accept_shared_gateway_authorizer && st.naming.is_shared_gateway_authorizer(peer) {
+        // The uid is a segment of the request's path: named only when it is one (ADR-0069
+        // decision 12, no line carries what a peer put in a path).
+        let claim_uid = Uuid::parse_str(claim_uid)
+            .map(|u| u.to_string())
+            .unwrap_or_default();
+        tracing::warn!(
+            %peer,
+            route,
+            claim_uid,
+            "a gateway asked under the shared authorizer identity, accepted because accept_shared_gateway_authorizer is on: give this gateway's authorizer entry its own ID, spiffe://<td>/gateway/authorizer/<name> (ADR-0103 decision 1)"
+        );
+        let gateway = GatewayPeer { name: None };
+        gateway_bucket(st, peer, route, &gateway)?;
+        return Ok(gateway);
     }
     // ADR-0070: a node or a claim on a gateway route. The answer below is the same either way.
     classify::foreign_route(st, peer, route);
@@ -3648,7 +3724,7 @@ async fn claim_egress(
     Path(uid): Path<String>,
 ) -> Result<Json<ClaimEgress>, ApiError> {
     let peer = peer_spiffe_id(&st, peer.as_ref().map(|e| &e.0), &headers)?;
-    require_gateway_authorizer(&st, &peer, route::GATEWAY_CLAIM)?;
+    let gateway = require_gateway_authorizer(&st, &peer, route::GATEWAY_CLAIM, &uid)?;
     let uid = Uuid::parse_str(&uid)
         .map_err(|_| ApiError::bad_request("invalid_claim_uid", "claim uid must be a UUID"))?;
     let unknown = || ApiError::not_found("no live claim with this uid");
@@ -3665,7 +3741,7 @@ async fn claim_egress(
     // decision 9): the gateway drops what it cached, as for a released claim.
     // ... and so is one whose sandbox is being deleted, before its release lands.
     let Some(expires_at) = rec.expires_at.filter(|_| rec.issues(now)) else {
-        tracing::debug!(claim_uid = %uid, "gateway asked about a claim that is not live");
+        tracing::debug!(claim_uid = %uid, gateway = %gateway.label(), "gateway asked about a claim that is not live");
         return Err(unknown());
     };
     audiences_ready(&st, &rec.namespace)?;
@@ -3675,7 +3751,7 @@ async fn claim_egress(
         return Err(unknown());
     }
     let egress = egress_of(&st, &rec);
-    tracing::debug!(claim_uid = %uid, endpoints = egress.len(), "claim egress answered to the gateway");
+    tracing::debug!(claim_uid = %uid, gateway = %gateway.label(), endpoints = egress.len(), "claim egress answered to the gateway");
     Ok(Json(ClaimEgress {
         claim_uid: uid,
         expires_at,
@@ -3684,11 +3760,16 @@ async fn claim_egress(
     }))
 }
 
-/// The limiter's key for a gateway identity on `POST /v1/gateway/decisions`: the route admits
-/// two, the authorizer's and (where it is accepted) the listeners', and each has a bucket.
-/// Nothing the batch says picks the bucket, so no peer can make the table grow.
-fn gateway_key(st: &AppState, peer: &str) -> Uuid {
-    Uuid::from_u128(u128::from(st.naming.is_gateway_authorizer(peer)))
+/// The limiter's key for a gateway identity on `POST /v1/gateway/decisions` (ADR-0103
+/// decision 3): the first 16 bytes of the SHA-256 of the peer's ID, so each gateway's
+/// authorizer has a bucket of its own and the shared identity, where it is accepted, one more.
+/// Nothing the batch says picks the bucket, and only an identity that completed a handshake
+/// and passed the route's guard reaches it, so no peer can make the table grow.
+fn gateway_key(peer: &str) -> Uuid {
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, peer.as_bytes());
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&digest.as_ref()[..16]);
+    Uuid::from_bytes(key)
 }
 
 /// `POST /v1/gateway/decisions`: one gateway's tunnel and inject decisions, each written as one
@@ -3705,11 +3786,21 @@ async fn gateway_decisions(
     Json(batch): Json<GatewayDecisions>,
 ) -> Result<Response, ApiError> {
     let peer = peer_spiffe_id(&st, peer.as_ref().map(|e| &e.0), &headers)?;
-    require_gateway_authorizer(&st, &peer, route::GATEWAY_DECISIONS)?;
+    let gateway = require_gateway_authorizer(&st, &peer, route::GATEWAY_DECISIONS, "")?;
     batch
         .check()
         .map_err(|why| ApiError::bad_request("invalid_decisions", why))?;
-    if !st.tripwires.decisions.allow(gateway_key(&st, &peer)) {
+    // ADR-0103 decision 2: the gateway's name is its certificate's. A body that says another
+    // is refused whole, before anything of it is logged.
+    if let Some(name) = &gateway.name
+        && batch.gateway != *name
+    {
+        return Err(ApiError::bad_request(
+            "invalid_decisions",
+            "gateway must be the name in the peer's certificate",
+        ));
+    }
+    if !st.tripwires.decisions.allow(gateway_key(&peer)) {
         tracing::info!(
             gateway = %batch.gateway,
             decisions = batch.decisions.len(),
@@ -3775,10 +3866,41 @@ async fn gateway_decisions(
             "gateway probe"
         );
     }
+    // ADR-0102 decision 2: the claims whose established tunnels this gateway's table now
+    // drops. The first confirmation for a tripped claim is written onto its record.
+    for uid in &batch.cut {
+        record_gateway_cut(&st, *uid, &batch.gateway).await;
+    }
     // The answer is decided: what the denies say of their claims is judged after it
     // (ADR-0070 decision 2).
     classify::reported_denies(&st, &peer, &batch);
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Write `gateway`'s confirmation that `uid`'s established tunnels are cut onto the claim's
+/// record (ADR-0102 decision 2): only for a claim a trap ended, only the first confirmation
+/// (the store's [`ClaimStore::confirm_gateway_cut`]). A claim no trap ended, an unknown one
+/// and one already confirmed store nothing; a store fault is a `warn` line and no
+/// confirmation, so the hold that waits on it is refused, never granted.
+async fn record_gateway_cut(st: &AppState, uid: Uuid, gateway: &str) {
+    let cut = mediatore_proto::trip::GatewayCut {
+        gateway: gateway.to_owned(),
+        at: Timestamp::now(),
+    };
+    match st.store.confirm_gateway_cut(uid, cut).await {
+        Ok(true) => {
+            tracing::info!(claim_uid = %uid, gateway, "a gateway confirmed the tripped claim's established tunnels cut (ADR-0102 decision 2)");
+        }
+        Ok(false) => {
+            tracing::debug!(claim_uid = %uid, gateway, "a gateway cut a released claim's tunnels; nothing to record");
+        }
+        Err(StoreError::NotFound(_)) => {
+            tracing::debug!(claim_uid = %uid, gateway, "a gateway confirmed a cut for a claim the store does not hold");
+        }
+        Err(e) => {
+            tracing::warn!(claim_uid = %uid, gateway, error = %e, "a gateway's confirmed cut could not be recorded on its claim");
+        }
+    }
 }
 
 /// The claim's gateway-placed routes (ADR-0040 decision 2): one per exact upstream authority
@@ -4597,7 +4719,7 @@ async fn gateway_credential(
     Json(req): Json<GatewayCredentialRequest>,
 ) -> Result<Json<GatewayCredential>, ApiError> {
     let peer = peer_spiffe_id(&st, peer.as_ref().map(|e| &e.0), &headers)?;
-    require_gateway_authorizer(&st, &peer, route::GATEWAY_CREDENTIAL)?;
+    let gateway = require_gateway_authorizer(&st, &peer, route::GATEWAY_CREDENTIAL, &uid)?;
     let claim_uid = Uuid::parse_str(&uid)
         .map_err(|_| ApiError::bad_request("invalid_claim_uid", "claim uid must be a UUID"))?;
     let unknown = || ApiError::not_found("no live claim with this uid");
@@ -4653,7 +4775,7 @@ async fn gateway_credential(
     let actor = st.naming.claim_id(claim_uid);
     let issued = issue_token(&st, &actor, claim_uid, rec, audience, Placement::Gateway).await?;
     let credential = GatewayCredential::from_token_response(issued, Timestamp::now());
-    tracing::info!(%claim_uid, audience = %credential.audience, subject = %credential.subject.id, backend, expires_at = %credential.expires_at, %peer, "gateway credential issued");
+    tracing::info!(%claim_uid, audience = %credential.audience, subject = %credential.subject.id, backend, expires_at = %credential.expires_at, %peer, gateway = %gateway.label(), "gateway credential issued");
     Ok(Json(credential))
 }
 
@@ -4930,6 +5052,7 @@ mod tests {
             log_limiter: Limiter::per_second(2),
             log_wakes: LogWakes::default(),
             load: Load::default(),
+            accept_shared_gateway_authorizer: false,
             scopes: std::collections::BTreeMap::new(),
         }
     }
@@ -5146,9 +5269,12 @@ mod tests {
         )
     }
 
-    /// The one peer of the gateway routes: the authorizer's identity (ADR-0053 decision 3).
+    /// The peer of the gateway routes: one gateway's authorizer identity (ADR-0053 decision 3,
+    /// ADR-0103 decision 1), the gateway every test batch names.
     pub(super) fn gateway_peer() -> String {
-        naming().gateway_authorizer_id()
+        naming()
+            .gateway_authorizer_id_for("gateway-02")
+            .expect("a label")
     }
 
     /// `POST /v1/gateway/claims/{uid}/credential` as `peer`.
@@ -5405,7 +5531,8 @@ mod tests {
             "spiffe://other.test/gateway".to_owned(),
             "spiffe://other.test/gateway/authorizer".to_owned(),
             format!("spiffe://{TD}/gateway/extra"),
-            format!("spiffe://{TD}/gateway/authorizer/extra"),
+            format!("spiffe://{TD}/gateway/authorizer/Extra"),
+            naming().gateway_authorizer_id(),
         ];
         for peer in &not_authorizers {
             let (status, body, text) = ask(&st, rec.uid, Some(peer), "anthropic").await;
@@ -5558,23 +5685,170 @@ mod tests {
     }
 
     #[test]
-    fn the_sandbox_listener_admits_the_authorizer_and_no_longer_the_plain_gateway_identity() {
-        // ADR-0053 decision 3, the outer refusal: the handshake's list.
+    fn the_sandbox_listener_admits_a_gateways_authorizer_and_no_longer_the_plain_or_shared_identity()
+     {
+        // ADR-0053 decision 3 and ADR-0103 decision 1, the outer refusal: the handshake's list.
         let n = naming();
         let id = |s: &str| mediatore_tls::SpiffeId::new(s).expect("a SPIFFE ID");
-        let strict = sandbox_authorizer(n.clone());
-        assert!(strict(&id(&n.gateway_authorizer_id())));
+        let strict = sandbox_authorizer(n.clone(), GatewaySwitches::default());
+        assert!(strict(&id(&gateway_peer())));
+        assert!(strict(&id(&n
+            .gateway_authorizer_id_for("gateway-03")
+            .unwrap())));
         assert!(strict(&id(&n.node_id("ekhash"))));
         assert!(strict(&id(&n.claim_id(Uuid::new_v4()))));
         for stranger in [
             n.gateway_id(),
+            n.gateway_authorizer_id(),
             n.broker_id(),
-            format!("spiffe://{TD}/gateway/authorizer/extra"),
+            format!("spiffe://{TD}/gateway/authorizer/Extra"),
+            format!("spiffe://{TD}/gateway/authorizer/a/b"),
             format!("spiffe://{TD}/gateway/extra"),
-            "spiffe://other.test/gateway/authorizer".to_owned(),
+            "spiffe://other.test/gateway/authorizer/gateway-02".to_owned(),
         ] {
             assert!(!strict(&id(&stranger)), "{stranger}");
         }
+        // The switch widens the list by the shared identity and by nothing else.
+        let shared = sandbox_authorizer(n.clone(), GatewaySwitches { shared: true });
+        assert!(shared(&id(&n.gateway_authorizer_id())));
+        assert!(!shared(&id(&n.gateway_id())));
+        assert!(shared(&id(&gateway_peer())));
+        assert!(!shared(&id(&n.broker_id())));
+        assert!(!shared(&id(&format!("spiffe://{TD}/gateway/extra"))));
+    }
+
+    #[tokio::test]
+    async fn the_shared_authorizer_identity_is_refused_by_default_and_answered_with_a_warning_under_its_switch()
+     {
+        // ADR-0103 decision 1 and question 3.
+        capture_logs();
+        let st: Shared = Arc::new(placed_state());
+        let rec = stored(&st, claim(&["anthropic"], None)).await;
+        let shared = naming().gateway_authorizer_id();
+        let (status, _, _) = ask_egress(&st, rec.uid, &shared).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "off by default");
+        let (status, _, _) = ask(&st, rec.uid, Some(&shared), "anthropic").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _, _) = report(&st, &shared, decisions("pypi.org:443")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let mut on = placed_state();
+        on.accept_shared_gateway_authorizer = true;
+        let st: Shared = Arc::new(on);
+        let rec = stored(&st, claim(&["anthropic"], None)).await;
+        capture_logs();
+        let (status, _, text) = ask_egress(&st, rec.uid, &shared).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        // Under the shared identity the batch names its gateway in its body, as before.
+        let mut body = decisions("pypi.org:443");
+        body["gateway"] = "any-gateway".into();
+        let (status, _, text) = report(&st, &shared, body).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+        let logs = captured();
+        let warned: Vec<&str> = logs
+            .lines()
+            .filter(|l| l.contains("WARN") && l.contains("accept_shared_gateway_authorizer"))
+            .collect();
+        assert_eq!(warned.len(), 2, "one warning per ask: {logs}");
+        assert!(warned[0].contains(&rec.uid.to_string()));
+        // A gateway's own identity is no warning, and the plain one stays refused.
+        capture_logs();
+        let (status, _, _) = ask_egress(&st, rec.uid, &gateway_peer()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!captured().contains("accept_shared_gateway_authorizer"));
+        let (status, _, _) = ask_egress(&st, rec.uid, &naming().gateway_id()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn a_batch_naming_another_gateway_than_its_certificate_is_refused_whole() {
+        // ADR-0103 decision 2: the name comes from the certificate, never the body.
+        capture_logs();
+        let st: Shared = Arc::new(placed_state());
+        let mut body = decisions("pypi.org:443");
+        body["gateway"] = "gateway-03".into();
+        let (status, refusal, text) = report(&st, &gateway_peer(), body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert_eq!(code(&refusal), "invalid_decisions");
+        assert!(
+            !captured().contains("gateway decision"),
+            "nothing of it is logged"
+        );
+        let (status, _, text) = report(&st, &gateway_peer(), decisions("pypi.org:443")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "its own name: {text}");
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_cut_is_recorded_once_on_a_tripped_claim_and_nowhere_else() {
+        // ADR-0102 decision 2.
+        let st: Shared = Arc::new(placed_state());
+        let tripped = stored(&st, claim(&["anthropic"], None)).await;
+        let mut rec = st.store.get_claim(tripped.uid).await.unwrap();
+        rec.tripped = Some(mediatore_proto::trip::Tripped {
+            id: Uuid::new_v4(),
+            at: Timestamp::now(),
+            recorded_at: Timestamp::now(),
+            kind: mediatore_proto::trip::TripKind::Port,
+            trap: Some("redis".into()),
+            class: None,
+            target: Some(mediatore_proto::trip::TripTarget::Port(6379)),
+            source: mediatore_proto::trip::TripSource::Drawn,
+            contained: true,
+            process: None,
+            gateway_cut: None,
+        });
+        st.store.update_claim(rec).await.unwrap();
+        st.store
+            .revoke_claim(tripped.uid, Timestamp::now())
+            .await
+            .unwrap();
+        let released = stored(&st, claim(&["anthropic"], None)).await;
+        let cut_body = |uids: &[Uuid]| serde_json::json!({ "gateway": "gateway-02", "decisions": [], "cut": uids });
+        let (status, _, text) = report(
+            &st,
+            &gateway_peer(),
+            cut_body(&[tripped.uid, released.uid, Uuid::new_v4()]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+        let cut = st
+            .store
+            .get_claim(tripped.uid)
+            .await
+            .unwrap()
+            .tripped
+            .unwrap()
+            .gateway_cut
+            .expect("recorded");
+        assert_eq!(cut.gateway, "gateway-02", "the certificate's name");
+        assert!(
+            st.store
+                .get_claim(released.uid)
+                .await
+                .unwrap()
+                .tripped
+                .is_none(),
+            "a claim no trap ended stores nothing"
+        );
+        // A second gateway's confirmation changes nothing.
+        let other = naming().gateway_authorizer_id_for("gateway-03").unwrap();
+        let mut body = cut_body(&[tripped.uid]);
+        body["gateway"] = "gateway-03".into();
+        let (status, _, _) = report(&st, &other, body).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let again = st.store.get_claim(tripped.uid).await.unwrap();
+        assert_eq!(again.tripped.unwrap().gateway_cut, Some(cut));
+        // A batch that names a claim twice, or more than 64, is refused whole.
+        let (status, _, _) = report(
+            &st,
+            &gateway_peer(),
+            cut_body(&[released.uid, released.uid]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let many: Vec<Uuid> = (0..65).map(|_| Uuid::new_v4()).collect();
+        let (status, _, _) = report(&st, &gateway_peer(), cut_body(&many)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -5591,6 +5865,11 @@ mod tests {
             .find(|l| l.contains("gateway credential issued") && l.contains(&rec.uid.to_string()))
             .unwrap_or_else(|| panic!("no audit line in: {logs}"));
         assert!(line.contains(&gw), "the peer's SPIFFE ID in {line}");
+        // ADR-0103 decision 4: and the gateway that asked, from its certificate.
+        assert!(
+            line.contains("gateway=gateway-02"),
+            "the gateway's name in {line}"
+        );
         assert!(!logs.contains(SECRET_VALUE), "and never the credential");
     }
 
@@ -11694,9 +11973,21 @@ mod tests {
     #[test]
     fn the_node_bucket_is_twenty_a_second_with_a_burst_of_forty_and_the_gateways_is_far_larger() {
         assert_eq!((load::NODE_CALLS_PER_SECOND, load::NODE_BURST), (20, 40));
-        const { assert!(load::GATEWAY_CALLS_PER_SECOND >= 20 * load::NODE_CALLS_PER_SECOND) };
-        // One ask per claim of 3,000 sandboxes.
-        const { assert!(load::GATEWAY_BURST >= 3000) };
+        // ADR-0103: one gateway's, and the shared ID's, which is every gateway still on it.
+        assert_eq!(
+            (load::GATEWAY_CALLS_PER_SECOND, load::GATEWAY_BURST),
+            (200, 1200)
+        );
+        assert_eq!(
+            (
+                load::SHARED_GATEWAY_CALLS_PER_SECOND,
+                load::SHARED_GATEWAY_BURST
+            ),
+            (500, 3000)
+        );
+        const { assert!(load::GATEWAY_CALLS_PER_SECOND >= 10 * load::NODE_CALLS_PER_SECOND) };
+        // One ask per claim of 3,000 sandboxes under the shared ID.
+        const { assert!(load::SHARED_GATEWAY_BURST >= 3000) };
         // A burst of 40 refilled at 20 a second: empty, then two tokens 100 ms later.
         let l = Limiter::with_burst(20, 40);
         let k = Uuid::new_v4();
@@ -11747,6 +12038,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn each_gateway_spends_its_own_bucket_and_the_shared_id_one_of_its_own() {
+        // ADR-0103 decision 3 over ADR-0100 decision 3: one gateway past its bucket refuses
+        // no other gateway, and the shared ID, under its switch, draws from neither.
+        let mut small = placed_state();
+        small.load = Load::with_gateway_rate(1, 2);
+        small.accept_shared_gateway_authorizer = true;
+        let st: Shared = Arc::new(small);
+        let uri = format!("/v1/gateway/claims/{}", Uuid::new_v4());
+        let ask_as = |peer: String| {
+            let st = st.clone();
+            let uri = uri.clone();
+            async move {
+                let (status, body, _) =
+                    call(&st, "GET", &uri, Some(&peer), serde_json::Value::Null).await;
+                (status, code(&body).to_owned())
+            }
+        };
+        let limited = (StatusCode::TOO_MANY_REQUESTS, "rate_limited".to_owned());
+        for _ in 0..2 {
+            assert_ne!(ask_as(gateway_peer()).await, limited);
+        }
+        assert_eq!(
+            ask_as(gateway_peer()).await,
+            limited,
+            "gateway-02 is past its bucket"
+        );
+        let other = naming().gateway_authorizer_id_for("gateway-03").unwrap();
+        assert_ne!(ask_as(other).await, limited, "gateway-03 has its own");
+        let shared = naming().gateway_authorizer_id();
+        assert_ne!(ask_as(shared).await, limited, "the shared ID has its own");
+    }
+
+    #[tokio::test]
     async fn a_token_refused_for_a_tripped_claim_is_one_info_line_with_the_claim_and_the_reason() {
         capture_logs();
         let st: Shared = Arc::new(placed_state());
@@ -11762,6 +12086,7 @@ mod tests {
             source: mediatore_proto::trip::TripSource::Drawn,
             contained: false,
             process: None,
+            gateway_cut: None,
         });
         let rec = stored(&st, rec).await;
         let peer = st.naming.claim_id(rec.uid);

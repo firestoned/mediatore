@@ -7,11 +7,17 @@
 # ClusterStaticEntry from ANY principal whose spiffeID path is /gateway or begins with
 # /gateway/, and admits two shapes and nothing wider:
 #
-#   listeners   spiffe://<td>/gateway             one selector: unix:user:envoy or unix:user:envoy-inject
-#   authorizer  spiffe://<td>/gateway/authorizer  one selector: unix:user:mediatore-gateway
+#   listeners   spiffe://<td>/gateway                    one selector: unix:user:envoy or unix:user:envoy-inject
+#   authorizer  spiffe://<td>/gateway/authorizer/<name>  one selector: unix:user:mediatore-gateway,
+#                                                        and the object named <name>-authorizer
 #
-# The listeners' ID is what a sandbox's forwarder verifies; the authorizer's is the one
-# gateway identity the broker answers. An entry that gives the authorizer's ID to an
+# The listeners' ID is what a sandbox's forwarder verifies; an authorizer's is a gateway
+# identity the broker answers, one per gateway (ADR-0103 decision 1). <name> is an RFC 1123
+# label and must be the object's own name less "-authorizer": a cluster-scoped object's name
+# is unique, so no two entries can hold one gateway's name. The shared
+# spiffe://<td>/gateway/authorizer every gateway held before ADR-0103 is no longer admitted:
+# an existing entry of that shape is updated in place to its gateway's own ID (an update is
+# judged against the new object), never re-created. An entry that gives the authorizer's ID to an
 # Envoy's user, or a listener's ID to the authorizer's user (the shape every gateway had
 # before ADR-0053), would undo that split without any error anywhere: it is refused here,
 # with two selectors and every other path under /gateway.
@@ -49,10 +55,15 @@ spec:
     - name: td
       expression: "'^spiffe://[a-z0-9.-]+'"
     - name: isAuthorizer
-      expression: "object.spec.spiffeID.endsWith('/gateway/authorizer')"
+      expression: "object.spec.spiffeID.matches('^spiffe://[^/]+/gateway/authorizer(/.*)?$')"
   validations:
-    - expression: "object.spec.spiffeID.matches(variables.td + '/gateway(/authorizer)?$')"
-      message: "spiffeID under /gateway must be spiffe://<td>/gateway (the listeners) or spiffe://<td>/gateway/authorizer (the authorizer); nothing else lives under /gateway (ADR-0053)"
+    - expression: "object.spec.spiffeID.matches(variables.td + '/gateway(/authorizer/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)?$')"
+      message: "spiffeID under /gateway must be spiffe://<td>/gateway (the listeners) or spiffe://<td>/gateway/authorizer/<name> (one gateway's authorizer, <name> an RFC 1123 label); nothing else lives under /gateway, the shared spiffe://<td>/gateway/authorizer included (ADR-0053, ADR-0103)"
+      reason: Forbidden
+    - expression: >-
+        !variables.isAuthorizer ||
+        object.metadata.name == object.spec.spiffeID.substring(object.spec.spiffeID.lastIndexOf('/') + 1) + '-authorizer'
+      message: "an authorizer's entry is named <name>-authorizer for its spiffeID spiffe://<td>/gateway/authorizer/<name>: one entry per gateway name (ADR-0103)"
       reason: Forbidden
     - expression: "has(object.spec.selectors) && size(object.spec.selectors) == 1"
       message: "a gateway entry has exactly one selector: one entry per user per VM"
@@ -60,12 +71,12 @@ spec:
     - expression: >-
         variables.isAuthorizer ||
         (has(object.spec.selectors) && object.spec.selectors.all(s, s == 'unix:user:envoy' || s == 'unix:user:envoy-inject'))
-      message: "spiffe://<td>/gateway is the listeners' identity: its selector is unix:user:envoy or unix:user:envoy-inject; the authorizer's user (unix:user:mediatore-gateway) holds spiffe://<td>/gateway/authorizer (ADR-0053)"
+      message: "spiffe://<td>/gateway is the listeners' identity: its selector is unix:user:envoy or unix:user:envoy-inject; the authorizer's user (unix:user:mediatore-gateway) holds spiffe://<td>/gateway/authorizer/<name> (ADR-0053, ADR-0103)"
       reason: Forbidden
     - expression: >-
         !variables.isAuthorizer ||
         (has(object.spec.selectors) && object.spec.selectors.all(s, s == 'unix:user:mediatore-gateway'))
-      message: "spiffe://<td>/gateway/authorizer is the authorizer's identity: its selector is unix:user:mediatore-gateway and no Envoy's user (ADR-0053)"
+      message: "spiffe://<td>/gateway/authorizer/<name> is an authorizer's identity: its selector is unix:user:mediatore-gateway and no Envoy's user (ADR-0053)"
       reason: Forbidden
     - expression: >-
         has(object.spec.parentID) &&

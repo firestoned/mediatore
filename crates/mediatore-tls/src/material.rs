@@ -84,9 +84,34 @@ const RETRY_MAX: Duration = Duration::from_secs(1);
 /// and its key in memory and re-fetches on rotation (ADR-0007 decision 1).
 pub struct WorkloadApiSource {
     source: X509Source,
-    /// The path of the one SPIFFE ID this source serves, when it was asked for one
-    /// ([`Self::connect_as`]); `None` takes the agent's default SVID.
-    required: Option<String>,
+    /// Which paths this source serves, when it was asked for some ([`Self::connect_as`],
+    /// [`Self::connect_ranked`]); `None` takes the agent's default SVID.
+    required: Option<PathRank>,
+}
+
+/// How a source ranks the path of each SVID the agent hands it: `Some(rank)` for a path it
+/// may serve, the lowest rank preferred, `None` for a path it never serves.
+pub type PathRank = Arc<dyn Fn(&str) -> Option<u8> + Send + Sync>;
+
+/// Selects the SVID whose path ranks lowest under a [`PathRank`]; none when no path ranks,
+/// and none when two SVIDs share the lowest rank: two identities the source could serve
+/// equally are ambiguous, and the source fails closed rather than choose.
+struct Ranked(PathRank);
+
+impl SvidPicker for Ranked {
+    fn pick_svid(&self, svids: &[Arc<X509Svid>]) -> Option<usize> {
+        let ranks: Vec<Option<u8>> = svids
+            .iter()
+            .map(|svid| (self.0)(svid.spiffe_id().path()))
+            .collect();
+        let best = ranks.iter().flatten().min()?;
+        let mut at = ranks
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.as_ref() == Some(best));
+        let first = at.next().map(|(i, _)| i);
+        at.next().is_none().then_some(first).flatten()
+    }
 }
 
 /// Selects the SVID whose SPIFFE ID has exactly the path asked for, among however many the
@@ -150,9 +175,40 @@ impl WorkloadApiSource {
                 ))
             })?
             .map_err(|e| TlsError::WorkloadApi(e.to_string()))?;
+        let exact = path.to_owned();
         Ok(Self {
             source,
-            required: Some(path.to_owned()),
+            required: Some(Arc::new(move |p: &str| (p == exact).then_some(0))),
+        })
+    }
+
+    /// Connect to the agent at `endpoint` and wait, at most `wait`, for an SVID whose path
+    /// `rank` accepts; of several, the one it ranks lowest, and none when two share that rank
+    /// ([`PathRank`]). `what` names the identities asked for in the error. Every SVID the
+    /// source hands out afterwards, at each rotation, is checked against `rank` again.
+    pub async fn connect_ranked(
+        endpoint: &str,
+        what: &str,
+        rank: PathRank,
+        wait: Duration,
+    ) -> Result<Self, TlsError> {
+        let build = X509Source::builder()
+            .endpoint(endpoint)
+            .reconnect_backoff(RETRY_MIN, RETRY_MAX)
+            .picker(Ranked(rank.clone()))
+            .build();
+        let source = tokio::time::timeout(wait, build)
+            .await
+            .map_err(|_elapsed| {
+                TlsError::WorkloadApi(format!(
+                    "no single SVID of {what} from {endpoint} within {}s",
+                    wait.as_secs_f32()
+                ))
+            })?
+            .map_err(|e| TlsError::WorkloadApi(e.to_string()))?;
+        Ok(Self {
+            source,
+            required: Some(rank),
         })
     }
 
@@ -175,10 +231,10 @@ impl MaterialSource for WorkloadApiSource {
         // The picker already selected by ID; checked again here so that nothing this source
         // hands out can carry another name, whatever the stream delivered.
         if let Some(required) = &self.required
-            && svid.spiffe_id().path() != required
+            && required(svid.spiffe_id().path()).is_none()
         {
             return Err(TlsError::Material(format!(
-                "the selected SVID is {}, whose path is not {required}",
+                "the selected SVID is {}, whose path this source does not serve",
                 svid.spiffe_id()
             )));
         }
@@ -227,7 +283,7 @@ mod tests {
     use spiffe::x509_source::SvidPicker as _;
     use spiffe::{SpiffeId, X509Svid};
 
-    use super::{ExactPath, WorkloadApiSource};
+    use super::{ExactPath, PathRank, Ranked, WorkloadApiSource};
     use crate::TlsError;
 
     /// An SVID as the Workload API would hand it: a leaf with one URI SAN and
@@ -280,6 +336,42 @@ mod tests {
             None,
             "no SVID of that ID, no selection"
         );
+        assert_eq!(picker.pick_svid(&[]), None);
+    }
+
+    #[test]
+    fn a_ranked_source_takes_the_lowest_rank_and_nothing_when_two_share_it() {
+        // ADR-0103 decision 2: a gateway's authorizer prefers its own ID, takes the shared one
+        // only when it has none, and refuses two of its own as ambiguous.
+        let rank: PathRank = Arc::new(|p: &str| {
+            if p == "/gateway/authorizer" {
+                Some(1)
+            } else {
+                p.strip_prefix("/gateway/authorizer/")
+                    .filter(|l| !l.is_empty() && !l.contains('/'))
+                    .map(|_| 0)
+            }
+        });
+        let picker = Ranked(rank);
+        let shared = svid("spiffe://sandbox.test/gateway/authorizer");
+        let own = svid("spiffe://sandbox.test/gateway/authorizer/gateway-01");
+        let other = svid("spiffe://sandbox.test/gateway/authorizer/gateway-02");
+        let listener = svid("spiffe://sandbox.test/gateway");
+        assert_eq!(
+            picker.pick_svid(&[listener.clone(), shared.clone(), own.clone()]),
+            Some(2)
+        );
+        assert_eq!(picker.pick_svid(&[own.clone(), shared.clone()]), Some(0));
+        assert_eq!(
+            picker.pick_svid(&[listener.clone(), shared.clone()]),
+            Some(1)
+        );
+        assert_eq!(
+            picker.pick_svid(&[own, other, shared]),
+            None,
+            "two of the best rank"
+        );
+        assert_eq!(picker.pick_svid(&[listener]), None);
         assert_eq!(picker.pick_svid(&[]), None);
     }
 

@@ -1298,9 +1298,10 @@ pub struct Selection {
 }
 
 /// Default of `sandboxes.max_ttl_seconds`: the longest lifetime a claim may ask for, whichever
-/// front door it comes through (ADR-0008 decision 9, amended 2026-11-26). One day, the same
-/// figure as the default of the gateways' tunnel cap (`TUNNEL_MAX_SECS`,
-/// `image/gateway/env.example`), which is documented as the longest lifetime a claim may have.
+/// front door it comes through (ADR-0008 decision 9, amended 2026-11-26). One day. The
+/// gateways' tunnel cap (`TUNNEL_MAX_SECS`, `image/gateway/env.example`) is shorter since
+/// 2026-12-11 (900 s): a tunnel is checked again when it is opened anew, so the two are
+/// independent.
 pub const DEFAULT_MAX_TTL_SECONDS: u32 = 86_400;
 
 /// `POST /v1/claims` body, sent by a user or agent with an `IdP` bearer token.
@@ -1812,7 +1813,16 @@ pub struct GatewayDecisions {
     /// that reads none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub probes: Vec<trip::GatewayProbe>,
+    /// The claims whose established tunnels this gateway's host table now drops (ADR-0102
+    /// decision 2): at most [`MAX_GATEWAY_CUTS`], each once. Empty, and absent on the wire,
+    /// from a gateway that cut nothing since its last batch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cut: Vec<Uuid>,
 }
+
+/// The most claims one batch of decisions confirms cut (ADR-0102 decision 2); a gateway with
+/// more sends the rest in its next batch.
+pub const MAX_GATEWAY_CUTS: usize = 64;
 
 /// What kind of check a reported decision answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1870,6 +1880,17 @@ impl GatewayDecisions {
         }
         if self.probes.len() > trip::MAX_GATEWAY_PROBES {
             return Err("more than 64 probes");
+        }
+        if self.cut.len() > MAX_GATEWAY_CUTS {
+            return Err("more than 64 claims cut");
+        }
+        if self
+            .cut
+            .iter()
+            .enumerate()
+            .any(|(i, u)| self.cut[..i].contains(u))
+        {
+            return Err("a claim cut twice");
         }
         if !gateway_name_ok(&self.gateway) {
             return Err("gateway name is not 1 to 63 of a-z, 0-9, '-' and '.'");
@@ -2027,6 +2048,7 @@ mod tests {
     #[test]
     fn a_decision_batch_is_on_the_wire_as_adr_0062_writes_it() {
         let batch = GatewayDecisions {
+            cut: vec![],
             probes: vec![],
             gateway: "gateway-02".into(),
             decisions: vec![decision()],
@@ -2057,6 +2079,7 @@ mod tests {
     fn a_batch_that_could_write_anything_else_into_the_brokers_log_is_refused() {
         let with = |f: &dyn Fn(&mut GatewayDecisions)| {
             let mut b = GatewayDecisions {
+                cut: vec![],
                 probes: vec![],
                 gateway: "gateway-02".into(),
                 decisions: vec![decision()],

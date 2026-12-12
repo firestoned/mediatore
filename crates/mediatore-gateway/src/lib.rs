@@ -17,8 +17,9 @@
 //! - the method must be `CONNECT` and the authority `host:port` (decision 3: one shape);
 //! - the authority must be in the claim's allowlist, exactly;
 //! - the allowlist is the broker's answer, fresh for a bound, served stale for a further
-//!   bound when the broker is unreachable, never past the claim's deadline, dropped when
-//!   the broker answers `404` (released, expired, pending, unknown);
+//!   bound when the broker is unreachable (a shorter one when it answers an error status),
+//!   never past the claim's deadline, dropped when the broker answers `404` (released,
+//!   expired, pending, unknown);
 //! - the broker unreachable and nothing cached, or the broker refusing the gateway's own
 //!   identity, is a deny.
 //!
@@ -39,11 +40,13 @@
 #![forbid(unsafe_code)]
 
 pub mod broker;
+pub mod cut;
 pub mod probes;
 pub mod report;
 pub mod serve;
 
 use std::collections::{BTreeSet, HashMap};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -62,6 +65,10 @@ use crate::broker::{Allowlists, Answer, AskError, CredentialAnswer, Credentials}
 /// memory (ADR-0040 decision 5). Bounded, so a sweep is never a burst of connections at the broker.
 const SWEEP_CONCURRENCY: usize = 8;
 
+/// The most tunnels the authorizer keeps the flow of, over every claim (ADR-0102 decision 1).
+/// A tunnel admitted past it is not tracked and ends at the tunnel cap, with a `warn`.
+pub const MAX_TUNNELS: usize = 65_536;
+
 /// The cache's bounds.
 #[derive(Debug, Clone)]
 pub struct CacheConfig {
@@ -73,6 +80,11 @@ pub struct CacheConfig {
     /// How many claims the cache holds; past it, the least recently used entry goes. The
     /// credential cache is bounded by the same number of entries.
     pub max_claims: usize,
+    /// How long past `fresh_for` an answer still stands in when the broker was reached and
+    /// answered an error status ([`AskError::Failed`]): it is up and could not say whether the
+    /// claim is live, so a claim released meanwhile is cut off sooner than during an outage.
+    /// Never more than `stale_for`.
+    pub stale_on_error_for: Duration,
     /// The most a gateway-placed credential is kept (ADR-0040 decision 5): 60 seconds.
     pub credential_for: Duration,
     /// How long before its expiry a credential stops being kept (ADR-0040 decision 5): 30
@@ -83,6 +95,9 @@ pub struct CacheConfig {
     /// claim's credential leaves memory within this long of the release without a request for it (ADR-0040
     /// decision 5): 10 seconds.
     pub sweep_every: Duration,
+    /// The tunnel cap (`TUNNEL_MAX_SECS`, ADR-0102 decision 3): no tunnel lives longer, so
+    /// an admitted tunnel's flow is kept this long and no longer: 900 seconds.
+    pub tunnel_max: Duration,
 }
 
 impl Default for CacheConfig {
@@ -90,10 +105,12 @@ impl Default for CacheConfig {
         Self {
             fresh_for: Duration::from_secs(30),
             stale_for: Duration::from_secs(300),
+            stale_on_error_for: Duration::from_secs(30),
             max_claims: 4096,
             credential_for: Duration::from_secs(60),
             credential_margin: Duration::from_secs(30),
             sweep_every: Duration::from_secs(10),
+            tunnel_max: Duration::from_mins(15),
         }
     }
 }
@@ -250,6 +267,13 @@ impl Cache {
     }
 }
 
+/// The tunnels the authorizer admitted for one claim (ADR-0102 decision 1): each one's source
+/// address and port and when the cap ends it, and the claim's deadline.
+struct Tunnels {
+    expires_at: Timestamp,
+    flows: Vec<(Ipv4Addr, u16, Timestamp)>,
+}
+
 /// A claim and an audience: what one credential is for.
 type CredentialKey = (Uuid, String);
 
@@ -283,6 +307,10 @@ pub struct Authorizer {
     cred_asking: std::sync::Mutex<HashMap<CredentialKey, Arc<tokio::sync::Mutex<()>>>>,
     /// Where decisions are reported (ADR-0062); none, nothing is reported.
     reporter: Option<report::Reporter>,
+    /// The admitted tunnels' flows, by claim (ADR-0102 decision 1), and how many in all.
+    tunnels: std::sync::Mutex<(HashMap<Uuid, Tunnels>, usize)>,
+    /// Where a released claim's flows go to be cut; none, they end at the cap.
+    outbox: Option<Arc<cut::Outbox>>,
 }
 
 impl Authorizer {
@@ -302,7 +330,17 @@ impl Authorizer {
             asking: std::sync::Mutex::new(HashMap::new()),
             cred_asking: std::sync::Mutex::new(HashMap::new()),
             reporter: None,
+            tunnels: std::sync::Mutex::new((HashMap::new(), 0)),
+            outbox: None,
         }
+    }
+
+    /// Hand a released claim's tunnels to `outbox` to be cut at the host table (ADR-0102
+    /// decision 1).
+    #[must_use]
+    pub fn with_outbox(mut self, outbox: Arc<cut::Outbox>) -> Self {
+        self.outbox = Some(outbox);
+        self
     }
 
     /// Report every decision about a claim to `reporter` (ADR-0062).
@@ -328,6 +366,20 @@ impl Authorizer {
 
     /// The decision for one check, as the module documentation lays it out.
     pub async fn authorize(&self, peer: &str, method: &str, authority: &str) -> Decision {
+        self.authorize_from(peer, method, authority, None).await
+    }
+
+    /// [`Self::authorize`] for a tunnel from `source`, the downstream connection's address as
+    /// Envoy saw it: an admitted tunnel's flow is kept under its claim until the claim is
+    /// released or the cap passes (ADR-0102 decision 1). No source, or an IPv6 one, keeps
+    /// nothing and the tunnel ends at the cap.
+    pub async fn authorize_from(
+        &self,
+        peer: &str,
+        method: &str,
+        authority: &str,
+        source: Option<SocketAddr>,
+    ) -> Decision {
         let Some(uid) = self.naming.claim_uid_from(peer) else {
             return Decision::refuse(None, Refusal::NotAClaim, Served::None);
         };
@@ -337,12 +389,96 @@ impl Authorizer {
         let Ok(authority) = authority.parse::<Endpoint>().map(normalised) else {
             return Decision::refuse(Some(uid), Refusal::BadAuthority, Served::None);
         };
-        let (allowed, served) = self.entry_view(uid, |e| e.allows(&authority)).await;
+        let (allowed, served) = self
+            .entry_view(uid, |e| (e.allows(&authority), e.expires_at))
+            .await;
+        let verdict = allowed
+            .and_then(|(ok, expires_at)| ok.then_some(expires_at).ok_or(Refusal::NotAllowed));
+        if let (Ok(expires_at), Some(source)) = (&verdict, source) {
+            self.keep_tunnel(uid, *expires_at, source);
+        }
         Decision {
             claim_uid: Some(uid),
-            verdict: allowed.and_then(|ok| ok.then_some(()).ok_or(Refusal::NotAllowed)),
+            verdict: verdict.map(|_| ()),
             served,
         }
+    }
+
+    /// Keep an admitted tunnel's flow under its claim, for the cap at most.
+    fn keep_tunnel(&self, uid: Uuid, expires_at: Timestamp, source: SocketAddr) {
+        // With nowhere to cut them (off the gateway image), the cap ends them: nothing kept.
+        if self.outbox.is_none() {
+            return;
+        }
+        let IpAddr::V4(address) = source.ip() else {
+            return;
+        };
+        let until = Timestamp::now()
+            + jiff::SignedDuration::try_from(self.cfg.tunnel_max)
+                .unwrap_or(jiff::SignedDuration::from_secs(900));
+        let kept = {
+            let mut guard = lock(&self.tunnels);
+            let (map, count) = &mut *guard;
+            (*count < MAX_TUNNELS).then(|| {
+                let entry = map.entry(uid).or_insert_with(|| Tunnels {
+                    expires_at,
+                    flows: Vec::new(),
+                });
+                entry.expires_at = expires_at;
+                entry.flows.push((address, source.port(), until));
+                *count += 1;
+            })
+        };
+        if kept.is_none() {
+            tracing::warn!(claim_uid = %uid, max = MAX_TUNNELS, "the tunnel table is full: this tunnel is not tracked and ends at the cap (ADR-0102)");
+        }
+    }
+
+    /// The claim is gone, or past its deadline: hand its tunnels' flows to be cut. Nothing is
+    /// kept of them here either way.
+    fn release_tunnels(&self, uid: Uuid) {
+        let taken = {
+            let mut guard = lock(&self.tunnels);
+            let (map, count) = &mut *guard;
+            let taken = map.remove(&uid);
+            if let Some(t) = &taken {
+                *count -= t.flows.len();
+            }
+            taken
+        };
+        let Some(tunnels) = taken else {
+            return;
+        };
+        let now = Timestamp::now();
+        let flows: Vec<cut::Flow> = tunnels
+            .flows
+            .into_iter()
+            .filter(|(_, _, until)| *until > now)
+            .map(|(address, port, until)| cut::Flow {
+                claim_uid: uid,
+                address,
+                port,
+                until,
+            })
+            .collect();
+        if flows.is_empty() {
+            return;
+        }
+        match &self.outbox {
+            Some(outbox) => {
+                tracing::info!(claim_uid = %uid, tunnels = flows.len(), "claim released: its established tunnels are handed to the host table to be cut (ADR-0102)");
+                outbox.cut(flows, now);
+            }
+            None => {
+                tracing::info!(claim_uid = %uid, tunnels = flows.len(), "claim released: its established tunnels end at the cap, no cut helper on this host (ADR-0102)");
+            }
+        }
+    }
+
+    /// How many tunnels' flows are kept now.
+    #[must_use]
+    pub fn tracked_tunnels(&self) -> usize {
+        lock(&self.tunnels).1
     }
 
     /// The decision for one inject check (ADR-0040 decision 4): `method`, `host` (as the
@@ -462,6 +598,18 @@ impl Authorizer {
                 tracing::error!(claim_uid = %uid, status, "the broker refused the gateway identity");
                 (Err(Refusal::BrokerRefused), Served::None)
             }
+            Err(AskError::Failed(status)) => {
+                let bound = self.cfg.stale_on_error_for.min(self.cfg.stale_for);
+                if let Some(v) =
+                    self.stale_within(uid, Timestamp::now(), Instant::now(), bound, read)
+                {
+                    tracing::warn!(claim_uid = %uid, status, "the broker answered an error; serving the stale allowlist within the error bound");
+                    (Ok(v), Served::Stale)
+                } else {
+                    tracing::warn!(claim_uid = %uid, status, "the broker answered an error and nothing cached is recent enough; denied");
+                    (Err(Refusal::BrokerUnreachable), Served::None)
+                }
+            }
             Err(AskError::Unreachable(why)) => {
                 if let Some(v) = self.stale_with(uid, Timestamp::now(), Instant::now(), read) {
                     tracing::warn!(claim_uid = %uid, error = %why, "broker unreachable; serving the stale allowlist");
@@ -494,6 +642,7 @@ impl Authorizer {
             cache.entries.remove(&uid);
             drop(cache);
             self.forget_credentials(uid);
+            self.release_tunnels(uid);
             return None;
         }
         if tick.duration_since(entry.fetched_at) >= self.cfg.fresh_for {
@@ -512,16 +661,34 @@ impl Authorizer {
         tick: Instant,
         read: impl FnOnce(&Entry) -> T,
     ) -> Option<T> {
+        self.stale_within(uid, now, tick, self.cfg.stale_for, read)
+    }
+
+    /// [`Self::stale_with`] with the bound past `fresh_for` given: an entry older than that
+    /// stands in for nothing, and is kept for an outage's longer bound when it is within it.
+    fn stale_within<T>(
+        &self,
+        uid: Uuid,
+        now: Timestamp,
+        tick: Instant,
+        bound: Duration,
+        read: impl FnOnce(&Entry) -> T,
+    ) -> Option<T> {
         let mut cache = lock(&self.cache);
         let entry = cache.entries.get_mut(&uid)?;
         if entry.expires_at <= now {
             cache.entries.remove(&uid);
             drop(cache);
             self.forget_credentials(uid);
+            self.release_tunnels(uid);
             return None;
         }
-        if tick.duration_since(entry.fetched_at) >= self.cfg.fresh_for + self.cfg.stale_for {
+        let age = tick.duration_since(entry.fetched_at);
+        if age >= self.cfg.fresh_for + self.cfg.stale_for {
             cache.entries.remove(&uid);
+            return None;
+        }
+        if age >= self.cfg.fresh_for + bound {
             return None;
         }
         entry.used_at = tick;
@@ -534,6 +701,7 @@ impl Authorizer {
         if answer.expires_at <= Timestamp::now() {
             lock(&self.cache).entries.remove(&uid);
             self.forget_credentials(uid);
+            self.release_tunnels(uid);
             return false;
         }
         let entry = Entry {
@@ -547,10 +715,12 @@ impl Authorizer {
         true
     }
 
-    /// The broker said the claim is gone: nothing of it is kept.
+    /// The broker said the claim is gone: nothing of it is kept, and its established tunnels
+    /// are cut (ADR-0102 decision 1).
     fn forget_claim(&self, uid: Uuid) {
         lock(&self.cache).entries.remove(&uid);
         self.forget_credentials(uid);
+        self.release_tunnels(uid);
     }
 
     fn forget_credentials(&self, uid: Uuid) {
@@ -625,6 +795,11 @@ impl Authorizer {
                 tracing::warn!(claim_uid = %uid, audience, error = %why, "broker unreachable and no credential kept; denied");
                 Err(Refusal::BrokerUnreachable)
             }
+            // The credential route maps its statuses to `Unreachable` itself; kept for the type.
+            Err(AskError::Failed(status)) => {
+                tracing::warn!(claim_uid = %uid, audience, status, "the broker answered an error and no credential kept; denied");
+                Err(Refusal::BrokerUnreachable)
+            }
         }
     }
 
@@ -674,21 +849,46 @@ impl Authorizer {
         held
     }
 
-    /// Drop what a released claim left in memory (ADR-0040 decision 5). A credential lives for its claim and not
-    /// past it, and a request is not needed to notice the release: every credential past its own bound goes, then
-    /// the broker is asked about each claim that still holds one, and a claim the broker no longer knows is
-    /// forgotten with its routes and credentials. A broker that cannot be reached or refuses is not a release: what
+    /// Drop what a released claim left in memory (ADR-0040 decision 5) and cut its tunnels (ADR-0102 decision 1).
+    /// A credential lives for its claim and not past it, and a request is not needed to notice the release: every
+    /// credential past its own bound goes, then the broker is asked about each claim that still holds one or holds
+    /// a tunnel, and a claim the broker no longer knows is forgotten with its routes and credentials, its tunnels
+    /// handed to be cut. A broker that cannot be reached or refuses is not a release: what
     /// is kept stays until its own bound, as a check would serve it. At most `SWEEP_CONCURRENCY` claims are
     /// asked about at once. Returns how many claims were forgotten.
     pub async fn sweep(&self) -> usize {
         let tick = Instant::now();
         lock(&self.credentials).retain(|_, e| e.valid_until > tick);
-        let claims: std::collections::BTreeSet<Uuid> = lock(&self.credentials)
+        let with_credentials: std::collections::BTreeSet<Uuid> = lock(&self.credentials)
             .keys()
             .map(|(uid, _)| *uid)
             .collect();
+        let mut claims = with_credentials.clone();
+        // ADR-0102 decision 1: every claim holding a tunnel is asked about too, and one past
+        // its deadline is released without an ask. A flow past the cap is over and goes.
+        let now = Timestamp::now();
+        let past_deadline: Vec<Uuid> = {
+            let mut guard = lock(&self.tunnels);
+            let (map, count) = &mut *guard;
+            for t in map.values_mut() {
+                t.flows.retain(|(_, _, until)| *until > now);
+            }
+            map.retain(|_, t| !t.flows.is_empty());
+            *count = map.values().map(|t| t.flows.len()).sum();
+            claims.extend(map.keys().copied());
+            map.iter()
+                .filter(|(_, t)| t.expires_at <= now)
+                .map(|(uid, _)| *uid)
+                .collect()
+        };
+        for uid in past_deadline {
+            claims.remove(&uid);
+            self.forget_claim(uid);
+            tracing::info!(claim_uid = %uid, "claim past its deadline; its routes, credentials and tunnels are gone");
+        }
         let forgotten = AtomicUsize::new(0);
         let forgotten_ref = &forgotten;
+        let with_credentials = &with_credentials;
         // Each claim's ask and its outcome stand alone: nothing is shared between two claims but the tables' own
         // short locks, which are never held across the ask.
         futures::stream::iter(claims)
@@ -697,10 +897,15 @@ impl Authorizer {
                     Ok(Answer::Gone) => {
                         self.forget_claim(uid);
                         forgotten_ref.fetch_add(1, Ordering::Relaxed);
-                        tracing::info!(claim_uid = %uid, "claim released; its routes and credentials are gone from memory");
+                        tracing::info!(claim_uid = %uid, "claim released; its routes and credentials are gone from memory, its tunnels cut");
                     }
+                    // A live claim's answer refreshes the cache only for a claim holding a
+                    // credential (ADR-0040 decision 5); one asked about for its tunnels alone
+                    // leaves the checks' own freshness as it was (ADR-0028 decision 4).
                     Ok(Answer::Found(answer)) => {
-                        self.admit(uid, answer, Instant::now());
+                        if with_credentials.contains(&uid) {
+                            self.admit(uid, answer, Instant::now());
+                        }
                     }
                     Err(_) => {}
                 }
@@ -841,6 +1046,206 @@ mod tests {
             max_claims: max,
             ..CacheConfig::default()
         }
+    }
+
+    // ---------- ADR-0102: a released claim's established tunnels, handed to be cut ----------
+
+    #[allow(clippy::unnecessary_wraps)] // the shape `authorize_from` takes, so each call reads as a source
+    fn source(last: u8, port: u16) -> Option<SocketAddr> {
+        Some(SocketAddr::from(([192, 0, 2, last], port)))
+    }
+
+    fn outbox() -> (Arc<cut::Outbox>, std::path::PathBuf) {
+        let cut_dir = mediatore_testkit::tempdir();
+        let done_dir = mediatore_testkit::tempdir();
+        (
+            Arc::new(cut::Outbox::open(&cut_dir, &done_dir).expect("a directory")),
+            cut_dir,
+        )
+    }
+
+    fn requested(dir: &std::path::Path) -> Vec<cut::Flow> {
+        crate::probes::read_json::<cut::Request>(&dir.join(cut::REQUEST), cut::MAX_REQUEST_BYTES)
+            .map(|r| r.flows)
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_released_claims_admitted_tunnels_are_handed_to_be_cut_at_the_sweep() {
+        let src = Scripted::new(vec![
+            Ok(found(&["pypi.org:443"], 3600)),
+            Ok(found(&["pypi.org:443"], 3600)),
+            Ok(Answer::Gone),
+        ]);
+        let (outbox, dir) = outbox();
+        let a = Authorizer::new(TD, src, cfg(60_000, 300_000, 16)).with_outbox(outbox.clone());
+        let uid = Uuid::new_v4();
+        let p = claim(uid);
+        // Two tunnels admitted, one refused: only the admitted ones are kept.
+        assert!(
+            a.authorize_from(&p, "CONNECT", "pypi.org:443", source(5, 40_000))
+                .await
+                .verdict
+                .is_ok()
+        );
+        assert!(
+            a.authorize_from(&p, "CONNECT", "pypi.org:443", source(5, 40_001))
+                .await
+                .verdict
+                .is_ok()
+        );
+        assert!(
+            a.authorize_from(&p, "CONNECT", "evil.example:443", source(5, 40_002))
+                .await
+                .verdict
+                .is_err()
+        );
+        assert_eq!(a.tracked_tunnels(), 2);
+        assert!(
+            requested(&dir).is_empty(),
+            "nothing is cut while the claim is live"
+        );
+        // The sweep asks about a claim that holds tunnels, though it holds no credential.
+        assert_eq!(a.sweep().await, 0, "still live");
+        assert_eq!(a.sweep().await, 1, "gone");
+        assert_eq!(a.tracked_tunnels(), 0);
+        let flows = requested(&dir);
+        let mut got: Vec<(Uuid, Ipv4Addr, u16)> = flows
+            .iter()
+            .map(|f| (f.claim_uid, f.address, f.port))
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                (uid, Ipv4Addr::new(192, 0, 2, 5), 40_000),
+                (uid, Ipv4Addr::new(192, 0, 2, 5), 40_001)
+            ]
+        );
+        // Each flow ends with the cap, never later.
+        let cap = Timestamp::now() + jiff::SignedDuration::from_secs(900);
+        assert!(
+            flows
+                .iter()
+                .all(|f| f.until <= cap && f.until > Timestamp::now())
+        );
+    }
+
+    #[tokio::test]
+    async fn the_sweeps_answer_for_a_claim_held_for_its_tunnels_alone_does_not_refresh_the_cache() {
+        // ADR-0028 decision 4: a check past the fresh bound still asks the broker itself.
+        let src = Scripted::new(vec![Ok(found(&["pypi.org:443"], 3600))]);
+        let (outbox, _dir) = outbox();
+        let a = Authorizer::new(TD, src.clone(), cfg(50, 300_000, 16)).with_outbox(outbox);
+        let p = claim(Uuid::new_v4());
+        assert!(
+            a.authorize_from(&p, "CONNECT", "pypi.org:443", source(5, 1))
+                .await
+                .verdict
+                .is_ok()
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(a.sweep().await, 0);
+        assert_eq!(src.asks.load(Ordering::SeqCst), 2, "the sweep asked");
+        let d = a
+            .authorize_from(&p, "CONNECT", "pypi.org:443", source(5, 2))
+            .await;
+        assert_eq!(d.served, Served::Broker, "and its answer did not stand in");
+    }
+
+    #[tokio::test]
+    async fn a_check_answered_gone_cuts_the_claims_other_tunnels_at_once() {
+        let src = Scripted::new(vec![Ok(found(&["pypi.org:443"], 3600)), Ok(Answer::Gone)]);
+        let (outbox, dir) = outbox();
+        let a = Authorizer::new(TD, src, cfg(0, 300_000, 16)).with_outbox(outbox);
+        let uid = Uuid::new_v4();
+        let p = claim(uid);
+        assert!(
+            a.authorize_from(&p, "CONNECT", "pypi.org:443", source(7, 1))
+                .await
+                .verdict
+                .is_ok()
+        );
+        let d = a
+            .authorize_from(&p, "CONNECT", "pypi.org:443", source(7, 2))
+            .await;
+        assert_eq!(d.verdict, Err(Refusal::ClaimGone));
+        let flows = requested(&dir);
+        assert_eq!(flows.len(), 1, "the refused tunnel was never admitted");
+        assert_eq!(
+            (flows[0].address, flows[0].port),
+            (Ipv4Addr::new(192, 0, 2, 7), 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_claim_past_its_deadline_is_cut_at_the_sweep_without_an_ask() {
+        let src = Scripted::new(vec![Ok(found(&["pypi.org:443"], 1))]);
+        let (outbox, dir) = outbox();
+        let a = Authorizer::new(TD, src.clone(), cfg(60_000, 300_000, 16)).with_outbox(outbox);
+        let uid = Uuid::new_v4();
+        assert!(
+            a.authorize_from(&claim(uid), "CONNECT", "pypi.org:443", source(8, 9))
+                .await
+                .verdict
+                .is_ok()
+        );
+        let asked = src.asks.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_eq!(a.sweep().await, 0);
+        assert_eq!(
+            src.asks.load(Ordering::SeqCst),
+            asked,
+            "no ask for a claim past its deadline"
+        );
+        assert_eq!(requested(&dir).len(), 1);
+        assert_eq!(a.tracked_tunnels(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_with_no_source_or_an_ipv6_one_is_not_tracked_and_none_is_without_an_outbox() {
+        let src = Scripted::new(vec![Ok(found(&["pypi.org:443"], 3600))]);
+        let (outbox, _dir) = outbox();
+        let a = Authorizer::new(TD, src.clone(), cfg(60_000, 300_000, 16)).with_outbox(outbox);
+        let p = claim(Uuid::new_v4());
+        assert!(
+            a.authorize(&p, "CONNECT", "pypi.org:443")
+                .await
+                .verdict
+                .is_ok()
+        );
+        let v6 = Some(SocketAddr::from(([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1], 5)));
+        assert!(
+            a.authorize_from(&p, "CONNECT", "pypi.org:443", v6)
+                .await
+                .verdict
+                .is_ok()
+        );
+        assert_eq!(a.tracked_tunnels(), 0);
+        assert!(
+            a.authorize_from(&p, "CONNECT", "pypi.org:443", source(9, 1))
+                .await
+                .verdict
+                .is_ok()
+        );
+        assert_eq!(a.tracked_tunnels(), 1);
+        // No outbox (off the image): nothing is kept, so nothing is asked about at the sweep, and
+        // the cap ends the tunnels.
+        let bare = Authorizer::new(TD, src.clone(), cfg(60_000, 300_000, 16));
+        let asked = src.asks.load(Ordering::SeqCst);
+        assert!(
+            bare.authorize_from(&p, "CONNECT", "pypi.org:443", source(9, 2))
+                .await
+                .verdict
+                .is_ok()
+        );
+        assert_eq!(bare.tracked_tunnels(), 0);
+        assert_eq!(bare.sweep().await, 0);
+        assert_eq!(
+            src.asks.load(Ordering::SeqCst),
+            asked + 1,
+            "the check's ask alone"
+        );
     }
 
     #[tokio::test]
@@ -994,6 +1399,47 @@ mod tests {
             .await;
         assert_eq!(d.verdict, Err(Refusal::BrokerUnreachable));
         assert_eq!(d.served, Served::None);
+    }
+
+    #[tokio::test]
+    async fn a_broker_answering_an_error_status_stands_in_for_a_shorter_bound_than_an_outage() {
+        // The broker is reached and answers 5xx: it could not say whether the claim is still
+        // live, so the cached answer stands in only for `stale_on_error_for` past fresh, not
+        // for the outage's `stale_for`.
+        let src = Scripted::new(vec![
+            Ok(found(&["api.home.example:443"], 600)),
+            Err(AskError::Failed(500)),
+        ]);
+        let a = Authorizer::new(
+            TD,
+            src.clone(),
+            CacheConfig {
+                stale_on_error_for: Duration::from_millis(20),
+                ..cfg(20, 400, 16)
+            },
+        );
+        let uid = Uuid::new_v4();
+        let ok = a
+            .authorize(&claim(uid), "CONNECT", "api.home.example:443")
+            .await;
+        assert_eq!(ok.verdict, Ok(()));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let d = a
+            .authorize(&claim(uid), "CONNECT", "api.home.example:443")
+            .await;
+        assert_eq!(d.verdict, Ok(()));
+        assert_eq!(d.served, Served::Stale);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        // Past fresh plus the error bound, well within the outage bound: a deny.
+        let d = a
+            .authorize(&claim(uid), "CONNECT", "api.home.example:443")
+            .await;
+        assert_eq!(d.verdict, Err(Refusal::BrokerUnreachable));
+        assert_eq!(d.served, Served::None);
+        // The default bound is 30 seconds past fresh, never more than the outage's.
+        let c = CacheConfig::default();
+        assert_eq!(c.stale_on_error_for, Duration::from_secs(30));
+        assert!(c.stale_on_error_for <= c.stale_for);
     }
 
     #[tokio::test]

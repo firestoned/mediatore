@@ -123,6 +123,15 @@ deployment without the collector has no answer, and the claim's owner never has 
    gateway shares the identity, so the bucket is the fleet's: forty gateways at the cadence of
    decision 4. A gateway's reporter drops a refused batch, as it drops any failed one.*
 
+
+*Amended 2026-12-12 by [ADR-0103](0103-each-gateways-authorizer-has-an-identity-of-its-own.md):
+decision 3's name the gateway gives itself is, under a per-gateway authorizer identity, the
+name in that identity; the broker refuses a batch whose `gateway` differs, and the batch rate
+is one bucket per gateway identity. And by
+[ADR-0102](0102-a-released-claims-established-tunnels-are-ended-at-the-gateway.md): a batch
+may carry `cut`, at most 64 claims whose established tunnels the gateway's table now drops;
+the first such confirmation for a tripped claim is the one thing the route stores.*
+
 ## Consequences
 
 - **Exact attribution.** For each tunnel and inject request a claim made through a gateway, the

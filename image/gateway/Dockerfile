@@ -16,7 +16,9 @@
 # (the authorizer). One more unit runs the same binary: mediatore-gateway-probes, a oneshot
 # under a timer that reads the host table's drop counters for the authorizer's next batch
 # (ADR-0070 decision 4), as a fifth user, mediatore-probes, with CAP_NET_ADMIN alone and no
-# socket but netlink. Nothing
+# socket but netlink; and under the same user mediatore-gateway-cut, a oneshot started by a
+# path unit and a timer that adds a released claim's tunnels to the host table's released set
+# (ADR-0102 decision 1). Nothing
 # deployment-specific (trust domain, upstream addresses, bundle) and nothing per VM (the
 # sandbox address, keys) is here: those are the cloud-config layers
 # (image/gateway/cloud-config.yaml, cloud-config-deployment.example.yaml), the VM's
@@ -94,8 +96,9 @@ RUN command -v systemctl && command -v useradd && command -v nft \
 # users with no group in common and no login (a socket group is what lets an Envoy reach the
 # authorizer, the data plane's on the check socket by default: ADR-0040 decision 6, ADR-0053
 # open question 7). Only the agent touches the TPM. The fifth, mediatore-probes, is the
-# probes reader's (ADR-0070 decision 4): in no group but its own, it holds CAP_NET_ADMIN by
-# its unit and reads the host table's counters, nothing else.
+# probes reader's (ADR-0070 decision 4) and the tunnel cut's (ADR-0102): in no group but its
+# own, it holds CAP_NET_ADMIN by its units, reads the host table's counters and adds released
+# flows to one set, nothing else.
 RUN useradd --system --user-group --home-dir /var/lib/spire --no-create-home --shell /usr/sbin/nologin spire \
     && usermod -aG tss spire \
     && for u in envoy envoy-relay envoy-inject mediatore-gateway; do \
@@ -125,6 +128,9 @@ COPY image/gateway/systemd/spire-agent.service \
      image/gateway/systemd/mediatore-gateway.service \
      image/gateway/systemd/mediatore-gateway-probes.service \
      image/gateway/systemd/mediatore-gateway-probes.timer \
+     image/gateway/systemd/mediatore-gateway-cut.service \
+     image/gateway/systemd/mediatore-gateway-cut.path \
+     image/gateway/systemd/mediatore-gateway-cut.timer \
      /etc/systemd/system/
 COPY image/gateway/sysctl/99-mediatore-gateway.conf /etc/sysctl.d/99-mediatore-gateway.conf
 # The runtime directories the units name bare in their mount options, made at boot before any
@@ -149,4 +155,5 @@ RUN chmod 0755 /usr/libexec/mediatore-gateway/render /usr/libexec/mediatore-gate
     && systemctl enable spire-agent.service mediatore-gateway-network.service mediatore-gateway-nft.service \
          envoy-gateway.service envoy-relay.service mediatore-gateway.service qemu-guest-agent.service \
          mediatore-gateway-probes.timer \
+         mediatore-gateway-cut.path mediatore-gateway-cut.timer \
     && systemctl mask ssh.service ssh.socket sshd.service nftables.service
