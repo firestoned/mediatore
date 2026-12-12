@@ -56,10 +56,10 @@ pub const SUMMARY: &str = "summary.json";
 pub const MAX_SUMMARY_BYTES: u64 = 64 * 1024;
 
 /// `nft`, by its path on the image: the reader holds a capability and resolves nothing through `PATH`.
-const NFT: &str = "/usr/sbin/nft";
+pub(crate) const NFT: &str = "/usr/sbin/nft";
 
 /// The gateway's table.
-const TABLE: &str = "mediatore_gateway";
+pub(crate) const TABLE: &str = "mediatore_gateway";
 
 /// The set of `source address . destination port` the input chain's probe rule fills.
 const SOURCES: &str = "probe_sources";
@@ -69,7 +69,7 @@ const PORT_COUNTER: &str = "gateway_port";
 
 /// The counters on the output chains' dropping rules, and the one user whose chain each rule
 /// is in. `None` where the rule holds for every user, or for both Envoys.
-const OUTPUT_COUNTERS: [(&str, Option<&str>); 10] = [
+const OUTPUT_COUNTERS: [(&str, Option<&str>); 11] = [
     ("gateway_output_sandbox", None),
     ("gateway_output_imds", None),
     ("gateway_output_wireserver", None),
@@ -80,10 +80,11 @@ const OUTPUT_COUNTERS: [(&str, Option<&str>); 10] = [
     ("gateway_output_loopback", None),
     ("gateway_output_ipv6", None),
     ("gateway_output_refused", None),
+    ("gateway_output_internal", None),
 ];
 
 /// How long one `nft` may take. A full set of 4096 elements was 122 ms on the build host.
-const NFT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const NFT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The most bytes read from one `nft`. A full set of 4096 elements was 430 kB.
 const MAX_NFT_BYTES: u64 = 4 * 1024 * 1024;
@@ -270,7 +271,7 @@ fn summarize(
 /// Run `nft -j -n <command>` and return what it printed: within [`NFT_TIMEOUT`], at most
 /// [`MAX_NFT_BYTES`]. Its standard error is this process's, so `nft`'s own words reach the
 /// journal.
-async fn nft(nft: &Path, command: &[&str]) -> anyhow::Result<String> {
+pub(crate) async fn nft(nft: &Path, command: &[&str]) -> anyhow::Result<String> {
     let mut child = tokio::process::Command::new(nft)
         .args(["-j", "-n"])
         .args(command)
@@ -324,7 +325,14 @@ async fn collect(nft_path: &Path, at: Timestamp) -> anyhow::Result<(Summary, usi
 /// # Errors
 /// The directory missing or not writable.
 pub fn write_summary(dir: &Path, summary: &Summary) -> anyhow::Result<()> {
-    let tmp = dir.join(format!("{SUMMARY}.tmp"));
+    write_json(dir, SUMMARY, summary)
+}
+
+/// Write `value` as `name` in `dir`: a new file, mode `0640`, renamed over the last one, so a
+/// reader sees the old file or the new one and never part of either. The summary's writer,
+/// and the tunnel cut's two files (ADR-0102).
+pub(crate) fn write_json<T: Serialize>(dir: &Path, name: &str, value: &T) -> anyhow::Result<()> {
+    let tmp = dir.join(format!("{name}.tmp"));
     // A file left by a run that died between the write and the rename.
     let _ = std::fs::remove_file(&tmp);
     let mut file = std::fs::OpenOptions::new()
@@ -335,9 +343,9 @@ pub fn write_summary(dir: &Path, summary: &Summary) -> anyhow::Result<()> {
         .with_context(|| format!("creating {}", tmp.display()))?;
     // Whatever the umask says.
     file.set_permissions(std::fs::Permissions::from_mode(0o640))?;
-    file.write_all(&serde_json::to_vec(summary)?)?;
+    file.write_all(&serde_json::to_vec(value)?)?;
     drop(file);
-    std::fs::rename(&tmp, dir.join(SUMMARY))
+    std::fs::rename(&tmp, dir.join(name))
         .with_context(|| format!("renaming {} into place", tmp.display()))
 }
 
@@ -363,14 +371,14 @@ pub async fn run(args: ProbeArgs) -> anyhow::Result<()> {
 
 /// What tells one summary file from the next: the rename gives each a new inode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Stamp {
+pub(crate) struct Stamp {
     ino: u64,
     size: u64,
     mtime: (i64, i64),
 }
 
 impl Stamp {
-    fn of(path: &Path) -> Option<Self> {
+    pub(crate) fn of(path: &Path) -> Option<Self> {
         let m = std::fs::symlink_metadata(path).ok()?;
         Some(Self {
             ino: m.ino(),
@@ -434,19 +442,23 @@ impl Inbox {
 /// was opened is what is checked (`fstat` of the descriptor), so nothing swapped in between a
 /// check and the open is read.
 fn read_summary(path: &Path) -> anyhow::Result<Summary> {
+    read_json(path, MAX_SUMMARY_BYTES)
+}
+
+/// The JSON document at `path`: a regular file of at most `max` bytes that parses, opened as
+/// [`open_summary`] opens it and checked on the descriptor. The summary's reader, and both
+/// ends of the tunnel cut (ADR-0102), each reading a file another user wrote.
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    max: u64,
+) -> anyhow::Result<T> {
     let file = open_summary(path)?;
     let meta = file.metadata()?;
     anyhow::ensure!(meta.file_type().is_file(), "not a regular file");
-    anyhow::ensure!(
-        meta.len() <= MAX_SUMMARY_BYTES,
-        "larger than {MAX_SUMMARY_BYTES} bytes"
-    );
+    anyhow::ensure!(meta.len() <= max, "larger than {max} bytes");
     let mut bytes = Vec::new();
-    file.take(MAX_SUMMARY_BYTES + 1).read_to_end(&mut bytes)?;
-    anyhow::ensure!(
-        bytes.len() as u64 <= MAX_SUMMARY_BYTES,
-        "larger than {MAX_SUMMARY_BYTES} bytes"
-    );
+    file.take(max + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() as u64 <= max, "larger than {max} bytes");
     Ok(serde_json::from_slice(&bytes)?)
 }
 
@@ -510,6 +522,7 @@ mod tests {
     /// What the broker does with a batch before it logs any of it.
     fn brokers_check(probes: Vec<GatewayProbe>) -> Result<(), &'static str> {
         GatewayDecisions {
+            cut: vec![],
             gateway: "gateway-02".into(),
             decisions: vec![],
             probes,

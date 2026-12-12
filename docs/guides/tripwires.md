@@ -267,6 +267,15 @@ What changes, and what does not:
   `denied` trip whose cut was confirmed (the record's `tripped.contained`). A `protocol` trip
   decided by the broker, a `segment` event and a trip whose cut was not confirmed are destroyed
   at once: the VM's destruction is then the only thing that stops the workload.
+- **With gateways, only a trip a gateway also cut is held.** In an environment whose broker
+  lists `gateways`, the guest's own cut is not the whole condition: a gateway must also confirm
+  that the claim's established tunnels are dropped at its host table (the record's
+  `tripped.gateway_cut`, more details
+  [here](../adr/0102-a-released-claims-established-tunnels-are-ended-at-the-gateway.md)). The
+  reconciler waits for it at most 30 seconds after the trip is recorded (`a contained trip waits
+  for a gateway to confirm its tunnels cut`), keeping the claim meanwhile; with none by then the
+  claim is deleted (`no gateway confirmed the tripped claim's tunnels cut`). A workload that never
+  opened a tunnel has nothing for a gateway to cut, so its VM is not held.
 - **The hold ends** at the earlier of the trip's `recorded_at` plus `hold_secs` and the claim's
   own deadline (its `expiresAt`, from banlieue): mediatore never extends a claim, so a trip
   near the end of a claim's lifetime gets a short hold or none. Then the reconciler deletes the
@@ -419,7 +428,7 @@ start.
 
 | Class | Kind | Scope | May trip | Default | Means | Look at |
 | --- | --- | --- | --- | --- | --- | --- |
-| `identity_shape` | `protocol` | none | no | `report` | a valid SVID of the trust domain in none of the shapes the sandbox listener admits was presented at the handshake (the listeners' `spiffe://<td>/gateway` included) | the peer's SPIFFE ID in the line; the SPIRE entries that could issue it |
+| `identity_shape` | `protocol` | none | no | `report` | a valid SVID of the trust domain in none of the shapes the sandbox listener admits was presented at the handshake (the listeners' `spiffe://<td>/gateway` included, and the shared `spiffe://<td>/gateway/authorizer`, while `accept_shared_gateway_authorizer` is off) | the peer's SPIFFE ID in the line; the SPIRE entries that could issue it |
 | `foreign_route` | `protocol` | claim, node or authorizer | yes | `report` | an admitted identity called a route of another kind: a claim on a node or gateway route, a node on `POST /v1/token` or a gateway route, the authorizer on anything but its own | the peer and the route template; for a claim, which process holds its SVID |
 | `unknown_route` | `protocol` | claim, node or authorizer | yes | `report` | a request on the sandbox listener for a path the router does not serve | first, version skew: a guest newer than the broker |
 | `no_record` | `protocol` | none | no | `report` | a claim identity whose uid has no record at all, or a node whose EK hash is not registered, on any route but `POST /v1/nodes` | the runbook below: it has honest sources |
@@ -799,7 +808,7 @@ broker's request span names the method and the matched route template only
 | `tripped could not be put on the record; the claim is released all the same` | `warn` |
 | `release after a trip failed; the claim is not released` | `error` |
 | `the trip summary could not be written; the audit lines stand` | `warn` |
-| `a trip report was made under another mode than the broker's (policy.traps changed during the claim); enforce is followed where either says it` (never for a report of `segment` events alone) | `warn` |
+| `a trip report was made under another mode than the broker's (policy.traps changed during the claim); the broker's mode is followed` (never for a report of `segment` events alone) | `warn` |
 | `trip report rate-limited (ADR-0069 decision 8)` | `info` |
 | `exit for a claim a trap ended: nothing written, nothing deleted (ADR-0069 decision 9)` | `info` |
 | `a trap ended the claim while its exit was written: its sandbox is not deleted (ADR-0069 decision 9)` | `info` |

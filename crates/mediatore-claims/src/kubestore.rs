@@ -2614,6 +2614,61 @@ impl ClaimStore for KubeStore {
         )))
     }
 
+    async fn confirm_gateway_cut(
+        &self,
+        claim_uid: Uuid,
+        cut: mediatore_proto::trip::GatewayCut,
+    ) -> Result<bool, StoreError> {
+        // ADR-0102 decision 2: `status.record.tripped` written whole with the confirmation in it,
+        // by compare and set on the sandbox's version, read again on a conflict. A merge patch
+        // names that one field of the record, so nothing else of it moves, released or not.
+        for _ in 0..MODIFY_ATTEMPTS {
+            let sb = self.sandbox_of_claim(claim_uid).await?;
+            let name = sb.name_any();
+            let Some(read_at) = sb.metadata.resource_version.as_deref() else {
+                return Err(StoreError::Conflict(format!(
+                    "sandbox {name} was read with no resourceVersion"
+                )));
+            };
+            let Some(value) = sb
+                .status
+                .as_ref()
+                .and_then(|s| s.record.as_ref())
+                .and_then(|r| r.tripped.clone())
+            else {
+                return Ok(false);
+            };
+            let mut tripped: Tripped = serde_json::from_value(value).map_err(|e| {
+                StoreError::Backend(format!(
+                    "status.record.tripped of sandbox {name} is not a trip this build reads: {e}"
+                ))
+            })?;
+            if tripped.gateway_cut.is_some() {
+                return Ok(false);
+            }
+            tripped.gateway_cut = Some(cut.clone());
+            let patch = serde_json::json!({
+                "metadata": { "resourceVersion": read_at },
+                "status": { "record": { "tripped": tripped } },
+            });
+            match self
+                .sandboxes_of(&sb)
+                .patch_status(&name, &PatchParams::default(), &Patch::Merge(patch))
+                .await
+            {
+                Ok(_) => return Ok(true),
+                Err(e) if is_conflict(&e) => {}
+                Err(e) if is_not_found(&e) => {
+                    return Err(StoreError::NotFound(claim_uid.to_string()));
+                }
+                Err(e) => return Err(backend(&e)),
+            }
+        }
+        Err(StoreError::Conflict(format!(
+            "claim {claim_uid}: its sandbox moved under {MODIFY_ATTEMPTS} attempts to record a gateway's confirmed cut"
+        )))
+    }
+
     async fn trips(&self, claim_uid: Uuid) -> Result<Option<TripSummary>, StoreError> {
         match self.sandbox_of_claim(claim_uid).await {
             Ok(sb) => Ok(trips_of(&sb)),
@@ -6785,6 +6840,7 @@ mod tests {
             source: TripSource::Workload,
             contained: false,
             process: None,
+            gateway_cut: None,
         }
     }
 

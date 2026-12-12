@@ -5,8 +5,9 @@
 # gateway VM, Envoy from its official image beside the authorizer, mediatore gateway, each
 # with an SVID of its own from the real agent through the CSI volume (ADR-0053 decision 1):
 # the Envoy container holds spiffe://<td>/gateway, the listeners' identity a forwarder
-# verifies, and the authorizer container spiffe://<td>/gateway/authorizer, the one the
-# broker answers. Two ClusterSPIFFEIDs select the same pod and differ by container name
+# verifies, and the authorizer container spiffe://<td>/gateway/authorizer/e2e-gateway, the
+# gateway's own authorizer identity the broker answers (ADR-0103), whose name the authorizer
+# reports under. Two ClusterSPIFFEIDs select the same pod and differ by container name
 # (the k8s workload attestor's k8s:container-name selector, as deploy/base does for the
 # broker), so neither container is handed the other's SVID. They are test fixtures an admin
 # creates; on a VM they are the platform team's ClusterStaticEntries, one per user
@@ -45,7 +46,7 @@ metadata:
   name: mediatore-e2e-gateway-authorizer
 spec:
   className: spire-server-spire
-  spiffeIDTemplate: "spiffe://{{ .TrustDomain }}/gateway/authorizer"
+  spiffeIDTemplate: "spiffe://{{ .TrustDomain }}/gateway/authorizer/e2e-gateway"
   podSelector:
     matchLabels: { mediatore.dev/e2e-role: gateway }
   namespaceSelector:

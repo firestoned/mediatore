@@ -126,6 +126,11 @@ pub enum Inadmissible {
     /// An endpoint that is not an exact DNS `host:port`.
     #[error("endpoint {0:?} is not an exact DNS host:port")]
     Endpoint(String),
+    /// A team audience's endpoint whose host is a cluster-internal name: a single label,
+    /// `localhost`, or under `.localhost`, `.svc` or `.cluster.local`. Admitted only where the
+    /// platform allows it (`policy.audience_definitions.team_internal_endpoints`).
+    #[error("endpoint {0:?} is a cluster-internal name, which a team audience may not name")]
+    InternalEndpoint(String),
     /// A rule the proxy cannot match.
     #[error("rule {{ method: {method:?}, path: {path:?} }}: {why}")]
     Rule {
@@ -165,7 +170,7 @@ impl Inadmissible {
             Self::TeamBackend => "L022",
             Self::TeamOpenBao => "L023",
             Self::Header(_) | Self::HeaderValue(_) => "L026",
-            Self::Endpoint(_) | Self::Rule { .. } => "L017",
+            Self::Endpoint(_) | Self::InternalEndpoint(_) | Self::Rule { .. } => "L017",
             Self::NoSource => "NoSource",
             Self::NoTtl => "NoTtl",
             Self::NotBuilt(_) => "NotBuilt",
@@ -202,6 +207,18 @@ fn endpoint(s: &str) -> Result<Endpoint, Inadmissible> {
     }
     e.host = e.host.to_ascii_lowercase();
     Ok(e)
+}
+
+/// A host a cluster's resolver answers for and a public one does not: a single label (a
+/// search domain completes it), `localhost`, or a name under `.localhost`, `.svc` or
+/// `.cluster.local`. `host` is lowercase already; a trailing dot is ignored.
+fn cluster_internal(host: &str) -> bool {
+    let h = host.strip_suffix('.').unwrap_or(host);
+    !h.contains('.')
+        || h == "localhost"
+        || [".localhost", ".svc", ".cluster.local"]
+            .iter()
+            .any(|suffix| h.ends_with(suffix))
 }
 
 fn rule(r: &mediatore_policy::types::EndpointRule) -> Result<EndpointRule, Inadmissible> {
@@ -242,6 +259,21 @@ fn rule(r: &mediatore_policy::types::EndpointRule) -> Result<EndpointRule, Inadm
 pub fn audience_of(
     payload: &AudienceBundlePayload,
     platform_namespace: &str,
+) -> Result<Audience, Inadmissible> {
+    audience_of_with(payload, platform_namespace, false)
+}
+
+/// [`audience_of`], with `team_internal_endpoints` saying whether a team audience may name a
+/// cluster-internal host ([`Inadmissible::InternalEndpoint`]): `false` unless the operator set
+/// `policy.audience_definitions.team_internal_endpoints`. A platform audience is the operator's
+/// and is never refused on that account.
+///
+/// # Errors
+/// The first rule the definition breaks.
+pub fn audience_of_with(
+    payload: &AudienceBundlePayload,
+    platform_namespace: &str,
+    team_internal_endpoints: bool,
 ) -> Result<Audience, Inadmissible> {
     let content = &payload.content;
     let d = &content.definition;
@@ -315,6 +347,12 @@ pub fn audience_of(
         .iter()
         .map(|e| endpoint(e))
         .collect::<Result<Vec<_>, _>>()?;
+    if kind == AudienceKind::Team
+        && !team_internal_endpoints
+        && let Some(i) = endpoints.iter().position(|e| cluster_internal(&e.host))
+    {
+        return Err(Inadmissible::InternalEndpoint(d.endpoints[i].clone()));
+    }
     endpoints.sort();
     endpoints.dedup();
     let rules = d.rules.iter().map(rule).collect::<Result<Vec<_>, _>>()?;
@@ -964,6 +1002,9 @@ pub struct AudienceReflector {
     /// The file's audiences, under `shadow`; each verdict logged when it changes.
     shadow: Option<BTreeMap<String, Shape>>,
     reported: Mutex<BTreeMap<String, String>>,
+    /// A team audience may name a cluster-internal host ([`audience_of_with`]); `false` unless
+    /// the operator set `policy.audience_definitions.team_internal_endpoints`.
+    team_internal_endpoints: bool,
 }
 
 impl AudienceReflector {
@@ -984,7 +1025,16 @@ impl AudienceReflector {
             configmaps: Mutex::new(HashMap::new()),
             shadow: None,
             reported: Mutex::new(BTreeMap::new()),
+            team_internal_endpoints: false,
         }
+    }
+
+    /// Let a team audience name a cluster-internal host (`.svc`, `.cluster.local`, a single
+    /// label, `localhost`): `policy.audience_definitions.team_internal_endpoints`.
+    #[must_use]
+    pub const fn with_team_internal_endpoints(mut self, allowed: bool) -> Self {
+        self.team_internal_endpoints = allowed;
+        self
     }
 
     /// Compare every change with the file's audiences and log the verdicts (`shadow`).
@@ -1048,48 +1098,49 @@ impl AudienceReflector {
         };
         let name = payload.content.audience.name.clone();
         let key = (namespace.clone(), configmap.clone());
-        let outcome = match audience_of(&payload, &self.platform()) {
-            Ok(a) => {
-                let (kind, version) = (a.kind, a.version);
-                tracing::info!(
-                    namespace = %namespace,
-                    audience = %name,
-                    kind = %kind.as_str(),
-                    role = %if a.is_registry() { "registry" } else { "api" },
-                    key_exchange = %a.definition.key_exchange.as_str(),
-                    version,
-                    not_after = %a.not_after,
-                    "audience definition admitted"
-                );
-                self.live.update(|c| (c.with(a), ()));
-                self.configmaps
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(key, name.clone());
-                AudienceOutcome::Admitted {
-                    audience: format!("{namespace}/{name}"),
-                    kind,
-                    version,
+        let outcome =
+            match audience_of_with(&payload, &self.platform(), self.team_internal_endpoints) {
+                Ok(a) => {
+                    let (kind, version) = (a.kind, a.version);
+                    tracing::info!(
+                        namespace = %namespace,
+                        audience = %name,
+                        kind = %kind.as_str(),
+                        role = %if a.is_registry() { "registry" } else { "api" },
+                        key_exchange = %a.definition.key_exchange.as_str(),
+                        version,
+                        not_after = %a.not_after,
+                        "audience definition admitted"
+                    );
+                    self.live.update(|c| (c.with(a), ()));
+                    self.configmaps
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(key, name.clone());
+                    AudienceOutcome::Admitted {
+                        audience: format!("{namespace}/{name}"),
+                        kind,
+                        version,
+                    }
                 }
-            }
-            Err(why) => {
-                let code = why.code();
-                let held = self.live.update(|c| c.without(&namespace, &name));
-                tracing::warn!(
-                    namespace = %namespace,
-                    audience = %name,
-                    code,
-                    reason = %why,
-                    withdrawn = held,
-                    "audience definition not taken (ADR-0055 decision 4)"
-                );
-                self.configmaps
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&key);
-                AudienceOutcome::Withdrawn { code }
-            }
-        };
+                Err(why) => {
+                    let code = why.code();
+                    let held = self.live.update(|c| c.without(&namespace, &name));
+                    tracing::warn!(
+                        namespace = %namespace,
+                        audience = %name,
+                        code,
+                        reason = %why,
+                        withdrawn = held,
+                        "audience definition not taken (ADR-0055 decision 4)"
+                    );
+                    self.configmaps
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&key);
+                    AudienceOutcome::Withdrawn { code }
+                }
+            };
         self.report(now);
         outcome
     }
@@ -1336,6 +1387,41 @@ mod tests {
         let r = audience_of(&payload("team-a", "a", d.clone()), PLATFORM).unwrap_err();
         assert_eq!(r, Inadmissible::TeamOpenBao);
         assert!(audience_of(&payload(PLATFORM, "a", d), PLATFORM).is_ok());
+    }
+
+    #[test]
+    fn a_team_audience_naming_a_cluster_internal_host_is_refused_unless_the_platform_allows_it() {
+        for host in [
+            "kubernetes.default.svc:443",
+            "kubernetes.default.svc.:443",
+            "mediatore-sandbox.mediatore-system.svc:8443",
+            "openbao.vault.svc.cluster.local:8200",
+            "Kubernetes.Default.SVC.Cluster.Local:443",
+            "kubernetes:443",
+            "localhost:8080",
+            "a.localhost:8080",
+        ] {
+            let d = definition(host);
+            let r = audience_of(&payload("team-a", "a", d.clone()), PLATFORM).unwrap_err();
+            assert_eq!(r, Inadmissible::InternalEndpoint(host.to_owned()), "{host}");
+            assert_eq!(r.code(), "L017", "{host}");
+            // The platform's own audiences are the operator's, and the switch lets a team's in.
+            assert!(
+                audience_of(&payload(PLATFORM, "a", d.clone()), PLATFORM).is_ok(),
+                "{host}"
+            );
+            assert!(
+                audience_of_with(&payload("team-a", "a", d), PLATFORM, true).is_ok(),
+                "{host}"
+            );
+        }
+        // A name that merely contains the words is a public name.
+        for host in ["svc.example.com:443", "cluster.local.example.com:443"] {
+            assert!(
+                audience_of(&payload("team-a", "a", definition(host)), PLATFORM).is_ok(),
+                "{host}"
+            );
+        }
     }
 
     #[test]

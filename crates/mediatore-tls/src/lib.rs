@@ -40,7 +40,7 @@ mod server;
 mod verify;
 
 pub use client::{client_config, server_verifier};
-pub use material::{Material, MaterialSource, WorkloadApiSource, endpoint};
+pub use material::{Material, MaterialSource, PathRank, WorkloadApiSource, endpoint};
 pub use provider::sandbox_provider;
 pub use server::{
     IDLE_TIMEOUT, PeerSpiffeId, SVID_EXPIRY_MARGIN, SvidUnready, TlsConfigs, WidePeers, serve,

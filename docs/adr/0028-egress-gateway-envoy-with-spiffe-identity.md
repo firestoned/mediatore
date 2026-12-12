@@ -260,6 +260,30 @@ What roadmap 10 fixed within the decisions above, as it is built:
   Workload API, a client built per ask so a rotated SVID is used next, each ask bounded at
   five seconds. One log line per decision: claim UID, peer, authority, what served it and
   the verdict with its code; never a body, never a token.
+
+  *Amended 2026-12-11: a broker that is reached and answers the allowlist ask with an error
+  status (a `5xx`, a `429`, anything but `200`, `404`, `401` and `403`) is not an outage: it
+  is up and could not say whether the claim is still live. The last answer then stands in for
+  `--stale-on-error-secs` (30) past fresh, at most `--stale-secs`, so a claim released while
+  the broker cannot read its store is cut off within a minute rather than within five; a
+  broker that cannot be reached keeps the outage's bound
+  (`a_broker_answering_an_error_status_stands_in_for_a_shorter_bound_than_an_outage`,
+  `crates/mediatore-gateway/src/lib.rs`).*
+
+  *Amended 2026-12-11: the tunnel cap's example default (`TUNNEL_MAX_SECS`,
+  `image/gateway/env.example`) is 900 seconds, the claim SVID's lifetime, no longer a day. A
+  tunnel is authorized once, when it opens, so the cap is what ends one a released claim
+  still holds; a client that needs a longer exchange opens a new tunnel and is checked
+  again. The data-plane listener also bounds what a source with no claim can hold: a 5 s
+  handshake timeout, a 10 s timeout for the `CONNECT`'s headers, a 60 s idle timeout for a
+  connection with no tunnel, at most `GATEWAY_MAX_CONNECTIONS` (16384) downstream
+  connections (Envoy's overload manager), `LimitNOFILE=65536` on the unit, and the host
+  table's per-source cap on the data port (`DATA_CAP`, 256), as the relay ports have.
+  Ending a released claim's established tunnels sooner than the cap is
+  [ADR-0102](0102-a-released-claims-established-tunnels-are-ended-at-the-gateway.md),
+  accepted and built 2026-12-12: the authorizer keeps each admitted tunnel's flow and, when
+  the claim is gone, has the host table drop it; `TUNNEL_MAX_SECS` stays the backstop,
+  optional in the env file (900 when absent) and set per gateway.*
 - **Envoy's bootstrap is `dev/kind/gateway/envoy.yaml`** (decisions 1, 2, 4, 5 and 8), the
   one the gateway image will carry: no admin block; one listener on the sandbox side,
   TLS 1.3 only, X25519MLKEM768 offered first, the gateway's SVID and the trust bundle over

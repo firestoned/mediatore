@@ -77,6 +77,7 @@ fn state(idp: &FakeIdp, dev_mode: bool) -> Arc<AppState> {
         log_limiter: Limiter::per_second(2),
         log_wakes: mediatore_api::LogWakes::default(),
         load: mediatore_api::Load::default(),
+        accept_shared_gateway_authorizer: false,
         scopes: std::collections::BTreeMap::new(),
         store: MemoryStore::shared(),
         spire: Arc::new(mediatore_spire::MemoryEntries::default()),
@@ -158,7 +159,10 @@ impl Harness {
         let broker = MemoryMaterial::new(broker_material);
         let configs = TlsConfigs::spawn(
             broker.clone(),
-            mediatore_api::sandbox_authorizer(st.naming.clone()),
+            mediatore_api::sandbox_authorizer(
+                st.naming.clone(),
+                mediatore_api::GatewaySwitches::default(),
+            ),
         )
         .expect("tls configs");
         tokio::spawn(mediatore_tls::serve(
@@ -399,7 +403,7 @@ fn gateway_svid() -> String {
 }
 
 fn authorizer_svid() -> String {
-    format!("spiffe://{TRUST_DOMAIN}/gateway/authorizer")
+    format!("spiffe://{TRUST_DOMAIN}/gateway/authorizer/gateway-02")
 }
 
 /// `POST /v1/gateway/claims/{uid}/credential` as `client`: the status and the error code.
@@ -438,6 +442,13 @@ async fn the_authorizer_identity_is_a_peer_for_the_gateway_routes_only() {
             .await
             .is_err(),
         "the authorizer's identity is one id, not a prefix"
+    );
+    // ADR-0103 decision 1: the shared identity is no peer while its switch is off.
+    assert!(
+        h.healthz(&h.mtls_as(&format!("spiffe://{TRUST_DOMAIN}/gateway/authorizer")))
+            .await
+            .is_err(),
+        "the shared authorizer identity does not complete a handshake"
     );
 
     let node = h.mtls_as(&node_svid());

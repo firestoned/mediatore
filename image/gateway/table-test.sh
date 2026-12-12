@@ -113,6 +113,39 @@ stub='    oif "lo" ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 acc
 echo "✓ both Envoys reach resolved's stub, loopback port 53, ahead of output_listener's loopback drop, and no other loopback address"
 got=$(printf '%s\n' "$got" | grep -vxF -- "$stub")
 
+# 2026-12-11: internal address space refused to both Envoys (two sets, a counter and one counted drop, directly after the
+# refused set's drop), and a per-source cap on the data port (a set and one drop, directly in front of the data port's accept).
+# Pinned here, then taken away with the rest: nothing else moved and nothing new is accepted.
+hardening='  set egress_internal { type ipv4_addr; flags interval; auto-merge; elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } }
+  set egress_internal_allowed { type ipv4_addr; flags interval; auto-merge;  }
+  set data_sources { type ipv4_addr; flags dynamic; size 65535; }
+  counter gateway_output_internal { }
+    iifname "enp2s0" tcp dport 8443 ct state new add @data_sources { ip saddr ct count over 256 } log prefix "mediatore-gateway cap: " counter drop
+    ip daddr @egress_internal ip daddr != @egress_internal_allowed counter name "gateway_output_internal" log prefix "mediatore-gateway out internal: " drop'
+while IFS= read -r line; do
+  [ "$(printf '%s\n' "$got" | grep -cxF -- "$line")" = 1 ] || { echo "✗ the table does not carry, exactly once: $line"; exit 1; }
+done <<< "$hardening"
+printf '%s\n' "$got" | grep -A1 -F 'ct count over 256' | tail -1 | grep -qxF '    iifname "enp2s0" tcp dport 8443 ct state new accept' \
+  && printf '%s\n' "$got" | grep -A1 -F 'ip daddr @egress_refused counter' | tail -1 | grep -qF 'ip daddr @egress_internal ip daddr != @egress_internal_allowed' \
+  || { echo "✗ the data port's cap is not directly in front of its accept, or the internal drop not directly after the refused set's"; exit 1; }
+echo "✓ internal address space is refused to both Envoys after the control-plane drop, and the data port is capped per source in front of its accept"
+got=$(printf '%s\n' "$got" | grep -vxF -f <(printf '%s\n' "$hardening"))
+
+# 2026-12-12, ADR-0102: a released claim's established tunnels. One set and two drops, each directly in front of its chain's
+# established accept, keyed on the flow. Pinned here, then taken away with the rest: nothing else moved and nothing new is accepted.
+released='  set released_flows { type ipv4_addr . inet_service; size 65536; flags timeout; }
+    iifname "enp2s0" tcp dport 8443 ip saddr . tcp sport @released_flows drop
+    oifname "enp2s0" tcp sport 8443 ip daddr . tcp dport @released_flows drop'
+while IFS= read -r line; do
+  [ "$(printf '%s\n' "$got" | grep -cxF -- "$line")" = 1 ] || { echo "✗ the table does not carry, exactly once: $line"; exit 1; }
+done <<< "$released"
+printf '%s\n' "$got" | grep -A1 -F 'tcp dport 8443 ip saddr . tcp sport @released_flows drop' | tail -1 | grep -qxF '    ct state established,related accept' \
+  && printf '%s\n' "$got" | grep -A1 -F 'tcp sport 8443 ip daddr . tcp dport @released_flows drop' | tail -1 | grep -qxF '    ct state established,related accept' \
+  && printf '%s\n' "$got" | grep -B1 -F 'tcp dport 8443 ip saddr . tcp sport @released_flows drop' | head -1 | grep -qxF '    iif "lo" accept' \
+  || { echo "✗ a released flow's drop is not directly in front of its chain's established accept"; exit 1; }
+echo "✓ a released claim's flows are dropped both ways ahead of the established accepts, keyed on the flow"
+got=$(printf '%s\n' "$got" | grep -vxF -f <(printf '%s\n' "$released"))
+
 # Take them away: drop the added lines, and turn each named counter on a dropping rule back
 # into the anonymous one it replaced.
 without=$(printf '%s\n' "$got" | grep -vxF -f <(printf '%s\n' "$added") \
@@ -186,6 +219,22 @@ has "$a" 'CapabilityBoundingSet='; has "$a" 'AmbientCapabilities='; has "$a" 'Us
 has "$t" 'OnUnitActiveSec=30s'; has "$t" 'Unit=mediatore-gateway-probes.service'; has "$t" 'WantedBy=timers.target'
 grep -q 'mediatore-gateway-probes.service' "$here/Dockerfile" && grep -q '^ *mediatore-gateway-probes.timer \\$' "$here/Dockerfile" \
   || { echo "✗ the image does not install the reader's unit or enable its timer"; exit 1; }
+
+# The tunnel cut (ADR-0102 decision 1): the reader's user and capability, the same hardening line for line but for what
+# it starts on and runs, /run read-only but for the reader's own directory; a path unit on the authorizer's request and a
+# ten-second timer start it, and the image installs all three and enables the two.
+c="$here/systemd/mediatore-gateway-cut.service"; cp="$here/systemd/mediatore-gateway-cut.path"; ct="$here/systemd/mediatore-gateway-cut.timer"
+diff <(grep -E '^(User|Group|CapabilityBoundingSet|AmbientCapabilities|NoNewPrivileges|Type|Requisite|After|Protect[A-Za-z]*|Private[A-Za-z]*|Restrict[A-Za-z]*|IPAddressDeny|LockPersonality|MemoryDenyWriteExecute|SystemCall[A-Za-z]*|UMask|InaccessiblePaths|ReadOnlyPaths|ReadWritePaths|LogLevelMax)=' "$u") \
+     <(grep -E '^(User|Group|CapabilityBoundingSet|AmbientCapabilities|NoNewPrivileges|Type|Requisite|After|Protect[A-Za-z]*|Private[A-Za-z]*|Restrict[A-Za-z]*|IPAddressDeny|LockPersonality|MemoryDenyWriteExecute|SystemCall[A-Za-z]*|UMask|InaccessiblePaths|ReadOnlyPaths|ReadWritePaths|LogLevelMax)=' "$c") >/dev/null \
+  || { echo "✗ the cut unit's user, capability and hardening are not the reader's, line for line"; exit 1; }
+has "$c" 'ExecStart=/usr/bin/mediatore gateway-cut --request-dir /run/mediatore-gateway/cut --dir /run/mediatore-gateway/probes'
+grep -Eq '^(IPAddressAllow|PrivateNetwork|Restart|WantedBy|SupplementaryGroups|ExecStartPre)=' "$c" && { echo "✗ the cut unit opens an address, restarts, is wanted by a target, takes another group or has a step of its own"; exit 1; } || true
+has "$cp" 'PathChanged=/run/mediatore-gateway/cut/request.json'; has "$cp" 'Unit=mediatore-gateway-cut.service'; has "$cp" 'WantedBy=paths.target'
+has "$ct" 'OnUnitActiveSec=10s'; has "$ct" 'Unit=mediatore-gateway-cut.service'; has "$ct" 'WantedBy=timers.target'
+has "$here/tmpfiles.d/mediatore-gateway.conf" 'd /run/mediatore-gateway/cut 2750 mediatore-gateway mediatore-probes -'
+for f in mediatore-gateway-cut.service mediatore-gateway-cut.path mediatore-gateway-cut.timer; do grep -q "image/gateway/systemd/$f" "$here/Dockerfile" || { echo "✗ the image does not install $f"; exit 1; }; done
+grep -q '^ *mediatore-gateway-cut.path mediatore-gateway-cut.timer \\$' "$here/Dockerfile" || { echo "✗ the image does not enable the cut's path unit and timer"; exit 1; }
+echo "✓ the tunnel cut: the reader's user, capability and hardening, started by a path unit and a timer the image enables"
 echo "✓ the reader's unit: its own user with CAP_NET_ADMIN alone, netlink alone, no address, the authorizer's hardening, /run read-only but for one directory made by tmpfiles.d; the authorizer still holds no capability"
 
 echo "gateway table-test: ok"

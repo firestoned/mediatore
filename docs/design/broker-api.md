@@ -47,8 +47,14 @@ The user routes are also described as an OpenAPI document, generated from the co
 | `POST /v1/gateway/claims/{uid}/credential` | a gateway only | the credential for a gateway-placed audience (more details [here](../adr/0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)) |
 | `POST /v1/gateway/decisions` | a gateway only | the gateway's tunnel and inject decisions, one `info` line each naming the gateway and the host: `204`, or `400 invalid_decisions` for a batch of the wrong shape, logged not at all (Proposed); also `probes`, at most 64, one `gateway probe` line each, stored nowhere; `429 too_many_batches` with `Retry-After: 1` past 20 batches a second for one gateway identity, nothing of the batch logged or judged (`GATEWAY_BATCHES_PER_SECOND`); the denies of at most 4 batches judged at once (`MAX_JUDGING_BATCHES`), a batch beyond that answered as always and its denies not judged |
 
-The gateway routes answer only the gateway authorizer's identity, `spiffe://<td>/gateway/authorizer`; any
-other peer, the gateway's listeners, a node or a claim included, is refused.
+The gateway routes answer only a gateway authorizer's identity, `spiffe://<td>/gateway/authorizer/<name>`, one per
+gateway (more details [here](../adr/0103-each-gateways-authorizer-has-an-identity-of-its-own.md)); any other peer, the
+gateway's listeners, a node or a claim included, is refused, and the shared `spiffe://<td>/gateway/authorizer` of earlier
+releases only while `accept_shared_gateway_authorizer` is on. The gateway's name is the identity's: a batch of decisions
+whose `gateway` differs is `400 invalid_decisions`, and the batch rate is one bucket per gateway identity. A batch may
+also carry `cut`, at most 64 claim UIDs whose established tunnels the gateway's host table now drops (more details
+[here](../adr/0102-a-released-claims-established-tunnels-are-ended-at-the-gateway.md)); the first such confirmation for a
+tripped claim is recorded on it (`tripped.gateway_cut`), the one thing the route stores.
 
 `GET /v1/claims/{name}` also carries `tripped` (the event that ended the claim) and `tripwires` (the latest folded
 events, at most 16) when a tripwire recorded anything (more details [here](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)); `ready` is false once tripped.

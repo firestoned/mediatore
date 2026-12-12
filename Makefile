@@ -326,9 +326,20 @@ gateway-render-check: ## Fail when dev/kind/gateway/envoy.yaml drifted from the 
 	  && printf '%s\n' "$$r" | grep -q 'pipe: { path: /run/mediatore-gateway/inject/inject.sock }' \
 	  && printf '%s\n' "$$r" | grep -q 'suppress_envoy_headers: true' && printf '%s\n' "$$r" | grep -q 'REQ_WITHOUT_QUERY(:PATH)' \
 	  && printf '%s\n' "$$r" | grep -q 'max_stream_duration: { max_stream_duration: 3600s }' \
+	  && printf '%s\n' "$$r" | grep -qx '                          response_headers_to_remove: \["x-mediatore-refusal"\]' \
 	  && ! printf '%s\n' "$$r" | grep -Eq 'request_headers_to_(add|remove)|response_headers_to_add|strip_any_host_port|connect_matcher|upgrade_configs|dynamic_forward_proxy|^admin:' \
 	  && ! printf '%s\n' "$$r" | grep -Eqi 'authorization|x-api-key' \
 	  || { echo "the inject bootstrap must carry the claim mutual TLS, a bare-host route, TLS origination with SNI and a DNS SAN, ext_authz to the inject socket with mode inject, and no header mutation, CONNECT, strip_any_host_port or admin block (ADR-0040 decisions 3 and 4)"; exit 1; }
+	@# The data plane's bounds on a source with no claim: a handshake timeout, a header timeout, an idle timeout, the overload manager's connection
+	@# limit, and a tunnel no longer than the claim SVID by default. The assertions ignore comment lines.
+	@d=$$(./image/gateway/render image/gateway/envoy/gateway.yaml.in - image/gateway/env.example image/gateway/vm.env.example | grep -v '^[[:space:]]*#'); \
+	  printf '%s\n' "$$d" | grep -qx '        - transport_socket_connect_timeout: 5s' \
+	  && printf '%s\n' "$$d" | grep -qx '                request_headers_timeout: 10s' \
+	  && printf '%s\n' "$$d" | grep -qx '                common_http_protocol_options: { max_connection_duration: 900s, idle_timeout: 60s }' \
+	  && printf '%s\n' "$$d" | grep -qx '        max_active_downstream_connections: 16384' \
+	  && printf '%s\n' "$$d" | grep -qx '    - name: envoy.resource_monitors.global_downstream_max_connections' \
+	  && grep -qx 'LimitNOFILE=65536' image/gateway/systemd/envoy-gateway.service \
+	  || { echo "the data plane must time out a handshake (5s) and a CONNECT's headers (10s), close a connection with no tunnel (60s), cap its downstream connections (overload manager), set LimitNOFILE, and default TUNNEL_MAX_SECS to 900"; exit 1; }
 	@# The tunnel check (ADR-0053 open question 7): the CHECK socket by default, with or without inject, and no loopback exception in the default
 	@# table; loopback TCP only for an env file that names it in both keys. The assertions ignore comment lines.
 	@d=$$(./image/gateway/render image/gateway/envoy/gateway.yaml.in - image/gateway/env.example image/gateway/vm.env.example | grep -v '^[[:space:]]*#'); \

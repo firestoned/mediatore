@@ -142,7 +142,18 @@ pub struct WatcherConfig {
     /// `sandboxes.pending_timeout_secs` and the pools' values (ADR-0100): a claim `Pending`
     /// this long after its creation is released and its sandbox failed.
     pub pending: crate::limits::PendingTimeouts,
+    /// The environment has egress gateways (`gateways` not empty, ADR-0102 decision 2): a hold
+    /// is then decided only once a gateway confirmed the tripped claim's established tunnels
+    /// cut (`tripped.gateway_cut`), waited for at most [`GATEWAY_CUT_WAIT`]. `false` by
+    /// default, an environment with no gateway: the guest's own cut is the condition.
+    pub require_gateway_cut: bool,
 }
+
+/// How long after a trip is recorded the reconciler waits for a gateway to confirm the
+/// claim's tunnels cut before it gives up on the hold and deletes the claim (ADR-0102
+/// decision 2): one sweep of the authorizer (10 s), one batch (2 s) and the helper's run, with
+/// room.
+pub const GATEWAY_CUT_WAIT: Duration = Duration::from_secs(30);
 
 /// The hold of ADR-0079 as the reconciler takes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -350,6 +361,7 @@ impl Default for WatcherConfig {
             quarantine: QuarantineConfig::default(),
             subject_caps: crate::limits::SubjectCaps::default(),
             pending: crate::limits::PendingTimeouts::default(),
+            require_gateway_cut: false,
         }
     }
 }

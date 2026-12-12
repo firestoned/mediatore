@@ -27,16 +27,28 @@
 # interface, and the tunnel's bytes are relayed untouched: no interception. One access-log
 # line per tunnel, keyed by the peer's SPIFFE ID, never the payload. The node block names
 # this Envoy to the SDS server, which requires it.
+#
+# Bounds on what a source with no claim can hold (2026-12-11): a handshake must finish within
+# 5 s, the CONNECT's headers must arrive within 10 s, a connection with no tunnel is closed
+# after 60 s, and the process holds at most GATEWAY_MAX_CONNECTIONS downstream connections
+# (the overload manager), beside the host table's per-source cap on the data port (DATA_CAP).
 node:
   id: gateway
   cluster: egress-gateway
+overload_manager:
+  resource_monitors:
+    - name: envoy.resource_monitors.global_downstream_max_connections
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig
+        max_active_downstream_connections: @GATEWAY_MAX_CONNECTIONS:-16384@
 static_resources:
   listeners:
     - name: sandbox
       address:
         socket_address: { address: @SANDBOX_ADDRESS@, port_value: @DATA_PORT@ }
       filter_chains:
-        - transport_socket:
+        - transport_socket_connect_timeout: 5s
+          transport_socket:
             name: envoy.transport_sockets.tls
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
@@ -86,8 +98,10 @@ static_resources:
                 stat_prefix: sandbox
                 codec_type: HTTP1
                 http_protocol_options: {}
-                # A tunnel is checked once, when it opens: this is what ends one that outlives its claim.
-                common_http_protocol_options: { max_connection_duration: @TUNNEL_MAX_SECS@s }
+                request_headers_timeout: 10s
+                # A tunnel is checked once, when it opens: this is what ends one that outlives its
+                # claim. The idle timeout closes a connection that holds no tunnel.
+                common_http_protocol_options: { max_connection_duration: @TUNNEL_MAX_SECS:-900@s, idle_timeout: 60s }
                 access_log:
                   - name: envoy.access_loggers.stdout
                     typed_config:
@@ -104,7 +118,7 @@ static_resources:
                         - match: { connect_matcher: {} }
                           route:
                             cluster: destinations
-                            max_stream_duration: { max_stream_duration: @TUNNEL_MAX_SECS@s }
+                            max_stream_duration: { max_stream_duration: @TUNNEL_MAX_SECS:-900@s }
                             upgrade_configs:
                               - upgrade_type: CONNECT
                                 connect_config: {}

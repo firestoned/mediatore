@@ -45,7 +45,7 @@ and nothing bounds how often one caller may ask:
 2. **`/healthz` pings the store at most once per five seconds per replica.** The outcome, success
    or failure, answers the pings within five seconds of it, and pings that arrive while one is in
    flight wait for it. The meaning of `/healthz` does not change: the broker reached its store.
-3. **A token bucket per node on the node routes, and one for the gateway identity on the gateway
+3. **A token bucket per node on the node routes, and one per gateway identity on the gateway
    routes.**
    - *Nodes*: twenty calls a second sustained, a burst of forty, keyed by the node key and spent
      before the register is read; `429 rate_limited` beyond it. The burst covers a guest's attach,
@@ -58,13 +58,19 @@ and nothing bounds how often one caller may ask:
      keyed by the peer's SPIFFE ID on the three gateway routes, spent once the identity is
      accepted and before anything is read; `429 rate_limited` beyond it, which the authorizer
      reads as the broker being unreachable for that ask (its cache stands in, within its
-     bound). Every gateway's authorizer presents one ID, `spiffe://<td>/gateway/authorizer`, and
-     asks on behalf of every claim behind it, so twenty a second would throttle the fleet's
-     egress. Sized for 3,000 VMs: each claim's allowlist is fresh for 30 seconds (about 100
-     asks a second when every sandbox is busy), a credential is asked again only as it nears
-     its expiry, and the decision batches are a few a second per gateway; 500 is three times
-     that steady load. The burst is one ask per claim of the whole fleet, what an authorizer
-     whose cache is empty (a restart) asks in its first seconds.
+     bound). An authorizer asks on behalf of every claim behind it, so twenty a second would
+     throttle the fleet's egress. Sized for 3,000 VMs: each claim's allowlist is fresh for 30
+     seconds (about 100 asks a second when every sandbox is busy), a credential is asked again
+     only as it nears its expiry, and the decision batches are a few a second per gateway; 500
+     is three times that steady load. The burst is one ask per claim of the whole fleet, what an
+     authorizer whose cache is empty (a restart) asks in its first seconds.
+   - *Amended by ADR-0103*: each gateway's authorizer now holds an ID of its own,
+     `spiffe://<td>/gateway/authorizer/<name>`, and has a bucket of its own sized for one
+     gateway: two hundred calls a second, a burst of 1,200 (a gateway serving 1,200 sandboxes
+     asks about 40 a second in steady load, and once per claim after a restart). The shared
+     `spiffe://<td>/gateway/authorizer`, accepted only while `accept_shared_gateway_authorizer`
+     is on, is every gateway still on it, so it keeps the fleet's bucket above, five hundred a
+     second with a burst of 3,000, apart from every per-gateway one.
 4. **Followers are capped**: ten per claim and 1,024 per replica, held from before the first read
    to the end of the stream; `429 too_many_followers` beyond either. A read that does not follow
    is not counted.
@@ -91,9 +97,10 @@ and nothing bounds how often one caller may ask:
    VM), at most 256 connections at once per verified SPIFFE ID, and a verified connection on which
    nothing was read or written for 300 seconds is closed: above the longest silence a served
    request keeps (a held `GET /v1/me` is 25 seconds) and above a client pool's idle timeout.
-   The gateway authorizer's ID is shared by every gateway, and the authorizer opens a connection per ask: it may hold
-   2,048 connections at once, half the listener, so the fleet's gateways can never take the
-   places the nodes need.
+   The shared authorizer ID, while `accept_shared_gateway_authorizer` is on, is presented by
+   every gateway still on it, and the authorizer opens a connection per ask: it may hold 2,048
+   connections at once, half the listener, so the fleet's gateways can never take the places
+   the nodes need. A gateway's own ID (ADR-0103) is one host and is held to the common 256.
 
 9. **A soft cap on a subject's live sandboxes.** `sandboxes.max_live_per_subject`, default 10:
    the sandboxes of one issuer-qualified subject that hold a claim (`Pending` or `Bound`, from the
@@ -171,12 +178,13 @@ and nothing bounds how often one caller may ask:
     | Budget | Value | Listener | Scope |
     | --- | --- | --- | --- |
     | Node calls | 20 a second, burst 40 | sandbox | per node key (sandbox node identities only), per replica |
-    | Gateway calls | 500 a second, burst 3,000 | sandbox | per gateway SPIFFE ID (one for the fleet), per replica |
+    | Gateway calls | 200 a second, burst 1,200 | sandbox | per gateway authorizer ID (ADR-0103), per replica |
+    | Gateway calls, shared ID | 500 a second, burst 3,000 | sandbox | the shared authorizer ID while `accept_shared_gateway_authorizer` is on, per replica |
     | Token and credential issues | `token.rate_per_minute` (ADR-0013) | sandbox | per claim, per replica |
     | Held `GET /v1/me` | 1,024 (ADR-0092) | sandbox | one per node, per replica |
     | Connections | 4,096 | sandbox | per replica |
     | Handshakes | 256 | sandbox | per source address, per replica |
-    | Connections per peer | 256; 2,048 for the gateway identity | sandbox | per verified SPIFFE ID, per replica |
+    | Connections per peer | 256; 2,048 for the shared authorizer ID | sandbox | per verified SPIFFE ID, per replica |
     | Idle connection | 300 s | sandbox | per connection |
     | Followers | 10 per sandbox, 1,024 in all | user | per replica |
     | Sandbox creates | 30 a minute | user | per issuer and subject, per replica |
@@ -191,6 +199,10 @@ and nothing bounds how often one caller may ask:
     so a workload silent for minutes keeps its follower connected through a front end that
     closes a connection idle for 30 seconds or more; a compile-time check holds that interval
     under both bounds.
+
+    The two gateway rows follow ADR-0103, which gave each gateway's authorizer an identity of
+    its own: a bucket per gateway sized for one, and the fleet's bucket kept for the shared ID
+    alone, while its transition switch is on.
 
 Every bound but decision 9's count is per replica and in process memory, as the per-claim limiter
 is: a caller spread over replicas gets each replica's share.

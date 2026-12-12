@@ -42,6 +42,7 @@ fn app_state(idp: &FakeIdp, sandboxes: &Arc<MemorySandboxes>, front_door: bool) 
         log_limiter: Limiter::per_second(2),
         log_wakes: mediatore_api::LogWakes::default(),
         load: mediatore_api::Load::default(),
+        accept_shared_gateway_authorizer: false,
         scopes: std::collections::BTreeMap::new(),
         store: MemoryStore::shared(),
         spire: Arc::new(mediatore_spire::MemoryEntries::default()),

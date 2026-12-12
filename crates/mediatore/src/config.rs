@@ -599,10 +599,10 @@ pub struct SandboxesSection {
     /// (`ttl_seconds` on `POST /v1/claims`, `spec.ttlSeconds` on an `AgentSandbox`), with or
     /// without a policy: above it the API answers `400 ttl_exceeds_maximum` and the reconciler
     /// fails the sandbox, before anything exists (ADR-0008 decision 9, amended 2026-11-26). A
-    /// policy's lease only narrows it. Positive. Default `86400`, one day: the same figure as
-    /// the default of the gateways' tunnel cap (`TUNNEL_MAX_SECS`, `image/gateway/env.example`),
-    /// which no tunnel outlives; raise the two together. Read at creation only: a claim already
-    /// bound is not released when the key is lowered.
+    /// policy's lease only narrows it. Positive. Default `86400`, one day. The gateways'
+    /// tunnel cap (`TUNNEL_MAX_SECS`, `image/gateway/env.example`, 900 s by default) bounds one
+    /// tunnel, not a claim: a claim's client opens a new one, which is checked again. Read at
+    /// creation only: a claim already bound is not released when the key is lowered.
     #[serde(default = "default_max_ttl_seconds")]
     pub max_ttl_seconds: u32,
     /// The issuers an `AgentSandbox` created through the Kubernetes API (not by
@@ -1297,6 +1297,12 @@ pub struct AudienceDefinitionsSection {
     /// any configured issuer is session-less; a bundle carries no such field.
     #[serde(default)]
     pub sessionless: Option<mediatore_api::Sessionless>,
+    /// Whether a team audience may name a cluster-internal host as an endpoint: a single
+    /// label, `localhost`, or a name under `.localhost`, `.svc` or `.cluster.local`. `false`
+    /// (the default) refuses such a definition at admission; a platform audience is never
+    /// refused on that account.
+    #[serde(default)]
+    pub team_internal_endpoints: bool,
 }
 
 const fn default_credential_refresh_secs() -> u64 {
@@ -1591,6 +1597,16 @@ pub struct Config {
     /// own port, never a gateway's data-plane port.
     #[serde(default)]
     pub gateway_inject_port: Option<u16>,
+    /// The transition switch of ADR-0103 decision 1: when `true`, the sandbox listener's
+    /// handshake and the gateway routes also accept the shared authorizer identity,
+    /// `spiffe://<td>/gateway/authorizer`, that every gateway held before each had its own,
+    /// `spiffe://<td>/gateway/authorizer/<name>`, and every such ask is a `warn` line. `false`
+    /// by default: an install whose gateways still hold the shared identity turns it on before
+    /// it rolls this broker, and off once every entry names its gateway (the deploying guide).
+    /// The key is removed two minor releases after the one that brings it, where a config
+    /// still carrying it is refused as an unknown field.
+    #[serde(default)]
+    pub accept_shared_gateway_authorizer: bool,
     /// What each class of ADR-0070 does: `report` or `trip`, `report` by default. Absent:
     /// every class at `report`.
     #[serde(default)]
@@ -2767,6 +2783,13 @@ impl Config {
                 "any person this issuer authenticates may request a sandbox, whatever their groups",
             ));
         }
+        if self.accept_shared_gateway_authorizer {
+            out.push(Weakening::new(
+                "accept_shared_gateway_authorizer",
+                "true",
+                "the gateway routes also answer the shared authorizer identity (spiffe://<td>/gateway/authorizer), so one gateway is not told from another; set it back to false once every gateway's entry names its own (ADR-0103)",
+            ));
+        }
         if let Some(p) = &self.policy {
             if p.signatures == mediatore_policy::SignatureRequirement::Any {
                 out.push(Weakening::new(
@@ -2880,9 +2903,11 @@ impl Config {
                             PostureMode::Hybrid
                         }
                     }
-                    // ADR-0053 decision 7: the transition switch is gone, so the
-                    // authorizer's compartment is always in force.
-                    PostureControl::GatewayCompartment => PostureMode::Enforce,
+                    // ADR-0053 decision 7 is gone; ADR-0103's switch is the one left that
+                    // lets one gateway's authorizer stand for another.
+                    PostureControl::GatewayCompartment => {
+                        on_off(self.accept_shared_gateway_authorizer)
+                    }
                     PostureControl::GroupGate => {
                         on_off(self.issuers.iter().any(|i| i.allow_any_authenticated))
                     }
@@ -3464,6 +3489,36 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
             cfg.sts.unwrap().previous_jwks_file,
             Some(PathBuf::from("/etc/mediatore-sts/previous.json"))
         );
+    }
+
+    #[test]
+    fn accept_shared_gateway_authorizer_defaults_to_false_and_warns_at_start_when_on() {
+        // ADR-0103 question 3: off unless the operator says otherwise, in so many words.
+        let cfg = Config::parse(&format!("{BASE}dev_mode: true\n")).unwrap();
+        assert!(!cfg.accept_shared_gateway_authorizer, "off when absent");
+        let on = Config::parse(&format!(
+            "{BASE}dev_mode: true\naccept_shared_gateway_authorizer: true\n"
+        ))
+        .unwrap();
+        assert!(on.accept_shared_gateway_authorizer, "on only when written");
+        for near in [
+            "accept_shared_gateway_authorizers: true",
+            "accept_shared_authorizer: true",
+        ] {
+            let err = Config::parse(&format!("{BASE}dev_mode: true\n{near}\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("unknown field"), "{near}: {err}");
+        }
+        // A weakening switch (ADR-0100 decision 7): said at start, and every hour.
+        let logs = startup_log(&on);
+        assert!(
+            logs.lines().any(|l| l.contains("WARN")
+                && l.contains("a control is weakened by configuration")
+                && l.contains("accept_shared_gateway_authorizer")),
+            "{logs}"
+        );
+        assert!(!startup_log(&cfg).contains("accept_shared_gateway_authorizer"));
     }
 
     #[test]
@@ -4573,6 +4628,9 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
         c.dev_mode = true;
         assert_eq!(switches(&c), ["dev_mode"]);
         let mut c = cfg.clone();
+        c.accept_shared_gateway_authorizer = true;
+        assert_eq!(switches(&c), ["accept_shared_gateway_authorizer"]);
+        let mut c = cfg.clone();
         c.policy.as_mut().unwrap().signatures = mediatore_policy::SignatureRequirement::Any;
         assert_eq!(switches(&c), ["policy.signatures"]);
         for (i, name) in ["policy.egress", "policy.audiences", "policy.follow"]
@@ -4661,13 +4719,14 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
         );
         let mut weak = cfg.clone();
         weak.dev_mode = true;
+        weak.accept_shared_gateway_authorizer = true;
         weak.policy.as_mut().unwrap().signatures = mediatore_policy::SignatureRequirement::Any;
         weak.policy.as_mut().unwrap().follow = EgressMode::Shadow;
         let p = weak.posture();
         assert_eq!(mode(&p, PostureControl::PeerIdentity), PostureMode::Off);
         assert_eq!(
             mode(&p, PostureControl::GatewayCompartment),
-            PostureMode::Enforce
+            PostureMode::Off
         );
         assert_eq!(
             mode(&p, PostureControl::PolicySignatures),
@@ -5842,6 +5901,21 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
         );
         let d = cfg.policy.unwrap().audience_definitions.unwrap();
         assert_eq!(d.credential_refresh_secs, 60);
+        assert!(
+            !d.team_internal_endpoints,
+            "a team audience naming a cluster-internal host is refused by default"
+        );
+        let cfg = with(&audience_definitions(
+            "    mode: shadow\n    platform_namespace: p\n    team_internal_endpoints: true\n",
+        ))
+        .unwrap();
+        assert!(
+            cfg.policy
+                .unwrap()
+                .audience_definitions
+                .unwrap()
+                .team_internal_endpoints
+        );
 
         // The platform namespace may also be a sandbox namespace; it is read once.
         let cfg = with(&audience_definitions(
@@ -6435,7 +6509,7 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
     /// keys are all keys of `Config` and it names at least one of the keys this ADR is about.
     /// The keys a fragment lacks are filled in with the smallest valid value.
     fn doc_configs(doc: &str) -> Vec<String> {
-        const KEYS: [&str; 15] = [
+        const KEYS: [&str; 16] = [
             "trust_domain",
             "spire",
             "issuers",
@@ -6451,6 +6525,7 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
             "policy",
             "gateways",
             "gateway_inject_port",
+            "accept_shared_gateway_authorizer",
         ];
         let mut out = Vec::new();
         let mut rest = doc;

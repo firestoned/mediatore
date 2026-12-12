@@ -71,7 +71,7 @@ fn gateway_svid() -> String {
 
 /// The authorizer's own identity (ADR-0053 decision 1): the one the broker answers.
 fn authorizer_svid() -> String {
-    format!("spiffe://{TRUST_DOMAIN}/gateway/authorizer")
+    format!("spiffe://{TRUST_DOMAIN}/gateway/authorizer/gateway-02")
 }
 
 fn state(idp: &FakeIdp, policy_egress: Option<mediatore_api::PolicyEgress>) -> Arc<AppState> {
@@ -103,6 +103,7 @@ fn state_in(
         log_limiter: Limiter::per_second(2),
         log_wakes: mediatore_api::LogWakes::default(),
         load: mediatore_api::Load::default(),
+        accept_shared_gateway_authorizer: false,
         scopes: std::collections::BTreeMap::new(),
         store: MemoryStore::shared(),
         spire: Arc::new(mediatore_spire::MemoryEntries::default()),
@@ -212,9 +213,14 @@ impl Harness {
             .expect("bind sandbox");
         let sandbox_url = format!("https://{}", sandbox.local_addr().expect("addr"));
         let broker = MemoryMaterial::new(ca.svid(&broker_id().to_string()));
-        let configs =
-            TlsConfigs::spawn(broker, mediatore_api::sandbox_authorizer(st.naming.clone()))
-                .expect("tls configs");
+        let configs = TlsConfigs::spawn(
+            broker,
+            mediatore_api::sandbox_authorizer(
+                st.naming.clone(),
+                mediatore_api::GatewaySwitches::default(),
+            ),
+        )
+        .expect("tls configs");
         tokio::spawn(mediatore_tls::serve(
             sandbox,
             configs,
@@ -1537,6 +1543,7 @@ async fn a_probe_that_is_off_is_refused_with_its_batch_and_none_of_it_is_logged(
     ];
     let url = format!("{}/v1/gateway/decisions", h.sandbox_url);
     let good = serde_json::to_value(mediatore_proto::GatewayDecisions {
+        cut: vec![],
         gateway: "gateway-02".into(),
         decisions: vec![],
         probes: probes.clone(),
@@ -1604,7 +1611,11 @@ async fn a_handshake_under_an_identity_of_no_admitted_shape_is_refused_and_count
     let url = format!("https://{}/healthz", sandbox.local_addr().expect("addr"));
     let configs = TlsConfigs::spawn(
         MemoryMaterial::new(ca.svid(&broker_id().to_string())),
-        mediatore_api::sandbox_authorizer_classified(st.naming.clone(), st.tripwires.fold.clone()),
+        mediatore_api::sandbox_authorizer_classified(
+            st.naming.clone(),
+            mediatore_api::GatewaySwitches::default(),
+            st.tripwires.fold.clone(),
+        ),
     )
     .expect("tls configs");
     tokio::spawn(mediatore_tls::serve(

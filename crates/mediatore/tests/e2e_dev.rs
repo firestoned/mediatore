@@ -65,7 +65,7 @@ fn gateway_svid() -> String {
 /// The authorizer's own identity (ADR-0053 decision 1): the one the broker's gateway routes
 /// answer. The listeners' identity above is a stranger to them.
 fn authorizer_svid() -> String {
-    format!("spiffe://{TRUST_DOMAIN}/gateway/authorizer")
+    format!("spiffe://{TRUST_DOMAIN}/gateway/authorizer/gateway-02")
 }
 
 /// The two audiences' egress: the ordinary one with two endpoints, the delegated one with
@@ -360,6 +360,7 @@ impl Harness {
             log_limiter: Limiter::per_second(2),
             log_wakes: mediatore_api::LogWakes::default(),
             load: mediatore_api::Load::default(),
+            accept_shared_gateway_authorizer: false,
             scopes,
             store: store.clone(),
             spire: entries.clone(),

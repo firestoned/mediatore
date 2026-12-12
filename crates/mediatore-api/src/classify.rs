@@ -107,10 +107,15 @@ pub(crate) fn identify(naming: &Naming, raw: &str) -> Option<Peer> {
             ek,
         });
     }
-    let authorizer = naming.is_gateway_authorizer(raw);
-    (authorizer || naming.is_gateway(raw)).then(|| Peer {
+    // ADR-0103: one gateway's authorizer keeps its own ID, already checked to the label; the
+    // shared one and the listeners' are fixed names.
+    let own = naming.gateway_authorizer_name(raw).is_some();
+    let shared = naming.is_shared_gateway_authorizer(raw);
+    (own || shared || naming.is_gateway(raw)).then(|| Peer {
         role: Role::Authorizer,
-        id: if authorizer {
+        id: if own {
+            raw.to_owned()
+        } else if shared {
             naming.gateway_authorizer_id()
         } else {
             naming.gateway_id()
@@ -253,6 +258,7 @@ async fn end(
         source: TripSource::Peer,
         contained: false,
         process: None,
+        gateway_cut: None,
     };
     // A failed release is logged by `end_claim`; the reconciler finishes a record that
     // carries `tripped`, and the next line of this class and peer tries again.
@@ -525,9 +531,10 @@ pub(crate) async fn unknown_route(
 /// `std::sync::Mutex` and nothing is awaited. The class records only: it has no scope.
 pub fn sandbox_authorizer_classified(
     naming: Naming,
+    switches: crate::GatewaySwitches,
     fold: Arc<ClassFold>,
 ) -> mediatore_tls::Authorizer {
-    let admits = crate::sandbox_authorizer(naming);
+    let admits = crate::sandbox_authorizer(naming, switches);
     Arc::new(move |id: &mediatore_tls::SpiffeId| {
         let admitted = admits(id);
         if !admitted {
@@ -749,7 +756,7 @@ mod tests {
         st.store.put_claim(rec.clone()).await.unwrap();
         Scene {
             claim: st.naming.claim_id(rec.uid),
-            authorizer: st.naming.gateway_authorizer_id(),
+            authorizer: st.naming.gateway_authorizer_id_for("gateway-02").unwrap(),
             st,
             store,
             rec,
@@ -1367,6 +1374,23 @@ mod tests {
             !logs.contains("gateway decision claim_uid"),
             "a refused batch is not logged decision by decision"
         );
+        // ADR-0103 decision 3: every other gateway's authorizer has a bucket of its own.
+        let other = s.st.naming.gateway_authorizer_id_for("gateway-03").unwrap();
+        let mut theirs: serde_json::Value = serde_json::from_str(&batch).unwrap();
+        theirs["gateway"] = "gateway-03".into();
+        let a = send(
+            &s.st,
+            "POST",
+            "/v1/gateway/decisions",
+            &other,
+            &theirs.to_string(),
+        )
+        .await;
+        assert_eq!(
+            a.status,
+            StatusCode::NO_CONTENT,
+            "another gateway's bucket is its own"
+        );
     }
 
     #[test]
@@ -1493,17 +1517,19 @@ mod tests {
         let admitted = [
             naming.node_id(EK),
             naming.claim_id(Uuid::new_v4()),
-            naming.gateway_authorizer_id(),
+            naming.gateway_authorizer_id_for("gateway-02").unwrap(),
         ];
         let strangers = [
             naming.broker_id(),
-            "spiffe://sandbox.test/gateway/authorizer/extra".to_owned(),
+            naming.gateway_authorizer_id(),
+            "spiffe://sandbox.test/gateway/authorizer/Extra".to_owned(),
             "spiffe://sandbox.test/spire/agent/tpm/abc".to_owned(),
         ];
         let plain = naming.gateway_id();
         let fold = Arc::new(ClassFold::default());
-        let classified = sandbox_authorizer_classified(naming.clone(), fold.clone());
-        let bare = crate::sandbox_authorizer(naming.clone());
+        let switches = crate::GatewaySwitches::default();
+        let classified = sandbox_authorizer_classified(naming.clone(), switches, fold.clone());
+        let bare = crate::sandbox_authorizer(naming.clone(), switches);
         for peer in admitted.iter().chain(&strangers).chain([&plain]) {
             assert_eq!(
                 classified(&id(peer)),

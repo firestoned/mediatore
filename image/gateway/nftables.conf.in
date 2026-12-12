@@ -5,8 +5,9 @@
 # The gateway host's table (ADR-0027 decision 5, ADR-0028 decision 8), rendered from the
 # env file by mediatore-gateway-nft.service before either Envoy may start. Input is
 # default drop. On the sandbox interface only the data plane and the four relay ports are
-# admitted, a new connection to a relay port counted per source and dropped over the cap
-# (the control plane has no identity to rate-limit by). On the egress interface nothing
+# admitted, a new connection to a relay port or to the data plane counted per source and
+# dropped over its cap (the control plane has no identity to rate-limit by; the data plane's
+# cap bounds what one source holds open before any handshake). On the egress interface nothing
 # new arrives: replies to the gateway's own connections only. Forwarding is off in sysctl
 # and dropped here as well. Nothing listens on loopback: the authorizer is asked on a unix socket (on loopback TCP only where a deployment set that on purpose). The inject Envoy's port (ADR-0040 decision 7) is a fifth
 # element of the relay's set, under the same per-source cap, only when the deployment sets INJECT_PORT_ELEMENT (env.inject.example).
@@ -28,14 +29,15 @@
 #   envoy-relay        its four fixed upstreams, each by address and port, and nothing else
 #   spire              the SPIRE server, and nothing else
 #   envoy              any IPv4 destination that is not loopback or one of the VM's own
-#                      addresses, link-local, a control-plane address of the env file or one
-#                      of the operator's EGRESS_DENY_ELEMENTS; no IPv6. No loopback exception
+#                      addresses, link-local, a control-plane address of the env file, one
+#                      of the operator's EGRESS_DENY_ELEMENTS, or internal address space
+#                      (egress_internal) the deployment did not allow; no IPv6. No loopback exception
 #                      by default (its check is a unix socket); one port, the authorizer's,
 #                      only where a deployment keeps the check on loopback TCP on purpose
 #                      (CHECK_TCP_ELEMENTS)
 #   envoy-inject       the same, with no loopback exception ever (its check is a unix socket)
 # A name a claim is allowed is resolved by Envoy; the rules above apply at connect time, to
-# whatever address it resolved to. The three keys this chain added are optional, each with
+# whatever address it resolved to. The keys this chain added are optional, each with
 # its default written at its placeholder below, so an env file from before the chain existed
 # still loads the table (image/gateway/render).
 #
@@ -48,12 +50,30 @@
 # accepts; the one rule this added is a drop placed in front of the input chain's last drop,
 # which would have dropped the same packet. "flush ruleset" below means every load starts the
 # counters and the set again from nothing.
+#
+# A released claim's established tunnels (ADR-0102 decision 1): released_flows holds the
+# source address and port of each tunnel the authorizer admitted for a claim the broker since
+# said is gone, added by mediatore-gateway-cut.service with a timeout of what is left of the
+# tunnel cap. Two drops, each ahead of its chain's established accept: a member's packets to
+# the data port, and the data port's packets to a member. Keyed on the flow, never the
+# address, so a new connection from the same address is checked as any other. Nothing
+# accepts more than before; a load empties the set, and the tunnel cap is then the bound.
 flush ruleset
 table inet mediatore_gateway {
   # Where neither Envoy may open a connection, whatever name led there: link-local, the
   # control plane's addresses, and the ranges the operator lists (", 10.0.0.0/8, ..." in
   # EGRESS_DENY_ELEMENTS; empty by default, those ranges are then the datacenter firewall's).
   set egress_refused { type ipv4_addr; flags interval; auto-merge; elements = { 169.254.0.0/16, @SPIRE_SERVER_ADDRESS@, @SPIRE_BUNDLE_ADDRESS@, @BROKER_ADDRESS@@EGRESS_DENY_ELEMENTS:-@ } }
+  # Internal address space, refused to both Envoys by default (2026-12-11): the private ranges,
+  # shared address space, "this network" and loopback, so a name a claim is allowed that
+  # resolves (now or after a DNS change) into a cluster or a datacenter is not reached. The
+  # deployment narrows it with EGRESS_INTERNAL_ELEMENTS (", 10.0.0.0/8, ..." in place of the
+  # default) and lets a known upstream through with EGRESS_ALLOW_INTERNAL_ELEMENTS below.
+  set egress_internal { type ipv4_addr; flags interval; auto-merge; elements = { 0.0.0.0/8@EGRESS_INTERNAL_ELEMENTS:-, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16@ } }
+  # Internal addresses an upstream of the deployment's lives at, which both Envoys may dial
+  # ("elements = { 192.0.2.30, ... }"); never one of egress_refused (the rule tests that set
+  # first). Empty by default, the key absent included.
+  set egress_internal_allowed { type ipv4_addr; flags interval; auto-merge; @EGRESS_ALLOW_INTERNAL_ELEMENTS:-@ }
   # The authorizer's tunnel check, only for a deployment that keeps it on loopback TCP on
   # purpose: "elements = { 9001 }". Empty by default, the key absent included: the data plane
   # asks the check socket, and the rule in output_envoy below then matches nothing.
@@ -65,11 +85,15 @@ table inet mediatore_gateway {
   set relay_ports { type inet_service; elements = { @RELAY_SPIRE_PORT@, @RELAY_BROKER_PORT@, @RELAY_BUNDLE_PORT@@INJECT_PORT_ELEMENT@ } }
   # One element per sandbox source address, counting its connections to the relay.
   set relay_sources { type ipv4_addr; flags dynamic; size 65535; }
+  # One element per sandbox source address, counting its connections to the data plane
+  # (2026-12-11): a source over DATA_CAP is dropped as a relay source over RELAY_CAP is.
+  set data_sources { type ipv4_addr; flags dynamic; size 65535; }
   # Who probed which port (gateway_port): one element per source address and destination port,
   # each with its own packet counter, gone five minutes after its last packet. A full set
   # stops naming sources and nothing else: the rule's counter comes first and the chain's last
   # rule still drops.
   set probe_sources { type ipv4_addr . inet_service; size 4096; flags dynamic,timeout; counter; timeout 5m; }
+  set released_flows { type ipv4_addr . inet_service; size 65536; flags timeout; }
   counter gateway_port { }
   counter gateway_output_sandbox { }
   counter gateway_output_imds { }
@@ -81,13 +105,16 @@ table inet mediatore_gateway {
   counter gateway_output_loopback { }
   counter gateway_output_ipv6 { }
   counter gateway_output_refused { }
+  counter gateway_output_internal { }
   chain input {
     type filter hook input priority filter; policy drop;
     iif "lo" accept
+    iifname "@SANDBOX_IF@" tcp dport @DATA_PORT@ ip saddr . tcp sport @released_flows drop
     ct state established,related accept
     ct state invalid drop
     iifname "@SANDBOX_IF@" tcp dport @relay_ports ct state new add @relay_sources { ip saddr ct count over @RELAY_CAP@ } log prefix "mediatore-gateway cap: " counter drop
     iifname "@SANDBOX_IF@" tcp dport @relay_ports ct state new accept
+    iifname "@SANDBOX_IF@" tcp dport @DATA_PORT@ ct state new add @data_sources { ip saddr ct count over @DATA_CAP:-256@ } log prefix "mediatore-gateway cap: " counter drop
     iifname "@SANDBOX_IF@" tcp dport @DATA_PORT@ ct state new accept
     iifname "@SANDBOX_IF@" meta nfproto ipv4 meta l4proto tcp ct state new counter name "gateway_port" update @probe_sources { ip saddr . tcp dport } log prefix "mediatore-gateway drop: " drop
     log prefix "mediatore-gateway drop: " counter drop
@@ -98,6 +125,8 @@ table inet mediatore_gateway {
   }
   chain output {
     type filter hook output priority filter; policy accept;
+    # A released claim's tunnel, from the data port back to its source (ADR-0102).
+    oifname "@SANDBOX_IF@" tcp sport @DATA_PORT@ ip daddr . tcp dport @released_flows drop
     # Replies of the listeners and every connection already admitted: the rules below are
     # about a new one.
     ct state established,related accept
@@ -152,6 +181,7 @@ table inet mediatore_gateway {
     oif "lo" counter name "gateway_output_loopback" log prefix "mediatore-gateway out loopback: " drop
     meta nfproto ipv6 counter name "gateway_output_ipv6" log prefix "mediatore-gateway out ipv6: " drop
     ip daddr @egress_refused counter name "gateway_output_refused" log prefix "mediatore-gateway out refused: " drop
+    ip daddr @egress_internal ip daddr != @egress_internal_allowed counter name "gateway_output_internal" log prefix "mediatore-gateway out internal: " drop
     accept
   }
 }

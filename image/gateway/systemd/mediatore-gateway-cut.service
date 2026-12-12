@@ -1,0 +1,72 @@
+# Copyright (c) 2026 Erick Bourgeois, mediatore
+# SPDX-License-Identifier: Apache-2.0
+
+[Unit]
+Description=mediatore gateway cut, a released claim's established tunnels added to the host table's released set (ADR-0102 decision 1)
+# A oneshot with one capability, and the only thing that capability is for is netfilter: it
+# reads the authorizer's request (/run/mediatore-gateway/cut/request.json, which this user's
+# group may read and not write), adds each flow in it to the set released_flows in one
+# transaction, and leaves the claims it cut in its own directory for the authorizer's next
+# batch of decisions. It listens nowhere, dials nowhere, and is not the authorizer: the
+# authorizer keeps no capability and only writes the request. The probes reader's user, which
+# already holds the same capability for the same table.
+# Started by mediatore-gateway-cut.path when the request changes, and by
+# mediatore-gateway-cut.timer as a backstop; a run on an unchanged request changes nothing.
+# Requisite, not Requires: with no table loaded there is no set to add to, and this unit must
+# never be what starts or restarts the table.
+Requisite=mediatore-gateway-nft.service
+After=mediatore-gateway-nft.service
+ConditionPathExists=|/run/cos/active_mode
+ConditionPathExists=|/run/cos/passive_mode
+
+[Service]
+Type=oneshot
+# The probes reader's user (mediatore-gateway-probes.service says why it is not root): in no
+# other group, with CAP_NET_ADMIN as its whole bounding and ambient set.
+User=mediatore-probes
+Group=mediatore-probes
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ExecStart=/usr/bin/mediatore gateway-cut --request-dir /run/mediatore-gateway/cut --dir /run/mediatore-gateway/probes
+TimeoutStartSec=30
+# Every path change and every ten seconds: without this the journal would carry "Starting"
+# and "Finished" each time. What it cut, and a failure, still get through.
+LogLevelMax=notice
+# PrivateNetwork= is not possible: the table lives in the host's network namespace. The
+# network is closed to this unit all the same: netlink is the only socket family it may open,
+# and no packet of its own may leave or arrive.
+RestrictAddressFamilies=AF_NETLINK
+IPAddressDeny=any
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0027
+# The agent's socket and the authorizer's sockets are nothing of this unit's (it could not
+# connect to a unix socket anyway: no AF_UNIX). The request's directory is read through the
+# group and the file permissions, never written: /run is read-only below.
+InaccessiblePaths=-/run/spire
+# ProtectSystem=strict does not make /run read-only once a unit also sets an option that
+# mounts the API file systems (ProtectKernelTunables=, ProtectProc= and others): seen on the
+# build host with systemd 257, where /run stayed writable under exactly these lines. So /run is
+# named here, and the one directory this unit writes is named after it, bare: tmpfiles.d made it
+# (and the request's directory) before sysinit.target, and a missing one fails the run rather
+# than being skipped.
+ReadOnlyPaths=/run
+ReadWritePaths=/run/mediatore-gateway/probes
