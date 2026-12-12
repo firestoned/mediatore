@@ -224,6 +224,7 @@ issuers:
     backend: sts
     client_id: mediatore
     subject_claim: preferred_username
+    subject_qualifier: federated_claims.connector_id   # the id is github/<login> (ADR-0097)
     # The group a login must carry to claim at all. One gate for the broker (or, since v0.3.0,
     # a list, `required_groups`, and a namespace-to-groups map, `sandboxes.namespaces`);
     # the policy's subjects.groups is the per-policy version, which M3 brings.

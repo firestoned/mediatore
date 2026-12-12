@@ -81,6 +81,7 @@ issuers:
     backend: sts
     client_id: mediatore
     subject_claim: preferred_username
+    subject_qualifier: federated_claims.connector_id   # the id is github/<login> (ADR-0097)
     required_group: <org>:sandbox-users     # one gate for the broker; the policy's subjects is per policy
     session: { client_id: mediatore }
 ```
@@ -253,7 +254,7 @@ spire:
   workload_api_socket: unix:///run/spire/sockets/spire-agent.sock
   entries: { class_name: spire-server-spire }
 issuers:                      # section A
-  - { url: https://dex.<tailnet>, backend: sts, client_id: mediatore, subject_claim: preferred_username, required_group: "<org>:sandbox-users", session: { client_id: mediatore } }
+  - { url: https://dex.<tailnet>, backend: sts, client_id: mediatore, subject_claim: preferred_username, subject_qualifier: federated_claims.connector_id, required_group: "<org>:sandbox-users", session: { client_id: mediatore } }
 audiences:
   - name: github              # reached bare, the phantom dropped
     via: none
@@ -263,6 +264,7 @@ audiences:
       - { method: GET, path: "/repos/<org>/**" }
   - name: anthropic           # the operator's key, placed by the proxy
     via: secret
+    allow_long_lived_on_vm: true   # the key itself reaches the pool VM (ADR-0098)
     secret_file: /etc/mediatore-audience-secrets/anthropic
     secret_header: x-api-key
     secret_extra_headers:
@@ -358,8 +360,11 @@ jail sets no `PATH` and applies nothing of the image's `ENTRYPOINT` or `ENV`.
 ## H. The person's own session instead of the operator's key
 
 Claude Code in the jail under the requester's subscription (more details [here](../adr/0035-a-requesters-own-session-delegated-at-claim-time.md)). The audience becomes `via: delegated` (no
-`secret_file`, no key on the broker), the policy's rules stay the two Messages calls, and the
-claim carries the session:
+`secret_file`, no key on the broker) and keeps `allow_long_lived_on_vm: true`, since at proxy
+placement the session itself reaches the pool VM and lives as long as Anthropic keeps it (more
+details [here](../adr/0098-a-long-lived-credential-reaches-a-pool-vm-only-when-the-operator-says-so.md);
+section I places it at the gateway instead). The policy's rules stay the two Messages calls, and
+the claim carries the session:
 
 ```sh
 mediatore sandbox create --mediatore https://mediatore.<tailnet> --pool sandbox-pool \

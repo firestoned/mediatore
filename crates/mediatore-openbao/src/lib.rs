@@ -55,8 +55,10 @@ impl From<&KvConfig> for TransitConfig {
 }
 
 /// `OpenBao` transit, as configuration (`store.sealing.transit` and
-/// `issuers[].entra.transit`).
+/// `issuers[].entra.transit`). An unknown key stops the start: a misspelled `ca_file` would
+/// otherwise trust the public roots for `OpenBao` without a word.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TransitConfig {
     /// `https://openbao.example:8200`; `http` only under `dev_mode`.
     pub url: String,
@@ -208,6 +210,9 @@ impl Client {
         };
         let http = reqwest::Client::builder()
             .tls_backend_preconfigured(tls)
+            // Never follow a redirect: a hop would carry `X-Vault-Token` and a login or transit
+            // body to wherever it pointed, past the URL the configuration names.
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(connect)
             .timeout(request)
             .build()
@@ -382,6 +387,8 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     #[test]
@@ -459,6 +466,86 @@ mod tests {
         assert!(
             waited < Duration::from_secs(5),
             "the call ended with its timeout, it did not wait for an answer"
+        );
+    }
+
+    #[test]
+    fn a_misspelled_transit_key_is_refused() {
+        let err = serde_json::from_value::<TransitConfig>(serde_json::json!({
+            "url": "https://openbao.home.example:8200", "key": "mediatore", "role": "mediatore",
+            "ca": "/etc/openbao/ca.pem",
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown field `ca`"), "{err}");
+    }
+
+    /// A plain HTTP server on loopback answering every request with `status`, `headers` and
+    /// `{}`, and counting the requests it was sent.
+    async fn answering(
+        status: &'static str,
+        headers: String,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = hits.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let (counted, headers) = (counted.clone(), headers.clone());
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut chunk).await {
+                            Ok(n) if n > 0 => request.extend_from_slice(&chunk[..n]),
+                            _ => return,
+                        }
+                    }
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\n{headers}content-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}"
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (url, hits, task)
+    }
+
+    #[tokio::test]
+    async fn a_redirect_from_openbao_is_refused_and_never_followed() {
+        let (elsewhere, elsewhere_hits, elsewhere_task) = answering("200 OK", String::new()).await;
+        let (url, hits, task) = answering(
+            "307 Temporary Redirect",
+            format!("location: {elsewhere}/v1/auth/kubernetes/login\r\n"),
+        )
+        .await;
+        let dir = mediatore_testkit::tempfile::tempdir().unwrap();
+        let token_file = dir.path().join("token.jwt");
+        std::fs::write(&token_file, "not-a-real-token").unwrap();
+        let cfg: TransitConfig = serde_json::from_value(serde_json::json!({
+            "url": url, "key": "mediatore", "role": "mediatore", "token_file": token_file,
+        }))
+        .unwrap();
+        let out = Client::connect(&cfg).await;
+        task.abort();
+        elsewhere_task.abort();
+        assert!(
+            out.is_err(),
+            "a login answered with a redirect is not a login"
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            elsewhere_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the login and its token never reach where the redirect pointed"
         );
     }
 }

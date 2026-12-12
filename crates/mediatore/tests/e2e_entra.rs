@@ -133,6 +133,7 @@ fn sts_for(issuers: [&IssuerConfig; 2]) -> Sts {
 }
 
 impl Harness {
+    #[allow(clippy::too_many_lines)] // every AppState and IssuerConfig field, listed in full
     async fn start(which: Credential) -> Self {
         let idp = FakeIdp::start().await;
         let dex = FakeIdp::start().await;
@@ -152,6 +153,8 @@ impl Harness {
             entra: Some(entra_cfg.clone()),
             groups_claim: None,
             subject_prefix: Some("entra:".into()),
+            subject_qualifier: None,
+            single_account_system: false,
         };
         let dex_issuer = IssuerConfig {
             key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
@@ -167,6 +170,8 @@ impl Harness {
             entra: None,
             groups_claim: None,
             subject_prefix: Some("dex:".into()),
+            subject_qualifier: None,
+            single_account_system: false,
         };
         let assertion = ClientAssertion::build(&entra_cfg)
             .await

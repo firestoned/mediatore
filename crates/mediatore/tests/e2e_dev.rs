@@ -275,7 +275,22 @@ impl Harness {
         .await
     }
 
-    #[allow(clippy::too_many_lines)] // every AppState field, listed in full
+    /// The dev loop with the issuer's subjects qualified by `subject_qualifier` (ADR-0097).
+    async fn start_qualified(qualifier: &str) -> Self {
+        Self::start_issuer(
+            Namespaces::Single("sandboxes".into()),
+            None,
+            std::collections::BTreeMap::new(),
+            None,
+            None,
+            mediatore_api::Tripwires::default(),
+            false,
+            mediatore_api::Telemetry::disabled(),
+            Some(qualifier),
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)] // the knobs the callers above each set
     async fn start_tripwires(
         namespaces: Namespaces,
@@ -289,6 +304,36 @@ impl Harness {
         tripwires: mediatore_api::Tripwires,
         registries_by_audience: bool,
         telemetry: mediatore_api::Telemetry,
+    ) -> Self {
+        Self::start_issuer(
+            namespaces,
+            logs,
+            scopes,
+            policy,
+            catalog,
+            tripwires,
+            registries_by_audience,
+            telemetry,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_lines)] // every AppState field, listed in full
+    #[allow(clippy::too_many_arguments)] // the knobs the callers above each set
+    async fn start_issuer(
+        namespaces: Namespaces,
+        logs: Option<LogLimits>,
+        scopes: std::collections::BTreeMap<
+            String,
+            std::collections::BTreeMap<String, Vec<mediatore_proto::EndpointRule>>,
+        >,
+        policy: Option<mediatore_api::PolicyEgress>,
+        catalog: Option<mediatore_api::AudienceCatalogSource>,
+        tripwires: mediatore_api::Tripwires,
+        registries_by_audience: bool,
+        telemetry: mediatore_api::Telemetry,
+        qualifier: Option<&str>,
     ) -> Self {
         let file = catalog.is_none();
         let idp = FakeIdp::start().await;
@@ -335,6 +380,8 @@ impl Harness {
                 entra: None,
                 groups_claim: None,
                 subject_prefix: None,
+                subject_qualifier: qualifier.map(ToOwned::to_owned),
+                single_account_system: qualifier.is_none(),
             }]),
             sts: Some(sts),
             audiences: if file {
@@ -5019,6 +5066,8 @@ async fn an_issuer_set_hybrid_only_refuses_a_classical_only_identity_provider() 
         entra: None,
         ca_file: None,
         subject_prefix: None,
+        subject_qualifier: None,
+        single_account_system: false,
         key_exchange,
     };
     let bearer = bearer_from(&url);
@@ -5258,4 +5307,178 @@ async fn a_subjects_eleventh_live_sandbox_is_refused_until_one_ends() {
         status, 201,
         "a released sandbox gives its place back: {body}"
     );
+}
+
+/// ADR-0097 over real listeners: one issuer in front of two account systems, one name in
+/// both. Under `subject_qualifier` they are two subjects: each sees only its own claim (the
+/// other's is 403, read or released), the STS mints each its own `sub`, and a login that does
+/// not say which account system it comes from is refused at the front door.
+#[tokio::test]
+async fn a_qualified_issuer_keeps_one_name_at_two_connectors_apart() {
+    use base64::Engine as _;
+
+    let h = Harness::start_qualified("federated_claims.connector_id").await;
+    let login_at = |connector: Option<&str>| {
+        let mut claims = serde_json::json!({
+            "aud": "mediatore",
+            "preferred_username": "octocat",
+            "groups": [REQUIRED_GROUP],
+        });
+        if let Some(c) = connector {
+            claims["federated_claims"] = serde_json::json!({ "connector_id": c, "user_id": "1" });
+        }
+        h.idp.token(claims)
+    };
+    let github = login_at(Some("github"));
+    let ldap = login_at(Some("ldap"));
+
+    // A login without the qualifier never reaches a claim.
+    let resp = h
+        .create_claim_with_image(&login_at(None), "registry.internal:5000/sandbox:latest")
+        .await;
+    assert_eq!(resp.status(), 401);
+
+    h.register_node().await;
+    let (status, claim) = h.create_claim(&github).await;
+    assert_eq!(status, 201);
+    for method in [reqwest::Method::GET, reqwest::Method::DELETE] {
+        let resp = h.claim_at(method.clone(), &ldap, &claim.name, None).await;
+        assert_eq!(
+            resp.status(),
+            403,
+            "{method} by the other connector's octocat"
+        );
+    }
+    let resp = h
+        .claim_at(reqwest::Method::GET, &github, &claim.name, None)
+        .await;
+    assert_eq!(resp.status(), 200, "the owner still reads it");
+
+    let uid = claim.uid.expect("uid");
+    let tok_resp = h.token_for(&claim_svid(&uid), AUDIENCE).await;
+    assert_eq!(tok_resp.status(), 200);
+    let tok: TokenResponse = tok_resp.json().await.expect("token body");
+    assert_eq!(tok.subject.id, "github/octocat");
+    let payload = tok.access_token.split('.').nth(1).expect("a JWT");
+    let claims: serde_json::Value = serde_json::from_slice(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(payload)
+            .expect("base64url"),
+    )
+    .expect("claims");
+    assert_eq!(claims["sub"], "github/octocat");
+}
+
+/// A login signed by a key the issuer does not publish, under the issuer's own `kid`, is
+/// refused at the front door like any other token that does not validate.
+#[tokio::test]
+async fn a_login_signed_by_another_key_under_the_issuers_kid_is_401() {
+    use base64::Engine as _;
+
+    let h = Harness::start().await;
+    let genuine = h.login("octocat");
+    let kid = jsonwebtoken::decode_header(&genuine).expect("header").kid;
+    let payload = genuine.split('.').nth(1).expect("a JWT has a payload");
+    let claims: serde_json::Value = serde_json::from_slice(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(payload)
+            .expect("base64url"),
+    )
+    .expect("claims");
+    let other = jsonwebtoken::EncodingKey::from_ec_pem(
+        mediatore_testkit::entra::fresh_p256_key_pem().as_bytes(),
+    )
+    .expect("key");
+    let header = jsonwebtoken::Header {
+        alg: jsonwebtoken::Algorithm::ES256,
+        kid,
+        ..Default::default()
+    };
+    let forged = jsonwebtoken::encode(&header, &claims, &other).expect("encode");
+    let request = ClaimRequest {
+        namespace: None,
+        pool_ref: Some("pool-a".into()),
+        pool_selector: None,
+        selection: None,
+        ttl_seconds: 3600,
+        audiences: vec![],
+        workload: Workload {
+            image: "registry.internal:5000/sandbox:latest".into(),
+            ..Workload::default()
+        },
+        refresh_token: None,
+        policy_ref: None,
+        delegations: vec![],
+    };
+    let resp = h
+        .http
+        .post(format!("{}/v1/claims", h.user_url))
+        .bearer_auth(&forged)
+        .json(&request)
+        .send()
+        .await
+        .expect("create");
+    assert_eq!(resp.status(), 401);
+    let body: ErrorBody = resp.json().await.expect("error body");
+    assert_eq!(body.error, "unauthorized");
+    assert_eq!(body.detail.as_deref(), Some("invalid token"));
+    // The genuine login, same claims, is admitted.
+    let resp = h
+        .http
+        .post(format!("{}/v1/claims", h.user_url))
+        .bearer_auth(&genuine)
+        .json(&request)
+        .send()
+        .await
+        .expect("create");
+    assert_eq!(
+        resp.status(),
+        201,
+        "{}",
+        resp.text().await.unwrap_or_default()
+    );
+}
+
+/// The user listener reads a body only for a caller it knows, and never one larger than a
+/// claim request needs.
+#[tokio::test]
+async fn a_large_claim_body_is_refused_unread_without_a_login_and_413_with_one() {
+    let h = Harness::start().await;
+    let large = format!(
+        "{{\"pad\":\"{}\"}}",
+        "a".repeat(mediatore_api::front::USER_BODY_LIMIT * 4)
+    );
+    let resp = h
+        .http
+        .post(format!("{}/v1/claims", h.user_url))
+        .header("content-type", "application/json")
+        .body(large.clone())
+        .send()
+        .await
+        .expect("create");
+    assert_eq!(resp.status(), 401, "no login: refused before the body");
+    let resp = h
+        .http
+        .post(format!("{}/v1/claims", h.user_url))
+        .bearer_auth("not-a-token")
+        .header("content-type", "application/json")
+        .body(large.clone())
+        .send()
+        .await
+        .expect("create");
+    assert_eq!(
+        resp.status(),
+        401,
+        "a token that does not validate: the same"
+    );
+    let resp = h
+        .http
+        .post(format!("{}/v1/claims", h.user_url))
+        .bearer_auth(h.login("octocat"))
+        .header("content-type", "application/json")
+        .body(large)
+        .send()
+        .await
+        .expect("create");
+    assert_eq!(resp.status(), 413, "a login, and a body over the limit");
 }

@@ -57,6 +57,7 @@ issuers:
     backend: sts
     client_id: mediatore
     subject_claim: preferred_username
+    subject_qualifier: federated_claims.connector_id   # the id is <connector>/<name>
     required_group: example-org:APP_EXAMPLE_ADMIN
 ```
 
@@ -72,6 +73,24 @@ issuers:
   `required_group` gates nothing (the issuers guide says when that is acceptable).
 - **Fail closed in the sense that matters.** A token with no groups claim at all does not match a
   set `required_group`.
+
+### A name is unique within one account system
+
+`subject_claim: preferred_username` names a person by the name their account system gave them,
+and the broker keys ownership, the sandbox user and the STS `sub` on it. A name is unique within
+one account system, not across two: through one Dex with a GitHub and an LDAP connector, the
+GitHub login `octocat` and the LDAP uid `octocat` are two people. So an issuer keyed on a name
+says how its subjects stay unique, or the broker does not start
+([ADR-0097](../adr/0097-a-subject-is-keyed-on-an-id-one-upstream-account-system-keeps-unique.md)):
+
+- `subject_qualifier: federated_claims.connector_id`, as in the examples on this page: the id is
+  `<connector>/<name>` (`github/octocat`, `ldap/octocat`), two subjects, each seeing only its own
+  claims. A login without the connector id is refused; `mediatore login` asks Dex for the
+  `federated:id` scope that carries it.
+- `single_account_system: true`, when the issuer has one connector: the id stays the bare name.
+
+Policy subjects and anything that maps `sub` to an account (a resource server, a hand-created
+`AgentSandbox`) use the qualified id.
 
 ### The spelling problem
 
@@ -262,6 +281,7 @@ issuers:
     backend: sts
     client_id: mediatore
     subject_claim: preferred_username
+    subject_qualifier: federated_claims.connector_id   # the id is <connector>/<name>
     required_groups:                      # who may log in at all, any of
       - example-org:APP_EXAMPLE_ADMIN
       - APP_EXAMPLE_ADMIN
@@ -282,12 +302,14 @@ issuers:
     backend: sts
     client_id: mediatore
     subject_claim: preferred_username
+    subject_qualifier: federated_claims.connector_id   # the id is <connector>/<name>
     required_groups: [example-org:APP_EXAMPLE_ADMIN, APP_EXAMPLE_ADMIN, APP_EXAMPLE_TEAM_A_USER]
     subject_prefix: "login:"              # two issuers: each qualifies `sub` and `groups`
   - url: https://dex.example.com
     backend: sts
     client_id: mediatore
     subject_claim: preferred_username
+    subject_qualifier: federated_claims.connector_id   # the id is <connector>/<name>
     required_groups: [example-org:APP_EXAMPLE_ADMIN]
     subject_prefix: "dex:"
 sandboxes:

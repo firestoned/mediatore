@@ -20,6 +20,8 @@ configuration and its cross-field rules). The guides [Issuers](../guides/issuers
 | `backend` | `sts` (mediatore signs its own tokens; the issuer is only for login) or `entra-obo` (Entra On-Behalf-Of) |
 | `client_id` | mediatore's client at this issuer, and the required `aud` |
 | `subject_claim` | the claim carrying the person's id: `oid` for Entra, `preferred_username` for Dex |
+| `subject_qualifier` | a claim, by its dotted path, put in front of the `subject_claim` value with a `/`: `federated_claims.connector_id` at Dex makes the id `github/octocat`. A token without it, or with one that is empty or holds a `/`, is refused. `mediatore login` asks a Dex for the `federated:id` scope that carries it (more details [here](../adr/0097-a-subject-is-keyed-on-an-id-one-upstream-account-system-keeps-unique.md)) |
+| `single_account_system` | `true` states that the issuer serves one upstream account system, so a name in `subject_claim` is unique as it is. An issuer keyed on a name (`preferred_username`, `name`, `nickname`, `given_name`) sets exactly one of this and `subject_qualifier`, or it does not start |
 | `required_groups`, `required_group`, `allow_any_authenticated` | the login gate, exactly one of the three: a list of groups of which the token must carry at least one (exact, case-sensitive; `required_group: X` is `[X]`), or `allow_any_authenticated: true` for no group gate, written down. An issuer with none, or more than one, does not start (more details [here](../adr/0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md)) |
 | `groups_claim` | the claim that carries groups when it is not `groups` or `roles` |
 | `session` | present when a claim from this issuer must delegate a refresh token (more details [here](../adr/0013-dex-session-delegation.md)); `client_secret_file` for a token endpoint that wants one |
@@ -82,6 +84,7 @@ The remaining fields describe the route the egress proxy and the gateway enforce
 | `refresh` | how the broker renews a delegated bearer from its refresh token; absent, the claim cannot outlast the bearer |
 | `credential` | `bearer` (default) or `basic` (a user name and secret, joined `user:secret`, placed as `Authorization: Basic`) |
 | `inject` | `proxy` (default) or `gateway` |
+| `allow_long_lived_on_vm` | `true` lets a `via: secret` or `via: delegated` audience be placed by the proxy, where the credential itself (not a short token) reaches the pool VM. Required there, refused anywhere else; absent is `false` (more details [here](../adr/0098-a-long-lived-credential-reaches-a-pool-vm-only-when-the-operator-says-so.md)) |
 | `traps_body` | `match` (default) or `skip`: whether the egress proxy looks for tripwire bait in the request bodies of this audience's routes (more details [here](../adr/0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)). `skip` is for an audience whose bodies carry the agent's own conversation, a model API: an agent that read a bait file and quoted it to its model is discovering, not using. Under `skip` the headers, the path and the query are still matched. It reaches the proxy as `traps_body` on each route of `GET /v1/me` and changes nothing under `policy.traps: off`. For audiences defined in this file. Under `audience_definitions.mode: bundles` the mark is the `SandboxAudience`'s own `traps.body`, signed by notaio (v0.12.0 and later), and the shadow comparison compares the two as `traps_body` |
 | `namespaces` | optional: a map from a namespace to its `rules` (a grant). Absent, the audience is usable from every namespace; present, only from the namespaces listed, and the top-level `rules` is the ceiling every grant must sit inside ([Multi-tenant authorization](../guides/multi-tenant-authorization.md#6-which-audiences-a-namespace-may-use)) |
 
@@ -93,7 +96,7 @@ compared for equality. `*.git` is therefore a literal segment, not a pattern: th
 
 | `inject` | Who puts the credential on the request | The pool VM holds it |
 | --- | --- | --- |
-| `proxy` | the egress proxy on the claimed VM swaps its phantom token for a token it fetched from the broker (`POST /v1/token`) | the proxy process does, outside the jail, for a short time |
+| `proxy` | the egress proxy on the claimed VM swaps its phantom token for a token it fetched from the broker (`POST /v1/token`) | the proxy process does, outside the jail: an STS token for at most `max_ttl`; for `via: secret` and `via: delegated` the credential itself, good after the claim ends, so the audience says `allow_long_lived_on_vm: true` |
 | `gateway` | the gateway's authorizer fetches it from the broker for each claim and the inject Envoy writes it into the request | **never** |
 
 See [The egress proxy](egress-proxy.md) and [The gateway](gateway.md). A `delegated` audience that is `credential:

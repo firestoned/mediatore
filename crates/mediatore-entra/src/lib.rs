@@ -175,6 +175,30 @@ pub struct IssuerConfig {
     /// the hybrid, so every call to it fails closed (`Validator::new`, `with_issuer_ca`).
     #[serde(default)]
     pub key_exchange: mediatore_proto::tls::KeyExchange,
+    /// A claim that names the upstream account system the subject comes from, as a dotted path
+    /// into the token (`federated_claims.connector_id` at Dex, ADR-0097). When set, the subject
+    /// id is `<qualifier>/<subject_claim value>` (`github/octocat`), and a token without the
+    /// qualifier, or with one that is empty or holds a `/`, is refused, never read unqualified.
+    #[serde(default)]
+    pub subject_qualifier: Option<String>,
+    /// The operator's statement that this issuer serves one upstream account system (one Dex
+    /// connector), so a display name in `subject_claim` is unique (ADR-0097). An issuer keyed on
+    /// a display name needs this or `subject_qualifier`; `false` counts as absent.
+    #[serde(default)]
+    pub single_account_system: bool,
+}
+
+/// Subject claims that hold a name: unique within one upstream account system, not across the
+/// several an issuer may federate (ADR-0097). An issuer keyed on one of them says how its
+/// subjects stay unique.
+pub const DISPLAY_NAME_CLAIMS: &[&str] = &["preferred_username", "name", "nickname", "given_name"];
+
+/// An issuer whose subject key the broker refuses to start with (ADR-0097).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("issuer {issuer}: {reason} (ADR-0097)")]
+pub struct SubjectKeyError {
+    issuer: String,
+    reason: String,
 }
 
 fn default_subject_claim() -> String {
@@ -211,6 +235,69 @@ pub struct GateError {
 }
 
 impl IssuerConfig {
+    /// Check how this issuer keeps its subject ids unique (ADR-0097): an issuer keyed on a
+    /// display name ([`DISPLAY_NAME_CLAIMS`]) sets exactly one of `subject_qualifier` and
+    /// `single_account_system: true`; a `subject_qualifier` is a dotted claim path of
+    /// non-empty segments.
+    ///
+    /// # Errors
+    /// [`SubjectKeyError`], naming the issuer url and the keys.
+    pub fn check_subject_key(&self) -> Result<(), SubjectKeyError> {
+        let err = |reason: String| SubjectKeyError {
+            issuer: self.url.clone(),
+            reason,
+        };
+        if let Some(q) = &self.subject_qualifier {
+            if q.split('.').any(|seg| seg.is_empty() || seg.trim() != seg) {
+                return Err(err(format!(
+                    "subject_qualifier {q:?} is not a claim path: names separated by single dots, such as federated_claims.connector_id"
+                )));
+            }
+            if self.single_account_system {
+                return Err(err(
+                    "subject_qualifier and single_account_system are both set; set one: the qualifier keeps several account systems apart, the statement says there is one".to_owned(),
+                ));
+            }
+        }
+        if DISPLAY_NAME_CLAIMS.contains(&self.subject_claim.as_str())
+            && self.subject_qualifier.is_none()
+            && !self.single_account_system
+        {
+            return Err(err(format!(
+                "subject_claim {} is a name, unique within one upstream account system and not across several: set subject_qualifier (federated_claims.connector_id at Dex, the id becomes <connector>/<name>) or, when the issuer serves one account system, single_account_system: true",
+                self.subject_claim
+            )));
+        }
+        Ok(())
+    }
+
+    /// The subject id of a validated token's `claims`: the `subject_claim` value, behind the
+    /// `subject_qualifier` value and a `/` when one is set (ADR-0097).
+    fn subject_id(&self, claims: &serde_json::Value) -> Result<String, IdpError> {
+        let id = claims
+            .get(&self.subject_claim)
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| IdpError::Invalid(format!("missing claim {}", self.subject_claim)))?;
+        let Some(path) = &self.subject_qualifier else {
+            return Ok(id.to_owned());
+        };
+        let qualifier = path
+            .split('.')
+            .try_fold(claims, |v, seg| v.get(seg))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                IdpError::Invalid(format!(
+                    "missing claim {path} (the issuer's subject_qualifier; at Dex the login asks for the federated:id scope)"
+                ))
+            })?;
+        if qualifier.is_empty() || qualifier.contains('/') {
+            return Err(IdpError::Invalid(format!(
+                "claim {path} is empty or holds a /, so it cannot qualify the subject"
+            )));
+        }
+        Ok(format!("{qualifier}/{id}"))
+    }
+
     /// Resolve and validate this issuer's gate: exactly one of `required_group`,
     /// `required_groups`, `allow_any_authenticated: true`; no empty list, blank,
     /// whitespace-padded or duplicate entry. The error names the issuer url and the keys.
@@ -367,6 +454,25 @@ fn require_https_endpoint(issuer_url: &str, what: &str, endpoint: &str) -> Resul
         )));
     }
     Ok(())
+}
+
+/// Refuse an answer that redirects. The clients never follow one (a hop would leave the
+/// https check made on the URL the configuration or the discovery document named, and a
+/// `307` would send a form or a token with it), so a `3xx` is an upstream error naming
+/// where it pointed.
+fn not_redirected(resp: reqwest::Response, what: &str) -> Result<reqwest::Response, IdpError> {
+    if !resp.status().is_redirection() {
+        return Ok(resp);
+    }
+    let to = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("nowhere");
+    Err(IdpError::Upstream(format!(
+        "{what}: the issuer answered {} to {to}; redirects are not followed",
+        resp.status()
+    )))
 }
 
 /// What the discovery document told us, with the JWKS, and when. Shared behind an `Arc`: a
@@ -545,6 +651,19 @@ fn algorithm_of(jwk: &Jwk) -> Result<Algorithm, IdpError> {
     Ok(alg)
 }
 
+/// Whether a token's `typ` header is one a login token carries: absent, `JWT` (an ID token,
+/// an Entra access token) or `at+jwt` (RFC 9068), case-insensitive and with or without the
+/// `application/` prefix (RFC 7515 section 4.1.9). Anything else is another kind of token the
+/// issuer signs (a logout token, a security event) and never a login, whatever its `aud`.
+fn login_typ(typ: Option<&str>) -> bool {
+    let Some(typ) = typ else {
+        return true;
+    };
+    let typ = typ.to_ascii_lowercase();
+    let typ = typ.strip_prefix("application/").unwrap_or(&typ);
+    matches!(typ, "jwt" | "at+jwt")
+}
+
 /// The refusal for a token signed by a key the issuer does not publish.
 fn no_key_for(kid: Option<&str>) -> IdpError {
     IdpError::Invalid(format!("no key for kid {kid:?}"))
@@ -583,6 +702,9 @@ impl Validator {
         let client = |tls| {
             reqwest::Client::builder()
                 .tls_backend_preconfigured(tls)
+                // Never follow a redirect: every URL the broker calls is one the configuration or
+                // the discovery document named and checked, and a hop would leave that check.
+                .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(connect)
                 .timeout(request)
                 .build()
@@ -636,6 +758,7 @@ impl Validator {
                 .map_err(|e| IdpError::Upstream(format!("{url}: {e}")))?;
         let client = reqwest::Client::builder()
             .tls_backend_preconfigured(cfg)
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(IDP_CONNECT_TIMEOUT)
             .timeout(IDP_REQUEST_TIMEOUT)
             .build()
@@ -784,7 +907,8 @@ impl Validator {
             .get(&discovery_url)
             .send()
             .await
-            .map_err(|e| self.unanswered(issuer_url, "discovery", &e))?
+            .map_err(|e| self.unanswered(issuer_url, "discovery", &e))
+            .and_then(|r| not_redirected(r, "discovery"))?
             .error_for_status()
             .map_err(|e| IdpError::Upstream(format!("discovery: {e}")))?
             .json()
@@ -808,7 +932,8 @@ impl Validator {
             .get(jwks_uri)
             .send()
             .await
-            .map_err(|e| self.unanswered(issuer_url, "jwks", &e))?
+            .map_err(|e| self.unanswered(issuer_url, "jwks", &e))
+            .and_then(|r| not_redirected(r, "jwks"))?
             .error_for_status()
             .map_err(|e| IdpError::Upstream(format!("jwks: {e}")))?
             .json()
@@ -891,7 +1016,8 @@ impl Validator {
             .form(&form)
             .send()
             .await
-            .map_err(|e| self.unanswered(&issuer.url, "refresh", &e))?;
+            .map_err(|e| self.unanswered(&issuer.url, "refresh", &e))
+            .and_then(|r| not_redirected(r, "refresh"))?;
         let status = resp.status();
         let body: serde_json::Value = resp
             .json()
@@ -952,7 +1078,8 @@ impl Validator {
             .form(form)
             .send()
             .await
-            .map_err(|e| self.unanswered(&issuer.url, what, &e))?;
+            .map_err(|e| self.unanswered(&issuer.url, what, &e))
+            .and_then(|r| not_redirected(r, what))?;
         let status = resp.status();
         let body: serde_json::Value = resp
             .json()
@@ -1073,6 +1200,12 @@ impl Validator {
 
         let header =
             jsonwebtoken::decode_header(token).map_err(|e| IdpError::Invalid(e.to_string()))?;
+        if !login_typ(header.typ.as_deref()) {
+            return Err(IdpError::Invalid(format!(
+                "token type {:?} is not a login token",
+                header.typ.as_deref().unwrap_or_default()
+            )));
+        }
         let kid = header.kid.as_deref();
         let keys = self.key_for(&issuer.url, kid).await?;
         let jwk = keys.key(kid).ok_or_else(|| no_key_for(kid))?;
@@ -1088,11 +1221,7 @@ impl Validator {
             .map_err(|e| IdpError::Invalid(e.to_string()))?;
         let claims = data.claims;
 
-        let id = claims
-            .get(&issuer.subject_claim)
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| IdpError::Invalid(format!("missing claim {}", issuer.subject_claim)))?
-            .to_owned();
+        let id = issuer.subject_id(&claims)?;
         // An address the issuer has not verified is whatever its holder typed: as the subject
         // it would let one account take another's name (ADR-0017).
         if issuer.subject_claim == "email"
@@ -1187,6 +1316,7 @@ mod tests {
         ));
     }
 
+    use jsonwebtoken::EncodingKey;
     use mediatore_testkit::FakeIdp;
 
     use super::*;
@@ -1209,6 +1339,8 @@ mod tests {
             entra: None,
             groups_claim: None,
             subject_prefix: None,
+            subject_qualifier: None,
+            single_account_system: false,
         }
     }
 
@@ -1295,6 +1427,117 @@ mod tests {
         assert_eq!(out.subject.issuer, idp.issuer);
         assert_eq!(out.subject.display.as_deref(), Some("octocat@example.com"));
         assert!(out.groups.contains(&"firestoned:dev".to_owned()));
+    }
+
+    /// ADR-0097: one issuer, two connectors, one `preferred_username`: under
+    /// `subject_qualifier` they are two subjects, and a token that does not say which
+    /// connector it comes from is refused rather than read unqualified.
+    #[tokio::test]
+    async fn a_qualified_issuer_keeps_two_connectors_apart_and_refuses_an_unqualified_token() {
+        let idp = FakeIdp::start().await;
+        let mut cfg = issuer_config(&idp);
+        cfg.subject_qualifier = Some("federated_claims.connector_id".into());
+        let v = Validator::new(vec![cfg]);
+        let login = |federated: serde_json::Value| {
+            let mut claims = serde_json::json!({
+                "aud": "mediatore",
+                "preferred_username": "octocat",
+                "groups": ["firestoned:sandbox-users"],
+            });
+            if !federated.is_null() {
+                claims["federated_claims"] = federated;
+            }
+            idp.token(claims)
+        };
+        let github = v
+            .validate(&login(
+                serde_json::json!({ "connector_id": "github", "user_id": "1" }),
+            ))
+            .await
+            .unwrap();
+        let ldap = v
+            .validate(&login(
+                serde_json::json!({ "connector_id": "ldap", "user_id": "octocat" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(github.subject.id, "github/octocat");
+        assert_eq!(ldap.subject.id, "ldap/octocat");
+        assert_ne!(
+            github.subject.sandbox_username(),
+            ldap.subject.sandbox_username()
+        );
+        for (what, federated) in [
+            ("no federated_claims", serde_json::Value::Null),
+            ("no connector_id", serde_json::json!({ "user_id": "1" })),
+            (
+                "an empty connector_id",
+                serde_json::json!({ "connector_id": "" }),
+            ),
+            (
+                "a connector_id with a /",
+                serde_json::json!({ "connector_id": "a/b" }),
+            ),
+            (
+                "a connector_id that is not a string",
+                serde_json::json!({ "connector_id": 7 }),
+            ),
+        ] {
+            let err = v.validate(&login(federated)).await.unwrap_err();
+            assert!(
+                matches!(&err, IdpError::Invalid(m) if m.contains("federated_claims.connector_id")),
+                "{what}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_issuer_keyed_on_a_name_says_how_its_subjects_stay_unique() {
+        let base = |extra: serde_json::Value| gate_cfg(&extra);
+        for claim in DISPLAY_NAME_CLAIMS {
+            let err = base(
+                serde_json::json!({ "subject_claim": claim, "allow_any_authenticated": true }),
+            )
+            .check_subject_key()
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("https://idp.example.com")
+                    && err.contains("subject_qualifier")
+                    && err.contains("single_account_system: true")
+                    && err.contains("ADR-0097"),
+                "{claim}: {err}"
+            );
+        }
+        let qualified =
+            base(serde_json::json!({ "subject_qualifier": "federated_claims.connector_id" }));
+        assert_eq!(qualified.check_subject_key(), Ok(()));
+        let single = base(serde_json::json!({ "single_account_system": true }));
+        assert_eq!(single.check_subject_key(), Ok(()));
+        for id_claim in ["sub", "oid", "email"] {
+            let cfg = base(serde_json::json!({ "subject_claim": id_claim }));
+            assert_eq!(cfg.check_subject_key(), Ok(()), "{id_claim}");
+        }
+        let both = base(serde_json::json!({
+            "subject_qualifier": "federated_claims.connector_id",
+            "single_account_system": true,
+        }));
+        assert!(
+            both.check_subject_key()
+                .unwrap_err()
+                .to_string()
+                .contains("both set")
+        );
+        for bad in ["", ".", "federated_claims.", ".connector_id", "a..b", " a"] {
+            let cfg = base(serde_json::json!({ "subject_qualifier": bad }));
+            assert!(
+                cfg.check_subject_key()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("not a claim path"),
+                "{bad:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1743,6 +1986,8 @@ mod tests {
             entra: Some(cfg.clone()),
             groups_claim: None,
             subject_prefix: None,
+            subject_qualifier: None,
+            single_account_system: false,
         };
         let assertion = ClientAssertion::build(&cfg).await.unwrap();
         let v = Validator::new(vec![issuer.clone()]).with_client_assertion(&idp.issuer, assertion);
@@ -2319,5 +2564,249 @@ mod tests {
             let err = algorithm_of(&jwk(key.clone())).expect_err(&key.to_string());
             assert!(matches!(&err, IdpError::Invalid(_)), "{key}: {err}");
         }
+    }
+
+    // ----- the signature and algorithm check, refused in every other shape ----------------
+
+    /// `token` with its payload replaced by `claims`, the header and signature kept.
+    fn with_payload(token: &str, claims: &serde_json::Value) -> String {
+        let mut parts = token.split('.');
+        let (header, _, signature) = (
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+        );
+        let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
+        format!("{header}.{payload}.{signature}")
+    }
+
+    /// The claims of a login the issuer at `issuer` would accept.
+    fn login_claims(issuer: &str) -> serde_json::Value {
+        let now = jiff::Timestamp::now().as_second();
+        serde_json::json!({
+            "iss": issuer, "aud": "mediatore", "iat": now, "nbf": now, "exp": now + 300,
+            "preferred_username": "octocat", "groups": ["firestoned:sandbox-users"],
+        })
+    }
+
+    #[tokio::test]
+    async fn a_token_signed_by_another_key_under_the_issuers_kid_is_refused() {
+        let idp = FakeIdp::start().await;
+        let v = Validator::new(vec![issuer_config(&idp)]);
+        v.validate(&login_token(&idp)).await.unwrap();
+        let other =
+            EncodingKey::from_ec_pem(mediatore_testkit::entra::fresh_p256_key_pem().as_bytes())
+                .unwrap();
+        let kid = jsonwebtoken::decode_header(login_token(&idp)).unwrap().kid;
+        let header = jsonwebtoken::Header {
+            alg: Algorithm::ES256,
+            kid,
+            ..Default::default()
+        };
+        let forged = jsonwebtoken::encode(&header, &login_claims(&idp.issuer), &other).unwrap();
+        assert!(
+            matches!(v.validate(&forged).await, Err(IdpError::Invalid(_))),
+            "a signature by a key the issuer does not publish verifies nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_token_naming_hs256_or_none_over_the_issuers_key_is_refused() {
+        let idp = FakeIdp::start().await;
+        let v = Validator::new(vec![issuer_config(&idp)]);
+        let cached = v.discover(&idp.issuer, false).await.unwrap();
+        let jwk = serde_json::to_vec(&cached.set.keys[0]).unwrap();
+        let kid = cached.set.keys[0].common.key_id.clone();
+        let claims = login_claims(&idp.issuer);
+        // HS256 keyed with the published key's own bytes: verifiable by anyone who read the JWKS.
+        let header = jsonwebtoken::Header {
+            alg: Algorithm::HS256,
+            kid: kid.clone(),
+            ..Default::default()
+        };
+        let hs = jsonwebtoken::encode(&header, &claims, &EncodingKey::from_secret(&jwk).unwrap())
+            .unwrap();
+        assert!(
+            matches!(v.validate(&hs).await, Err(IdpError::Invalid(_))),
+            "the algorithm comes from the key, never from the token"
+        );
+        // `alg: none`, unsigned.
+        let none_header = URL_SAFE_NO_PAD
+            .encode(serde_json::json!({ "alg": "none", "typ": "JWT", "kid": kid }).to_string());
+        let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
+        for unsigned in [
+            format!("{none_header}.{payload}."),
+            format!("{none_header}.{payload}"),
+        ] {
+            assert!(
+                matches!(v.validate(&unsigned).await, Err(IdpError::Invalid(_))),
+                "an unsigned token is refused"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_valid_token_with_its_payload_changed_is_refused() {
+        let idp = FakeIdp::start().await;
+        let v = Validator::new(vec![issuer_config(&idp)]);
+        let token = login_token(&idp);
+        v.validate(&token).await.unwrap();
+        let payload = token.split('.').nth(1).unwrap();
+        let mut claims: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+        claims["preferred_username"] = serde_json::json!("someone-else");
+        assert!(
+            matches!(
+                v.validate(&with_payload(&token, &claims)).await,
+                Err(IdpError::Invalid(_))
+            ),
+            "a changed payload no longer matches its signature"
+        );
+        // One byte of the signature flipped, the payload as signed.
+        let (signed, signature) = token.rsplit_once('.').unwrap();
+        let mut sig = URL_SAFE_NO_PAD.decode(signature).unwrap();
+        sig[0] ^= 1;
+        let flipped = format!("{signed}.{}", URL_SAFE_NO_PAD.encode(sig));
+        assert!(matches!(
+            v.validate(&flipped).await,
+            Err(IdpError::Invalid(_))
+        ));
+    }
+
+    // ----- the token's type ------------------------------------------------------------------
+
+    #[test]
+    fn a_login_token_type_is_jwt_or_at_jwt_or_none() {
+        for typ in [
+            None,
+            Some("JWT"),
+            Some("jwt"),
+            Some("at+jwt"),
+            Some("application/at+jwt"),
+            Some("application/JWT"),
+        ] {
+            assert!(login_typ(typ), "{typ:?}");
+        }
+        for typ in ["logout+jwt", "secevent+jwt", "dpop+jwt", "JWE", ""] {
+            assert!(!login_typ(Some(typ)), "{typ:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_of_another_type_with_the_brokers_audience_is_not_a_login() {
+        let idp = FakeIdp::start().await;
+        let v = Validator::new(vec![issuer_config(&idp)]);
+        let key = EncodingKey::from_ec_pem(mediatore_testkit::idp_key_pem().as_bytes()).unwrap();
+        let kid = jsonwebtoken::decode_header(login_token(&idp)).unwrap().kid;
+        let mut header = jsonwebtoken::Header {
+            alg: Algorithm::ES256,
+            kid,
+            ..Default::default()
+        };
+        header.typ = Some("logout+jwt".into());
+        let logout = jsonwebtoken::encode(&header, &login_claims(&idp.issuer), &key).unwrap();
+        let err = v.validate(&logout).await.unwrap_err();
+        assert!(
+            matches!(&err, IdpError::Invalid(m) if m.contains("not a login token")),
+            "{err}"
+        );
+        header.typ = Some("at+jwt".into());
+        let access = jsonwebtoken::encode(&header, &login_claims(&idp.issuer), &key).unwrap();
+        v.validate(&access).await.unwrap();
+    }
+
+    // ----- redirects are refused, never followed ---------------------------------------------
+
+    /// A plain HTTP server on loopback that answers every request with `answer(path)` and
+    /// counts the requests it was sent.
+    struct RawServer {
+        url: String,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for RawServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl RawServer {
+        async fn start(
+            answer: impl Fn(&str, &str) -> (String, String, String) + Send + Sync + 'static,
+        ) -> Self {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (counted, me, answer) = (hits.clone(), url.clone(), Arc::new(answer));
+            let task = tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let (counted, me, answer) = (counted.clone(), me.clone(), answer.clone());
+                    tokio::spawn(async move {
+                        let mut request = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match socket.read(&mut chunk).await {
+                                Ok(n) if n > 0 => request.extend_from_slice(&chunk[..n]),
+                                _ => return,
+                            }
+                        }
+                        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let request = String::from_utf8_lossy(&request).into_owned();
+                        let path = request.split_whitespace().nth(1).unwrap_or_default();
+                        let (status, headers, body) = answer(&me, path);
+                        let reply = format!(
+                            "HTTP/1.1 {status}\r\n{headers}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(reply.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            });
+            Self { url, hits, task }
+        }
+
+        fn hits(&self) -> usize {
+            self.hits.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_from_the_issuer_is_refused_and_never_followed() {
+        let jwks = test_jwks(None).await.to_string();
+        // Where the redirect points: it would serve the keys, and is never asked.
+        let elsewhere =
+            RawServer::start(move |_, _| ("200 OK".into(), String::new(), jwks.clone())).await;
+        let target = format!("{}/jwks", elsewhere.url);
+        let issuer = RawServer::start(move |me, path| match path {
+            "/.well-known/openid-configuration" => (
+                "200 OK".into(),
+                String::new(),
+                serde_json::json!({ "issuer": me, "jwks_uri": format!("{me}/jwks") }).to_string(),
+            ),
+            _ => (
+                "302 Found".into(),
+                format!("location: {target}\r\n"),
+                "{}".into(),
+            ),
+        })
+        .await;
+        let mut cfg = gate_cfg(&serde_json::json!({ "allow_any_authenticated": true }));
+        cfg.url.clone_from(&issuer.url);
+        let v = Validator::new(vec![cfg]);
+        let token = mediatore_testkit::mint(
+            &issuer.url,
+            serde_json::json!({ "aud": "mediatore", "preferred_username": "octocat" }),
+        );
+        let err = v.validate(&token).await.unwrap_err();
+        assert!(
+            matches!(&err, IdpError::Upstream(m) if m.contains("redirects are not followed")),
+            "{err}"
+        );
+        assert_eq!(issuer.hits(), 2, "discovery, then the key set's redirect");
+        assert_eq!(elsewhere.hits(), 0, "the redirect's target is never asked");
     }
 }

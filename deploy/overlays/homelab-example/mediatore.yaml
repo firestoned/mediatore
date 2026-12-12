@@ -22,6 +22,10 @@ issuers:
     backend: sts
     client_id: mediatore
     subject_claim: preferred_username
+    # The subject id is Dex's connector id, a /, then the name (`github/octocat`), so two
+    # connectors behind this Dex never share a person (ADR-0097). `mediatore login` asks Dex
+    # for the federated:id scope that carries the connector id.
+    subject_qualifier: federated_claims.connector_id
     required_group: firestoned:sandbox-users
     session: { client_id: mediatore }
 audiences:

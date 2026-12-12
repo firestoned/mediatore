@@ -76,13 +76,13 @@ pub fn parse_delegate(arg: &str) -> anyhow::Result<(String, Source)> {
     Ok((audience.to_owned(), source.parse()?))
 }
 
-/// What a source yielded: the bearer, what renews it, when it dies.
+/// What a source yielded: the bearer and when it dies. A refresh token the source also holds
+/// (Claude Code's) is never read: the broker has no use for one, and a credential it does not
+/// need is one it should not keep.
 #[derive(Clone)]
 pub struct Credential {
     /// The bearer; `Debug` is not derived, so it is never printed by accident.
     pub token: String,
-    /// What renews it, when the source has one.
-    pub refresh_token: Option<String>,
     /// When it dies, when the source says.
     pub expires_at: Option<Timestamp>,
 }
@@ -91,10 +91,6 @@ impl std::fmt::Debug for Credential {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Credential")
             .field("token", &"[redacted]")
-            .field(
-                "refresh_token",
-                &self.refresh_token.as_ref().map(|_| "[redacted]"),
-            )
             .field("expires_at", &self.expires_at)
             .finish()
     }
@@ -107,7 +103,7 @@ impl Credential {
         Delegation {
             audience: audience.to_owned(),
             token: Some(Secret(self.token)),
-            refresh_token: self.refresh_token.map(Secret),
+            refresh_token: None,
             expires_at: self.expires_at,
             pending: false,
         }
@@ -147,7 +143,6 @@ fn plain(token: &str) -> anyhow::Result<Credential> {
     anyhow::ensure!(!token.is_empty(), "the token is empty");
     Ok(Credential {
         token: token.to_owned(),
-        refresh_token: None,
         expires_at: None,
     })
 }
@@ -186,7 +181,7 @@ fn claude_code_file(path: &Path) -> anyhow::Result<String> {
 }
 
 /// The store's shape: `{"claudeAiOauth": {"accessToken", "refreshToken", "expiresAt"}}`,
-/// `expiresAt` in milliseconds since the epoch.
+/// `expiresAt` in milliseconds since the epoch. `refreshToken` is left where it is.
 pub fn parse_claude_code(json: &str) -> anyhow::Result<Credential> {
     let v: serde_json::Value = serde_json::from_str(json.trim())
         .map_err(|e| anyhow::anyhow!("Claude Code's credential store is not JSON: {e}"))?;
@@ -201,20 +196,11 @@ pub fn parse_claude_code(json: &str) -> anyhow::Result<Credential> {
         .filter(|t| !t.is_empty())
         .ok_or_else(|| anyhow::anyhow!("Claude Code's session has no access token"))?
         .to_owned();
-    let refresh_token = oauth
-        .get("refreshToken")
-        .and_then(|t| t.as_str())
-        .filter(|t| !t.is_empty())
-        .map(str::to_owned);
     let expires_at = oauth
         .get("expiresAt")
         .and_then(serde_json::Value::as_i64)
         .and_then(|ms| Timestamp::from_millisecond(ms).ok());
-    Ok(Credential {
-        token,
-        refresh_token,
-        expires_at,
-    })
+    Ok(Credential { token, expires_at })
 }
 
 #[cfg(test)]
@@ -254,17 +240,24 @@ mod tests {
         let fixture = r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-fixture","refreshToken":"sk-ant-ort01-fixture","expiresAt":4102444800000,"scopes":["user:inference"],"subscriptionType":"max"}}"#;
         let cred = parse_claude_code(fixture).unwrap();
         assert_eq!(cred.token, "sk-ant-oat01-fixture");
-        assert_eq!(cred.refresh_token.as_deref(), Some("sk-ant-ort01-fixture"));
         assert_eq!(
             cred.expires_at.unwrap(),
             Timestamp::from_second(4_102_444_800).unwrap()
         );
         let d = cred.delegation("anthropic");
         assert_eq!(d.audience, "anthropic");
-        assert!(d.token.is_some() && d.refresh_token.is_some() && !d.pending);
+        assert!(d.token.is_some() && !d.pending);
+        assert!(
+            d.refresh_token.is_none(),
+            "Claude Code's refresh token is never read, so never sent"
+        );
+        assert!(
+            !serde_json::to_string(&d).unwrap().contains("ort01"),
+            "nothing of it is in the request"
+        );
         assert_eq!(
             format!("{:?}", parse_claude_code(fixture).unwrap()),
-            "Credential { token: \"[redacted]\", refresh_token: Some(\"[redacted]\"), expires_at: Some(2100-01-01T00:00:00Z) }"
+            "Credential { token: \"[redacted]\", expires_at: Some(2100-01-01T00:00:00Z) }"
         );
 
         for (bad, needle) in [
@@ -287,7 +280,7 @@ mod tests {
         std::fs::write(&file, "tok-from-file\n").unwrap();
         let cred = read("a", &Source::File(file.clone()), 900).unwrap();
         assert_eq!(cred.token, "tok-from-file");
-        assert!(cred.refresh_token.is_none() && cred.expires_at.is_none());
+        assert!(cred.expires_at.is_none());
         std::fs::write(&file, "   \n").unwrap();
         assert!(
             read("a", &Source::File(file), 900)
@@ -512,7 +505,6 @@ pub fn join_basic(user: &str, secret: &str) -> anyhow::Result<String> {
 fn basic(token: String) -> Credential {
     Credential {
         token,
-        refresh_token: None,
         expires_at: None,
     }
 }

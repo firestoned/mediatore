@@ -154,6 +154,13 @@ pub struct AudienceConfig {
     /// when any configured issuer is session-less; refused with any other backend.
     #[serde(default)]
     pub sessionless: Option<mediatore_api::Sessionless>,
+    /// The operator's statement that this audience's credential may be handed to the egress
+    /// proxy on the pool VM (ADR-0098): required for `via: secret` and `via: delegated` under
+    /// `inject: proxy`, where the credential itself (an API key until it is rotated, a session
+    /// as long as its issuer keeps it) reaches the VM, not a token that lives fifteen minutes.
+    /// Refused where it states nothing: under `inject: gateway` and for any other backend.
+    #[serde(default)]
+    pub allow_long_lived_on_vm: bool,
 }
 
 /// One namespace of an audience's `namespaces` (ADR-0053 decision 1). A typo in the field is a
@@ -281,6 +288,12 @@ fn default_secret_header() -> String {
 fn default_max_ttl() -> i64 {
     900
 }
+
+/// The longest `max_ttl` an audience may have, in seconds, wherever its credential is placed.
+/// `max_ttl` bounds how long a proxy keeps the credential it was handed before it asks the
+/// broker again, so the claim's release reaches it within this; a value above it is refused at
+/// start (ADR-0098). A credential the gateway places has its own lower cap (ADR-0040).
+pub const AUDIENCE_MAX_TTL_CEILING_SECS: i64 = 3600;
 
 /// `host:port` strings into endpoints; one malformed entry fails the whole config.
 fn endpoints<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Endpoint>, D::Error> {
@@ -1870,6 +1883,49 @@ impl Config {
             .collect()
     }
 
+    /// ADR-0098: a credential that outlives the claim (`via: secret`, `via: delegated`) reaches
+    /// the pool VM under `inject: proxy` only when the audience says
+    /// `allow_long_lived_on_vm: true`; the key is refused where it would state nothing.
+    fn check_long_lived_on_vm(&self) -> anyhow::Result<()> {
+        for a in &self.audiences {
+            let name = &a.name;
+            let long_lived = matches!(a.via, Backend::Secret | Backend::Delegated);
+            let via = if a.via == Backend::Secret {
+                "secret"
+            } else {
+                "delegated"
+            };
+            match (long_lived, a.inject, a.allow_long_lived_on_vm) {
+                (true, Inject::Proxy, false) => anyhow::bail!(
+                    "audience {name:?}: via: {via} under inject: proxy hands the credential itself to the pool VM's egress proxy, where it stays good after the claim ends; place it at the gateway (inject: gateway) or say allow_long_lived_on_vm: true (ADR-0098)"
+                ),
+                (true, Inject::Gateway, true) => anyhow::bail!(
+                    "audience {name:?}: allow_long_lived_on_vm is set under inject: gateway, where the credential never reaches the pool VM; remove it (ADR-0098)"
+                ),
+                (false, _, true) => anyhow::bail!(
+                    "audience {name:?}: allow_long_lived_on_vm is for via: secret and via: delegated, whose credential outlives the claim; remove it (ADR-0098)"
+                ),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// ADR-0098: every audience's `max_ttl` is positive and at most
+    /// [`AUDIENCE_MAX_TTL_CEILING_SECS`].
+    fn check_max_ttl(&self) -> anyhow::Result<()> {
+        for a in &self.audiences {
+            if a.max_ttl <= 0 || a.max_ttl > AUDIENCE_MAX_TTL_CEILING_SECS {
+                anyhow::bail!(
+                    "audience {:?}: max_ttl {} is outside 1 to {AUDIENCE_MAX_TTL_CEILING_SECS} seconds: it bounds how long a proxy keeps the credential before it asks again, so how late it learns that the claim ended (ADR-0098)",
+                    a.name,
+                    a.max_ttl
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// ADR-0040 decision 1, refused at start: the inject port is a real port of its own, and a
     /// gateway-placed audience has a credential to place, the gateways to place it at, a life
     /// of at most 300 seconds, exact `host:port` entries of one upstream and rules (under
@@ -2104,13 +2160,16 @@ impl Config {
         cfg.check_registries()?;
         cfg.check_registry_audiences()?;
         cfg.check_routes()?;
+        cfg.check_max_ttl()?;
         cfg.check_inject()?;
+        cfg.check_long_lived_on_vm()?;
         cfg.check_key_exchange()?;
         cfg.check_entra()?;
         cfg.check_gates()?;
         cfg.check_sessionless()?;
         cfg.check_issuer_urls()?;
         cfg.check_subject_prefixes()?;
+        cfg.check_subject_keys()?;
         if !cfg.dev_mode && cfg.spire.is_none() {
             anyhow::bail!("`spire` (workload_api_socket, entries) is required outside dev_mode");
         }
@@ -2600,6 +2659,15 @@ impl Config {
         Ok(())
     }
 
+    /// ADR-0097: every issuer keyed on a display name says how its subject ids stay unique,
+    /// with `subject_qualifier` or `single_account_system: true`.
+    fn check_subject_keys(&self) -> anyhow::Result<()> {
+        for issuer in &self.issuers {
+            issuer.check_subject_key()?;
+        }
+        Ok(())
+    }
+
     /// ADR-0071 decisions 1 and 3: a `subject_prefix` has the one form, and under an `sts` two
     /// or more issuers each have one, no two overlapping, so the broker never signs the same
     /// `sub` for two people who share a subject id at two issuers. Without an `sts` the
@@ -2835,6 +2903,16 @@ impl Config {
                 .gate_form()
                 .unwrap_or_else(|e| format!("invalid ({e})"));
             tracing::info!(issuer = %issuer.url, gate = %form, "issuer gate in force");
+            // ADR-0097: how this issuer's subject ids stay unique, checked at load.
+            match issuer.subject_qualifier.as_deref() {
+                Some(q) => {
+                    tracing::info!(issuer = %issuer.url, subject_claim = %issuer.subject_claim, subject_qualifier = %q, "subject id is the qualifier, a /, then the subject claim (ADR-0097)");
+                }
+                None if issuer.single_account_system => {
+                    tracing::info!(issuer = %issuer.url, subject_claim = %issuer.subject_claim, "subject id is the subject claim; the issuer is stated to serve one account system (ADR-0097)");
+                }
+                None => {}
+            }
             // ADR-0071 and ADR-0073: what a resource server will read as `sub` and `groups` for
             // this issuer's people.
             if self.sts.is_some() {
@@ -3486,7 +3564,7 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
     fn an_audience_via_delegated_names_its_header_and_refresh_and_an_issuer_refuses_it() {
         let base = "trust_domain: sandbox.test\nissuers: []\nlisten: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }\ndev_mode: true\nstore: { sealing: { key_file: /k } }\n";
         let cfg = Config::parse(&format!(
-            "{base}audiences:\n  - name: anthropic\n    via: delegated\n    max_ttl: 900\n    egress: [\"api.anthropic.com:443\"]\n    extra_headers:\n      - {{ name: anthropic-beta, value: oauth-2025-04-20 }}\n    refresh: {{ token_endpoint: \"https://oauth.example/token\", client_id: cli }}\n  - name: plain\n    via: delegated\n    egress: [\"plain.example:443\"]\n"
+            "{base}audiences:\n  - name: anthropic\n    via: delegated\n    allow_long_lived_on_vm: true\n    max_ttl: 900\n    egress: [\"api.anthropic.com:443\"]\n    extra_headers:\n      - {{ name: anthropic-beta, value: oauth-2025-04-20 }}\n    refresh: {{ token_endpoint: \"https://oauth.example/token\", client_id: cli }}\n  - name: plain\n    via: delegated\n    allow_long_lived_on_vm: true\n    egress: [\"plain.example:443\"]\n"
         ))
         .unwrap();
         assert_eq!(cfg.audiences[0].via, Backend::Delegated);
@@ -3504,7 +3582,7 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
                 "via: delegated only",
             ),
             (
-                "audiences:\n  - { name: a, via: delegated, egress: [\"a.example.com:443\"], header: \"X-Api-Key\" }\n",
+                "audiences:\n  - { name: a, via: delegated, allow_long_lived_on_vm: true, egress: [\"a.example.com:443\"], header: \"X-Api-Key\" }\n",
                 "lowercase header name",
             ),
         ] {
@@ -3514,7 +3592,7 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
             assert!(err.contains(needle), "{bad}: {err}");
         }
         let err = Config::parse(
-            "trust_domain: sandbox.test\nissuers: []\nlisten: { user: 0.0.0.0:8080, sandbox: 0.0.0.0:8443 }\nspire:\n  workload_api_socket: unix:///run/spire/sockets/spire-agent.sock\n  entries:\n    class_name: spire-server-spire\nstore: { sealing: { key_file: /k } }\naudiences:\n  - { name: a, via: delegated, egress: [\"a.example.com:443\"], refresh: { token_endpoint: \"http://oauth.example/token\", client_id: cli } }\n",
+            "trust_domain: sandbox.test\nissuers: []\nlisten: { user: 0.0.0.0:8080, sandbox: 0.0.0.0:8443 }\nspire:\n  workload_api_socket: unix:///run/spire/sockets/spire-agent.sock\n  entries:\n    class_name: spire-server-spire\nstore: { sealing: { key_file: /k } }\naudiences:\n  - { name: a, via: delegated, allow_long_lived_on_vm: true, egress: [\"a.example.com:443\"], refresh: { token_endpoint: \"http://oauth.example/token\", client_id: cli } }\n",
         )
         .unwrap_err()
         .to_string();
@@ -3530,7 +3608,7 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
     #[test]
     fn an_audience_via_secret_names_its_file_and_header_and_nothing_else_may() {
         let cfg = Config::parse(
-            "trust_domain: sandbox.test\nissuers: []\nlisten: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }\ndev_mode: true\naudiences:\n  - name: anthropic\n    via: secret\n    secret_file: /etc/mediatore-audience-secrets/anthropic\n    secret_header: x-api-key\n    secret_extra_headers:\n      - { name: anthropic-beta, value: oauth-2025-04-20 }\n    egress: [\"api.anthropic.com:443\"]\n    rules:\n      - { method: POST, path: \"/v1/messages\" }\n  - name: bearer-api\n    via: secret\n    secret_file: /etc/mediatore-audience-secrets/bearer-api\n    egress: [\"api.example.com:443\"]\n",
+            "trust_domain: sandbox.test\nissuers: []\nlisten: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }\ndev_mode: true\naudiences:\n  - name: anthropic\n    via: secret\n    allow_long_lived_on_vm: true\n    secret_file: /etc/mediatore-audience-secrets/anthropic\n    secret_header: x-api-key\n    secret_extra_headers:\n      - { name: anthropic-beta, value: oauth-2025-04-20 }\n    egress: [\"api.anthropic.com:443\"]\n    rules:\n      - { method: POST, path: \"/v1/messages\" }\n  - name: bearer-api\n    via: secret\n    allow_long_lived_on_vm: true\n    secret_file: /etc/mediatore-audience-secrets/bearer-api\n    egress: [\"api.example.com:443\"]\n",
         )
         .unwrap();
         assert_eq!(cfg.audiences[0].via, Backend::Secret);
@@ -3546,7 +3624,7 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
         let base = "trust_domain: sandbox.test\nissuers: []\nlisten: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }\ndev_mode: true\nsts: { issuer: https://mediatore.test, kid: k, signing_key_file: /k }\naudiences:\n";
         for (bad, needle) in [
             (
-                "  - { name: a, via: secret, egress: [\"a.example.com:443\"] }\n",
+                "  - { name: a, via: secret, allow_long_lived_on_vm: true, egress: [\"a.example.com:443\"] }\n",
                 "needs `secret_file`",
             ),
             (
@@ -3554,11 +3632,11 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
                 "via: secret only",
             ),
             (
-                "  - { name: a, via: secret, secret_file: /s, secret_header: \"X-Api-Key\" }\n",
+                "  - { name: a, via: secret, allow_long_lived_on_vm: true, secret_file: /s, secret_header: \"X-Api-Key\" }\n",
                 "lowercase header name",
             ),
             (
-                "  - { name: a, via: secret, secret_file: /s, secret_header: x-api-key, secret_extra_headers: [{ name: x-api-key, value: v }] }\n",
+                "  - { name: a, via: secret, allow_long_lived_on_vm: true, secret_file: /s, secret_header: x-api-key, secret_extra_headers: [{ name: x-api-key, value: v }] }\n",
                 "other than the credential's",
             ),
         ] {
@@ -3942,6 +4020,7 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
     backend: sts
     client_id: mediatore
     subject_claim: preferred_username
+    single_account_system: true
     allow_any_authenticated: true
     session: { client_id: mediatore }
 ";
@@ -4798,14 +4877,14 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
             let err = inject_err(INJECT_BASE, &aud);
             assert!(err.contains(why), "expected {why:?} in: {err}");
         }
-        let secret = "  - name: ldap\n    via: secret\n    secret_file: /s\n    credential: basic\n    egress: [\"h.example:443\"]\n";
+        let secret = "  - name: ldap\n    via: secret\n    allow_long_lived_on_vm: true\n    secret_file: /s\n    credential: basic\n    egress: [\"h.example:443\"]\n";
         assert!(inject_err(INJECT_BASE, secret).contains("via: delegated"));
     }
 
     #[test]
     fn inject_defaults_to_proxy_and_a_proxy_audience_is_unchanged() {
         let cfg = Config::parse(
-            "trust_domain: sandbox.test\nissuers: []\nlisten: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }\ndev_mode: true\naudiences:\n  - name: a\n    via: secret\n    secret_file: /s\n    egress: [\"*.wild.example:443\", \"b.example:443\"]\n  - name: b\n    via: none\n    inject: proxy\n    egress: [\"c.example:443\"]\n"
+            "trust_domain: sandbox.test\nissuers: []\nlisten: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }\ndev_mode: true\naudiences:\n  - name: a\n    via: secret\n    allow_long_lived_on_vm: true\n    secret_file: /s\n    egress: [\"*.wild.example:443\", \"b.example:443\"]\n  - name: b\n    via: none\n    inject: proxy\n    egress: [\"c.example:443\"]\n"
         )
         .unwrap();
         assert_eq!(cfg.audiences[0].inject, Inject::Proxy, "absent means proxy");
@@ -4900,6 +4979,91 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
             .to_string();
         assert!(
             err.contains("gateway_inject_port") && err.contains("198.51.100.1:3128"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_audiences_max_ttl_is_positive_and_at_most_the_ceiling_wherever_it_is_placed() {
+        let base = DEV.replace("audiences: []\n", "");
+        let with = |ttl: &str| {
+            Config::parse(&format!(
+                "{base}audiences:\n  - name: keyed\n    via: secret\n    allow_long_lived_on_vm: true\n    secret_file: /s\n    egress: [\"keyed.example:443\"]\n{ttl}"
+            ))
+        };
+        assert_eq!(with("").unwrap().audiences[0].max_ttl, 900, "the default");
+        assert_eq!(
+            with(&format!("    max_ttl: {AUDIENCE_MAX_TTL_CEILING_SECS}\n"))
+                .unwrap()
+                .audiences[0]
+                .max_ttl,
+            AUDIENCE_MAX_TTL_CEILING_SECS
+        );
+        for bad in [AUDIENCE_MAX_TTL_CEILING_SECS + 1, 86_400, 0, -1] {
+            let err = with(&format!("    max_ttl: {bad}\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("\"keyed\"") && err.contains("max_ttl") && err.contains("ADR-0098"),
+                "{bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_lived_credential_at_proxy_placement_needs_the_operators_opt_in() {
+        let base = format!(
+            "{}store: {{ sealing: {{ key_file: /k }} }}\n",
+            DEV.replace("audiences: []\n", "")
+        );
+        let parse = |audience: &str| Config::parse(&format!("{base}audiences:\n{audience}"));
+        let secret =
+            "  - { name: keyed, via: secret, secret_file: /s, egress: [\"keyed.example:443\"]";
+        let delegated = "  - { name: session, via: delegated, egress: [\"session.example:443\"]";
+        for (audience, via) in [(secret, "secret"), (delegated, "delegated")] {
+            // The default, and an explicit `inject: proxy`, are refused without the opt-in.
+            for placement in ["", ", inject: proxy"] {
+                let err = parse(&format!("{audience}{placement} }}\n"))
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains(&format!("via: {via} under inject: proxy"))
+                        && err.contains("allow_long_lived_on_vm: true")
+                        && err.contains("ADR-0098"),
+                    "{via}{placement}: {err}"
+                );
+            }
+            let cfg = parse(&format!("{audience}, allow_long_lived_on_vm: true }}\n")).unwrap();
+            assert!(cfg.audiences[0].allow_long_lived_on_vm, "{via}");
+        }
+        // Off by default.
+        let cfg =
+            parse("  - { name: plain, via: none, egress: [\"plain.example:443\"] }\n").unwrap();
+        assert!(!cfg.audiences[0].allow_long_lived_on_vm);
+        // Where it states nothing it is refused: another backend, or the gateway's placement.
+        for other in ["sts", "none"] {
+            // INJECT_BASE has an `sts` section, so `via: sts` gets as far as this check.
+            let err = inject_err(
+                INJECT_BASE,
+                &format!(
+                    "  - {{ name: a, via: {other}, egress: [\"a.example:443\"], allow_long_lived_on_vm: true }}\n"
+                ),
+            );
+            assert!(
+                err.contains("is for via: secret and via: delegated"),
+                "{other}: {err}"
+            );
+        }
+        assert!(Config::parse(&inject_cfg(INJECT_OK)).is_ok());
+        let err = inject_err(
+            INJECT_BASE,
+            &INJECT_OK.replace(
+                "inject: gateway\n",
+                "inject: gateway\n    allow_long_lived_on_vm: true\n",
+            ),
+        );
+        assert!(
+            err.contains("allow_long_lived_on_vm is set under inject: gateway"),
             "{err}"
         );
     }
@@ -5023,7 +5187,10 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
             "{err}"
         );
         // Under proxy the same audience, with no rules, still means every method and path.
-        let proxy = no_rules.replace("inject: gateway", "inject: proxy");
+        let proxy = no_rules.replace(
+            "inject: gateway",
+            "inject: proxy\n    allow_long_lived_on_vm: true",
+        );
         assert!(Config::parse(&inject_cfg(&proxy)).is_ok());
     }
 
@@ -5037,9 +5204,10 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
             err.contains("unknown variant") && err.contains("sidecar"),
             "{err}"
         );
-        let cfg = Config::parse(&inject_cfg(
-            &INJECT_OK.replace("inject: gateway", "inject: proxy"),
-        ))
+        let cfg = Config::parse(&inject_cfg(&INJECT_OK.replace(
+            "inject: gateway",
+            "inject: proxy\n    allow_long_lived_on_vm: true",
+        )))
         .unwrap();
         assert_eq!(cfg.audiences[0].inject_routes(), Vec::<InjectRoute>::new());
         assert_eq!(cfg.gateway_placed().len(), 0);
@@ -5545,8 +5713,8 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
         ))
     }
 
-    const SECRET_AUDIENCE: &str =
-        "audiences:\n  - name: grafana\n    via: secret\n    secret_file: /s\n";
+    /// A `via: secret` audience under `inject: proxy`, with the opt-in ADR-0098 requires.
+    const SECRET_AUDIENCE: &str = "audiences:\n  - name: grafana\n    via: secret\n    secret_file: /s\n    allow_long_lived_on_vm: true\n";
 
     #[test]
     fn a_secret_audience_states_sessionless_when_an_issuer_has_no_session() {
@@ -5897,7 +6065,7 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
             CredentialSource, HeaderPair as H, Placement, SecretRef,
         };
         let cfg = Config::parse(
-            "trust_domain: sandbox.test\nissuers: []\nlisten: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }\ndev_mode: true\naudiences:\n  - name: anthropic\n    via: secret\n    secret_file: /s\n    secret_header: x-api-key\n    secret_extra_headers:\n      - { name: anthropic-version, value: \"2023-06-01\" }\n    egress: [\"api.anthropic.com:443\"]\n    rules:\n      - { method: POST, path: \"/v1/messages\" }\n",
+            "trust_domain: sandbox.test\nissuers: []\nlisten: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }\ndev_mode: true\naudiences:\n  - name: anthropic\n    via: secret\n    allow_long_lived_on_vm: true\n    secret_file: /s\n    secret_header: x-api-key\n    secret_extra_headers:\n      - { name: anthropic-version, value: \"2023-06-01\" }\n    egress: [\"api.anthropic.com:443\"]\n    rules:\n      - { method: POST, path: \"/v1/messages\" }\n",
         )
         .unwrap();
         let file = &cfg.audience_shapes()["anthropic"];
@@ -5939,7 +6107,7 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
             vec!["key_exchange"]
         );
         let cfg_only = Config::parse(
-            "trust_domain: sandbox.test\nissuers: []\nlisten: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }\ndev_mode: true\naudiences:\n  - name: anthropic\n    via: secret\n    secret_file: /s\n    secret_header: x-api-key\n    secret_extra_headers:\n      - { name: anthropic-version, value: \"2023-06-01\" }\n    egress: [\"api.anthropic.com:443\"]\n    rules:\n      - { method: POST, path: \"/v1/messages\" }\n    key_exchange: hybrid-only\n",
+            "trust_domain: sandbox.test\nissuers: []\nlisten: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }\ndev_mode: true\naudiences:\n  - name: anthropic\n    via: secret\n    allow_long_lived_on_vm: true\n    secret_file: /s\n    secret_header: x-api-key\n    secret_extra_headers:\n      - { name: anthropic-version, value: \"2023-06-01\" }\n    egress: [\"api.anthropic.com:443\"]\n    rules:\n      - { method: POST, path: \"/v1/messages\" }\n    key_exchange: hybrid-only\n",
         )
         .unwrap();
         assert_eq!(
@@ -7110,6 +7278,17 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
         assert!(!wired.no_record_judged);
         assert_eq!(wired.classes.tripping().count(), 0);
         assert!(wired.body_skip.is_empty());
+        // ADR-0097: the Dex issuer qualifies its subjects with the connector, as the dex tier
+        // asserts (`dex:ldap/octocat`).
+        let dex = cfg
+            .issuers
+            .iter()
+            .find(|i| i.subject_claim == "preferred_username")
+            .expect("the Dex issuer");
+        assert_eq!(
+            dex.subject_qualifier.as_deref(),
+            Some("federated_claims.connector_id")
+        );
     }
 
     #[test]
@@ -7271,6 +7450,61 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
         let prefixes = cfg.subject_prefixes().unwrap();
         assert_eq!(prefixes.get(ISSUER_A), Some("dex:"));
         assert_eq!(prefixes.get(ISSUER_B), Some("google:"));
+    }
+
+    #[test]
+    fn an_issuer_keyed_on_a_display_name_refuses_to_start_unless_it_says_how_it_stays_unique() {
+        let err = issuers_cfg(&[(ISSUER_A, ", subject_claim: preferred_username")], "")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(ISSUER_A)
+                && err.contains("subject_qualifier")
+                && err.contains("single_account_system: true")
+                && err.contains("ADR-0097"),
+            "{err}"
+        );
+        let cfg = issuers_cfg(
+            &[
+                (
+                    ISSUER_A,
+                    ", subject_claim: preferred_username, subject_qualifier: federated_claims.connector_id",
+                ),
+                (
+                    ISSUER_B,
+                    ", subject_claim: preferred_username, single_account_system: true",
+                ),
+            ],
+            "",
+        )
+        .unwrap();
+        let logs = startup_log(&cfg);
+        let line = |issuer: &str, text: &str| {
+            logs.lines()
+                .any(|l| l.contains(issuer) && l.contains(text) && l.contains("ADR-0097"))
+        };
+        assert!(
+            line(ISSUER_A, "subject_qualifier=federated_claims.connector_id"),
+            "{logs}"
+        );
+        assert!(
+            line(ISSUER_B, "stated to serve one account system"),
+            "{logs}"
+        );
+        assert!(
+            issuers_cfg(&[(ISSUER_A, ", subject_claim: sub")], "").is_ok(),
+            "an id the issuer keeps unique needs neither key"
+        );
+        let both = issuers_cfg(
+            &[(
+                ISSUER_A,
+                ", subject_claim: preferred_username, subject_qualifier: federated_claims.connector_id, single_account_system: true",
+            )],
+            "",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(both.contains("both set"), "{both}");
     }
 
     #[test]

@@ -207,6 +207,8 @@ impl Harness {
                 entra: None,
                 groups_claim: None,
                 subject_prefix: None,
+                subject_qualifier: None,
+                single_account_system: false,
             }]),
             sts: Some(sts),
             audiences: vec![AUDIENCE.into()],

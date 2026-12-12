@@ -113,7 +113,8 @@ pub struct LoginArgs {
     #[arg(long, env = "MEDIATORE_CA_FILE")]
     pub ca_file: Option<PathBuf>,
     /// A scope to request (repeatable); the default set is `openid profile email groups
-    /// offline_access`, which Dex, Auth0 and Entra take. Google takes no `offline_access`
+    /// offline_access`, which Dex, Auth0 and Entra take. Google takes no `offline_access`.
+    /// At a Dex (its discovery lists `federated_claims`) `federated:id` is added to a set with `openid`
     #[arg(long = "scope")]
     pub scopes: Vec<String>,
     /// An extra parameter on the authorization request, `key=value` (repeatable): Google
