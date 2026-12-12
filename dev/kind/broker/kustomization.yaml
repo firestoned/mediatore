@@ -33,6 +33,13 @@ patches:
       data:
         brokers: |
           e2e-broker
+        # The tiers write both ConfigMaps as the kind administrator, where a cluster
+        # would have Flux (ADR-0095 decision 5).
+        configWriters: |
+          kubernetes-admin
+        # The class the kind broker writes (mediatore.yaml), pinned so every tier runs
+        # under it (ADR-0095 decision 6).
+        className: spire-server-spire
   # The tiers give pods fixture identities (a claim, a node, a gateway, a broker
   # impersonator) through ClusterSPIFFEIDs the base's policy refuses: excluded here by
   # name, in the binding, and in no shipped file (ADR-0075 decision 7).

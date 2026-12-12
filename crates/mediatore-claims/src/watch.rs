@@ -42,7 +42,9 @@ use uuid::Uuid;
 
 use crate::nodegc::{self, MAX_DELETIONS_PER_PASS, ek_hashes_of};
 use crate::policy::{BundleCache, PolicyKey};
-use crate::sandbox::{AgentSandbox, AgentSandboxStatus, FINALIZER};
+use crate::sandbox::{
+    AgentSandbox, AgentSandboxStatus, FINALIZER, KubeSandboxes, SandboxAdmissionError,
+};
 use crate::shadow::Audience;
 use crate::{Action as Intent, Reconciler, next_action};
 
@@ -405,6 +407,17 @@ pub trait ClaimsApi: Send + Sync + 'static {
     /// (ADR-0079 decision 6) when a trip asks for one more. A failed listing is an error,
     /// never an empty list: the trip is then not held.
     async fn list_sandboxes(&self) -> Result<Vec<AgentSandbox>, WatchError>;
+    /// The self-checks of the admission policies on `AgentSandbox` (ADR-0072 decision 5,
+    /// ADR-0095 decision 1), repeated at each resync: the status the reconciler reads back
+    /// as its own record, and the finalizer and labels it finds a sandbox by, are only the
+    /// broker's while those policies are in force. The default cannot ask and fails.
+    ///
+    /// # Errors
+    /// [`SandboxAdmissionError`]: a probe admitted, refused by something else, or not
+    /// answered.
+    async fn prove_sandbox_admission(&self) -> Result<(), SandboxAdmissionError> {
+        Err(SandboxAdmissionError::Unsupported)
+    }
 }
 
 /// The real thing.
@@ -527,6 +540,12 @@ impl ClaimsApi for KubeClaimsApi {
             .await
             .map(|list| list.items)
             .map_err(|e| WatchError::Api(e.to_string()))
+    }
+
+    async fn prove_sandbox_admission(&self) -> Result<(), SandboxAdmissionError> {
+        KubeSandboxes::new(self.client.clone())
+            .prove_admission(self.client.default_namespace())
+            .await
     }
 
     async fn set_sandbox_finalizer(
@@ -1396,10 +1415,11 @@ impl Watcher {
     /// retention window, the audit line logged (ADR-0034). Returns (records released,
     /// entries swept, rows archived).
     ///
-    /// First, the entries admission self-check again (ADR-0056 decision 5): a policy removed,
+    /// First, the admission self-checks again (ADR-0056 decision 5, ADR-0095 decision 1): a
+    /// policy removed,
     /// unbound or renamed under a running broker is noticed here, on the replica holding
-    /// the Lease, and not only at the next start. A failure is logged as an error and
-    /// stops new entries from being declared (the gate is the entry manager's,
+    /// the Lease, and not only at the next start. A failure is logged as an error; the
+    /// entries' one also stops new entries from being declared (the gate is the entry manager's,
     /// `mediatore_spire::Gated`); it releases nothing that is bound, and the rest of the
     /// pass, which only retracts and sweeps, goes on.
     pub async fn resync(&self) -> Result<(usize, usize, usize), WatchError> {
@@ -1407,6 +1427,12 @@ impl Watcher {
             tracing::error!(
                 error = %e,
                 "the entries admission self-check failed at resync: no new entry is declared until it passes, and nothing bound is released on its account (ADR-0056 decision 5)"
+            );
+        }
+        if let Err(e) = self.claims.prove_sandbox_admission().await {
+            tracing::error!(
+                error = %e,
+                "the sandbox admission self-check failed at resync: a sandbox's status, finalizer and labels are not held to the broker until it passes; restore the policies and their bindings (ADR-0095 decision 1)"
             );
         }
         let existing = self.claims.list_claim_uids().await?;
@@ -2469,6 +2495,30 @@ mod tests {
         assert!(gated.is_proven());
         watcher.reconcile_claim(&second).await.unwrap();
         assert!(store.get_claim(waiting).await.unwrap().entry_id.is_some());
+    }
+
+    /// ADR-0095 decision 1: the sandbox admission self-checks run again at each resync, and
+    /// a failure is said and stops nothing else in the pass.
+    #[tokio::test]
+    async fn a_resync_repeats_the_sandbox_admission_self_check_and_goes_on_when_it_fails() {
+        let store = Arc::new(mediatore_store::MemoryStore::default());
+        let claims = Arc::new(crate::fakes::FakeClaims::default());
+        let watcher = Watcher::new(
+            Reconciler {
+                store: store.clone(),
+                spire: Arc::new(mediatore_spire::MemoryEntries::default()),
+                naming: mediatore_spire::Naming {
+                    trust_domain: "sandbox.test".into(),
+                },
+            },
+            claims.clone(),
+            WatcherConfig::default(),
+        );
+        watcher.resync().await.unwrap();
+        assert_eq!(claims.admission_checks(), 1);
+        claims.fail_admission_checks();
+        watcher.resync().await.unwrap();
+        assert_eq!(claims.admission_checks(), 2);
     }
 
     #[tokio::test]

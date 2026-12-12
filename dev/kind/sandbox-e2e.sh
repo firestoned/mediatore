@@ -65,7 +65,10 @@ dump() {
   printf '\n--- %s\n' "$NS"; "${K[@]}" -n "$NS" get agentsandboxes,virtualmachineclaims,pods 2>/dev/null || true
 }
 
+STATUS_BINDING=""
 cleanup() {
+  # The status policy's binding, if a case took it away and failed before putting it back.
+  [ -z "$STATUS_BINDING" ] || echo "$STATUS_BINDING" | "${K[@]}" apply -f - >/dev/null 2>&1 || true
   "${K[@]}" delete namespace "$NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   "${K[@]}" delete clusterspiffeid mediatore-e2e-sandbox-node --ignore-not-found --wait=false >/dev/null 2>&1 || true
   "${K[@]}" delete clusterstaticentries -l "$ENTRY_SELECTOR" --ignore-not-found --wait=false >/dev/null 2>&1 || true
@@ -122,7 +125,11 @@ metadata:
 rules:
   - apiGroups: ["mediatore.io"]
     resources: ["agentsandboxes"]
-    verbs: ["create", "get", "delete"]
+    verbs: ["create", "get", "delete", "patch"]
+  # What a namespace Role written with agentsandboxes/* hands out: admission decides (ADR-0095).
+  - apiGroups: ["mediatore.io"]
+    resources: ["agentsandboxes/status"]
+    verbs: ["get", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -327,6 +334,102 @@ wait_for "$TIMEOUT" "sb-e2e status Pending with claimUid $CLAIM_UID" status_is P
 sandbox sb-e2e | jq -e '.metadata.finalizers | index("mediatore.io/sandbox")' >/dev/null || fail "no mediatore.io/sandbox finalizer"
 wait_for "$TIMEOUT" "'record created' in the broker log" log_has "record created" "$CLAIM_UID"
 echo "claim $CLAIM_UID owned by sb-e2e ($SB_UID); record created; status Pending"
+
+say "ADR-0095: the broker's finalizer, its two labels and the status are the broker's alone, proven at start"
+log_has "self-check passed, ADR-0095" || fail "the broker did not log the status admission self-check"
+echo "the broker's log: $(broker_logs | grep -F 'self-check passed, ADR-0095' | tail -1 | sed 's/.*INFO //' | cut -c1-160)"
+guarded() { # <description> <the refusal must carry this> <kubectl args...>
+  local what=$1 why=$2 out; shift 2
+  if out=$("$@" 2>&1); then fail "$what: admitted, expected a denial"; fi
+  echo "$out" | grep -qF -- "$why" || fail "$what: refused, but not for '$why': $out"
+  echo "denied: $what"
+}
+FINALIZER_RULE="the finalizer mediatore.io/sandbox is the broker's own"
+LABEL_RULE="the labels mediatore.io/claim-uid and mediatore.io/node are the broker's own"
+STATUS_RULE="the status of an AgentSandbox is written by mediatore alone"
+labelled() { [ "$(field sb-e2e '.metadata.labels["mediatore.io/claim-uid"]')" = "$CLAIM_UID" ]; }
+wait_for "$TIMEOUT" "sb-e2e labelled with its claim UID" labelled
+guarded "a stranger removing the broker's finalizer" "$FINALIZER_RULE" \
+  "${K[@]}" --as=stranger -n "$NS" patch agentsandbox sb-e2e --type=json -p '[{"op":"remove","path":"/metadata/finalizers"}]'
+guarded "an administrator clearing the finalizers" "$FINALIZER_RULE" \
+  "${K[@]}" -n "$NS" patch agentsandbox sb-e2e --type=merge -p '{"metadata":{"finalizers":null}}'
+guarded "a stranger removing the claim-uid label" "$LABEL_RULE" \
+  "${K[@]}" --as=stranger -n "$NS" label agentsandbox sb-e2e mediatore.io/claim-uid-
+guarded "a stranger changing the claim-uid label" "$LABEL_RULE" \
+  "${K[@]}" --as=stranger -n "$NS" label agentsandbox sb-e2e --overwrite mediatore.io/claim-uid=00000000-0000-4000-8000-000000000000
+guarded "a stranger adding the node label" "$LABEL_RULE" \
+  "${K[@]}" --as=stranger -n "$NS" label agentsandbox sb-e2e mediatore.io/node=x
+# The listed broker passes the subject rule for anyone it names, so the label is the one thing wrong.
+manifest sb-labelled octocat '[]' | sed "/^metadata:\$/a\\  labels: { mediatore.io/claim-uid: \"$CLAIM_UID\" }" \
+  | guarded "the listed broker (e2e-broker) creating a sandbox carrying another's claim-uid" "$LABEL_RULE" "${K[@]}" --as=e2e-broker create -f -
+for version in v1beta1 v1alpha1; do
+  guarded "a stranger writing sb-e2e's record through $version" "$STATUS_RULE" \
+    "${K[@]}" --as=stranger -n "$NS" patch "agentsandboxes.$version.mediatore.io" sb-e2e --subresource=status --type=merge \
+    -p '{"status":{"record":{"revokedAt":"2026-10-14T10:00:00Z"}}}'
+done
+"${K[@]}" --as=stranger -n "$NS" annotate agentsandbox sb-e2e e2e.example/note=mine >/dev/null \
+  || fail "a stranger with patch could not annotate: the owner's own metadata must stay free"
+"${K[@]}" --as=stranger -n "$NS" annotate agentsandbox sb-e2e e2e.example/note- >/dev/null
+sandbox sb-e2e | jq -e '.metadata.finalizers | index("mediatore.io/sandbox")' >/dev/null || fail "the finalizer is gone"
+labelled || fail "the claim-uid label changed"
+echo "refused: the finalizer and the two labels from anyone but the broker, a pre-labelled create, a status write through either version; admitted: another annotation"
+
+say "ADR-0095 decision 5: the broker's two ConfigMaps are written by the reconciler alone (here the kind administrator, configWriters)"
+GUARD_RULE="is applied from git by the platform team's reconciler alone"
+# RBAC is lifted with system:masters, so that admission is what decides.
+for who in "system:serviceaccount:$BROKER_NS:mediatore" another-admin system:serviceaccount:flux-system:kustomize-controller; do
+  for cm in mediatore-agentsandbox-subject-policy mediatore-config; do
+    guarded "$who changing $cm" "$GUARD_RULE" \
+      "${K[@]}" --as="$who" --as-group=system:masters -n "$BROKER_NS" annotate configmap "$cm" e2e.example/touched=x
+  done
+done
+guarded "another administrator deleting mediatore-config" "$GUARD_RULE" \
+  "${K[@]}" --as=another-admin --as-group=system:masters -n "$BROKER_NS" delete configmap mediatore-config --dry-run=server
+"${K[@]}" -n "$BROKER_NS" annotate configmap mediatore-config e2e.example/touched=x >/dev/null \
+  || fail "the listed writer (the kind administrator) could not change mediatore-config"
+"${K[@]}" -n "$BROKER_NS" annotate configmap mediatore-config e2e.example/touched- >/dev/null
+"${K[@]}" -n "$BROKER_NS" create configmap e2e-other --from-literal=k=v --dry-run=server -o name >/dev/null \
+  || fail "another ConfigMap in $BROKER_NS was refused: the guard must name the two alone"
+echo "refused: the broker, another administrator and an unlisted reconciler on both; admitted: the listed writer, and any other ConfigMap"
+
+say "ADR-0095 decision 6: the parameter's className pins the class of the broker's entries; blank pins nothing"
+# Server-side dry runs of a claim entry as the broker's ServiceAccount, in the one shape the
+# entries policy admits from it, so the class is the one thing that varies. The kind overlay
+# sets the key to the class the kind broker writes; the bind below declares the real entry under it.
+PINNED_CLASS=$("${K[@]}" -n "$BROKER_NS" get configmap mediatore-agentsandbox-subject-policy -o jsonpath='{.data.className}')
+[ -n "$PINNED_CLASS" ] || fail "the kind overlay does not set className in the parameter"
+PIN_RULE="pins every broker entry to $PINNED_CLASS"
+pin_entry() { # <className>: a claim entry the broker would declare, of that class
+  cat <<YAML
+apiVersion: spire.spiffe.io/v1alpha1
+kind: ClusterStaticEntry
+metadata:
+  name: mediatore-pin-probe
+  labels: { app.kubernetes.io/managed-by: mediatore }
+spec:
+  className: $1
+  spiffeID: spiffe://$TD/banlieue/claim/00000000-0000-4000-8000-000000000000
+  parentID: spiffe://$TD/spire/agent/tpm/$EK_HASH
+  selectors: ["unix:user:sb-000000000000"]
+  x509SVIDTTL: 15m
+YAML
+}
+class_param() { # <className>: the parameter's key, as given
+  "${K[@]}" -n "$BROKER_NS" patch configmap mediatore-agentsandbox-subject-policy --type=merge \
+    -p "$(jq -n --arg v "$1" '{data: {className: $v}}')" >/dev/null
+}
+trap 'class_param "$PINNED_CLASS"; subject_param ""; cleanup' EXIT
+pin_entry other-class | guarded "the broker declaring an entry of another class than the pinned one" "$PIN_RULE" \
+  "${KSA[@]}" create --dry-run=server -f -
+pin_entry "$PINNED_CLASS" | "${KSA[@]}" create --dry-run=server -f - >/dev/null \
+  || fail "the broker's entry of the pinned class was refused"
+class_param ""
+pin_entry other-class | until_admitted "the broker declaring an entry of another class once className is blank" \
+  "${KSA[@]}" create --dry-run=server -f -
+class_param "$PINNED_CLASS"
+pin_entry other-class | until_denied "the broker declaring an entry of another class once className is set again" "$PIN_RULE" \
+  "${KSA[@]}" create --dry-run=server -f -
+echo "refused: an entry of another class while className is $PINNED_CLASS; admitted: the pinned class, and any class while the key is blank"
 
 say "bind: the claim goes Bound with the node's certificate; the entry is declared; the sandbox turns Ready"
 jq -Rs '{status: {phase: "Bound", virtualMachineRef: {name: "member-1"}, tpmEndorsementCertificates: [.], boundAt: "2026-10-14T10:00:00Z", expiresAt: "2026-10-14T10:10:00Z"}}' < "$EK_PEM" \
@@ -555,4 +658,25 @@ archived() { broker_logs | grep -F "resync" | grep -qE 'archived=[1-9]'; }
 wait_for "$TIMEOUT" "a resync archiving at least one row" archived
 echo "archived at resync"
 
-say "PASS: ADR-0008, ADR-0034, ADR-0044, ADR-0047, ADR-0049, ADR-0069 and ADR-0072 hold against a real cluster (subject policy, the issuer list with no fallback and the broker's mark, owned claim and record on the resource, bind to Ready, a restart on the Kubernetes store, fail-closed audience, the pool selector and its exactly-one rule, the selection strategy carried as written, v1alpha1 served as the same object, a tripped sandbox failed and never claiming again, a held one kept until its hold ends (ADR-0079), finalizer, the retention sweep)"
+say "the status admission self-check (ADR-0095 decision 1): without the status policy's binding the broker does not start"
+STATUS_BINDING=$("${K[@]}" get validatingadmissionpolicybinding mediatore-agentsandbox-status -o json | jq 'del(.metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp, .metadata.generation, .metadata.managedFields, .status)')
+restore_status_binding() { echo "$STATUS_BINDING" | "${K[@]}" apply -f - >/dev/null; }
+"${K[@]}" delete validatingadmissionpolicybinding mediatore-agentsandbox-status >/dev/null
+"${K[@]}" -n "$BROKER_NS" rollout restart deploy/mediatore >/dev/null
+refused_start() {
+  local pod
+  for pod in $("${K[@]}" -n "$BROKER_NS" get pods -l app.kubernetes.io/name=mediatore -o name 2>/dev/null); do
+    "${K[@]}" -n "$BROKER_NS" logs "$pod" --all-containers 2>/dev/null | plain \
+      | grep -F "the sandbox admission self-check failed" | grep -qF "the status admission policy is not in force" && return 0
+    "${K[@]}" -n "$BROKER_NS" logs "$pod" --all-containers --previous 2>/dev/null | plain \
+      | grep -F "the sandbox admission self-check failed" | grep -qF "the status admission policy is not in force" && return 0
+  done
+  return 1
+}
+wait_for "$TIMEOUT" "a broker refusing to start without the status policy's binding" refused_start
+restore_status_binding
+STATUS_BINDING=""
+"${K[@]}" -n "$BROKER_NS" rollout status deploy/mediatore --timeout=300s >/dev/null || fail "the broker did not come back with the binding restored"
+echo "without the binding: the start refused, saying why; with it again: the broker serves"
+
+say "PASS: ADR-0008, ADR-0034, ADR-0044, ADR-0047, ADR-0049, ADR-0069, ADR-0072 and ADR-0095 hold against a real cluster (subject policy, the issuer list with no fallback and the broker's mark, owned claim and record on the resource, bind to Ready, a restart on the Kubernetes store, fail-closed audience, the pool selector and its exactly-one rule, the selection strategy carried as written, v1alpha1 served as the same object, a tripped sandbox failed and never claiming again, a held one kept until its hold ends (ADR-0079), finalizer, the retention sweep, the broker's finalizer, labels and status refused to others, the start refused without the status policy, the broker's ConfigMaps written by the listed reconciler alone, the broker's entries pinned to the parameter's className when it names one)"

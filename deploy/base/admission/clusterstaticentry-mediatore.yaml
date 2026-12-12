@@ -40,15 +40,20 @@
 #
 # The policy judges an entry by what it is, not only by who sends it. It claims
 # every CREATE and UPDATE that the broker's ServiceAccount sends, and from any
-# other principal every entry that is the broker's by one of three signs: a name
+# other principal every entry that is the broker's by one of four signs: a name
 # beginning with mediatore-, the label app.kubernetes.io/managed-by: mediatore
-# (the one the broker sets, crates/mediatore-spire/src/lib.rs), or a spiffeID
-# whose path is under /banlieue/ in any trust domain. Whatever it claims is held
-# to the two shapes, and its first validation says such an entry is the broker's
-# alone to declare. An UPDATE that leaves spec as it was is not a declaration
-# (the garbage collector removing a finalizer, an annotation) and is admitted
-# from anyone, if the object is still of a permitted shape. DELETE is not
-# matched: retracting an entry by hand stays RBAC's.
+# (the one the broker sets, crates/mediatore-spire/src/lib.rs), a spiffeID
+# whose path is under /banlieue/ in any trust domain, or a spiffeID whose path
+# is /mediatore or under it (ADR-0095 decision 4: the broker's own identity
+# comes from its ClusterSPIFFEID, never from an entry, so no entry for it is
+# admitted from anyone). Whatever it claims is held to the two shapes, and its
+# first validation says such an entry is the broker's alone to declare. An
+# UPDATE that leaves spec and labels as they were is not a declaration (the
+# garbage collector removing a finalizer, an annotation) and is admitted from
+# anyone, if the object is still of a permitted shape; one that changes the
+# labels would hide an entry from the broker's own listing, and is the
+# broker's alone. DELETE is not matched: retracting an entry by hand stays
+# RBAC's.
 #
 # The ServiceAccount is not a literal here: its username is the key `broker` of
 # the ConfigMap mediatore-agentsandbox-subject-policy in the broker's namespace
@@ -74,9 +79,17 @@
 # before the match condition is. That is the fail-closed side: restore the
 # ConfigMap (agentsandbox-subject.yaml) to declare anything.
 #
+# The class (ADR-0095 decision 6): with the parameter's key `className` set, an
+# entry claimed here must carry exactly that `spec.className`, so the broker's
+# entries go to the one controller manager the platform team names and no
+# other. Blank or absent (the base ships it blank) pins nothing, as before. A
+# wrong value refuses every entry the broker declares, with a message naming
+# both classes; the broker's self-check does not notice it (its probe is
+# refused either way), its binds do.
+#
 # The gateway's entries (clusterstaticentry-gateway.yaml: gateway-*, a path of
 # /gateway or under it, labelled mediatore.io/role: gateway) carry none of the
-# three signs and are not claimed here from the platform team. An entry that
+# four signs and are not claimed here from the platform team. An entry that
 # carries one of them AND a /gateway path is claimed by both policies and can
 # satisfy neither's spiffeID rule: refused, as the broker's ServiceAccount
 # asking for a gateway ID always was. So a gateway entry must not be named
@@ -99,9 +112,10 @@ spec:
         apiVersions: ["v1alpha1"]
         operations: ["CREATE", "UPDATE"]
         resources: ["clusterstaticentries"]
-  # One condition, a disjunction (conditions are ANDed, so the four tests cannot be
-  # four conditions): the sender is the broker's ServiceAccount, or the object is
-  # the broker's by its name, its label or its path. Each object test is guarded
+  # One condition, a disjunction (conditions are ANDed, so the five tests cannot be
+  # five conditions): the sender is the broker's ServiceAccount, or the object is
+  # the broker's by its name, its label or its path (under /banlieue/, or
+  # /mediatore). Each object test is guarded
   # with has(), so an object without labels or a spiffeID is a non-match on that
   # test and never an evaluation error. Anything else is governed by RBAC and, for
   # /gateway, by clusterstaticentry-gateway.yaml.
@@ -112,7 +126,8 @@ spec:
         (has(object.metadata.name) && object.metadata.name.startsWith('mediatore-')) ||
         (has(object.metadata.labels) && 'app.kubernetes.io/managed-by' in object.metadata.labels &&
         object.metadata.labels['app.kubernetes.io/managed-by'] == 'mediatore') ||
-        (has(object.spec) && has(object.spec.spiffeID) && object.spec.spiffeID.matches('^spiffe://[^/]+/banlieue/'))
+        (has(object.spec) && has(object.spec.spiffeID) && object.spec.spiffeID.matches('^spiffe://[^/]+/banlieue/')) ||
+        (has(object.spec) && has(object.spec.spiffeID) && object.spec.spiffeID.matches('^spiffe://[^/]+/mediatore(/|$)'))
   variables:
     - name: td
       expression: "'^spiffe://[a-z0-9.-]+'"
@@ -121,6 +136,10 @@ spec:
     # One segment of an x509pop agent ID: a certificate's common name (ADR-0049 decision 2).
     - name: seg
       expression: "'[A-Za-z0-9._-]{1,64}'"
+    # ADR-0095 decision 6: the class every entry claimed here must carry, from the
+    # parameter's optional key className. Blank or absent pins nothing.
+    - name: pinnedClass
+      expression: "params.data.?className.orValue('').trim()"
     - name: uuid
       expression: "'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'"
     - name: isNode
@@ -143,7 +162,9 @@ spec:
     # and held to it by a unit test: change both or neither.
     - expression: >-
         request.userInfo.username == params.data.broker.trim() ||
-        (request.operation == 'UPDATE' && oldObject.spec == object.spec)
+        (request.operation == 'UPDATE' && oldObject.spec == object.spec &&
+        has(oldObject.metadata.labels) == has(object.metadata.labels) &&
+        (!has(object.metadata.labels) || oldObject.metadata.labels == object.metadata.labels))
       message: "an entry named mediatore-*, labelled app.kubernetes.io/managed-by=mediatore or under /banlieue/ is the broker's alone to declare, and this request is not from the broker's ServiceAccount as this policy spells it"
       reason: Forbidden
     - expression: "object.metadata.name.startsWith('mediatore-')"
@@ -197,8 +218,33 @@ spec:
     - expression: "has(object.spec.className) && object.spec.className != ''"
       message: "className is required (the controller manager ignores classless resources)"
       reason: Invalid
+    # ADR-0095 decision 6: once the parameter names a class, an entry of another one is
+    # refused, from the broker too (its spire.entries.class_name must be that class). An
+    # update that leaves the spec as it was declares nothing and is not held to it, so an
+    # entry stored before the key was set can still lose a finalizer.
+    - expression: >-
+        variables.pinnedClass == '' ||
+        (request.operation == 'UPDATE' && oldObject.spec == object.spec) ||
+        object.spec.?className.orValue('') == variables.pinnedClass
+      message: "className must be the class named by the key className of ConfigMap mediatore-agentsandbox-subject-policy"
+      messageExpression: >-
+        'className is ' + object.spec.?className.orValue('')
+        + ', and the key className of ConfigMap mediatore-agentsandbox-subject-policy'
+        + ' pins every broker entry to ' + variables.pinnedClass
+        + ': set the broker\'s spire.entries.class_name to it, or change the key (ADR-0095)'
+      reason: Forbidden
     - expression: "!has(object.spec.x509SVIDTTL) || duration(object.spec.x509SVIDTTL) <= duration('4h')"
       message: "x509SVIDTTL must be at most 4h"
+      reason: Forbidden
+    # ADR-0095 decision 4: a claim entry always carries its own bound (the broker
+    # sets it, crates/mediatore-spire/src/kube.rs), so the server default never
+    # decides how long a claim's SVID lives. A node entry's is the server's.
+    - expression: "!variables.isClaim || has(object.spec.x509SVIDTTL)"
+      message: "a claim entry must carry x509SVIDTTL"
+      reason: Forbidden
+    # mediatore never sets one; a JWT-SVID lives no longer than an X.509 one.
+    - expression: "!has(object.spec.jwtSVIDTTL) || duration(object.spec.jwtSVIDTTL) <= duration('4h')"
+      message: "jwtSVIDTTL must be at most 4h"
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
