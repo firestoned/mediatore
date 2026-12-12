@@ -135,7 +135,15 @@ impl Tripwires {
         (self.mode != TrapsMode::Off).then(|| TrapsPolicy {
             mode: self.mode,
             denied: self.denied,
-            catalogue: self.catalogue.as_ref().map(|c| c.slice(claim_uid, routes)),
+            // Past the served bundle's `notAfter` no slice is handed out: the guest keeps
+            // its built-in traps, armed as without a catalogue.
+            catalogue: self.catalogue.as_ref().and_then(|c| {
+                c.slice(claim_uid, routes)
+                    .inspect_err(|why| {
+                        tracing::warn!(claim_uid = %claim_uid, error = %why, "no slice of the deployment's trap catalogue handed out (tripwires.catalogue, ADR-0080)");
+                    })
+                    .ok()
+            }),
             quarantine: self.quarantine,
             // This broker takes `process` on a trip event (ADR-0081 decision 5).
             attribution: true,

@@ -102,7 +102,6 @@ fn state_in(
         logs: None,
         log_limiter: Limiter::per_second(2),
         log_wakes: mediatore_api::LogWakes::default(),
-        accept_plain_gateway_identity: false,
         scopes: std::collections::BTreeMap::new(),
         store: MemoryStore::shared(),
         spire: Arc::new(mediatore_spire::MemoryEntries::default()),
@@ -210,11 +209,9 @@ impl Harness {
             .expect("bind sandbox");
         let sandbox_url = format!("https://{}", sandbox.local_addr().expect("addr"));
         let broker = MemoryMaterial::new(ca.svid(&broker_id().to_string()));
-        let configs = TlsConfigs::spawn(
-            broker,
-            mediatore_api::sandbox_authorizer(st.naming.clone(), false),
-        )
-        .expect("tls configs");
+        let configs =
+            TlsConfigs::spawn(broker, mediatore_api::sandbox_authorizer(st.naming.clone()))
+                .expect("tls configs");
         tokio::spawn(mediatore_tls::serve(
             sandbox,
             configs,
@@ -1604,11 +1601,7 @@ async fn a_handshake_under_an_identity_of_no_admitted_shape_is_refused_and_count
     let url = format!("https://{}/healthz", sandbox.local_addr().expect("addr"));
     let configs = TlsConfigs::spawn(
         MemoryMaterial::new(ca.svid(&broker_id().to_string())),
-        mediatore_api::sandbox_authorizer_classified(
-            st.naming.clone(),
-            false,
-            st.tripwires.fold.clone(),
-        ),
+        mediatore_api::sandbox_authorizer_classified(st.naming.clone(), st.tripwires.fold.clone()),
     )
     .expect("tls configs");
     tokio::spawn(mediatore_tls::serve(

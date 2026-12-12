@@ -28,8 +28,9 @@ const NONCE_LEN: usize = 12;
 pub const KEY_LEN: usize = 32;
 
 /// The envelope format of ADR-0013: a session envelope bound to the bare binding UID. What
-/// an envelope stored with no marker is. Still read (ADR-0057 decision 10), never sealed
-/// again. Also what an envelope that is not a session's carries (a batch of output), whose
+/// an envelope stored with no marker is. A session envelope in it is neither sealed nor opened
+/// any more (ADR-0057 decision 10: read until every claim from before it ended, then
+/// removed). Also what an envelope that is not a session's carries (a batch of output), whose
 /// context does not depend on the marker.
 pub const FORMAT_BARE_UID: u8 = 1;
 /// The envelope format of ADR-0057 decision 9: a session envelope bound to a label, the
@@ -83,9 +84,10 @@ pub enum SealError {
     /// envelope and tries again later; nothing is revoked on it.
     #[error("sealer unavailable: {0}")]
     Unavailable(String),
-    /// A caller asked for a format 1 session envelope to be sealed. Nothing seals one again
-    /// (ADR-0057 decision 10): a broker bug, never a stored envelope's fault.
-    #[error("format 1 session envelopes are read, never sealed (ADR-0057 decision 10)")]
+    /// A format 1 session envelope: one asked to be sealed (a broker bug) or one stored and
+    /// asked to be opened (written before ADR-0057, whose claim has long ended). Neither is
+    /// done any more (ADR-0057 decision 10).
+    #[error("format 1 session envelopes are neither sealed nor opened (ADR-0057 decision 10)")]
     RetiredFormat,
 }
 
@@ -103,8 +105,9 @@ pub enum Slot<'a> {
 /// purpose never opens as another, whatever the claim and the key (ADR-0052 decision 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SealPurpose<'a> {
-    /// Session material as ADR-0013 sealed it (format 1): bound to the bare binding UID. For
-    /// opening what is already stored; a sealer refuses to seal under it.
+    /// Session material as ADR-0013 sealed it (format 1): bound to the bare binding UID. Its
+    /// context only: a sealer refuses to seal under it and [`Sealer::unseal_session`] to open
+    /// under it.
     SessionFormat1,
     /// Session material (ADR-0013, ADR-0035) since ADR-0057 (format 2): bound to a label, the
     /// binding UID and the slot.
@@ -193,30 +196,34 @@ pub trait Sealer: Send + Sync + 'static {
         self.seal_with(SealPurpose::Session(slot), binding, plaintext)
             .await
     }
-    /// Open session material stored for `binding` and `slot`, under the context its format
-    /// marker names: the bare UID for a format 1 envelope (which knew no slot), the slot's for
-    /// format 2. The marker is in clear and only chooses: an envelope relabelled either way
-    /// is opened under a context it was not sealed with, and does not open. A marker this
-    /// broker does not know is [`SealError::Rejected`].
+    /// Open session material stored for `binding` and `slot`: a format 2 envelope, under the
+    /// slot's context. A format 1 envelope (no marker, from before ADR-0057) is
+    /// [`SealError::RetiredFormat`] and a marker this broker does not know is
+    /// [`SealError::Rejected`], both before any key is used.
     async fn unseal_session(
         &self,
         slot: Slot<'_>,
         binding: Uuid,
         sealed: &Sealed,
     ) -> Result<Vec<u8>, SealError> {
-        let purpose = match sealed.format {
-            FORMAT_BARE_UID => SealPurpose::SessionFormat1,
-            FORMAT_SLOT => SealPurpose::Session(slot),
-            _ => return Err(SealError::Rejected),
-        };
-        self.unseal_with(purpose, binding, sealed).await
+        match sealed.format {
+            FORMAT_SLOT => {
+                self.unseal_with(SealPurpose::Session(slot), binding, sealed)
+                    .await
+            }
+            FORMAT_BARE_UID => Err(SealError::RetiredFormat),
+            _ => Err(SealError::Rejected),
+        }
     }
 }
 
-/// AES-256-GCM under one key held in memory.
+/// AES-256-GCM under one key held in memory, and, for opening only, the keys it replaced.
 pub struct LocalKeySealer {
     key: LessSafeKey,
     key_id: String,
+    /// Earlier keys by id ([`Self::with_previous`]): what they sealed still opens; nothing
+    /// new is sealed under them.
+    previous: Vec<(String, LessSafeKey)>,
     rng: SystemRandom,
 }
 
@@ -232,8 +239,48 @@ impl LocalKeySealer {
         Self {
             key: LessSafeKey::new(unbound),
             key_id,
+            previous: Vec::new(),
             rng: SystemRandom::new(),
         }
+    }
+
+    /// Also open what `previous` sealed (a rotation): each envelope names the id of the key
+    /// that sealed it, and is opened under that key. Everything new is sealed under this
+    /// sealer's own key, so an envelope moves to it the next time it is sealed again; the
+    /// previous keys are dropped once every envelope they sealed has ended.
+    ///
+    /// # Errors
+    /// [`SealError::Key`] when a previous key is this sealer's own or is listed twice.
+    pub fn with_previous(
+        mut self,
+        previous: impl IntoIterator<Item = Self>,
+    ) -> Result<Self, SealError> {
+        for p in previous {
+            if p.key_id == self.key_id || self.previous.iter().any(|(id, _)| *id == p.key_id) {
+                return Err(SealError::Key(format!(
+                    "key {} is listed twice among the current and previous keys",
+                    p.key_id
+                )));
+            }
+            self.previous.push((p.key_id, p.key));
+        }
+        Ok(self)
+    }
+
+    /// The ids of the previous keys, in the order given.
+    #[must_use]
+    pub fn previous_key_ids(&self) -> Vec<&str> {
+        self.previous.iter().map(|(id, _)| id.as_str()).collect()
+    }
+
+    /// The key that sealed an envelope naming `key_id`, if this sealer holds it.
+    fn opening_key(&self, key_id: &str) -> Option<&LessSafeKey> {
+        if key_id == self.key_id {
+            return Some(&self.key);
+        }
+        self.previous
+            .iter()
+            .find_map(|(id, k)| (id == key_id).then_some(k))
     }
 
     /// A sealer over the key in `path`: exactly 32 raw bytes, or 64 hex characters (with
@@ -310,17 +357,16 @@ impl Sealer for LocalKeySealer {
         claim_uid: Uuid,
         sealed: &Sealed,
     ) -> Result<Vec<u8>, SealError> {
-        if sealed.key_id != self.key_id {
-            return Err(SealError::UnknownKey(sealed.key_id.clone()));
-        }
+        let key = self
+            .opening_key(&sealed.key_id)
+            .ok_or_else(|| SealError::UnknownKey(sealed.key_id.clone()))?;
         let nonce: [u8; NONCE_LEN] = sealed
             .nonce
             .as_slice()
             .try_into()
             .map_err(|_| SealError::Rejected)?;
         let mut buf = sealed.ciphertext.clone();
-        let opened = self
-            .key
+        let opened = key
             .open_in_place(
                 Nonce::assume_unique_for_key(nonce),
                 Aad::from(purpose.context(claim_uid)),
@@ -542,7 +588,7 @@ impl Sealer for TransitSealer {
 #[cfg(any(test, feature = "test-support"))]
 impl LocalKeySealer {
     /// A session envelope as a broker before ADR-0057 stored it: the bare binding UID as
-    /// associated data, marked format 1. For the tests that prove such an envelope still
+    /// associated data, marked format 1. For the tests that prove such an envelope no longer
     /// opens; behind `test-support`, so no shipped binary can seal one.
     ///
     /// # Panics
@@ -737,27 +783,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_format_1_envelope_still_opens_under_the_bare_uid_and_a_relabelled_one_does_not() {
+    async fn a_format_1_envelope_no_longer_opens_and_a_relabelled_one_does_not_either() {
         let uid = Uuid::new_v4();
         let s = sealer(1);
-        // What a broker before ADR-0057 stored: no slot in the binding, no marker.
+        // What a broker before ADR-0057 stored: no slot in the binding, no marker. Its
+        // claim ended long ago; it opens for no slot (ADR-0057 decision 10).
         let old = s.seal_format_1(uid, b"refresh");
         assert_eq!(old.format, FORMAT_BARE_UID);
-        // It knew no slot, so it opens for whichever slot its Secret is read as.
-        assert_eq!(
-            s.unseal_session(Slot::Issuer, uid, &old).await.unwrap(),
-            b"refresh"
-        );
-        assert_eq!(
-            s.unseal_session(Slot::Delegation("github"), uid, &old)
-                .await
-                .unwrap(),
-            b"refresh"
-        );
-        assert!(matches!(
-            s.unseal_session(Slot::Issuer, Uuid::new_v4(), &old).await,
-            Err(SealError::Rejected)
-        ));
+        for slot in [Slot::Issuer, Slot::Delegation("github")] {
+            assert!(matches!(
+                s.unseal_session(slot, uid, &old).await,
+                Err(SealError::RetiredFormat)
+            ));
+        }
         // The marker proves nothing: a 1 marked 2, or a 2 marked 1, does not open.
         let mut old_marked_new = old.clone();
         old_marked_new.format = FORMAT_SLOT;
@@ -770,7 +808,7 @@ mod tests {
         new_marked_old.format = FORMAT_BARE_UID;
         assert!(matches!(
             s.unseal_session(Slot::Issuer, uid, &new_marked_old).await,
-            Err(SealError::Rejected)
+            Err(SealError::RetiredFormat)
         ));
         // A marker this broker does not know is refused before any key is used.
         let mut unknown = new.clone();
@@ -818,14 +856,15 @@ mod tests {
             s.unseal_with(SealPurpose::Logs, uid, &blob).await.unwrap(),
             b"output"
         );
-        // The same claim and key, every session context, whatever the marker says: refused.
+        // The same claim and key, every session context, whatever the marker says: refused
+        // (unmarked, as no session envelope any more; marked 2, by the context).
         for format in [FORMAT_BARE_UID, FORMAT_SLOT] {
             let mut marked = blob.clone();
             marked.format = format;
             for slot in [Slot::Issuer, Slot::Delegation(""), Slot::Delegation("logs")] {
                 assert!(matches!(
                     s.unseal_session(slot, uid, &marked).await,
-                    Err(SealError::Rejected)
+                    Err(SealError::Rejected | SealError::RetiredFormat)
                 ));
             }
         }
@@ -845,6 +884,62 @@ mod tests {
             s.unseal_with(SealPurpose::Logs, Uuid::new_v4(), &blob)
                 .await,
             Err(SealError::Rejected)
+        ));
+    }
+
+    #[tokio::test]
+    async fn after_a_rotation_what_the_previous_key_sealed_still_opens() {
+        let uid = Uuid::new_v4();
+        let old = sealer(1);
+        let sealed_before = old
+            .seal_session(Slot::Issuer, uid, b"refresh")
+            .await
+            .unwrap();
+        let old_id = old.key_id().to_owned();
+
+        let rotated = sealer(2).with_previous([sealer(1)]).unwrap();
+        assert_eq!(rotated.previous_key_ids(), [old_id.as_str()]);
+        assert_eq!(
+            rotated
+                .unseal_session(Slot::Issuer, uid, &sealed_before)
+                .await
+                .unwrap(),
+            b"refresh"
+        );
+        // Still bound to its claim and slot under the previous key.
+        assert!(matches!(
+            rotated
+                .unseal_session(Slot::Issuer, Uuid::new_v4(), &sealed_before)
+                .await,
+            Err(SealError::Rejected)
+        ));
+        // Everything new is sealed under the current key alone.
+        let sealed_after = rotated
+            .seal_session(Slot::Issuer, uid, b"refresh")
+            .await
+            .unwrap();
+        assert_eq!(sealed_after.key_id, rotated.key_id());
+        assert_ne!(sealed_after.key_id, old_id);
+        assert!(matches!(
+            sealer(1)
+                .unseal_session(Slot::Issuer, uid, &sealed_after)
+                .await,
+            Err(SealError::UnknownKey(_))
+        ));
+        // A key neither current nor previous is unknown, and a key listed twice refuses.
+        assert!(matches!(
+            sealer(2)
+                .unseal_session(Slot::Issuer, uid, &sealed_before)
+                .await,
+            Err(SealError::UnknownKey(_))
+        ));
+        assert!(matches!(
+            sealer(2).with_previous([sealer(2)]),
+            Err(SealError::Key(_))
+        ));
+        assert!(matches!(
+            sealer(2).with_previous([sealer(1), sealer(1)]),
+            Err(SealError::Key(_))
         ));
     }
 

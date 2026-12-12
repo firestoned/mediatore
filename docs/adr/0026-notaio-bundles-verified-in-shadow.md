@@ -265,6 +265,18 @@ What roadmap 09 fixed within the decisions above, so a reader of the code finds 
   or not its own): the verdict is about the spec and the bundle, not the claim. Without a
   `policy` section no condition is written.
 
+### Amended 2026-12-11: bounds before verification, and off the request workers
+
+`admit`, `admit_audience` and `admit_trap_catalogue` refuse an envelope with more than four
+signatures (`TooManySignatures`) or a payload above 512 KiB of base64 (`PayloadTooLarge`) before
+any signature is decoded or checked, so the cost of one delivery is bounded whatever a writer
+of the object puts in it (`an_envelope_with_more_than_four_signatures_is_refused_unchecked`,
+`crates/mediatore-policy/src/lib.rs`). notaio writes two signatures; four covers a rotation
+that signs under two pairs. The verification itself runs under `block_in_place` on the
+multi-threaded runtime, and the policy and audience reflectors run as tasks of their own
+instead of inside the join with the accept loops (`own_task`, `crates/mediatore/src/main.rs`),
+so verifying a delivery never holds up accepting a connection.
+
 ## Consequences
 
 - The operator learns, per sandbox and before anything is enforced, where the reviewed policy and

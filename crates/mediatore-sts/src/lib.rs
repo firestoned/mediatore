@@ -54,7 +54,16 @@ pub enum StsError {
         /// The issuer the subject logged in at.
         issuer: String,
     },
+    /// A previous key to publish is not a public signing key this STS can stand behind: no
+    /// JWKS, a key without a `kid` or with the current one, a `kid` twice, a symmetric key,
+    /// private members, or a key that does not parse.
+    #[error("previous key: {0}")]
+    PreviousKey(String),
 }
+
+/// JWK members that only a private or symmetric key carries (RFC 7518 section 6). A previous
+/// key carrying any of them is refused: it would be published.
+const PRIVATE_JWK_MEMBERS: &[&str] = &["d", "p", "q", "dp", "dq", "qi", "oth", "k"];
 
 /// The longest `issuers[].subject_prefix`, delimiter included.
 pub const SUBJECT_PREFIX_MAX_LEN: usize = 32;
@@ -479,6 +488,70 @@ impl Sts {
     #[must_use]
     pub fn jwks(&self) -> &serde_json::Value {
         &self.jwks
+    }
+
+    /// Publish, after the current key, the public keys of earlier signing keys, read from a
+    /// JWKS document (what `/.well-known/jwks.json` served before a rotation). Nothing is
+    /// signed with them: they are there so a token minted under the previous key verifies
+    /// until it expires, and so replicas that roll one at a time publish a set that covers
+    /// both keys. A key may be listed in `jwks` beside its successor; the current `kid` is
+    /// left out, since this STS publishes its own.
+    ///
+    /// # Errors
+    /// [`StsError::PreviousKey`] when the document is no JWKS, or a key in it has no `kid`,
+    /// repeats one, carries private members or is symmetric, or does not parse as a public
+    /// key.
+    pub fn with_previous_keys(mut self, jwks: &[u8]) -> Result<Self, StsError> {
+        let bad = |why: String| StsError::PreviousKey(why);
+        let doc: serde_json::Value =
+            serde_json::from_slice(jwks).map_err(|e| bad(format!("not JSON: {e}")))?;
+        let listed = doc
+            .get("keys")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| bad("not a JWKS: no `keys` array".into()))?;
+        let mut seen: Vec<String> = vec![self.kid.clone()];
+        let mut published = Vec::new();
+        for raw in listed {
+            let members = raw
+                .as_object()
+                .ok_or_else(|| bad("a key that is not a JSON object".into()))?;
+            if let Some(m) = PRIVATE_JWK_MEMBERS
+                .iter()
+                .find(|m| members.contains_key(**m))
+            {
+                return Err(bad(format!(
+                    "a key carries the private or symmetric member `{m}`: list public keys only"
+                )));
+            }
+            let jwk: jsonwebtoken::jwk::Jwk =
+                serde_json::from_value(raw.clone()).map_err(|e| bad(format!("not a JWK: {e}")))?;
+            let kid = jwk
+                .common
+                .key_id
+                .clone()
+                .ok_or_else(|| bad("a key without a kid".into()))?;
+            if kid == self.kid {
+                // The current key, as the document served before the rotation listed it.
+                continue;
+            }
+            if seen.contains(&kid) {
+                return Err(bad(format!("kid {kid} is listed twice")));
+            }
+            if matches!(
+                jwk.algorithm,
+                jsonwebtoken::jwk::AlgorithmParameters::OctetKey(_)
+            ) {
+                return Err(bad(format!("kid {kid} is a symmetric key")));
+            }
+            jsonwebtoken::DecodingKey::from_jwk(&jwk)
+                .map_err(|e| bad(format!("kid {kid}: {e}")))?;
+            seen.push(kid);
+            published.push(serde_json::to_value(&jwk).map_err(|e| bad(e.to_string()))?);
+        }
+        if let Some(keys) = self.jwks["keys"].as_array_mut() {
+            keys.extend(published);
+        }
+        Ok(self)
     }
 
     /// Mint a token that expires `req.ttl` after `now`. `now` is the caller's when it has
@@ -1248,5 +1321,109 @@ j10la8XR
             let (_, groups) = minted_sub_and_groups(&sts, &subject_at(DEX), &[]).unwrap();
             assert_eq!(groups, None, "no groups claim at all");
         }
+    }
+
+    /// A rotation: the new STS publishes the old key beside its own, so a token minted under
+    /// the old key verifies through the new JWKS until it expires.
+    #[test]
+    fn previous_keys_are_published_after_the_current_one_and_old_tokens_verify() {
+        let old = test_sts();
+        let subject = subject_at(DEX);
+        let minted = old
+            .mint(&MintRequest {
+                subject: &subject,
+                actor_spiffe_id: "spiffe://td/banlieue/claim/x",
+                claim_uid: Uuid::new_v4(),
+                audience: "grafana",
+                groups: vec![],
+                ttl: SignedDuration::from_mins(5),
+            })
+            .unwrap();
+        let served_before = serde_json::to_vec(old.jwks()).unwrap();
+        let new = Sts::new(
+            "https://mediatore.test",
+            "k2",
+            P384_KEY.as_bytes(),
+            SignedDuration::from_mins(15),
+        )
+        .unwrap()
+        .with_previous_keys(&served_before)
+        .unwrap();
+        let kids: Vec<&str> = new.jwks()["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k["kid"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kids,
+            ["k2", "k1"],
+            "the current key first, then the previous"
+        );
+
+        let jwks: jsonwebtoken::jwk::JwkSet = serde_json::from_value(new.jwks().clone()).unwrap();
+        let header = jsonwebtoken::decode_header(&minted.token).unwrap();
+        let jwk = jwks.find(header.kid.as_deref().unwrap()).unwrap();
+        let key = jsonwebtoken::DecodingKey::from_jwk(jwk).unwrap();
+        let mut validation = jsonwebtoken::Validation::new(header.alg);
+        validation.set_audience(&["grafana"]);
+        validation.set_issuer(&["https://mediatore.test"]);
+        jsonwebtoken::decode::<serde_json::Value>(&minted.token, &key, &validation)
+            .expect("a token of the previous key verifies through the new JWKS");
+
+        // The new STS still signs under its own key alone.
+        let (alg, _) = mint_and_verify_through_jwks(&new);
+        assert_eq!(alg, Algorithm::ES384);
+
+        // The document a replica of the new key serves lists both: re-reading it as the
+        // previous keys of the same STS adds nothing twice.
+        let again = Sts::new(
+            "https://mediatore.test",
+            "k2",
+            P384_KEY.as_bytes(),
+            SignedDuration::from_mins(15),
+        )
+        .unwrap()
+        .with_previous_keys(&serde_json::to_vec(new.jwks()).unwrap())
+        .unwrap();
+        assert_eq!(again.jwks(), new.jwks());
+    }
+
+    #[test]
+    fn a_previous_key_that_is_private_symmetric_unnamed_repeated_or_malformed_is_refused() {
+        let public = test_sts().jwks()["keys"][0].clone();
+        let new = || {
+            Sts::new(
+                "https://mediatore.test",
+                "k2",
+                P384_KEY.as_bytes(),
+                SignedDuration::from_mins(15),
+            )
+            .unwrap()
+        };
+        let refused = |doc: serde_json::Value| {
+            matches!(
+                new().with_previous_keys(&serde_json::to_vec(&doc).unwrap()),
+                Err(StsError::PreviousKey(_))
+            )
+        };
+        let mut private = public.clone();
+        private["d"] = "AAAA".into();
+        assert!(refused(serde_json::json!({ "keys": [private] })));
+        assert!(refused(
+            serde_json::json!({ "keys": [{ "kty": "oct", "kid": "s", "k": "AAAA" }] })
+        ));
+        let mut unnamed = public.clone();
+        unnamed.as_object_mut().unwrap().remove("kid");
+        assert!(refused(serde_json::json!({ "keys": [unnamed] })));
+        assert!(refused(serde_json::json!({ "keys": [public, public] })));
+        let mut broken = public.clone();
+        broken["x"] = "!!!".into();
+        assert!(refused(serde_json::json!({ "keys": [broken] })));
+        assert!(refused(serde_json::json!({ "not": "a jwks" })));
+        assert!(matches!(
+            new().with_previous_keys(b"{"),
+            Err(StsError::PreviousKey(_))
+        ));
     }
 }

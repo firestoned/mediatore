@@ -277,13 +277,20 @@ async fn a_delegation_opens_only_for_its_audience_and_never_as_the_issuers_sessi
             .await,
         Err(SealError::Rejected)
     ));
-    // The output's context stays apart from every slot (ADR-0052).
+    // The output's context stays apart from every slot (ADR-0052): an output batch carries
+    // no marker, which is no session envelope any more.
     let blob = s
         .seal_with(SealPurpose::Logs, uid, b"output")
         .await
         .unwrap();
     assert!(matches!(
         s.unseal_session(Slot::Issuer, uid, &blob).await,
+        Err(SealError::RetiredFormat)
+    ));
+    let mut marked = blob.clone();
+    marked.format = FORMAT_SLOT;
+    assert!(matches!(
+        s.unseal_session(Slot::Issuer, uid, &marked).await,
         Err(SealError::Rejected)
     ));
 }
@@ -323,17 +330,20 @@ async fn the_fake_derives_by_the_exact_format_2_context_bytes() {
 }
 
 #[tokio::test]
-async fn a_format_1_envelope_still_opens_under_the_bare_uid_and_a_relabelled_one_does_not() {
+async fn a_format_1_envelope_no_longer_opens_and_a_relabelled_one_does_not_either() {
     let dir = tempdir();
     let fake = FakeTransit::spawn(ROLE, "sa-jwt", KEY).await;
     let s = sealer(&fake, &dir).await;
     let uid = Uuid::new_v4();
-    // What a broker before ADR-0057 stored: the bare UID as the context, no marker.
+    // What a broker before ADR-0057 stored: the bare UID as the context, no marker. Refused
+    // before transit is asked (ADR-0057 decision 10).
     let old = encrypted_under(&fake, uid.as_bytes(), b"refresh", FORMAT_BARE_UID);
-    assert_eq!(
-        s.unseal_session(Slot::Issuer, uid, &old).await.unwrap(),
-        b"refresh"
-    );
+    let decrypts = fake.decrypts();
+    assert!(matches!(
+        s.unseal_session(Slot::Issuer, uid, &old).await,
+        Err(SealError::RetiredFormat)
+    ));
+    assert_eq!(fake.decrypts(), decrypts);
     let mut relabelled = old.clone();
     relabelled.format = FORMAT_SLOT;
     assert!(matches!(
@@ -345,7 +355,7 @@ async fn a_format_1_envelope_still_opens_under_the_bare_uid_and_a_relabelled_one
     downgraded.format = FORMAT_BARE_UID;
     assert!(matches!(
         s.unseal_session(Slot::Issuer, uid, &downgraded).await,
-        Err(SealError::Rejected)
+        Err(SealError::RetiredFormat)
     ));
     // Nothing seals format 1 again, and no call is spent finding that out.
     let encrypts = fake.encrypts();

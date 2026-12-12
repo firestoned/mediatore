@@ -102,6 +102,8 @@ struct Held {
     digest: [u8; 32],
     /// Under `bundle`: notaio's version and content digest of the bundle it came from.
     signed: Option<(u64, String)>,
+    /// Under `bundle`: the bundle's `notAfter`. Past it, the catalogue is not sliced.
+    not_after: Option<Timestamp>,
 }
 
 impl Held {
@@ -116,6 +118,7 @@ impl Held {
             catalogue,
             digest,
             signed: None,
+            not_after: None,
         })
     }
 
@@ -247,6 +250,7 @@ impl BundleSource {
             .map_err(|e| named(format!("not a trap catalogue this broker reads: {e}")))?;
         let mut held = Held::new(catalogue).map_err(named)?;
         held.signed = Some((payload.meta.version, payload.content_digest));
+        held.not_after = Some(payload.meta.not_after);
         Ok(held)
     }
 }
@@ -457,10 +461,32 @@ impl DeploymentCatalogue {
         }
     }
 
-    /// The slice handed to `claim_uid`, whose guest is handed `routes` (decision 4).
-    #[must_use]
-    pub fn slice(&self, claim_uid: Uuid, routes: &[Route]) -> TrapCatalogue {
+    /// The slice handed to `claim_uid`, whose guest is handed `routes` (decision 4), now.
+    ///
+    /// # Errors
+    /// As [`slice_at`](Self::slice_at).
+    pub fn slice(&self, claim_uid: Uuid, routes: &[Route]) -> Result<TrapCatalogue, String> {
+        self.slice_at(claim_uid, routes, Timestamp::now())
+    }
+
+    /// [`slice`](Self::slice) at `now`.
+    ///
+    /// # Errors
+    /// The catalogue served came from a bundle whose `notAfter` is at or before `now` (no
+    /// newer one could be read since): a catalogue past its signed lifetime is not handed out,
+    /// as a policy or audience bundle past it is not used.
+    pub fn slice_at(
+        &self,
+        claim_uid: Uuid,
+        routes: &[Route],
+        now: Timestamp,
+    ) -> Result<TrapCatalogue, String> {
         let held = self.current();
+        if let Some(not_after) = held.not_after.filter(|t| *t <= now) {
+            return Err(format!(
+                "the trap catalogue served expired at {not_after} and no newer one was read"
+            ));
+        }
         let c = &held.catalogue;
         // The seed: HMAC(slice key, digest || claim UID). Each entry's rank is an HMAC under
         // the seed, so the choice depends on the key, the version and the claim alone.
@@ -478,7 +504,7 @@ impl DeploymentCatalogue {
             .flat_map(|r| std::iter::once(r.endpoint.port).chain(r.inject_port))
             .collect();
 
-        TrapCatalogue {
+        Ok(TrapCatalogue {
             ports: choose(&seed, b'p', &c.ports, upper(PORT_COUNT.max), |p| {
                 !ports.contains(p)
             }),
@@ -500,7 +526,7 @@ impl DeploymentCatalogue {
                 |v| !routes.iter().any(|r| serves(v.generator, r)),
             ),
             counts: c.counts,
-        }
+        })
     }
 }
 
@@ -692,7 +718,7 @@ mod tests {
         assert_eq!(slice_len(41, 10), 11, "the quarter is rounded up");
 
         let cat = DeploymentCatalogue::from_catalogue(long(64), key(1)).unwrap();
-        let s = cat.slice(Uuid::from_u128(7), &[]);
+        let s = cat.slice(Uuid::from_u128(7), &[]).unwrap();
         assert_eq!(s.ports.len(), 16);
         assert_eq!(s.host_stems.len(), 16);
         assert_eq!(s.host_suffixes.len(), 8);
@@ -706,9 +732,13 @@ mod tests {
         s.validate().unwrap();
 
         let short = DeploymentCatalogue::from_catalogue(long(6), key(1)).unwrap();
-        assert_eq!(short.slice(Uuid::from_u128(7), &[]), long(6), "whole");
+        assert_eq!(
+            short.slice(Uuid::from_u128(7), &[]).unwrap(),
+            long(6),
+            "whole"
+        );
         let mid = DeploymentCatalogue::from_catalogue(long(30), key(1)).unwrap();
-        let s = mid.slice(Uuid::from_u128(7), &[]);
+        let s = mid.slice(Uuid::from_u128(7), &[]).unwrap();
         assert_eq!(
             (s.ports.len(), s.host_stems.len(), s.variables.len()),
             (10, 8, 12)
@@ -722,19 +752,19 @@ mod tests {
         // Two replicas: the same key and catalogue, loaded apart.
         let a = DeploymentCatalogue::from_catalogue(long(64), key(9)).unwrap();
         let b = DeploymentCatalogue::from_catalogue(long(64), key(9)).unwrap();
-        let first = a.slice(uid, &routes);
+        let first = a.slice(uid, &routes).unwrap();
         for _ in 0..50 {
-            assert_eq!(a.slice(uid, &routes), first);
+            assert_eq!(a.slice(uid, &routes).unwrap(), first);
         }
-        assert_eq!(b.slice(uid, &routes), first);
+        assert_eq!(b.slice(uid, &routes).unwrap(), first);
         // Another key chooses another slice; so does another version of the catalogue.
         let other_key = DeploymentCatalogue::from_catalogue(long(64), key(10)).unwrap();
-        assert_ne!(other_key.slice(uid, &routes), first);
+        assert_ne!(other_key.slice(uid, &routes).unwrap(), first);
         let mut v2 = long(64);
         v2.ports.pop();
         let other_version = DeploymentCatalogue::from_catalogue(v2, key(9)).unwrap();
         assert_ne!(
-            other_version.slice(uid, &routes).host_stems,
+            other_version.slice(uid, &routes).unwrap().host_stems,
             first.host_stems
         );
     }
@@ -743,7 +773,7 @@ mod tests {
     fn two_claims_get_different_slices_of_a_long_catalogue() {
         let cat = DeploymentCatalogue::from_catalogue(long(64), key(3)).unwrap();
         let slices: Vec<TrapCatalogue> = (0..20u128)
-            .map(|n| cat.slice(Uuid::from_u128(n), &[]))
+            .map(|n| cat.slice(Uuid::from_u128(n), &[]).unwrap())
             .collect();
         for (i, a) in slices.iter().enumerate() {
             for b in &slices[i + 1..] {
@@ -756,7 +786,7 @@ mod tests {
         // stuck on a few entries.
         let mut seen = std::collections::BTreeSet::new();
         for n in 0..200u128 {
-            seen.extend(cat.slice(Uuid::from_u128(n), &[]).ports);
+            seen.extend(cat.slice(Uuid::from_u128(n), &[]).unwrap().ports);
         }
         assert_eq!(seen.len(), 64);
     }
@@ -784,7 +814,7 @@ mod tests {
         let routes = [route("git.home.example", 8443), injected, model];
         let cat = DeploymentCatalogue::from_catalogue(c, key(5)).unwrap();
         for n in 0..300u128 {
-            let s = cat.slice(Uuid::from_u128(n), &routes);
+            let s = cat.slice(Uuid::from_u128(n), &routes).unwrap();
             assert!(
                 !s.ports.contains(&8443) && !s.ports.contains(&3133) && !s.ports.contains(&443)
             );
@@ -803,7 +833,7 @@ mod tests {
         }
         // With no routes, the same entries are eligible.
         let free: std::collections::BTreeSet<u16> = (0..300u128)
-            .flat_map(|n| cat.slice(Uuid::from_u128(n), &[]).ports)
+            .flat_map(|n| cat.slice(Uuid::from_u128(n), &[]).unwrap().ports)
             .collect();
         assert!(free.contains(&8443) && free.contains(&3133));
     }
@@ -825,8 +855,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            raw.slice(Uuid::from_u128(1), &[]),
-            from_hex.slice(Uuid::from_u128(1), &[])
+            raw.slice(Uuid::from_u128(1), &[]).unwrap(),
+            from_hex.slice(Uuid::from_u128(1), &[]).unwrap()
         );
         assert_eq!(format!("{:?}", key(1)), "SliceKey([redacted])");
     }
@@ -883,7 +913,7 @@ mod tests {
             Reloaded::New(s) => assert_eq!(s.ports, 40),
             other => panic!("new, not {other:?}"),
         }
-        assert_eq!(cat.slice(Uuid::from_u128(1), &[]).ports.len(), 10);
+        assert_eq!(cat.slice(Uuid::from_u128(1), &[]).unwrap().ports.len(), 10);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -958,6 +988,7 @@ mod tests {
                 id: "notaio:v1".into(),
                 algorithm: mediatore_policy::SignatureAlgorithm::Ed25519,
                 public_key: base64::engine::general_purpose::STANDARD.encode(public),
+                pair: None,
             }])
             .unwrap()
             .into();
@@ -1059,7 +1090,10 @@ mod tests {
                 .unwrap();
             assert_eq!(cat.source_name(), "bundle");
             assert_eq!(cat.summary().version, Some(2));
-            assert_eq!(cat.slice(Uuid::from_u128(1), &[]).ports, vec![47311]);
+            assert_eq!(
+                cat.slice_at(Uuid::from_u128(1), &[], now()).unwrap().ports,
+                vec![47311]
+            );
             *slot.lock().unwrap() = Some(envelope(1, now(), &[47311, 47312], 7));
             let err = DeploymentCatalogue::from_bundle(source(&slot, &store), key(1), now())
                 .await
@@ -1110,6 +1144,36 @@ mod tests {
                 Reloaded::New(s) => assert_eq!((s.version, s.ports), (Some(3), 2)),
                 other => panic!("new, not {other:?}"),
             }
+        }
+
+        /// A catalogue whose bundle passed its `notAfter`, with no newer one read since, is
+        /// not sliced: a refused re-read keeps it held, but nothing is handed out from it.
+        #[tokio::test]
+        async fn a_catalogue_past_its_not_after_yields_no_slice() {
+            let store = Arc::new(MemoryStore::default());
+            let slot = Arc::new(Mutex::new(Some(envelope(2, now(), &[47311], 7))));
+            let cat = DeploymentCatalogue::from_bundle(source(&slot, &store), key(1), now())
+                .await
+                .unwrap();
+            // `envelope` signs for 15 minutes.
+            let inside = now() + jiff::SignedDuration::from_mins(14);
+            let past = now() + jiff::SignedDuration::from_mins(15);
+            assert_eq!(
+                cat.slice_at(Uuid::from_u128(1), &[], inside).unwrap().ports,
+                vec![47311]
+            );
+            // notaio is gone: the re-read is refused and the last good version kept.
+            *slot.lock().unwrap() = None;
+            assert!(matches!(cat.reload_bundle(past).await, Reloaded::Kept(_)));
+            let err = cat.slice_at(Uuid::from_u128(1), &[], past).unwrap_err();
+            assert!(err.contains("expired"), "{err}");
+            assert!(!err.contains("47311") && !err.contains("ACME"), "{err}");
+
+            // A newer bundle read again is sliced again.
+            let later = now() + jiff::SignedDuration::from_mins(16);
+            *slot.lock().unwrap() = Some(envelope(3, later, &[47311, 47312], 7));
+            assert!(matches!(cat.reload_bundle(later).await, Reloaded::New(_)));
+            assert!(cat.slice_at(Uuid::from_u128(1), &[], later).is_ok());
         }
     }
 }

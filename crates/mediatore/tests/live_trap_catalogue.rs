@@ -198,6 +198,7 @@ fn source(client: &Client, name: &str) -> BundleSource {
             id: KEY_ID.into(),
             algorithm: mediatore_policy::SignatureAlgorithm::Ed25519,
             public_key: base64::engine::general_purpose::STANDARD.encode(public),
+            pair: None,
         }])
         .unwrap()
         .into(),
@@ -234,7 +235,10 @@ async fn the_broker_reads_and_verifies_the_catalogue_secret_through_its_one_name
         (s.version, s.ports, s.host_stems, s.variables),
         (Some(1), 1, 1, 1)
     );
-    assert_eq!(cat.slice(uuid::Uuid::from_u128(1), &[]).ports, vec![47311]);
+    assert_eq!(
+        cat.slice(uuid::Uuid::from_u128(1), &[]).unwrap().ports,
+        vec![47311]
+    );
 
     // A new version is read again through the same Role.
     put_secret(&admin, SECRET, catalogue_envelope(2, &[47311, 47312])).await;

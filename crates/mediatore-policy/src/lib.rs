@@ -37,6 +37,16 @@ pub use sandboxpolicy_types as types;
 /// How many times [`admit`] reads and decides again after losing a race for the floor.
 const ATTEMPTS: usize = 3;
 
+/// The most signatures an envelope may carry. notaio's hybrid is two; a key rotation that signs
+/// under the old and the new pair at once is four. An envelope with more is refused before any
+/// signature is checked, so the cost of one delivery is bounded whatever the object holds.
+pub const MAX_SIGNATURES: usize = 4;
+
+/// The largest payload an envelope may carry, as its base64 text. A bundle object is at most
+/// about 1 MiB; a payload of half that is far above any bundle notaio writes, and one above it
+/// is refused before any signature is checked.
+pub const MAX_PAYLOAD_BYTES: usize = 512 * 1024;
+
 /// One key notaio signs bundles with, as configured under `policy.trusted_keys`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct TrustedKey {
@@ -50,6 +60,14 @@ pub struct TrustedKey {
     /// The public key, standard base64: 32 bytes for Ed25519, the 1952-byte FIPS 204 encoding
     /// for ML-DSA-65.
     pub public_key: String,
+    /// The hybrid pair this key belongs to, a name the operator chooses (`2026-12`). Optional;
+    /// when any key names a pair, every key must, each pair holds at most one key of each
+    /// algorithm, and under `signatures: hybrid` both halves of a bundle must verify under the
+    /// keys of one pair. Without it, any trusted Ed25519 key and any trusted ML-DSA-65 key
+    /// complete a hybrid, as before; during a rotation that lists a retired key beside the
+    /// current pair, naming the pairs keeps the retired key from completing the current one.
+    #[serde(default)]
+    pub pair: Option<String>,
 }
 
 /// A configured key the broker refuses to start with (ADR-0026 decision 2).
@@ -74,6 +92,20 @@ pub enum KeyError {
     /// so the start is (ADR-0085 decision 2).
     #[error("signatures: hybrid needs a trusted key of each algorithm, and none is {0}")]
     HybridWithout(String),
+    /// Some keys name a pair and this one does not: which pair it completes would be a guess.
+    #[error(
+        "trusted key {0} names no pair, and other trusted keys do: name a pair on every key or on none"
+    )]
+    Unpaired(String),
+    /// A pair with two keys of one algorithm, or (under `signatures: hybrid`) without a key of
+    /// one of them: it could never be the one pair both halves verify under.
+    #[error("trusted key pair {pair}: {reason}")]
+    Pair {
+        /// The pair's name.
+        pair: String,
+        /// What is wrong with it.
+        reason: String,
+    },
 }
 
 /// The configured keys, ready for verification. Every key is checked against its configured
@@ -115,6 +147,10 @@ pub struct Trust {
     /// ML-DSA-65 signature, each from a trusted key, so stripping or forging either half
     /// refuses the bundle.
     pub signatures: SignatureRequirement,
+    /// The keys of each named pair ([`TrustedKey::pair`]), empty when no key names one. Under
+    /// `Hybrid`, a bundle verified by [`keys`](Self::keys) is admitted only if it also verifies
+    /// under the keys of one pair alone.
+    pub pairs: Vec<TrustedKeys>,
 }
 
 /// Keys alone are trusted under `Any`, what the broker did before ADR-0085. Not the default of
@@ -124,6 +160,7 @@ impl From<TrustedKeys> for Trust {
         Self {
             keys,
             signatures: SignatureRequirement::Any,
+            pairs: Vec::new(),
         }
     }
 }
@@ -131,8 +168,9 @@ impl From<TrustedKeys> for Trust {
 /// [`trusted_keys`] under `signatures` (ADR-0085 decision 2).
 ///
 /// # Errors
-/// As [`trusted_keys`], and [`KeyError::HybridWithout`] for `Hybrid` with no trusted key of one
-/// of the two algorithms.
+/// As [`trusted_keys`], [`KeyError::HybridWithout`] for `Hybrid` with no trusted key of one
+/// of the two algorithms, and [`KeyError::Unpaired`] or [`KeyError::Pair`] for pairs that are
+/// named on some keys only, or that could not hold one hybrid.
 pub fn trust(
     configured: &[TrustedKey],
     signatures: SignatureRequirement,
@@ -145,7 +183,54 @@ pub fn trust(
             }
         }
     }
-    Ok(Trust { keys, signatures })
+    let pairs = pairs(configured, signatures)?;
+    Ok(Trust {
+        keys,
+        signatures,
+        pairs,
+    })
+}
+
+/// The keys of each named pair, checked: a pair on every key or on none, at most one key of
+/// each algorithm in a pair, and both algorithms in each pair under `Hybrid`.
+fn pairs(
+    configured: &[TrustedKey],
+    signatures: SignatureRequirement,
+) -> Result<Vec<TrustedKeys>, KeyError> {
+    if configured.iter().all(|k| k.pair.is_none()) {
+        return Ok(Vec::new());
+    }
+    let mut named: std::collections::BTreeMap<&str, Vec<&TrustedKey>> =
+        std::collections::BTreeMap::new();
+    for k in configured {
+        let pair = k
+            .pair
+            .as_deref()
+            .ok_or_else(|| KeyError::Unpaired(k.id.clone()))?;
+        named.entry(pair).or_default().push(k);
+    }
+    let mut out = Vec::with_capacity(named.len());
+    for (pair, members) in named {
+        let problem = |reason: String| KeyError::Pair {
+            pair: pair.to_string(),
+            reason,
+        };
+        for algorithm in SignatureAlgorithm::HYBRID {
+            let n = members.iter().filter(|k| k.algorithm == algorithm).count();
+            if n > 1 {
+                return Err(problem(format!("{n} keys are {}", algorithm.as_str())));
+            }
+            if n == 0 && signatures == SignatureRequirement::Hybrid {
+                return Err(problem(format!(
+                    "no key is {}, and signatures: hybrid needs one of each",
+                    algorithm.as_str()
+                )));
+            }
+        }
+        let owned: Vec<TrustedKey> = members.into_iter().cloned().collect();
+        out.push(trusted_keys(&owned)?);
+    }
+    Ok(out)
 }
 
 /// The verifier's options at `now` under `trust`'s requirement.
@@ -153,6 +238,54 @@ fn options(trust: &Trust, now: Timestamp) -> VerifyOptions {
     let mut opts = VerifyOptions::at(now);
     opts.signatures = trust.signatures;
     opts
+}
+
+/// Refuse an envelope with more than [`MAX_SIGNATURES`] signatures or a payload above
+/// [`MAX_PAYLOAD_BYTES`], before any signature is decoded or checked.
+fn bounded(envelope: &Envelope) -> Result<(), Refusal> {
+    if envelope.signatures.len() > MAX_SIGNATURES {
+        return Err(Refusal::TooManySignatures(envelope.signatures.len()));
+    }
+    if envelope.payload.len() > MAX_PAYLOAD_BYTES {
+        return Err(Refusal::PayloadTooLarge(envelope.payload.len()));
+    }
+    Ok(())
+}
+
+/// Run `verify` (one of notaio's verifiers) on `envelope` under `trust`: bounded first, then
+/// under every trusted key, then, under `Hybrid` with named pairs, under the keys of one pair.
+/// The checks run where they leave the runtime's worker to its other tasks ([`off_the_worker`]).
+fn verified<T>(
+    envelope: &Envelope,
+    trust: &Trust,
+    now: Timestamp,
+    verify: impl Fn(&Envelope, &TrustedKeys, &VerifyOptions) -> Result<T, BundleError>,
+) -> Result<T, Refusal> {
+    bounded(envelope)?;
+    let opts = options(trust, now);
+    off_the_worker(|| {
+        let whole = verify(envelope, &trust.keys, &opts).map_err(Refusal::Bundle)?;
+        if trust.signatures.is_any() || trust.pairs.is_empty() {
+            return Ok(whole);
+        }
+        trust
+            .pairs
+            .iter()
+            .find_map(|pair| verify(envelope, pair, &opts).ok())
+            .ok_or(Refusal::Unpaired)
+    })
+}
+
+/// Run `f` so that the other tasks of the worker it is called on move to another worker
+/// meanwhile (`block_in_place`), on a multi-threaded runtime; inline anywhere else (a test's
+/// current-thread runtime, no runtime).
+fn off_the_worker<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
 }
 
 /// Why a bundle was not admitted. Nothing about it was used, and the floor did not move.
@@ -176,6 +309,15 @@ pub enum Refusal {
     /// Other replicas kept moving the floor; the next delivery of the bundle tries again.
     #[error("the floor of {0} kept moving")]
     Contended(String),
+    /// More signatures than [`MAX_SIGNATURES`]: refused before any was checked.
+    #[error("the envelope carries {0} signatures, more than {MAX_SIGNATURES}")]
+    TooManySignatures(usize),
+    /// A payload above [`MAX_PAYLOAD_BYTES`]: refused before any signature was checked.
+    #[error("the envelope's payload is {0} bytes, more than {MAX_PAYLOAD_BYTES}")]
+    PayloadTooLarge(usize),
+    /// A complete hybrid, but not under the keys of any one configured pair.
+    #[error("the two halves of the hybrid are not signed by one configured key pair")]
+    Unpaired,
 }
 
 impl Refusal {
@@ -187,6 +329,9 @@ impl Refusal {
             Self::Misplaced { .. } => "Misplaced",
             Self::Store(_) => "Store",
             Self::Contended(_) => "Contended",
+            Self::TooManySignatures(_) => "TooManySignatures",
+            Self::PayloadTooLarge(_) => "PayloadTooLarge",
+            Self::Unpaired => "Unpaired",
         }
     }
 }
@@ -246,8 +391,7 @@ pub async fn admit(
     trust: &Trust,
     now: Timestamp,
 ) -> Result<BundlePayload, Refusal> {
-    let payload =
-        verify_bundle(envelope, &trust.keys, &options(trust, now)).map_err(Refusal::Bundle)?;
+    let payload = verified(envelope, trust, now, verify_bundle)?;
     let policy = &payload.content.policy;
     placed(&policy.namespace, &policy.name, namespace)?;
     check_policy(
@@ -277,8 +421,7 @@ pub async fn admit_audience(
     trust: &Trust,
     now: Timestamp,
 ) -> Result<AudienceBundlePayload, Refusal> {
-    let payload = verify_audience_bundle(envelope, &trust.keys, &options(trust, now))
-        .map_err(Refusal::Bundle)?;
+    let payload = verified(envelope, trust, now, verify_audience_bundle)?;
     let audience = &payload.content.audience;
     placed(&audience.namespace, &audience.name, namespace)?;
     check_audience(
@@ -313,8 +456,7 @@ pub async fn admit_trap_catalogue(
     trust: &Trust,
     now: Timestamp,
 ) -> Result<TrapCatalogueBundlePayload, Refusal> {
-    let payload = verify_trap_catalogue_bundle(envelope, &trust.keys, &options(trust, now))
-        .map_err(Refusal::Bundle)?;
+    let payload = verified(envelope, trust, now, verify_trap_catalogue_bundle)?;
     let catalogue = &payload.content.catalogue;
     placed(&catalogue.namespace, &catalogue.name, namespace)?;
     check_trap_catalogue(
@@ -394,6 +536,7 @@ mod tests {
                 id: k.key_id.clone(),
                 algorithm: k.algorithm,
                 public_key: k.public_key.clone(),
+                pair: None,
             })
             .collect()
     }
@@ -504,6 +647,7 @@ mod tests {
                 id: "notaio:v1".into(),
                 algorithm: SignatureAlgorithm::Ed25519,
                 public_key: STANDARD.encode(signer(7).verifying_key_bytes()),
+                pair: None,
             }])
             .unwrap()
             .into()
@@ -610,6 +754,7 @@ mod tests {
             let hybrid = Trust {
                 keys: keys().keys,
                 signatures: SignatureRequirement::Hybrid,
+                pairs: Vec::new(),
             };
             let err =
                 admit_trap_catalogue(&store, &signed(1, now(), 7), NS, SECRET, &hybrid, now())
@@ -891,6 +1036,7 @@ mod tests {
                 id: k.key_id.clone(),
                 algorithm: k.algorithm,
                 public_key: k.public_key.clone(),
+                pair: None,
             })
             .collect();
         // Signed hybrid since notaio v0.13.0, its verdicts under a consumer's defaults.
@@ -1123,6 +1269,7 @@ mod tests {
             id: id.into(),
             algorithm: SignatureAlgorithm::Ed25519,
             public_key: public_key.into(),
+            pair: None,
         }
     }
 
@@ -1174,6 +1321,7 @@ mod tests {
                     id: k.key_id.clone(),
                     algorithm: k.algorithm,
                     public_key: k.public_key.clone(),
+                    pair: None,
                 }
             })
             .collect()
@@ -1386,6 +1534,283 @@ mod tests {
                 r#"{{"id":"x","algorithm":"{bad}","public_key":"AAAA"}}"#
             ));
             assert!(r.is_err(), "{bad:?} was read as an algorithm");
+        }
+    }
+
+    /// The bounds on an envelope, and hybrid halves bound to one configured pair.
+    mod bounds_and_pairs {
+        use super::super::*;
+        use mediatore_store::MemoryStore;
+        use sandboxpolicy_bundle::{
+            BundleMeta, Ed25519Signer, MlDsa65Signer, PolicyRef, ProfileRef, Signer, Subjects,
+            sign_bundle_with,
+        };
+
+        const NS: &str = "team-a";
+        const NAME: &str = "agents";
+        const CM: &str = "agents-bundle";
+
+        fn now() -> Timestamp {
+            "2026-12-10T12:00:00Z".parse().unwrap()
+        }
+
+        fn ed(id: &str, seed: u8) -> Ed25519Signer {
+            Ed25519Signer::from_seed(id, [seed; 32])
+        }
+
+        fn pq(id: &str, seed: u8) -> MlDsa65Signer {
+            MlDsa65Signer::from_seed(id, [seed; 32])
+        }
+
+        fn key_ed(id: &str, seed: u8, pair: Option<&str>) -> TrustedKey {
+            TrustedKey {
+                id: id.into(),
+                algorithm: SignatureAlgorithm::Ed25519,
+                public_key: STANDARD.encode(ed(id, seed).verifying_key_bytes()),
+                pair: pair.map(Into::into),
+            }
+        }
+
+        fn key_pq(id: &str, seed: u8, pair: Option<&str>) -> TrustedKey {
+            TrustedKey {
+                id: id.into(),
+                algorithm: SignatureAlgorithm::MlDsa65,
+                public_key: STANDARD.encode(pq(id, seed).verifying_key_bytes()),
+                pair: pair.map(Into::into),
+            }
+        }
+
+        fn hybrid() -> Trust {
+            trust(
+                &[key_ed("ed:v1", 1, None), key_pq("pq:v1", 2, None)],
+                SignatureRequirement::Hybrid,
+            )
+            .unwrap()
+        }
+
+        fn payload(version: u64) -> BundlePayload {
+            BundlePayload::new(
+                BundleMeta {
+                    version,
+                    issued_at: now(),
+                    not_after: now() + jiff::SignedDuration::from_hours(1),
+                },
+                BundleContent {
+                    policy: PolicyRef {
+                        namespace: NS.into(),
+                        name: NAME.into(),
+                        uid: "uid-1".into(),
+                    },
+                    profile: ProfileRef {
+                        name: "hardened".into(),
+                        digest: "sha256:abc".into(),
+                    },
+                    knobs: std::collections::BTreeMap::new(),
+                    audiences: vec![],
+                    egress: vec![],
+                    tools: vec![],
+                    lease: types::Lease {
+                        max_duration_seconds: 600,
+                        max_concurrent: 1,
+                    },
+                    budgets: types::Budgets {
+                        max_tool_calls: 1,
+                        max_wall_clock_seconds: 1,
+                        max_egress_bytes: 1,
+                    },
+                    subjects: Subjects { groups: vec![] },
+                    includes: vec![],
+                    resources: None,
+                    sources: None,
+                },
+            )
+            .unwrap()
+        }
+
+        fn signed(p: &BundlePayload, signers: &[&dyn Signer]) -> Envelope {
+            sign_bundle_with(p, signers).unwrap()
+        }
+
+        fn both(p: &BundlePayload) -> Envelope {
+            signed(p, &[&ed("ed:v1", 1), &pq("pq:v1", 2)])
+        }
+
+        async fn floor(store: &MemoryStore) -> Option<PolicyFloor> {
+            store.get_policy_floor(NS, NAME).await.unwrap()
+        }
+
+        /// A valid hybrid followed by three more signatures under a trusted key id is refused
+        /// for its count, before any signature is checked: the valid pair would otherwise
+        /// admit it.
+        #[tokio::test]
+        async fn an_envelope_with_more_than_four_signatures_is_refused_unchecked() {
+            let store = MemoryStore::default();
+            let mut env = both(&payload(1));
+            let extra = env.signatures[0].clone();
+            env.signatures
+                .extend(std::iter::repeat_n(extra, MAX_SIGNATURES - 1));
+            assert_eq!(env.signatures.len(), MAX_SIGNATURES + 1);
+            let err = admit(&store, &env, NS, CM, &hybrid(), now())
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "TooManySignatures", "{err}");
+            assert_eq!(floor(&store).await, None);
+
+            // At the bound, the same envelope verifies as before.
+            env.signatures.truncate(MAX_SIGNATURES);
+            admit(&store, &env, NS, CM, &hybrid(), now())
+                .await
+                .expect("four signatures, a valid hybrid among them");
+        }
+
+        /// A payload above the bound is refused before any signature is checked, whatever
+        /// its signatures.
+        #[tokio::test]
+        async fn a_payload_above_the_bound_is_refused_unchecked() {
+            let store = MemoryStore::default();
+            let mut env = both(&payload(1));
+            env.payload = "A".repeat(MAX_PAYLOAD_BYTES + 4);
+            let err = admit(&store, &env, NS, CM, &hybrid(), now())
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "PayloadTooLarge", "{err}");
+            assert_eq!(floor(&store).await, None);
+            // The same bounds hold for an audience bundle and the trap catalogue.
+            let err = admit_audience(&store, &env, NS, "x-audience", &hybrid(), now())
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "PayloadTooLarge", "{err}");
+            let err = admit_trap_catalogue(&store, &env, NS, "x-traps", &hybrid(), now())
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "PayloadTooLarge", "{err}");
+        }
+
+        /// The verification leaves its worker on a multi-threaded runtime, as the broker runs.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_bundle_is_admitted_on_a_multi_threaded_runtime() {
+            let store = MemoryStore::default();
+            let got = admit(&store, &both(&payload(1)), NS, CM, &hybrid(), now())
+                .await
+                .unwrap();
+            assert_eq!(got.meta.version, 1);
+        }
+
+        /// A rotation: the retired Ed25519 key is still listed beside the current pair.
+        fn rotation(named: bool) -> Trust {
+            let (old, new) = if named {
+                (Some("2026-11"), Some("2026-12"))
+            } else {
+                (None, None)
+            };
+            trust(
+                &[
+                    key_ed("ed:v1", 1, old),
+                    key_pq("pq:v1", 2, old),
+                    key_ed("ed:v2", 3, new),
+                    key_pq("pq:v2", 4, new),
+                ],
+                SignatureRequirement::Hybrid,
+            )
+            .unwrap()
+        }
+
+        #[tokio::test]
+        async fn hybrid_halves_from_two_pairs_are_refused_when_pairs_are_named() {
+            let mixed = signed(&payload(1), &[&ed("ed:v1", 1), &pq("pq:v2", 4)]);
+
+            // Without pairs, any trusted key of each algorithm completes the hybrid.
+            let store = MemoryStore::default();
+            admit(&store, &mixed, NS, CM, &rotation(false), now())
+                .await
+                .expect("unpaired keys: one of each algorithm is enough");
+
+            let store = MemoryStore::default();
+            let err = admit(&store, &mixed, NS, CM, &rotation(true), now())
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "Unpaired", "{err}");
+            assert_eq!(floor(&store).await, None);
+
+            // Each pair on its own, and both pairs at once (the rotation), are admitted.
+            for (n, env) in [
+                signed(&payload(1), &[&ed("ed:v1", 1), &pq("pq:v1", 2)]),
+                signed(&payload(2), &[&ed("ed:v2", 3), &pq("pq:v2", 4)]),
+                signed(
+                    &payload(3),
+                    &[
+                        &ed("ed:v1", 1),
+                        &pq("pq:v1", 2),
+                        &ed("ed:v2", 3),
+                        &pq("pq:v2", 4),
+                    ],
+                ),
+            ]
+            .iter()
+            .enumerate()
+            {
+                admit(&store, env, NS, CM, &rotation(true), now())
+                    .await
+                    .unwrap_or_else(|e| panic!("envelope {n}: {e}"));
+            }
+
+            // A stripped half is still the verifier's refusal, not the pairing's.
+            let ed_only = signed(&payload(4), &[&ed("ed:v2", 3)]);
+            let err = admit(&store, &ed_only, NS, CM, &rotation(true), now())
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "HybridIncomplete", "{err}");
+        }
+
+        #[test]
+        fn pairs_named_on_some_keys_or_incomplete_refuse_the_start() {
+            let err = trust(
+                &[key_ed("ed:v1", 1, Some("a")), key_pq("pq:v1", 2, None)],
+                SignatureRequirement::Hybrid,
+            )
+            .err();
+            assert_eq!(err, Some(KeyError::Unpaired("pq:v1".into())));
+
+            let err = trust(
+                &[
+                    key_ed("ed:v1", 1, Some("a")),
+                    key_ed("ed:v2", 3, Some("a")),
+                    key_pq("pq:v1", 2, Some("a")),
+                ],
+                SignatureRequirement::Hybrid,
+            )
+            .err();
+            assert!(matches!(err, Some(KeyError::Pair { .. })), "{err:?}");
+
+            let err = trust(
+                &[
+                    key_ed("ed:v1", 1, Some("a")),
+                    key_pq("pq:v1", 2, Some("a")),
+                    key_ed("ed:v2", 3, Some("b")),
+                ],
+                SignatureRequirement::Hybrid,
+            )
+            .err();
+            assert!(matches!(err, Some(KeyError::Pair { .. })), "{err:?}");
+            // Under any, a pair of one key is a valid configuration.
+            assert!(
+                trust(
+                    &[key_ed("ed:v1", 1, Some("a")), key_ed("ed:v2", 3, Some("b"))],
+                    SignatureRequirement::Any,
+                )
+                .is_ok()
+            );
+        }
+
+        #[test]
+        fn a_pair_is_read_from_configuration() {
+            let k: TrustedKey =
+                serde_json::from_str(r#"{"id":"ed:v1","public_key":"AAAA","pair":"2026-12"}"#)
+                    .unwrap();
+            assert_eq!(k.pair.as_deref(), Some("2026-12"));
+            let k: TrustedKey =
+                serde_json::from_str(r#"{"id":"ed:v1","public_key":"AAAA"}"#).unwrap();
+            assert_eq!(k.pair, None);
         }
     }
 }

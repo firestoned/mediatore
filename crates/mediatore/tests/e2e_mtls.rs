@@ -76,7 +76,6 @@ fn state(idp: &FakeIdp, dev_mode: bool) -> Arc<AppState> {
         logs: None,
         log_limiter: Limiter::per_second(2),
         log_wakes: mediatore_api::LogWakes::default(),
-        accept_plain_gateway_identity: false,
         scopes: std::collections::BTreeMap::new(),
         store: MemoryStore::shared(),
         spire: Arc::new(mediatore_spire::MemoryEntries::default()),
@@ -139,24 +138,9 @@ impl Harness {
 
     /// The broker serving with `broker_material` (whatever identity that carries).
     async fn start_with(ca: TestCa, broker_material: Material) -> Self {
-        Self::start_as(ca, broker_material, false).await
-    }
-
-    /// The broker with `accept_plain_gateway_identity` on (ADR-0053 decision 7), at the
-    /// handshake and on the routes, as the one config key sets both.
-    async fn start_accepting_the_plain_gateway_identity() -> Self {
-        let ca = TestCa::new(TRUST_DOMAIN);
-        let broker = ca.svid(&broker_id().to_string());
-        Self::start_as(ca, broker, true).await
-    }
-
-    async fn start_as(ca: TestCa, broker_material: Material, accept_plain: bool) -> Self {
         mediatore_proto::tls::ensure_provider();
         let idp = FakeIdp::start().await;
-        let mut st = state(&idp, true);
-        Arc::get_mut(&mut st)
-            .expect("the state has one owner until the routers take it")
-            .accept_plain_gateway_identity = accept_plain;
+        let st = state(&idp, true);
 
         let user = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -171,7 +155,7 @@ impl Harness {
         let broker = MemoryMaterial::new(broker_material);
         let configs = TlsConfigs::spawn(
             broker.clone(),
-            mediatore_api::sandbox_authorizer(st.naming.clone(), accept_plain),
+            mediatore_api::sandbox_authorizer(st.naming.clone()),
         )
         .expect("tls configs");
         tokio::spawn(mediatore_tls::serve(
@@ -526,52 +510,6 @@ async fn the_plain_gateway_identity_does_not_complete_a_handshake_with_the_broke
             .await
             .is_err(),
         "nor anything else under the gateway's path"
-    );
-}
-
-mediatore_testkit::each_trust_domain!(
-    the_transition_switch_admits_the_plain_gateway_identity_to_the_gateway_routes_only
-);
-/// The transition switch (ADR-0053 decision 7): with it on, the listeners' identity is a
-/// peer of the two gateway routes again, as before the split, and of nothing else.
-async fn the_transition_switch_admits_the_plain_gateway_identity_to_the_gateway_routes_only() {
-    let h = Harness::start_accepting_the_plain_gateway_identity().await;
-    let listener = Harness::mtls(&h.ca.gateway_listener_svid());
-    assert_eq!(h.healthz(&listener).await.unwrap(), 200);
-    let node = h.mtls_as(&node_svid());
-    assert_eq!(h.register_node(&node).await.status(), 200);
-    let claim = h.create_claim(&h.login("octocat")).await;
-    let uid = claim.uid.expect("uid");
-    let url = format!("{}/v1/gateway/claims/{uid}", h.sandbox_url);
-    assert_eq!(
-        listener.get(&url).send().await.expect("plain").status(),
-        200
-    );
-    assert_eq!(
-        ask_credential(&h, &listener, uid).await,
-        (403, "not_placed_at_gateway".to_owned())
-    );
-    assert_eq!(h.token(&listener).await.status(), 403);
-    // The authorizer is a peer either way, and the switch widens nothing else.
-    let authorizer = Harness::mtls(&h.ca.gateway_authorizer_svid());
-    assert_eq!(
-        authorizer
-            .get(&url)
-            .send()
-            .await
-            .expect("authorizer")
-            .status(),
-        200
-    );
-    assert!(
-        h.healthz(&h.mtls_as(&format!("{}/1", gateway_svid())))
-            .await
-            .is_err()
-    );
-    assert!(
-        h.healthz(&h.mtls_as(&broker_id().to_string()))
-            .await
-            .is_err()
     );
 }
 
