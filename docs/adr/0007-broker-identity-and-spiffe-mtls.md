@@ -151,8 +151,8 @@ previous config, which expires on its own.
 [the authorizer identity](0053-the-gateways-authorizer-has-an-identity-of-its-own.md) decision 3:* beside
 node and claim identities the authorizer admits `spiffe://<td>/gateway/authorizer`, exactly, for
 the two gateway routes alone; the listeners' `spiffe://<td>/gateway`, admitted since [the egress gateway](0028-egress-gateway-envoy-with-spiffe-identity.md),
-no longer completes a handshake (`sandbox_authorizer`, `crates/mediatore-api/src/lib.rs`), other
-than while the transition switch `accept_plain_gateway_identity` is on. Since the same day a
+no longer completes a handshake (`sandbox_authorizer`, `crates/mediatore-api/src/lib.rs`); the
+transition switch that admitted it for one release is removed (2026-12-11). Since the same day a
 connection on this listener is ended at the peer certificate's `notAfter` (`lifetime_left`,
 `crates/mediatore-tls/src/server.rs`), so a long-lived connection does not outlive the SVID it
 was verified with.

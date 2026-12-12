@@ -176,8 +176,12 @@ path of [section 5](#5-groups-per-namespace-v030) comes on top of this):
    `policy.egress: enforce` or `policy.audiences: enforce`, every tenant that draws from a namespace
    may name every policy in it, whatever groups the policy's `subjects` lists (the broker does not
    check them, [section 1](#1-who-may-do-what-five-separate-checks)). So a tenant whose policies
-   must not be used by another gets a policy namespace of its own. Teams change policy by pull
-   request, never in the cluster.
+   must not be used by another gets a policy namespace of its own, and within one tenant, a
+   population that must not have another's grants (the members of a namespace and the service
+   that claims for them, say) draws from a source that holds its policies alone. The broker's
+   `sandbox created` line names the policy each sandbox was created under (`policy=`, `-` for
+   none), so an audit can read who named what. Teams change policy by pull request, never in
+   the cluster.
 5. **Create the sandbox in the team's namespace** with `kubectl apply`. With one claim namespace,
    `POST /v1/claims` and the CLI create sandboxes in `sandboxes.namespace` only.
 

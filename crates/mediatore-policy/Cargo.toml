@@ -20,10 +20,11 @@ base64.workspace = true
 jiff.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+# `block_in_place`: verification leaves the worker it runs on to the other tasks.
+tokio.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
-tokio.workspace = true
 
 [lints]
 workspace = true

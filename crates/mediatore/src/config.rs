@@ -342,6 +342,12 @@ pub struct StsConfig {
     pub kid: String,
     /// PEM file with the EC P-256 private key. The public JWKS is derived from it.
     pub signing_key_file: PathBuf,
+    /// A JWKS document of earlier signing keys, published after the current one and never
+    /// signed with: across a rotation, the document `/.well-known/jwks.json` served before it,
+    /// kept for at least the longest `max_ttl` so tokens minted under the old key verify until
+    /// they expire. Public keys only; a key with private members refuses the start.
+    #[serde(default)]
+    pub previous_jwks_file: Option<PathBuf>,
 }
 
 /// Listeners.
@@ -1133,6 +1139,12 @@ pub struct SealingSection {
     /// startup; a missing or malformed key stops the process.
     #[serde(default)]
     pub key_file: Option<PathBuf>,
+    /// With `key_file`, the files of the keys it replaced: what they sealed still opens,
+    /// nothing new is sealed under them. A rotation lists the old key here until every
+    /// envelope it sealed has ended (the longest claim lifetime). Not with `transit`, whose
+    /// key versions rotate in `OpenBao`.
+    #[serde(default)]
+    pub previous_key_files: Vec<PathBuf>,
     /// `OpenBao` transit: the key stays there, the broker logs in as its `ServiceAccount`.
     #[serde(default)]
     pub transit: Option<TransitConfig>,
@@ -1349,16 +1361,6 @@ pub struct Config {
     /// own port, never a gateway's data-plane port.
     #[serde(default)]
     pub gateway_inject_port: Option<u16>,
-    /// The transition switch of ADR-0053 decision 7, for one release: when `true`, the
-    /// sandbox listener's handshake and the two gateway routes also accept a peer presenting
-    /// the gateways' listener identity, `spiffe://<td>/gateway`, as they did before the
-    /// authorizer had `spiffe://<td>/gateway/authorizer`, and every such ask is a `warn`
-    /// line. `false` by default and wherever the gateways' entries, their image and the
-    /// broker change in one window. While it is `true` a gateway's listeners can ask the
-    /// broker what only its authorizer should. The key is removed in the following release,
-    /// where a config still carrying it is refused as an unknown field.
-    #[serde(default)]
-    pub accept_plain_gateway_identity: bool,
     /// What each class of ADR-0070 does: `report` or `trip`, `report` by default. Absent:
     /// every class at `report`.
     #[serde(default)]
@@ -1949,6 +1951,11 @@ impl Config {
             );
         }
         if let Some(sealing) = &cfg.store.sealing {
+            if sealing.key_file.is_none() && !sealing.previous_key_files.is_empty() {
+                anyhow::bail!(
+                    "store.sealing.previous_key_files goes with key_file: transit rotates its key versions in OpenBao (ADR-0015)"
+                );
+            }
             match (&sealing.key_file, &sealing.transit) {
                 (Some(_), Some(_)) => {
                     anyhow::bail!("store.sealing takes key_file or transit, not both (ADR-0015)")
@@ -2401,11 +2408,6 @@ impl Config {
     /// and the namespaces in force with their group values. Values are configuration, never a
     /// token.
     pub fn log_startup(&self) {
-        if self.accept_plain_gateway_identity {
-            tracing::warn!(
-                "accept_plain_gateway_identity is on: the gateway routes also answer the gateways' listener identity (spiffe://<td>/gateway), so the authorizer's compartment is not in force; set it back to false once no gateway asks under that identity (ADR-0053 decision 7)"
-            );
-        }
         for issuer in &self.issuers {
             // `check_gates` ran at load; a gate that does not resolve is logged as such.
             let form = issuer
@@ -2943,56 +2945,35 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
     }
 
     #[test]
-    fn accept_plain_gateway_identity_defaults_to_false() {
-        // ADR-0053 decision 7: strict unless the operator says otherwise, in so many words.
-        let cfg = Config::parse(&format!("{BASE}dev_mode: true\n")).unwrap();
-        assert!(!cfg.accept_plain_gateway_identity, "off when absent");
+    fn sts_previous_jwks_file_is_optional() {
+        let base = "trust_domain: sandbox.test\nissuers: []\nlisten: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }\ndev_mode: true\naudiences:\n  - { name: grafana.home.example, via: sts }\n";
         let cfg = Config::parse(&format!(
-            "{BASE}dev_mode: true\naccept_plain_gateway_identity: false\n"
+            "{base}sts: {{ issuer: https://mediatore.test, kid: k2, signing_key_file: /k }}\n"
         ))
         .unwrap();
-        assert!(!cfg.accept_plain_gateway_identity);
+        assert_eq!(cfg.sts.unwrap().previous_jwks_file, None);
         let cfg = Config::parse(&format!(
-            "{BASE}dev_mode: true\naccept_plain_gateway_identity: true\n"
+            "{base}sts: {{ issuer: https://mediatore.test, kid: k2, signing_key_file: /k, previous_jwks_file: /etc/mediatore-sts/previous.json }}\n"
         ))
         .unwrap();
-        assert!(cfg.accept_plain_gateway_identity, "on only when written");
-        // A key near it is refused, never read as the default: this is also how the key's
-        // removal in the following release stops a broker that still carries it.
-        for near in [
-            "accept_plain_gateway_identities: true",
-            "accept_plain_gateway_id: true",
-            "accept_gateway_identity: true",
-        ] {
-            let err = Config::parse(&format!("{BASE}dev_mode: true\n{near}\n"))
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("unknown field"), "{near}: {err}");
-        }
-        assert!(
-            Config::parse(&format!(
-                "{BASE}dev_mode: true\naccept_plain_gateway_identity: maybe\n"
-            ))
-            .is_err(),
-            "a value that is not a boolean is refused, never read as a default"
+        assert_eq!(
+            cfg.sts.unwrap().previous_jwks_file,
+            Some(PathBuf::from("/etc/mediatore-sts/previous.json"))
         );
     }
 
     #[test]
-    fn startup_warns_while_the_plain_gateway_identity_is_accepted_and_says_nothing_otherwise() {
-        let on = Config::parse(&format!(
-            "{BASE}dev_mode: true\naccept_plain_gateway_identity: true\n"
-        ))
-        .unwrap();
-        let logs = startup_log(&on);
-        assert!(
-            logs.lines()
-                .any(|l| l.contains("WARN") && l.contains("accept_plain_gateway_identity is on")),
-            "{logs}"
-        );
-        let off = Config::parse(&format!("{BASE}dev_mode: true\n")).unwrap();
-        let logs = startup_log(&off);
-        assert!(!logs.contains("accept_plain_gateway_identity"), "{logs}");
+    fn the_removed_plain_gateway_identity_switch_is_refused_as_an_unknown_field() {
+        // ADR-0053 decision 7: the transition switch lived one release and is gone. A config
+        // that still carries it, `true` or `false`, stops the start, never read as a default.
+        for value in ["true", "false"] {
+            let err = Config::parse(&format!(
+                "{BASE}dev_mode: true\naccept_plain_gateway_identity: {value}\n"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("unknown field"), "{value}: {err}");
+        }
     }
 
     #[test]
@@ -5557,7 +5538,7 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
     /// keys are all keys of `Config` and it names at least one of the keys this ADR is about.
     /// The keys a fragment lacks are filled in with the smallest valid value.
     fn doc_configs(doc: &str) -> Vec<String> {
-        const KEYS: [&str; 16] = [
+        const KEYS: [&str; 15] = [
             "trust_domain",
             "spire",
             "issuers",
@@ -5573,7 +5554,6 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
             "policy",
             "gateways",
             "gateway_inject_port",
-            "accept_plain_gateway_identity",
         ];
         let mut out = Vec::new();
         let mut rest = doc;

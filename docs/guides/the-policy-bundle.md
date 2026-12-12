@@ -110,6 +110,37 @@ has been re-signed, then drop the old one. A key that is not a key of its `algor
 (32 bytes for `ed25519`, the default; 1952 bytes for `ml-dsa-65`), an algorithm notaio
 does not name, or an id listed twice, stops the start.
 
+**One signing key per cluster.** A bundle names its namespace, its policy and its version,
+and nothing about which cluster it was signed for, so any broker that trusts a key admits
+whatever that key signed for the same namespace and policy name. Give each cluster
+(production, staging, a second region) its own notaio transit keys and list only that
+cluster's keys here. A bundle signed for another environment under a shared key is admitted
+as a new incarnation of the policy, whatever its version.
+
+**Naming the pair a key belongs to** (optional). Under `signatures: hybrid`, any trusted
+Ed25519 key and any trusted ML-DSA-65 key complete a hybrid. During a rotation that keeps
+the retired keys listed, give every key a `pair`, the same name on the two keys of one
+rotation, and both halves of a bundle must then verify under one pair:
+
+```yaml
+policy:
+  trusted_keys:
+    - { id: "notaio:v1", pair: "2026-11", public_key: "<base64 Ed25519>" }
+    - { id: "notaio-mldsa:v1", pair: "2026-11", algorithm: ml-dsa-65, public_key: "<base64 ML-DSA-65>" }
+    - { id: "notaio:v2", pair: "2026-12", public_key: "<base64 Ed25519>" }
+    - { id: "notaio-mldsa:v2", pair: "2026-12", algorithm: ml-dsa-65, public_key: "<base64 ML-DSA-65>" }
+```
+
+A bundle whose halves come from two pairs is refused as `Unpaired`. A `pair` on some keys
+only, a pair with two keys of one algorithm, or under `hybrid` a pair without a key of each
+algorithm, stops the start.
+
+**Bounds on an envelope.** An envelope with more than four signatures, or a payload above
+512 KiB of base64, is refused before any signature is checked (`TooManySignatures`,
+`PayloadTooLarge`): notaio writes two, and four covers a rotation that signs under both
+pairs. Verification runs off the broker's request workers, so a burst of deliveries does not
+hold up accepting a connection.
+
 **Hybrid signatures** ([ADR-0085](../adr/0085-notaios-hybrid-bundle-signatures-an-algorithm-per-key-and-a-signature-requirement.md)).
 `signatures: hybrid` is the default since the release that pins notaio v0.13.0, whose
 verifier requires both halves by default and whose controller signs every bundle with

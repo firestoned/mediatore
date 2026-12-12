@@ -796,6 +796,7 @@ mod tests {
                 id: k.key_id.clone(),
                 algorithm: k.algorithm,
                 public_key: k.public_key.clone(),
+                pair: None,
             })
             .collect();
         trusted_keys(&configured).unwrap()
@@ -841,6 +842,7 @@ mod tests {
             mediatore_policy::Trust {
                 keys: keys(&suite),
                 signatures: mediatore_policy::SignatureRequirement::Hybrid,
+                pairs: Vec::new(),
             },
             vec![suite.policy.namespace.clone()],
         );

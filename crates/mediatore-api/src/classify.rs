@@ -519,16 +519,15 @@ pub(crate) async fn unknown_route(
 
 /// Who may complete a handshake with the sandbox listener ([`crate::sandbox_authorizer`]),
 /// with every refusal counted as `identity_shape` (decision 3): a valid SVID of the trust
-/// domain that is none of the admitted shapes, the listeners' `spiffe://<td>/gateway` included
-/// while `accept_plain_gateway_identity` is off. The verifier calls this after the chain and
+/// domain that is none of the admitted shapes, the listeners' `spiffe://<td>/gateway` included.
+/// The verifier calls this after the chain and
 /// the trust domain are verified, synchronously, so the count is taken under the fold's
 /// `std::sync::Mutex` and nothing is awaited. The class records only: it has no scope.
 pub fn sandbox_authorizer_classified(
     naming: Naming,
-    accept_plain_gateway_identity: bool,
     fold: Arc<ClassFold>,
 ) -> mediatore_tls::Authorizer {
-    let admits = crate::sandbox_authorizer(naming, accept_plain_gateway_identity);
+    let admits = crate::sandbox_authorizer(naming);
     Arc::new(move |id: &mediatore_tls::SpiffeId| {
         let admitted = admits(id);
         if !admitted {
@@ -1328,7 +1327,7 @@ mod tests {
     #[tokio::test]
     async fn the_decisions_route_takes_so_many_batches_a_second_per_gateway_identity() {
         use crate::tripwires::GATEWAY_BATCHES_PER_SECOND;
-        let s = scene_with(&[], |st| st.accept_plain_gateway_identity = true).await;
+        let s = scene(&[]).await;
         let batch = decisions(&[(s.rec.uid, "grafana.example:443", "allow", None)]);
         // A batch the route's check refuses spends nothing.
         let off = decisions(&[(s.rec.uid, "not an authority", "allow", None)]);
@@ -1368,10 +1367,6 @@ mod tests {
             !logs.contains("gateway decision claim_uid"),
             "a refused batch is not logged decision by decision"
         );
-        // The listeners' identity, where it is accepted, has a bucket of its own.
-        let plain = s.st.naming.gateway_id();
-        let a = send(&s.st, "POST", "/v1/gateway/decisions", &plain, &batch).await;
-        assert_eq!(a.status, StatusCode::NO_CONTENT);
     }
 
     #[test]
@@ -1490,8 +1485,7 @@ mod tests {
     }
 
     #[test]
-    fn a_wrong_shaped_svid_at_the_handshake_is_identity_shape_and_the_plain_gateway_id_is_too_while_the_switch_is_off()
-     {
+    fn a_wrong_shaped_svid_at_the_handshake_is_identity_shape_and_the_plain_gateway_id_is_too() {
         let naming = Naming {
             trust_domain: "sandbox.test".into(),
         };
@@ -1507,34 +1501,29 @@ mod tests {
             "spiffe://sandbox.test/spire/agent/tpm/abc".to_owned(),
         ];
         let plain = naming.gateway_id();
-        for accept_plain in [false, true] {
-            let fold = Arc::new(ClassFold::default());
-            let classified =
-                sandbox_authorizer_classified(naming.clone(), accept_plain, fold.clone());
-            let bare = crate::sandbox_authorizer(naming.clone(), accept_plain);
-            for peer in admitted.iter().chain(&strangers).chain([&plain]) {
-                assert_eq!(
-                    classified(&id(peer)),
-                    bare(&id(peer)),
-                    "classifying changes no handshake"
-                );
-                // Twice: a repeat is a count, not a line.
-                classified(&id(peer));
-            }
-            let mut want: Vec<String> = strangers.to_vec();
-            if !accept_plain {
-                want.push(plain.clone());
-            }
-            want.sort();
-            let flushed = fold.flush();
-            let got: Vec<String> = flushed.lines.iter().map(|l| l.peer.clone()).collect();
-            assert_eq!(got, want);
-            for line in &flushed.lines {
-                assert_eq!(
-                    (line.class, line.count, line.detail.route),
-                    (TripClass::IdentityShape, 2, HANDSHAKE)
-                );
-            }
+        let fold = Arc::new(ClassFold::default());
+        let classified = sandbox_authorizer_classified(naming.clone(), fold.clone());
+        let bare = crate::sandbox_authorizer(naming.clone());
+        for peer in admitted.iter().chain(&strangers).chain([&plain]) {
+            assert_eq!(
+                classified(&id(peer)),
+                bare(&id(peer)),
+                "classifying changes no handshake"
+            );
+            // Twice: a repeat is a count, not a line.
+            classified(&id(peer));
+        }
+        let mut want: Vec<String> = strangers.to_vec();
+        want.push(plain.clone());
+        want.sort();
+        let flushed = fold.flush();
+        let got: Vec<String> = flushed.lines.iter().map(|l| l.peer.clone()).collect();
+        assert_eq!(got, want);
+        for line in &flushed.lines {
+            assert_eq!(
+                (line.class, line.count, line.detail.route),
+                (TripClass::IdentityShape, 2, HANDSHAKE)
+            );
         }
     }
 
@@ -2334,7 +2323,6 @@ mod tests {
         for tripping in [vec![], all_tripping()] {
             let s = scene_with(&tripping, |st| {
                 st.tripwires.mode = mediatore_proto::trip::TrapsMode::Shadow;
-                st.accept_plain_gateway_identity = true;
                 st.logs = Some(mediatore_store::LogLimits {
                     max_bytes: mediatore_proto::DEFAULT_LOG_MAX_BYTES,
                 });

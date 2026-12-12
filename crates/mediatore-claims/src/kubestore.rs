@@ -117,8 +117,9 @@ pub struct RecordStatus {
     pub claim_uid: String,
     /// The `metadata.uid` of the sandbox the record was written for (ADR-0057 decision 7),
     /// set when the record is created and compared with the object on every read: a record
-    /// that names another object is not this object's record. Absent on a record written
-    /// before the ADR, which is read until its claim ends.
+    /// that names another object is not this object's record. A record without it (written
+    /// before the ADR, whose claim has long ended) is not read as any object's record
+    /// (decision 10's removal).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_uid: Option<String>,
     /// The namespace of that sandbox, written and compared with `sandboxUid`.
@@ -1096,18 +1097,16 @@ fn stored_record_of(sb: &AgentSandbox) -> Option<&RecordStatus> {
 enum Binding {
     /// It names this object: its UID and its namespace.
     Own,
-    /// It names nothing: written before the ADR. Read as before, until its claim ends.
-    Unbound,
-    /// It names another object, or only half of one: not a record of this sandbox.
+    /// It names another object, only half of one, or nothing at all (a record from before
+    /// the ADR, no longer read): not a record of this sandbox.
     Foreign,
 }
 
-/// Compare what `status` names with `sb`. A missing field is never a match: both absent is a
-/// record from before the ADR, and anything else must equal the object's own `metadata.uid`
-/// and `metadata.namespace`, both of which the object must have.
+/// Compare what `status` names with `sb`. A missing field is never a match: both must equal
+/// the object's own `metadata.uid` and `metadata.namespace`, both of which the object must
+/// have.
 fn binding_of(sb: &AgentSandbox, status: &RecordStatus) -> Binding {
     match (status.sandbox_uid.as_deref(), status.namespace.as_deref()) {
-        (None, None) => Binding::Unbound,
         (Some(uid), Some(namespace))
             if sb.metadata.uid.as_deref() == Some(uid)
                 && sb.metadata.namespace.as_deref() == Some(namespace) =>
@@ -1142,8 +1141,8 @@ pub fn record_status_of(sb: &AgentSandbox) -> Option<&RecordStatus> {
 }
 
 /// Whether `sb` carries a `status.record` that is not its own: one that names another
-/// sandbox, or only half of one (ADR-0057 decision 7). False without a record, for the
-/// sandbox's own record and for one written before the ADR. For the reconciler, which fails
+/// sandbox, only half of one, or none (ADR-0057 decision 7). False without a record and for
+/// the sandbox's own record. For the reconciler, which fails
 /// such a sandbox before anything is consumed for it; says nothing itself.
 pub(crate) fn carries_foreign_record(sb: &AgentSandbox) -> bool {
     stored_record_of(sb).is_some_and(|status| binding_of(sb, status) == Binding::Foreign)
@@ -3596,8 +3595,8 @@ mod tests {
         }
 
         /// A sandbox in the tenant namespace with a record, its session Secret and one
-        /// delegation Secret in the home namespace. The record is one written before ADR-0057:
-        /// it names no sandbox, and its envelopes carry no format marker.
+        /// delegation Secret in the home namespace. The record names its sandbox (ADR-0057
+        /// decision 7); the envelopes are placeholders that are never opened.
         pub fn seed(revoked: bool) -> (Arc<Mutex<State>>, Uuid) {
             let claim = Uuid::new_v4();
             let sandbox = Uuid::new_v4();
@@ -3634,6 +3633,8 @@ mod tests {
             });
             let mut record = serde_json::json!({
                 "claimUid": claim.to_string(),
+                "sandboxUid": sandbox.to_string(),
+                "namespace": TENANT,
                 "createdAt": "2026-01-01T00:00:00Z",
                 "refresh": true,
                 "delegations": [{ "audience": "api.example" }],
@@ -3785,7 +3786,10 @@ mod tests {
             let mut st = state.lock().unwrap();
             let mut twin = st.sandboxes[0].clone();
             twin["metadata"]["namespace"] = "team-c".into();
-            twin["metadata"]["uid"] = Uuid::new_v4().to_string().into();
+            let twin_uid = Uuid::new_v4().to_string();
+            twin["metadata"]["uid"] = twin_uid.clone().into();
+            twin["status"]["record"]["sandboxUid"] = twin_uid.into();
+            twin["status"]["record"]["namespace"] = "team-c".into();
             twin["metadata"]["labels"][CLAIM_UID_LABEL] = other.to_string().into();
             twin["status"]["record"]["claimUid"] = other.to_string().into();
             twin["status"]["record"]["refresh"] = false.into();
@@ -3959,6 +3963,7 @@ mod tests {
             let mut moved = st.sandboxes[0].clone();
             moved["metadata"]["name"] = "sb-2".into();
             moved["metadata"]["namespace"] = "team-c".into();
+            moved["status"]["record"]["namespace"] = "team-c".into();
             let other = Uuid::new_v4().to_string();
             st.sandboxes[0]["metadata"]["labels"][CLAIM_UID_LABEL] = other.clone().into();
             st.sandboxes[0]["status"]["record"]["claimUid"] = other.into();
@@ -5318,7 +5323,11 @@ mod tests {
     #[tokio::test]
     async fn output_of_a_sandbox_beside_the_broker_is_owned_by_it_after_one_read_by_name() {
         let (state, claim) = fake::seed(false);
-        state.lock().unwrap().sandboxes[0]["metadata"]["namespace"] = fake::HOME.into();
+        {
+            let mut st = state.lock().unwrap();
+            st.sandboxes[0]["metadata"]["namespace"] = fake::HOME.into();
+            st.sandboxes[0]["status"]["record"]["namespace"] = fake::HOME.into();
+        }
         let sandbox = fake::sandbox_uid(&state.lock().unwrap());
         let store = fake::store(&state);
         let rec = store.get_claim(claim).await.unwrap();
@@ -6316,6 +6325,7 @@ mod tests {
             (Some(sandbox.to_string()), Some("elsewhere")),
             (Some(sandbox.to_string()), None),
             (None, Some(fake::TENANT)),
+            (None, None),
         ];
         for (uid, namespace) in foreign {
             name_it(uid, namespace);
@@ -6347,29 +6357,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_record_without_a_sandbox_uid_still_reads_until_its_claim_ends() {
-        // The seeded record is one a broker before ADR-0057 wrote: no sandboxUid, no
-        // namespace. It reads, updates and ends as before.
+    async fn a_record_without_a_sandbox_uid_is_not_read() {
+        // A record a broker before ADR-0057 wrote: no sandboxUid, no namespace. Its claim
+        // ended long ago (decision 10); it is no sandbox's record any more.
         let (state, claim) = fake::seed(false);
-        let store = fake::store(&state);
-        let mut rec = store.get_claim(claim).await.unwrap();
-        rec.entry_id = Some("entry-1".into());
-        store.update_claim(rec).await.unwrap();
         {
-            let st = state.lock().unwrap();
-            let record = &st.sandboxes[0]["status"]["record"];
-            assert_eq!(record["entryId"], "entry-1", "it is updated as before");
-            let unbound = record["sandboxUid"].is_null() && record["namespace"].is_null();
-            assert!(
-                unbound,
-                "an update never gives a record a binding it was not created with"
-            );
+            let mut st = state.lock().unwrap();
+            let record = st.sandboxes[0]["status"]["record"].as_object_mut().unwrap();
+            record.remove("sandboxUid");
+            record.remove("namespace");
         }
-        store.revoke_claim(claim, Timestamp::now()).await.unwrap();
-        let ended = store.get_claim(claim).await.unwrap();
-        assert!(ended.revoked_at.is_some(), "and is released as before");
-        let later = Timestamp::now() + jiff::SignedDuration::from_secs(5);
-        assert_eq!(store.sweep(later).await.unwrap(), 1, "and swept as before");
+        let store = fake::store(&state);
+        assert!(matches!(
+            store.get_claim(claim).await,
+            Err(StoreError::NotFound(_))
+        ));
+        assert_eq!(store.list_claims().await.unwrap().len(), 0);
+        let rec = new_record_on_seeded(&state);
+        assert!(matches!(
+            store.put_claim(rec).await,
+            Err(StoreError::Conflict(_))
+        ));
     }
 
     #[tokio::test]

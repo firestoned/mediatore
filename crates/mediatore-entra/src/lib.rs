@@ -58,6 +58,22 @@ const IDP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// valid. Stated here on purpose, so it does not move with the library's default.
 const CLOCK_SKEW_LEEWAY_SECS: u64 = 60;
 
+/// The longest `expires_in` read from a token response: a week. Entra's longest access token
+/// lifetime is about a day; an answer past this bound, or below zero, is refused.
+const MAX_EXPIRES_IN_SECS: i64 = 7 * 24 * 3600;
+
+/// When a token said to expire in `expires_in` seconds at `now` expires, or an upstream error
+/// for a value no identity provider sends (below zero, or above [`MAX_EXPIRES_IN_SECS`]).
+fn expiry(now: Timestamp, expires_in: i64) -> Result<Timestamp, IdpError> {
+    if !(0..=MAX_EXPIRES_IN_SECS).contains(&expires_in) {
+        return Err(IdpError::Upstream(format!(
+            "expires_in {expires_in} is outside 0 to {MAX_EXPIRES_IN_SECS} seconds"
+        )));
+    }
+    now.checked_add(jiff::SignedDuration::from_secs(expires_in))
+        .map_err(|e| IdpError::Upstream(format!("expires_in {expires_in}: {e}")))
+}
+
 /// The registered claims a token must carry to be looked at. Without `aud` in this list the
 /// library skips the audience check for a token that has no `aud` at all, and the same holds
 /// for `iss`.
@@ -1046,7 +1062,7 @@ impl Validator {
         Ok(EntraRefreshed {
             refresh_token: Secret(refresh_token),
             access_token: Secret(access_token),
-            expires_at: Timestamp::now() + jiff::SignedDuration::from_secs(expires_in),
+            expires_at: expiry(Timestamp::now(), expires_in)?,
             validated,
         })
     }
@@ -1133,6 +1149,24 @@ impl Validator {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_expires_in_out_of_range_is_an_upstream_error_not_a_panic() {
+        let now: Timestamp = "2026-12-10T12:00:00Z".parse().unwrap();
+        assert_eq!(
+            super::expiry(now, 3600).unwrap(),
+            now + jiff::SignedDuration::from_hours(1)
+        );
+        assert_eq!(super::expiry(now, 0).unwrap(), now);
+        for bad in [i64::MAX, i64::MIN, -1, super::MAX_EXPIRES_IN_SECS + 1] {
+            assert!(
+                matches!(super::expiry(now, bad), Err(super::IdpError::Upstream(_))),
+                "{bad}"
+            );
+        }
+        // At the bound, the latest timestamp jiff holds still refuses, never panics.
+        assert!(super::expiry(Timestamp::MAX, 60).is_err());
+    }
+
     #[test]
     fn a_pinned_issuer_ca_is_read_at_construction_and_an_empty_one_is_refused() {
         let v = Validator::new(vec![]);
