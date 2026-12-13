@@ -330,23 +330,19 @@ impl Harness {
         let mut client = AuthorizationClient::connect(self.check_url.clone())
             .await
             .expect("check client");
-        let request = CheckRequest {
-            attributes: Some(AttributeContext {
-                source: Some(Peer {
-                    principal: peer.to_owned(),
-                    ..Default::default()
-                }),
-                request: Some(HttpAttributes {
-                    http: Some(HttpRequest {
-                        method: method.to_owned(),
-                        host: authority.to_owned(),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-        };
+        // envoy-types 0.8 marks its messages `#[non_exhaustive]`: built from defaults.
+        let mut http = HttpRequest::default();
+        http.method = method.to_owned();
+        http.host = authority.to_owned();
+        let mut attrs = HttpAttributes::default();
+        attrs.http = Some(http);
+        let mut source = Peer::default();
+        source.principal = peer.to_owned();
+        let mut context = AttributeContext::default();
+        context.source = Some(source);
+        context.request = Some(attrs);
+        let mut request = CheckRequest::default();
+        request.attributes = Some(context);
         let response = client.check(request).await.expect("check").into_inner();
         let status = response.status.clone().unwrap_or_default();
         match response.http_response {
