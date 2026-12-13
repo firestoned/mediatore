@@ -90,7 +90,7 @@ hyper-util   = { version = "0.1", features = ["server-auto", "server-graceful", 
 # library crate, pinned exactly (it decides what the workload may touch; bump by hand). The
 # keyring feature is off: no secret store in the guest. nono-proxy and nono-cli are not used
 # (they pull ring).
-nono         = { version = "=0.82.0", default-features = false }
+nono         = { version = "=0.83.0", default-features = false }
 # The jail's third layer (ADR-0051): a seccomp-bpf denylist compiled and loaded in `jail-exec`.
 seccompiler  = { version = "0.5", default-features = false }
 libc         = "0.2"
@@ -99,7 +99,7 @@ arc-swap     = "1"
 # serves Envoy's own Check call, Envoy's protos from envoy-types, tonic as the spiffe crate
 # already brings it (no TLS feature: the call is loopback). Envoy's HTTP mode cannot carry a
 # CONNECT check (verified on 1.40.2), which is the one reason gRPC is spoken here.
-envoy-types  = "0.7.7"
+envoy-types  = "0.8.0"
 tonic        = { version = "0.14", default-features = false, features = ["codegen", "router", "server", "channel"] }
 # AF_VSOCK for the guest's GuestReady report on Cloud Hypervisor (ADR-0019); `all` carries the vsock API
 socket2      = { version = "0.6", features = ["all"] }
