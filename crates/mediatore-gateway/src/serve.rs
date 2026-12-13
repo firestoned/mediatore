@@ -679,23 +679,12 @@ mod tests {
 
     #[test]
     fn a_check_is_read_from_the_principal_the_method_and_the_host_and_absent_parts_are_empty() {
-        let full = CheckRequest {
-            attributes: Some(AttributeContext {
-                source: Some(Peer {
-                    principal: "spiffe://sandbox.test/banlieue/claim/x".into(),
-                    ..Default::default()
-                }),
-                request: Some(HttpAttributes {
-                    http: Some(HttpRequest {
-                        method: "CONNECT".into(),
-                        host: "api.home.example:443".into(),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-        };
+        let full = check(
+            "spiffe://sandbox.test/banlieue/claim/x",
+            "CONNECT",
+            "api.home.example:443",
+            "",
+        );
         assert_eq!(
             Checks::fields(full),
             (
@@ -705,7 +694,7 @@ mod tests {
             )
         );
         assert_eq!(
-            Checks::fields(CheckRequest { attributes: None }),
+            Checks::fields(CheckRequest::default()),
             (String::new(), String::new(), String::new())
         );
     }
@@ -835,25 +824,23 @@ mod tests {
         (Arc::new(a), creds)
     }
 
+    /// A check as Envoy sends it. envoy-types 0.8 marks its messages `#[non_exhaustive]`, so
+    /// each is built from its default and assigned, never written as a struct expression.
     fn check(peer: &str, method: &str, host: &str, path: &str) -> CheckRequest {
-        CheckRequest {
-            attributes: Some(AttributeContext {
-                source: Some(Peer {
-                    principal: peer.into(),
-                    ..Default::default()
-                }),
-                request: Some(HttpAttributes {
-                    http: Some(HttpRequest {
-                        method: method.into(),
-                        host: host.into(),
-                        path: path.into(),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-        }
+        let mut http = HttpRequest::default();
+        http.method = method.into();
+        http.host = host.into();
+        http.path = path.into();
+        let mut request = HttpAttributes::default();
+        request.http = Some(http);
+        let mut source = Peer::default();
+        source.principal = peer.into();
+        let mut attributes = AttributeContext::default();
+        attributes.source = Some(source);
+        attributes.request = Some(request);
+        let mut req = CheckRequest::default();
+        req.attributes = Some(attributes);
+        req
     }
 
     fn claim_peer(uid: Uuid) -> String {
@@ -887,7 +874,7 @@ mod tests {
             )
         );
         assert_eq!(
-            Checks::fields_with_path(CheckRequest { attributes: None }),
+            Checks::fields_with_path(CheckRequest::default()),
             (String::new(), String::new(), String::new(), String::new())
         );
     }

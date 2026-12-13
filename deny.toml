@@ -19,6 +19,16 @@ allow = [
   "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.9
+# Per crate, not in `allow`: both reach the tree only through nono 0.83's build script
+# (nono -> [build] typify -> typify-impl -> typespace), which generates code at compile time,
+# so neither is linked into a shipped binary (`cargo tree --target all -e normal -i <crate>`
+# prints nothing). They go when nono does (ADR-0091) or when its build stops using typify.
+exceptions = [
+  # MIT No Attribution: MIT without the notice requirement.
+  { crate = "borrow-or-share", allow = ["MIT-0"] },
+  # Mozilla Public License 2.0: file-level copyleft, build-time only, never modified or shipped.
+  { crate = "version-ranges", allow = ["MPL-2.0"] },
+]
 
 [bans]
 multiple-versions = "warn"

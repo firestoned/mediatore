@@ -1747,17 +1747,7 @@ mod tests {
             e.to_string().contains("refused: 404"),
             "the text reads as before: {e}"
         );
-        // Nothing listening: a socket bound and never listening holds the port, so a connect is
-        // refused and no other process can take the port meanwhile (a closed probe could be).
-        let closed = tokio::net::TcpSocket::new_v4().unwrap();
-        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let addr = closed.local_addr().unwrap().to_string();
-        let e = failed(
-            &Puller::new(std::slice::from_ref(&addr)).unwrap(),
-            &r(&format!("{addr}/team/tool:v1")),
-        )
-        .await;
-        assert_eq!(kind_of(&e), PullError::Unreachable, "{e:#}");
+        // Nothing listening: `a_refused_connect_is_unreachable`, on Linux only.
         // The idle bound and the deadline.
         let stalled = FakeRegistry::start().await;
         stalled.push("team/tool", "v1", &tiny());
@@ -1795,6 +1785,25 @@ mod tests {
         )
         .await;
         assert_eq!(kind_of(&e), PullError::Refused, "{e:#}");
+    }
+
+    /// Nothing listening is `Unreachable` (ADR-0076 decision 2). A socket bound and never
+    /// listening holds the port, so no other process can take it meanwhile (a closed probe
+    /// could be), and Linux, where the guest runs, refuses a connect to it at once. macOS drops
+    /// the SYN instead, so there the connect times out and reads as `Timeout`: the case is
+    /// Linux's, not a property of the classifier.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_refused_connect_is_unreachable() {
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = closed.local_addr().unwrap().to_string();
+        let e = failed(
+            &Puller::new(std::slice::from_ref(&addr)).unwrap(),
+            &r(&format!("{addr}/team/tool:v1")),
+        )
+        .await;
+        assert_eq!(kind_of(&e), PullError::Unreachable, "{e:#}");
     }
 
     #[test]
