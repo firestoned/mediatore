@@ -1410,7 +1410,7 @@ pub struct StoreSection {
     /// written there and nowhere else. An RFC 1123 label; `deploy/base` ships
     /// `mediatore-store` and its Roles. Unset, the store stays in the broker's home
     /// namespace, as before, and the broker warns at start when that namespace also holds a
-    /// Secret it mounts; the next release makes the key required. A sandbox namespace, a
+    /// Secret it mounts; the release after v0.6.0 makes the key required. A sandbox namespace, a
     /// namespace this file names for another purpose, a platform namespace or `default`
     /// refuses the start.
     #[serde(default)]

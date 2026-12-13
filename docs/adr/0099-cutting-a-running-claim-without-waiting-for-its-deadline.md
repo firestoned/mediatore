@@ -149,8 +149,9 @@ hardening changes that need no decision (listed below). What was left needed one
    when more than one namespace has it), `--ban-node` beside it also bans the node the claim is
    bound to, as `revoke node` would, and `mediatore revoke --subject <id> --issuer <issuer>
    [--for 7d] [--reason TEXT]` is `revoke subject` (the old stub had no `--subject`; the issuer
-   is required because a block is keyed on the pair). The subcommands ship in v0.5.11, the
-   aliases are removed in v0.5.12 (`OLD_FORM_REMOVED_IN`, `crates/mediatore/src/revoke.rs`).
+   is required because a block is keyed on the pair). The subcommands ship in v0.6.0, the
+   aliases are removed in v0.6.1 (`OLD_FORM_REMOVED_IN`, `crates/mediatore/src/revoke.rs`;
+   written as v0.5.11 and v0.5.12 until the release was named v0.6.0).
    An old flag beside a subcommand is refused.
 
 ### Deferred

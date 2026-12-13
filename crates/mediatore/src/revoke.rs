@@ -28,8 +28,8 @@ const MIN_BLOCK: SignedDuration = SignedDuration::from_mins(1);
 /// What `revoke subject` writes without `--for`: seven days, the `7d` default of the flag.
 const DEFAULT_BLOCK: SignedDuration = SignedDuration::from_hours(7 * 24);
 /// The release that removes the old flag form (ADR-0099 decision 4). The subcommands ship in
-/// v0.5.11; the aliases stay for that one release.
-pub const OLD_FORM_REMOVED_IN: &str = "v0.5.12";
+/// v0.6.0; the aliases stay for that one release.
+pub const OLD_FORM_REMOVED_IN: &str = "v0.6.1";
 
 /// `mediatore revoke`: a subcommand, or (until [`OLD_FORM_REMOVED_IN`]) one of the old flags.
 #[derive(clap::Args, Debug)]

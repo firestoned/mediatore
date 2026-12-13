@@ -25,8 +25,9 @@
 //!
 //! Under `traps.attribution` (ADR-0081) the client's socket is named at the note (the peer the
 //! listener accepted and the original destination: the client never saw the redirect), and
-//! the accepted connection is kept open until its holders were looked up, at most
-//! [`crate::attrib::ATTRIBUTE_WITHIN`], so a client that does not close is found.
+//! the accepted connection is neither answered nor closed until its holders were looked up, at
+//! most [`crate::attrib::ATTRIBUTE_WITHIN`], so a client that does not close is found, and so
+//! is one that reads the answer and closes at once.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -160,22 +161,26 @@ impl Decoy {
     }
 }
 
-/// Answer one connection and close it, once its holders were looked up when an attribution
-/// runs. Nothing the peer sent leaves this function.
+/// Answer one connection and close it. When an attribution runs, nothing is read or answered
+/// before the connection's holders were looked up (ADR-0081 decision 2, amended 2026-12-13):
+/// the client is then still waiting for its answer and holds its socket, so a client that reads
+/// the answer and exits at once (`nc -N`, a shell's `read`) is found too. The lookup is bounded
+/// by [`crate::attrib::ATTRIBUTE_WITHIN`], well inside [`ANSWER_WITHIN`], which bounds the
+/// whole conversation. Nothing the peer sent leaves this function.
 async fn respond(
     mut stream: tokio::net::TcpStream,
     decoy: Arc<Decoy>,
     attribution: Option<Attribution>,
 ) {
     let conversation = async {
+        if let Some(attribution) = &attribution {
+            attribution.held().await;
+        }
         if decoy.reads_first {
             let mut sent = [0_u8; PEER_READ_MAX];
             let _ = stream.read(&mut sent).await;
         }
         let _ = stream.write_all(&decoy.answer).await;
-        if let Some(attribution) = &attribution {
-            attribution.held().await;
-        }
         let _ = stream.shutdown().await;
     };
     let _ = tokio::time::timeout(ANSWER_WITHIN, conversation).await;
@@ -387,8 +392,8 @@ mod tests {
             })
         }
 
-        /// Connect to the trap listener as a connection to `to` redirected there.
-        async fn connect(&self, trap: u16, to: SocketAddr) -> tokio::net::TcpStream {
+        /// A client socket, bound, whose connection the redirect will say was going to `to`.
+        fn bound(&self, to: SocketAddr) -> tokio::net::TcpSocket {
             let socket = tokio::net::TcpSocket::new_v4().unwrap();
             socket
                 .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
@@ -396,6 +401,11 @@ mod tests {
             let own = socket.local_addr().unwrap().port();
             self.0.lock().unwrap().insert(own, to);
             socket
+        }
+
+        /// Connect to the trap listener as a connection to `to` redirected there.
+        async fn connect(&self, trap: u16, to: SocketAddr) -> tokio::net::TcpStream {
+            self.bound(to)
                 .connect(SocketAddr::from((Ipv4Addr::LOCALHOST, trap)))
                 .await
                 .expect("the trap listener listens")
@@ -497,6 +507,77 @@ mod tests {
             tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, trap))
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_decoy_answers_only_after_its_holders_were_looked_up() {
+        // ADR-0081 decision 2, amended 2026-12-13: a client that reads the banner and exits at
+        // once (`nc -N`, a shell's `read`) was gone before the lookup read `/proc` when the
+        // banner went first. Waiting for the banner, it still holds its socket.
+        let lookup = Duration::from_millis(300);
+        let (trap, listening) = trap_socket().await;
+        let redirect = Redirect::default();
+        let (trips, mut rx) = Trips::recording(TripMode::Shadow);
+        let client = crate::attrib::testing::Client::new(lookup);
+        trips.attribute_with(crate::attrib::testing::over(client.clone(), client.clone()));
+        let _listeners = serve_on(
+            &[decoy("ssh", 2222, Banner::Ssh)],
+            false,
+            listening,
+            trips,
+            redirect.origin(),
+        )
+        .unwrap();
+
+        let socket = redirect.bound(at(2222));
+        client.connects(socket.local_addr().unwrap(), at(2222));
+        let started = std::time::Instant::now();
+        let mut stream = socket
+            .connect(at(trap))
+            .await
+            .expect("the trap listener listens");
+        // Read the banner's line, as `nc` or a shell's `read` does, and leave at once.
+        let mut banner = Vec::new();
+        let mut first_byte = None;
+        while !banner.ends_with(b"\r\n") {
+            let mut buf = [0_u8; 64];
+            let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+                .await
+                .expect("the decoy answered in time")
+                .unwrap();
+            assert!(n > 0, "the decoy closed before its banner");
+            first_byte.get_or_insert_with(|| started.elapsed());
+            banner.extend_from_slice(&buf[..n]);
+        }
+        drop(stream);
+        client.exits();
+        assert!(banner.starts_with(b"SSH-2.0-"));
+        let waited = first_byte.unwrap();
+        assert!(
+            waited >= lookup,
+            "a byte of the banner reached the client before its holders were looked up: {waited:?}"
+        );
+
+        let noted = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("a use was noted in time")
+            .expect("the handle is alive");
+        let process = noted
+            .attribution
+            .expect("the use is attributed")
+            .process()
+            .await;
+        assert!(
+            matches!(
+                &process,
+                mediatore_proto::trip::TripProcess::Attributed(p) if p.exe == "nc"
+            ),
+            "a client that read the banner and exited is still named: {process:?}"
+        );
+        assert!(
+            waited < ANSWER_WITHIN,
+            "the answer kept within its bound: {waited:?}"
         );
     }
 

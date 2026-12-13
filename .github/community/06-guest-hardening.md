@@ -223,7 +223,7 @@ with ADR-0024 and ADR-0051 amended the same day.
       sanitised; no console autologin
 - [x] The jail's kernel suite in CI (`jail-live`, `make jail-live-test`); threat model R-114 closed
 - [x] Threat model pass (2026-12-12): TB-3 and TB-12 rows; R-122 new
-- [ ] Next release: a registration without `username_hash_len: 24` refused, no claim bound to a node
+- [ ] The release after v0.6.0: a registration without `username_hash_len: 24` refused, no claim bound to a node
       that declared none, the 12-hex username refused by the guest, the admission policy and
       `validate_unix_user` (ADR-0101 decision 4, threat model R-122); every pool member replaced with
-      this release's image first
+      a v0.6.0 image first

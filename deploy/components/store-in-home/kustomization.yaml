@@ -5,8 +5,8 @@
 # broker's config, so the session Secrets, SandboxNodes and PolicyFloors are still in the
 # broker's home namespace. It puts the base's two store Roles (mediatore-sessions,
 # mediatore-store) and their bindings back in mediatore-system and drops the
-# mediatore-store Namespace, which is the grant this release ships for the last time. The
-# broker warns at start while it runs in this shape, and the next release refuses it.
+# mediatore-store Namespace, which is the grant v0.6.0 ships for the last time. The
+# broker warns at start while it runs in this shape, and the release after v0.6.0 refuses it.
 #
 # Add it to an overlay as `components: [<path>/deploy/components/store-in-home]`, and
 # remove it when the store moves (docs/guides/deploying.md, "Moving the store to its own

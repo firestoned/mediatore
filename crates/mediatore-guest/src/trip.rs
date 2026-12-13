@@ -3021,69 +3021,7 @@ table inet mediatore_sandbox {\n  chain output {\n    type filter hook output pr
 
     // ---------- ADR-0081: attribution beside containment ----------
 
-    /// A diag that takes `delay` to answer with the decoy's client socket, held by inode 777.
-    struct DecoyDiag(Duration);
-
-    impl crate::attrib::Diag for DecoyDiag {
-        fn tcp(&self, v6: bool, _states: u32) -> std::io::Result<Vec<crate::attrib::DiagSocket>> {
-            std::thread::sleep(self.0);
-            Ok(if v6 {
-                vec![]
-            } else {
-                vec![crate::attrib::DiagSocket {
-                    local: "127.0.0.1:40000".parse().unwrap(),
-                    remote: "127.0.0.1:6379".parse().unwrap(),
-                    state: 1,
-                    uid: 1234,
-                    inode: 777,
-                }]
-            })
-        }
-    }
-
-    /// One process of the sandbox uid, `/usr/bin/nc` in the jail, holding inode 777.
-    struct OneProcess;
-
-    impl crate::attrib::Proc for OneProcess {
-        fn pids(&self) -> std::io::Result<Vec<u32>> {
-            Ok(vec![4242])
-        }
-        fn owner(&self, _pid: u32) -> std::io::Result<u32> {
-            Ok(1234)
-        }
-        fn status(&self, _pid: u32) -> std::io::Result<crate::attrib::ProcStatus> {
-            Ok(crate::attrib::ProcStatus {
-                name: "nc".into(),
-                ppid: 1,
-                uids: [1234, 1234],
-            })
-        }
-        fn sockets(&self, _pid: u32, _until: std::time::Instant) -> std::io::Result<Vec<u64>> {
-            Ok(vec![777])
-        }
-        fn exe(&self, _pid: u32) -> std::io::Result<crate::attrib::OpenedExe> {
-            Ok(crate::attrib::OpenedExe {
-                path: "/usr/bin/nc".into(),
-                key: (1, 2),
-                reader: Box::new(std::io::Cursor::new(b"nc".to_vec())),
-            })
-        }
-        fn ns(&self, pid: Option<u32>, _kind: &str) -> std::io::Result<u64> {
-            Ok(if pid.is_some() { 2 } else { 1 })
-        }
-    }
-
-    fn attributor(delay: Duration, within: Duration) -> Attributor {
-        Attributor::with(
-            1234,
-            3128,
-            crate::attrib::Layout::under(Path::new("/mnt/sandbox")),
-            None,
-            Arc::new(DecoyDiag(delay)),
-            Arc::new(OneProcess),
-        )
-        .within(within)
-    }
+    use crate::attrib::testing::{DecoyDiag, OneProcess, attributor};
 
     fn decoy_subject() -> Subject {
         Subject::Connection {
@@ -3319,15 +3257,7 @@ table inet mediatore_sandbox {\n  chain output {\n    type filter hook output pr
                 delay: lookup,
             });
             wire.trips.attribute_with(
-                Attributor::with(
-                    1234,
-                    3128,
-                    crate::attrib::Layout::under(Path::new("/mnt/sandbox")),
-                    None,
-                    kernel.clone(),
-                    kernel,
-                )
-                .kill_waits(kill_waits),
+                crate::attrib::testing::over(kernel.clone(), kernel).kill_waits(kill_waits),
             );
             // The supervision: kills on the signal.
             let mut signal = wire.tripped.clone();
@@ -3414,15 +3344,8 @@ table inet mediatore_sandbox {\n  chain output {\n    type filter hook output pr
             Arc::new(FakeNft::default()),
         );
         wire.trips.attribute_with(
-            Attributor::with(
-                1234,
-                3128,
-                crate::attrib::Layout::under(Path::new("/mnt/sandbox")),
-                None,
-                Arc::new(DecoyDiag(Duration::ZERO)),
-                Arc::new(SlowExe),
-            )
-            .within(Duration::from_millis(200)),
+            crate::attrib::testing::over(Arc::new(DecoyDiag(Duration::ZERO)), Arc::new(SlowExe))
+                .within(Duration::from_millis(200)),
         );
         assert!(
             wire.trips

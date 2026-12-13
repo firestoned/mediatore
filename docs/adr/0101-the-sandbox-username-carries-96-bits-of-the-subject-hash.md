@@ -72,12 +72,12 @@ every claim on that pool waits for an SVID that never comes.
    last pool is rolled, and breaks a pool if the order slips; a broker setting moves the whole
    deployment at one instant, breaking every VM on the other image, and can be left at 12
    indefinitely.
-4. **The next release closes the window.** It refuses a registration without
+4. **The release after v0.6.0 closes the window** (v0.6.0 is the release that opens it). It refuses a registration without
    `username_hash_len: 24`, binds no claim to a node whose record holds no width (an operator
    deletes that `SandboxNode`, as for any record that may not register again), always names
    the user on `GET /v1/me`, and its guest refuses an answer without the name or with a
    12-hex one; the admission policy and `validate_unix_user` take 24 hex alone. Every pool
-   member is replaced with this release's image before upgrading to it.
+   member is replaced with a v0.6.0 image before upgrading to it.
 
 ## Consequences
 
