@@ -14,7 +14,8 @@ broker's `GET /v1/me` (`crates/mediatore-api/src/tripwires.rs`), `status.tripwir
 (`crates/mediatore-client/src/cli.rs`). Proven hermetically and live on the build host (*As
 built*); not on a booted VM. Amended 2026-12-04 (decision 1: the kill waits for the holders'
 lookup, at most 100 ms from the verdict; decision 3: `jail` and the reasons after a kill),
-after the pool's VMs named almost no chaff trip under `enforce`. · **Date:** 2026-11-28
+after the pool's VMs named almost no chaff trip under `enforce`. Amended 2026-12-13 (decision 2:
+a decoy answers only after the holders were looked up). · **Date:** 2026-11-28
 
 Answers [ADR-0069](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)'s
 open question 4 ("Whether roadmap 16's attribution should add the tripping binary to the event,
@@ -116,6 +117,18 @@ taken by "eligibility by group from the signed bundle").
      (bounded by `ATTRIBUTE_WITHIN`), so a client that does not close is found. The client's
      socket is `(peer address, peer port) -> (original destination)`: the client never saw the
      redirect.
+
+     *Amended 2026-12-13:* **a decoy answers only after the holders were looked up**, so a
+     client that reads the answer and closes is found too. The listener used to write the
+     banner first and wait for the lookup after: a client that reads the banner and exits at
+     once (`nc -N`, a shell's `read` from the decoy) could be gone before the lookup read
+     `/proc`, and the trip said `gone` (2 of 30 runs of the live test on the build host). Now
+     nothing is read or written until the lookup has run, at most `ATTRIBUTE_WITHIN`, inside
+     the answer's own bound (`ANSWER_WITHIN`, 2 s), as the route and credential traps already
+     look up while the client waits for its `403`. A decoy that speaks first answers up to
+     500 ms later than its service would; a client that gives up sooner is still noted as a
+     use. A connection past `MAX_ANSWERING` is
+     never answered and is closed after the lookup, as before.
    - **Route and credential**: `ProxyTrip` gains `peer_port: u16` (the proxy's accepted
      connection's remote port), sent before the proxy writes its `403 trap`, while the client
      is still waiting. The proxy reads no `/proc`; the guest looks the socket up.

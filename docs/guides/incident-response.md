@@ -24,10 +24,10 @@ namespace where the store is kept there.
 | A person, at the identity provider | disable the account, or remove it from the gated group | for an issuer with a `session` block: the next issue past the 60 s window releases the claim, so at most the proxy's hold time plus 60 s | an issuer without a session: nothing re-checks the person (see [issuers](issuers.md#an-issuer-without-a-session)) |
 | A policy | remove its bundle under `policy.follow: enforce` | the claim's next issue | as above |
 
-The flags `mediatore revoke` took before these subcommands still work in v0.5.11 and are
-removed in v0.5.12. Each prints a deprecation line on stderr; move scripts to the subcommands:
+The flags `mediatore revoke` took before these subcommands still work in v0.6.0 and are
+removed in v0.6.1. Each prints a deprecation line on stderr; move scripts to the subcommands:
 
-| Deprecated (removed in v0.5.12) | Use |
+| Deprecated (removed in v0.6.1) | Use |
 | --- | --- |
 | `mediatore revoke --claim <namespace>/<name>` | `mediatore revoke claim <namespace>/<name>` |
 | `mediatore revoke --claim <name>` (a name only one namespace has) | `mediatore revoke claim <namespace>/<name>` |

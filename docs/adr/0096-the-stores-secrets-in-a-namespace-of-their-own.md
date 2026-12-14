@@ -155,12 +155,12 @@ are what they were.
 
 1. **The name** is `mediatore-store`, shipped by `deploy/base`; an overlay may rename it (the
    `Namespace`, the two Roles and their bindings, and `store.namespace`, together).
-2. **This release** ships the namespace and `store.namespace`. Absent, the store stays in the
+2. **This release** (v0.6.0) ships the namespace and `store.namespace`. Absent, the store stays in the
    home namespace, so an existing install keeps working until its operator migrates, as
-   ADR-0056 decision 7 did. **The next release makes `store.namespace` required**: a
+   ADR-0056 decision 7 did. **The release after v0.6.0 makes `store.namespace` required**: a
    configuration without it refuses to start.
-3. **This release warns** at start when the store's namespace is the home namespace and that
-   namespace holds a Secret the broker mounts (decision 6). **The next release refuses** to
+3. **This release (v0.6.0) warns** at start when the store's namespace is the home namespace and that
+   namespace holds a Secret the broker mounts (decision 6). **The release after v0.6.0 refuses** to
    start in that shape, and `deploy/components/store-in-home` is removed with it.
 
 ## Follow-on work
@@ -171,5 +171,5 @@ are what they were.
       the Role pin of decision 5, the warning, the kind `can-i` check.
 - [x] Docs: the deploying guide's migration section, the store guide's table.
 - [ ] Threat-model full pass (TB-2, TB-9).
-- [ ] The next release: `store.namespace` required, the warning of decision 6 a refusal,
+- [ ] The release after v0.6.0: `store.namespace` required, the warning of decision 6 a refusal,
       `deploy/components/store-in-home` removed.

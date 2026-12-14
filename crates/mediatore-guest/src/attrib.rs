@@ -966,6 +966,181 @@ fn descriptor_path(root: &Path, file: &std::fs::File) -> std::io::Result<String>
     Ok(link.to_string_lossy().into_owned())
 }
 
+/// The fakes the decoy listener's tests and the tripwire's share: one client of the sandbox uid
+/// holding the decoy's client socket. Never more permissive than the kernel: a socket closed is
+/// not listed, and a process gone has no descriptor to read (`rules/testing.md` rule 2).
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::{Attributor, Diag, DiagSocket, Layout, OpenedExe, Proc, ProcStatus};
+    use std::net::SocketAddr;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// The sandbox uid of these fakes.
+    pub(crate) const UID: u32 = 1234;
+    /// The inode of the client's socket.
+    const INODE: u64 = 777;
+
+    /// A diag that takes `.0` to answer with the decoy's client socket, `127.0.0.1:40000` to
+    /// `127.0.0.1:6379`, held by inode 777.
+    pub(crate) struct DecoyDiag(pub(crate) Duration);
+
+    impl Diag for DecoyDiag {
+        fn tcp(&self, v6: bool, _states: u32) -> std::io::Result<Vec<DiagSocket>> {
+            std::thread::sleep(self.0);
+            Ok(if v6 {
+                vec![]
+            } else {
+                vec![socket(
+                    "127.0.0.1:40000".parse().unwrap(),
+                    "127.0.0.1:6379".parse().unwrap(),
+                )]
+            })
+        }
+    }
+
+    fn socket(local: SocketAddr, remote: SocketAddr) -> DiagSocket {
+        DiagSocket {
+            local,
+            remote,
+            state: 1,
+            uid: UID,
+            inode: INODE,
+        }
+    }
+
+    /// One process of the sandbox uid, `/usr/bin/nc` in the jail, holding inode 777.
+    pub(crate) struct OneProcess;
+
+    impl Proc for OneProcess {
+        fn pids(&self) -> std::io::Result<Vec<u32>> {
+            Ok(vec![4242])
+        }
+        fn owner(&self, _pid: u32) -> std::io::Result<u32> {
+            Ok(UID)
+        }
+        fn status(&self, _pid: u32) -> std::io::Result<ProcStatus> {
+            Ok(ProcStatus {
+                name: "nc".into(),
+                ppid: 1,
+                uids: [UID, UID],
+            })
+        }
+        fn sockets(&self, _pid: u32, _until: Instant) -> std::io::Result<Vec<u64>> {
+            Ok(vec![INODE])
+        }
+        fn exe(&self, _pid: u32) -> std::io::Result<OpenedExe> {
+            Ok(OpenedExe {
+                path: "/usr/bin/nc".into(),
+                key: (1, 2),
+                reader: Box::new(std::io::Cursor::new(b"nc".to_vec())),
+            })
+        }
+        fn ns(&self, pid: Option<u32>, _kind: &str) -> std::io::Result<u64> {
+            Ok(if pid.is_some() { 2 } else { 1 })
+        }
+    }
+
+    /// An attributor of [`UID`] over [`DecoyDiag`] taking `delay` and [`OneProcess`], with the
+    /// report's deadline `within`.
+    pub(crate) fn attributor(delay: Duration, within: Duration) -> Attributor {
+        over(Arc::new(DecoyDiag(delay)), Arc::new(OneProcess)).within(within)
+    }
+
+    /// An attributor of [`UID`] over these reads of the kernel.
+    pub(crate) fn over(diag: Arc<dyn Diag>, procfs: Arc<dyn Proc>) -> Attributor {
+        Attributor::with(
+            UID,
+            3128,
+            Layout::under(Path::new("/mnt/sandbox")),
+            None,
+            diag,
+            procfs,
+        )
+    }
+
+    /// A real client, as the kernel shows it: [`OneProcess`] holding a socket from `local` to
+    /// `remote` (where it connected: it never saw the redirect) until it closes and exits.
+    /// Then the dump lists nothing of it and its `/proc/<pid>` is gone. Each dump takes `delay`
+    /// and reads the client as it is at its end.
+    pub(crate) struct Client {
+        delay: Duration,
+        holds: Mutex<Option<(SocketAddr, SocketAddr)>>,
+    }
+
+    impl Client {
+        pub(crate) fn new(delay: Duration) -> Arc<Self> {
+            Arc::new(Self {
+                delay,
+                holds: Mutex::new(None),
+            })
+        }
+
+        /// The client holds a socket from `local` to `remote`.
+        pub(crate) fn connects(&self, local: SocketAddr, remote: SocketAddr) {
+            *self.holds.lock().unwrap() = Some((local, remote));
+        }
+
+        /// The client closed its socket and exited.
+        pub(crate) fn exits(&self) {
+            *self.holds.lock().unwrap() = None;
+        }
+
+        fn held(&self) -> Option<(SocketAddr, SocketAddr)> {
+            *self.holds.lock().unwrap()
+        }
+
+        fn gone() -> std::io::Error {
+            std::io::ErrorKind::NotFound.into()
+        }
+    }
+
+    impl Diag for Client {
+        fn tcp(&self, v6: bool, _states: u32) -> std::io::Result<Vec<DiagSocket>> {
+            std::thread::sleep(self.delay);
+            Ok(self
+                .held()
+                .filter(|(_, remote)| remote.is_ipv6() == v6)
+                .map(|(local, remote)| socket(local, remote))
+                .into_iter()
+                .collect())
+        }
+    }
+
+    impl Proc for Client {
+        fn pids(&self) -> std::io::Result<Vec<u32>> {
+            Ok(if self.held().is_some() {
+                vec![4242]
+            } else {
+                vec![]
+            })
+        }
+        fn owner(&self, pid: u32) -> std::io::Result<u32> {
+            self.held().ok_or_else(Self::gone)?;
+            OneProcess.owner(pid)
+        }
+        fn status(&self, pid: u32) -> std::io::Result<ProcStatus> {
+            self.held().ok_or_else(Self::gone)?;
+            OneProcess.status(pid)
+        }
+        fn sockets(&self, pid: u32, until: Instant) -> std::io::Result<Vec<u64>> {
+            self.held().ok_or_else(Self::gone)?;
+            OneProcess.sockets(pid, until)
+        }
+        fn exe(&self, pid: u32) -> std::io::Result<OpenedExe> {
+            self.held().ok_or_else(Self::gone)?;
+            OneProcess.exe(pid)
+        }
+        fn ns(&self, pid: Option<u32>, kind: &str) -> std::io::Result<u64> {
+            if pid.is_some() {
+                self.held().ok_or_else(Self::gone)?;
+            }
+            OneProcess.ns(pid, kind)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

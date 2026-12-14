@@ -171,7 +171,7 @@ rest on 2026-11-27.
       Secret verb in the home; the start-up warning; `deploy/components/store-in-home`; the move
       rehearsed in kind (`dev/kind/migration-rehearsal.sh`)
 - [x] Threat model pass (2026-12-12): TB-2, TB-3 and TB-9 rows, A-7, A-9 and A-11; R-118 and R-120 new
-- [ ] Next release: `store.namespace` required (a configuration without it refuses to start), the
+- [ ] The release after v0.6.0: `store.namespace` required (a configuration without it refuses to start), the
       store-in-home warning a refusal, and `deploy/components/store-in-home` removed (ADR-0096,
       threat model R-118)
 - [ ] The running cluster: `configWriters` set for its reconciler before the guard is applied, and the

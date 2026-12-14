@@ -100,7 +100,7 @@ the live run against a tenant, by hand.
 - [ ] The notaio half of ADR-0098: `allow_long_lived_on_vm` in notaio's audience schema
       (`sandboxpolicy-types`) and its lint an error without it; then the broker refuses such a bundle
       audience as inadmissible (threat model R-129)
-- [ ] v0.5.12: the old `mediatore revoke --claim`, `--ban-node` and `--subject` aliases removed
+- [ ] v0.6.1: the old `mediatore revoke --claim`, `--ban-node` and `--subject` aliases removed
       (`OLD_FORM_REMOVED_IN`, `crates/mediatore/src/revoke.rs`)
 - [ ] A second connector in the kind tier's Dex, two people with one name logged in through it
       (ADR-0097 consequences)

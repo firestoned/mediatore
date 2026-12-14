@@ -26,7 +26,7 @@ binary that says otherwise. An overlay can name the manifest instead of a checko
 every asset verifies offline:
 
 ```sh
-# <version> is the release, v0.3.0 at the time of writing.
+# <version> is the release, v0.6.0 at the time of writing.
 gh release download v<version> --repo firestoned/mediatore --pattern 'mediatore-<version>*' --pattern checksums.sha256 | tee
 shasum -a 256 -c checksums.sha256
 # The attestation must come from the Build workflow, run for this release's tag: the
@@ -170,7 +170,7 @@ config, so a config of your own sets it too.
 - **An install whose store has not moved yet** (`store.namespace` unset) adds the component
   `deploy/components/store-in-home` to its overlay: it keeps the two store Roles in
   `mediatore-system` and drops the `mediatore-store` Namespace. The broker warns at every
-  start in that shape, and the next release refuses it: move with
+  start in that shape, and the release after v0.6.0 refuses it: move with
   [the procedure below](#moving-the-store-to-its-own-namespace).
 
 - **Pools, claims and sandboxes live somewhere else**: banlieue's namespace, `sandboxes`, a
@@ -1427,18 +1427,18 @@ identity`), and a `MEDIATORE_GATEWAY_NAME` that differs stops the authorizer at 
 
 **Moving the authorizers to an identity per gateway** (more details [here](../adr/0103-each-gateways-authorizer-has-an-identity-of-its-own.md)).
 Before it every gateway's authorizer held one shared ID, `spiffe://<td>/gateway/authorizer`,
-and a broker of this release refuses that ID by default. An install whose gateways hold it
+and a broker of v0.6.0 or later refuses that ID by default. An install whose gateways hold it
 moves in this order, each step reversible until the last:
 
 1. *The broker, with the switch on.* Set `accept_shared_gateway_authorizer: true` in the
-   broker's config before you roll the broker of this release. The handshake and the gateway
+   broker's config before you roll the v0.6.0 broker. The handshake and the gateway
    routes then accept the shared ID beside the per-gateway ones, the broker says so at start,
    and every ask under the shared ID is a `warn` line naming the peer, the route and the claim
    UID (`accepted because accept_shared_gateway_authorizer is on`). A batch of decisions under
    the shared ID still names its gateway in its body. Rolling the broker without the switch
    refuses every gateway that still holds the shared ID, and every tunnel through it: the fix
    is the switch, not a rollback.
-2. *The gateway image.* Boot each gateway on the image of this release. Its authorizer asks
+2. *The gateway image.* Boot each gateway on the v0.6.0 image. Its authorizer asks
    the agent for its gateway's own ID first and takes the shared one only when it has no
    other, with a `warn` (`the authorizer holds the shared identity`), so it runs before and
    after step 3 unchanged. An older image refuses a per-gateway ID at start, which is why the

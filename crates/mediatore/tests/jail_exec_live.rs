@@ -1935,7 +1935,10 @@ while True:
         let cases: Vec<(&str, String, &str, ProcessOrigin, PathBuf)> = vec![
             (
                 "nc of the image",
-                format!("/usr/bin/nc -N -w 2 127.0.0.1 {port} </dev/null; echo took"),
+                // nc prints the decoy's banner as it comes, and some banners end without a
+                // newline (the postgres one does), so `took` is printed on a line of its own
+                // whichever decoy the draw picked.
+                format!("/usr/bin/nc -N -w 2 127.0.0.1 {port} </dev/null; printf '\\ntook\\n'"),
                 "nc",
                 ProcessOrigin::Image,
                 live.rootfs.join("usr/bin/nc"),
