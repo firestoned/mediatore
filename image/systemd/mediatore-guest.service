@@ -15,7 +15,10 @@ ConditionPathExists=|/run/cos/passive_mode
 
 [Service]
 Type=simple
-User=root
+# Root by default, and no User= line: with one, systemd 257 takes its user-switch path and,
+# under NoNewPrivileges and the seccomp-backed settings below, starts the guest without
+# CAP_SETUID (and with SETPCAP and SYS_ADMIN inheritable), so the egress proxy cannot drop to
+# the sandbox user and no claim starts (found live 2026-12-15, image/check.sh pins it).
 ExecStartPre=/usr/bin/spire-agent healthcheck -socketPath /run/spire/sockets/agent.sock
 ExecStart=/usr/bin/mediatore guest
 EnvironmentFile=-/etc/mediatore-guest/env
