@@ -62,7 +62,7 @@ flowchart LR
     service-envoy-inject["envoy-inject (credential placement Envoy, ADR-0040)"]
     data-asset-os-credential-store["The requester's saved credential (OS credential store)"]
     data-asset-workload-output["Workload output (the Secret ring)"]
-    data-asset-host-signing-ca-bundle["Per-host signing CA bundle (x509pop trust anchors, ADR-0049)"]
+    data-asset-x509pop-node-ca-bundle["x509pop node CA bundle (OpenBao's node CA, ADR-0104)"]
     data-asset-trap-draw["The claim's tripwire draw (ADR-0069)"]
     data-asset-trap-catalogue["The deployment's trap catalogue and its slice key (ADR-0080)"]
     subgraph sg_system-mediatore [System Mediatore]
@@ -158,7 +158,7 @@ flowchart LR
     service-envoy-inject -->|HTTPS| ecosystem-oci-registry
     service-mediatore-sandbox-api -->|HTTPS| data-asset-workload-output
     service-spire-agent -->|TLS| service-spire-server
-    service-spire-server --> data-asset-host-signing-ca-bundle
+    service-spire-server --> data-asset-x509pop-node-ca-bundle
     service-mediatore-watcher -->|HTTPS| service-kubernetes-api
     service-node-cert --> system-banlieue
     service-spire-agent --> service-node-cert
@@ -176,6 +176,9 @@ flowchart LR
         data-asset-workload-output
     end
     service-mediatore-watcher -->|HTTPS| system-mediatore-store-namespace
+    system-banlieue -->|HTTPS| service-openbao
+    service-egress-gateway -->|TLS| service-spire-server
+    service-egress-gateway --> system-banlieue
 ```
 
 ## Key exchange and signatures per connection
@@ -229,7 +232,7 @@ rows of roadmap 19's register of classical exceptions that apply to it
 | `rel-guest-pull-egress-proxy` | none: plaintext on loopback inside the VM | none on this hop; layers checked by SHA-256 digest |  |
 | `rel-envoy-inject-registry` | TLS 1.3, Envoy offers the hybrid first, classical fallback (the far end chooses) | the registry's certificate | K-2 S-9  |
 | `rel-mediatore-workload-output` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | the API server's certificate from the cluster CA, classical | K-2 S-9  |
-| `rel-spire-agent-server-x509pop` | the agent's ML-KEM groups only (experimental require_pq_kem: image/spire/agent.conf, image/spire/agent-x509pop.conf); the server's API listener refuses classical clients from SPIRE 1.15.4 (spiffe/spire#7167; kind pins 1.15.5, production through deploy/spire-pq, kept in step by scripts/spire-pq-check.sh), register row K-4 | SPIRE CA chain; the x509pop node certificate EC P-256 by default, P-384 configurable (--key-type, MEDIATORE_NODE_CERT_KEY_TYPE), under the host intermediate (S-5) | K-4 S-4 S-5  |
+| `rel-spire-agent-server-x509pop` | the agent's ML-KEM groups only (experimental require_pq_kem: image/spire/agent.conf, image/spire/agent-x509pop.conf); the server's API listener refuses classical clients from SPIRE 1.15.4 (spiffe/spire#7167; kind pins 1.15.5, production through deploy/spire-pq, kept in step by scripts/spire-pq-check.sh), register row K-4 | SPIRE CA chain; the x509pop node certificate EC P-256 by default, P-384 configurable (--key-type, MEDIATORE_NODE_CERT_KEY_TYPE), under OpenBao's node CA (S-5) | K-4 S-4 S-5  |
 | `rel-watcher-entries-x509pop` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | the API server's certificate from the cluster CA, classical | K-2 S-9  |
 | `rel-gateway-registry` | end to end: the inner session's, passed through unread (the guest's pull through the tunnel) | the registry's certificate | K-2 S-9  |
 | `rel-workload-decoy-listeners` | none: plaintext on loopback inside the VM | none |  |
@@ -238,5 +241,7 @@ rows of roadmap 19's register of classical exceptions that apply to it
 | `rel-sandbox-api-machine-cache` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | the API server's certificate from the cluster CA, classical | K-2 S-9  |
 | `rel-mediatore-otel-collector` | X25519MLKEM768 only (mediatore_tls::client_config): a collector without ML-KEM is refused | SPIRE X.509-SVIDs on both sides, classical from SPIRE (the verifiers accept ML-DSA) (the broker SVID and the collector's) | S-4  |
 | `rel-mediatore-store-namespace` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | the API server's certificate from the cluster CA, classical | K-2 S-9  |
+| `rel-banlieue-openbao-x509pop-sign` | hybrid-first, classical fallback (banlieue's client on aws-lc-rs; OpenBao chooses) | OpenBao's certificate, classical; the node leaf EC P-256 under OpenBao's node CA (S-5) | K-2 S-5  |
+| `rel-gateway-spire-server-x509pop` | the agent's ML-KEM groups only (experimental require_pq_kem: image/spire/agent.conf, image/spire/agent-x509pop.conf); the server's API listener refuses classical clients from SPIRE 1.15.4 (spiffe/spire#7167; kind pins 1.15.5, production through deploy/spire-pq, kept in step by scripts/spire-pq-check.sh), register row K-4 | SPIRE CA chain; the gateway's x509pop node certificate EC P-256 under OpenBao's node CA (S-5) | K-4 S-4 S-5  |
 
 <sub>Source: nodes and relationships in `architecture.json`.</sub>
