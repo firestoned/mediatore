@@ -97,3 +97,50 @@ bao_root write auth/kubernetes/role/spire-server \
   token_policies=spire-upstream \
   token_ttl=1h >/dev/null
 echo "openbao: PKI mount spire with root CN=$TD (P-384, 87600h; intermediates capped at 168h) in $STATE/upstream-root.pem, role spire-server for spire-server/spire-server (sign-intermediate only)"
+
+# The x509pop node CA (ADR-0104): one PKI mount signs every guest's node certificate, on its
+# provider's request, and no host holds a CA. The root may sign leaves only (a path length of
+# zero, which the SPIRE bundle check requires). The role takes any subject (the machine's UID,
+# which the provider asks for) and exactly one URI SAN, x509pop://<td>/provider/<the caller's
+# ServiceAccount name>, filled from the login's alias metadata, so a provider can obtain a
+# leaf under its own name and no other; no_store keeps leaves off the mount. The policy allows
+# that one endpoint with the five parameters a provider sends, the SAN among the required.
+# The login role admits only ServiceAccounts named banlieue-provider-* in banlieue-system,
+# with audience openbao, and gives a token good for one signing.
+bao_root secrets list -format=json | jq -e '."x509pop/"' >/dev/null 2>&1 || bao_root secrets enable -path=x509pop pki >/dev/null
+bao_root secrets tune -max-lease-ttl=87600h x509pop >/dev/null
+if ! bao_root read -field=certificate x509pop/cert/ca 2>/dev/null | grep -q 'BEGIN CERTIFICATE'; then
+  bao_root write -format=json x509pop/root/generate/internal common_name="x509pop node CA ($TD)" \
+    key_type=ec key_bits=256 ttl=87600h max_path_length=0 issuer_name=node-ca >/dev/null
+fi
+bao_root read -field=certificate x509pop/cert/ca > "$STATE/x509pop-node-ca.pem"
+grep -q 'BEGIN CERTIFICATE' "$STATE/x509pop-node-ca.pem" || { echo "openbao: no root certificate on the x509pop mount" >&2; exit 1; }
+K8S_ACCESSOR=$(bao_root auth list -format=json | jq -r '."kubernetes/".accessor')
+bao_root write x509pop/roles/node \
+  allow_any_name=true enforce_hostnames=false require_cn=true \
+  allowed_uri_sans_template=true \
+  "allowed_uri_sans=x509pop://$TD/provider/{{identity.entity.aliases.$K8S_ACCESSOR.metadata.service_account_name}}" \
+  allow_ip_sans=false allowed_other_sans="" allowed_domains="" \
+  server_flag=false client_flag=true key_type=ec key_bits=256 \
+  key_usage=DigitalSignature ext_key_usage=ClientAuth \
+  use_csr_common_name=false use_csr_sans=false no_store=true ttl=24h max_ttl=24h >/dev/null
+bao_root_stdin policy write x509pop-provider - >/dev/null <<'HCL'
+path "x509pop/sign/node" {
+  capabilities       = ["update"]
+  required_parameters = ["csr", "common_name", "uri_sans"]
+  allowed_parameters = {
+    "csr" = []
+    "common_name" = []
+    "uri_sans" = []
+    "exclude_cn_from_sans" = []
+    "ttl" = []
+  }
+}
+HCL
+bao_root write auth/kubernetes/role/x509pop-provider \
+  'bound_service_account_names=banlieue-provider-*' \
+  bound_service_account_namespaces=banlieue-system \
+  audience=openbao \
+  token_policies=x509pop-provider token_no_default_policy=true \
+  token_ttl=5m token_num_uses=1 >/dev/null
+echo "openbao: PKI mount x509pop with node CA (P-256, path length 0) in $STATE/x509pop-node-ca.pem, role node (provider SAN from the login), role x509pop-provider for banlieue-system/banlieue-provider-* (one signing per login)"

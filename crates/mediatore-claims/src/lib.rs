@@ -323,7 +323,7 @@ mod tests {
 
     fn x509pop_node() -> NodeIdentity {
         let att = NodeAttestation::X509pop {
-            issuer_cn: "hv-01".into(),
+            provider: "hv-01".into(),
             subject_cn: "vm-1".into(),
         };
         NodeIdentity::of(&naming(), &att).unwrap()

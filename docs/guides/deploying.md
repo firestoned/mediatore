@@ -945,14 +945,19 @@ register's K-4 row records until you upgrade.
 
 ### Pools whose guests have no vTPM (x509pop)
 
-A guest with no vTPM (banlieue's `firecracker` class, or a Cloud Hypervisor host that opted
-in to its attestation CA) has no EK to attest with. Its agent attests with SPIRE's built-in
-`x509pop` attestor instead (more details [here](../adr/0049-a-guest-without-a-vtpm-attests-with-x509pop-and-a-certificate-its-host-signs.md)):
-the guest makes a key at each boot, its host signs a short-lived certificate for that key
-over vsock, and the agent proves possession of it to the server. The agent ID is
-`spiffe://<td>/spire/agent/x509pop/<host CA common name>/<machine UID>`, two things the
-control plane knows before the guest boots, so the node entry is declared in advance as it
-is for an EK. Nothing changes for a pool with a vTPM, and one cluster runs both.
+A guest with no vTPM (banlieue's `firecracker` class, or a Cloud Hypervisor host whose
+guests have none) has no EK to attest with. Its agent attests with SPIRE's built-in
+`x509pop` attestor instead (more details [here](../adr/0049-a-guest-without-a-vtpm-attests-with-x509pop-and-a-certificate-its-host-signs.md)
+and [here](../adr/0104-openbao-signs-every-x509pop-node-certificate-and-no-host-holds-a-ca.md)):
+the guest makes a key at each boot and sends a CSR over vsock to its host's banlieue
+provider, which has OpenBao sign a short-lived certificate for that key; the agent proves
+possession of it to the server. No host holds a CA. The agent ID is
+`spiffe://<td>/spire/agent/x509pop/<provider>/<machine UID>`, where `<provider>` is the name
+of the provider's ServiceAccount (banlieue's `workload_name(<class>, <Provider>)`, for
+example `banlieue-provider-cloud-hypervisor-hv-01`, hash-truncated past 63 characters). Both
+are things the control plane knows before the guest boots, so the node entry is declared in
+advance as it is for an EK. Nothing changes for a pool with a vTPM, and one cluster runs
+both.
 
 Such a member cannot seal its disk, so its agent keeps nothing of its identity on one: the
 shipped configuration (`image/spire/agent-x509pop.conf`, and the pool's example layer)
@@ -961,20 +966,25 @@ which the agent unit's drop-in makes before the agent starts. An agent that rest
 attests again under the same ID. Keep both settings if you write your own layer:
 `make guest-image-check` fails on a `disk` key manager or a path under `/var/lib` there.
 
-What you trust, per host, is that host's attestation CA: a host that holds its key can
-mint an identity for any guest *under its own name*, and for no other host's. Three rules
-make that true, and the SPIRE server checks none of them. `mediatore x509pop-bundle check`
-(below) checks the first two on the files you are about to apply; nothing runs it against
-the bundle a server already holds, so run it every time the ConfigMap changes:
+What you trust is OpenBao's node CA and the role that signs under it. The provider's name
+reaches the agent ID through the leaf's one URI SAN, `x509pop://<td>/provider/<name>`, and
+OpenBao's role fills that SAN from the provider's own login (the ServiceAccount the API
+server vouched for), so a host can obtain an identity for any guest *under its own name*,
+and for no other host's. Three rules make that true, and the SPIRE server checks none of
+them:
 
-- **one CA per host, with a common name of its own**, unique among the CAs the server
-  trusts (letters, digits, dots, dashes and underscores, at most 64). Two CAs sharing a
-  name could each attest as the other's guests;
-- **`basicConstraints` CA:TRUE with a path length of zero**, so a host cannot sign a
-  further CA carrying another host's name. The broker declares no node entry under a CA
-  without it;
-- **the same certificate in two places**: the server's bundle, and inline on the host's
-  `Provider`, where the broker reads the name.
+- **the bundle holds OpenBao's node CA and nothing else** (two CAs during a rotation),
+  each **`basicConstraints` CA:TRUE with a path length of zero** and an EC P-256 or P-384
+  key, so no CA in the bundle can make another that issues leaves under any provider's
+  name. `mediatore x509pop-bundle check` (below) checks this on the files you are about to
+  apply; nothing runs it against the bundle a server already holds, so run it every time
+  the ConfigMap changes;
+- **the PKI role takes the SAN from the login and from nothing else** (a templated
+  `allowed_uri_sans`, the CSR's subject and SANs ignored), and **the policy requires it**:
+  the role alone would sign a leaf with no SAN;
+- **the login role admits only the providers' ServiceAccounts**
+  (`banlieue-provider-*` in `banlieue-system`, audience `openbao`), with a token good for
+  one signing.
 
 **Upgrading a broker that predates this.** In this order: apply the release's
 `deploy/base/admission/clusterstaticentry-mediatore.yaml` and `deploy/base/rbac.yaml`
@@ -982,8 +992,14 @@ on their own first (`kubectl apply -f`), then the rest, which rolls the broker. 
 gains the second parent shape (`spire/agent/x509pop/<segment>/<segment>`), and under the
 older policy an entry with such a parent is refused at admission; the ClusterRole gains
 `list` on `providers`, and nothing else on them (the broker lists them in every namespace
-once per pass and never reads one by name). A role you maintain yourself
-needs the same rule.
+once per pass, for each machine's Provider and its class, and never reads one by name). A
+role you maintain yourself needs the same rule.
+
+**Upgrading from ADR-0049's host CAs.** The server's template changes once, so agent IDs
+under a host CA's name and under a provider's name cannot be served together. Replace the
+bundle and the template, remove `spec.attestation.hostCa` from your Providers (the broker no
+longer reads it), and recycle the listed pools' existing members: they come back under the
+new IDs.
 
 Nothing enforces that order: the broker's check at start passes under the older policy
 too. A broker of this release under the older policy starts and serves TPM pools as
@@ -995,26 +1011,64 @@ listed pool, nor is any gone node collected, until the rule is there. With
 `watcher.x509pop_pools` empty neither matters: no Provider is read and no such entry is
 declared.
 
+**OpenBao.** One PKI mount signs every node certificate. `dev/kind/openbao-setup.sh` is the
+reference; on your own OpenBao, with your trust domain in `TD`:
+
+```sh
+bao secrets enable -path=x509pop pki
+bao secrets tune -max-lease-ttl=87600h x509pop
+# A root (or an intermediate under your own) that may sign leaves only:
+bao write x509pop/root/generate/internal common_name="x509pop node CA ($TD)" \
+  key_type=ec key_bits=256 ttl=87600h max_path_length=0 issuer_name=node-ca
+bao read -field=certificate x509pop/cert/ca > node-ca.pem
+# Kubernetes auth against the cluster the providers run in (bao auth enable kubernetes, then
+# its config, as for any Kubernetes auth mount); its accessor names the alias metadata:
+ACCESSOR=$(bao auth list -format=json | jq -r '."kubernetes/".accessor')
+bao write x509pop/roles/node \
+  allow_any_name=true enforce_hostnames=false require_cn=true \
+  allowed_uri_sans_template=true \
+  "allowed_uri_sans=x509pop://$TD/provider/{{identity.entity.aliases.$ACCESSOR.metadata.service_account_name}}" \
+  allow_ip_sans=false allowed_other_sans="" allowed_domains="" \
+  server_flag=false client_flag=true key_type=ec key_bits=256 \
+  key_usage=DigitalSignature ext_key_usage=ClientAuth \
+  use_csr_common_name=false use_csr_sans=false no_store=true ttl=24h max_ttl=24h
+bao policy write x509pop-provider - <<'HCL'
+path "x509pop/sign/node" {
+  capabilities        = ["update"]
+  required_parameters = ["csr", "common_name", "uri_sans"]
+  allowed_parameters  = { "csr" = [], "common_name" = [], "uri_sans" = [], "exclude_cn_from_sans" = [], "ttl" = [] }
+}
+HCL
+bao write auth/kubernetes/role/x509pop-provider \
+  'bound_service_account_names=banlieue-provider-*' \
+  bound_service_account_namespaces=banlieue-system audience=openbao \
+  token_policies=x509pop-provider token_no_default_policy=true token_ttl=5m token_num_uses=1
+```
+
+Kubernetes auth reviews every login with the API server, so a deleted provider
+ServiceAccount cannot log in again at once. Where OpenBao cannot reach the API server, a JWT
+auth mount against the cluster's issuer with the same bounds, and a `claim_mappings` entry
+from `/kubernetes.io/serviceaccount/name` to `service_account_name`, is the fallback; it
+loses only the live review. The provider's half (requesting the `openbao`-audience token,
+logging in, relaying the leaf) is banlieue's.
+
 **The server.** `deploy/spire-x509pop` is a kustomize component beside `deploy/spire-tpm`:
-a ConfigMap with one PEM per host, an init container that joins them into the one file
-the attestor reads, and the block of `server.conf.fragment.hcl` for your `server.conf`.
-Its `agent_path_template` is the decision, not a preference: copy it as it is. There is no
-plugin binary and no checksum.
+a ConfigMap, `spire-x509pop-node-ca` (`node-ca.yaml`, key `node-ca.pem`), an init
+container that joins its keys into the one file the attestor reads, and the block of
+`server.conf.fragment.hcl` for your `server.conf`. Its `agent_path_template` is the
+decision, not a preference: copy it as it is. There is no plugin binary and no checksum.
 
 ```sh
 cp -r deploy/spire-x509pop ~/.config/mediatore/spire-x509pop
-# One certificate per host: the attestation CA banlieue's host install created
-# (`banlieue host cloud-hypervisor install --attestation-ca-name hv-01`), public.
-ssh hv-01 sudo cat /var/lib/banlieue/attestation-ca/ca.crt > hv-01.pem
-openssl x509 -in hv-01.pem -noout -subject -ext basicConstraints   # CN=hv-01; CA:TRUE, pathlen:0
-# The whole bundle, every host's file at once, before anything is applied. It exits non-zero
-# and names the certificate when two CAs share a common name, a name cannot be a segment of
-# an agent ID, or a certificate is not a CA with a path length of zero; otherwise it prints
-# `ok: <n> host CA(s), ...` and the names. Stop here on a refusal:
-mediatore x509pop-bundle check *.pem
-# Put it under data: of ~/.config/mediatore/spire-x509pop/host-cas.yaml in place of the
-# placeholder (one key per host), add the component to your SPIRE kustomization and the
-# fragment's block to your rendered server.conf, then:
+openssl x509 -in node-ca.pem -noout -subject -ext basicConstraints   # CA:TRUE, pathlen:0
+# Before anything is applied. It exits non-zero and names the certificate when one is not a
+# CA with a path length of zero or has a key SPIRE cannot verify; otherwise it prints
+# `ok: <n> node CA(s), each a CA with a path length of zero and an accepted key: ...`.
+# Stop here on a refusal:
+mediatore x509pop-bundle check node-ca.pem
+# Put it under data: of ~/.config/mediatore/spire-x509pop/node-ca.yaml in place of the
+# placeholder, add the component to your SPIRE kustomization and the fragment's block to
+# your rendered server.conf, then:
 kubectl apply -k ~/.config/mediatore/spire
 kubectl -n spire-server rollout restart statefulset/spire-server   # the bundle is read at start
 kubectl -n spire-server rollout status statefulset/spire-server
@@ -1025,40 +1079,20 @@ Replace the placeholder before you apply: the attestor loads its bundle when the
 starts, and with no certificate in it the server does not start at all (`unable to load
 trust bundle "/x509pop/ca-bundle.pem": no certificates found in file`, then `Server
 crashed`; seen in kind with the placeholder alone). The rollout stops at that replica,
-and with a single server nothing attests until it is fixed, the TPM pools included. A key that is no
-certificate beside one that is gets skipped without a word, so a host whose PEM was
-pasted badly is simply not trusted: its guests are refused with `certificate signed by
-unknown authority`, as are those of a host you never added.
+and with a single server nothing attests until it is fixed, the TPM pools included. A key
+that is no certificate beside one that is gets skipped without a word, so a CA pasted badly
+is simply not trusted: its guests are refused with `certificate signed by unknown
+authority`. A leaf OpenBao signed with no provider SAN renders an empty segment and is
+refused (`invalid agent path suffix`).
 
-**The host, on its Provider.** The same file, inline, on the `Provider` banlieue schedules
-that host's machines on. The broker reads `spec.attestation.hostCa.inline` and nothing
-else: a `configMapRef` or `secretRef` there is refused with a message naming the
-Provider, since following one would need read access to ConfigMaps or Secrets wherever a
-Provider lives.
-
-```yaml
-apiVersion: banlieue.io/v1alpha1
-kind: Provider
-metadata: { name: hv-01, namespace: sandboxes }
-spec:
-  # ...the provider's class, connection and capabilities, as before...
-  attestation:
-    hostCa:
-      inline: |
-        -----BEGIN CERTIFICATE-----
-        ...hv-01.pem, the one certificate, no key...
-        -----END CERTIFICATE-----
-```
-
-The broker looks for a machine's Provider (`status.scheduled.providerName`) in the
-machine's own namespace, and, when that namespace has none, in `watcher.provider_namespace`
-if you set it (banlieue's fallback for Providers kept in one platform namespace). To apply
-that rule it lists the Providers of every namespace, once per pass (the ClusterRole's
-`list` on `providers`), and the list is also how it sees a rival: when two Providers,
-in any namespaces, assert *different* certificates under one common name, no machine of
-either gets a node entry and their claims are failed, naming both, until one of them is
-corrected. The same certificate on two Providers is one CA and is fine. The check sees
-Providers only, not the server's bundle, which is what `x509pop-bundle check` is for.
+**The Provider.** Nothing x509pop-specific goes on it. The broker looks for a machine's
+Provider (`status.scheduled.providerName`) in the machine's own namespace, and, when that
+namespace has none, in `watcher.provider_namespace` if you set it (banlieue's fallback for
+Providers kept in one platform namespace), and computes the provider's name from the
+Provider's class and name by banlieue's own naming function, so it declares the same ID the
+leaf will carry. To apply that rule it lists the Providers of every namespace, once per
+pass (the ClusterRole's `list` on `providers`). A Provider moved to another class changes
+its name, so its machines' node entries move to the new key.
 
 **The broker.** Which pools attest this way is your statement, in `mediatore.yaml`, never
 a label a pool's owner could set and never guessed from what a machine publishes:
@@ -1084,15 +1118,16 @@ differs in three things: `/etc/spire/agent.conf` is `image/spire/agent-x509pop.c
 makes the agent require `mediatore-node-cert.service`, which fetches the certificate from
 the host before the agent starts and keeps it renewed (no certificate, no agent); and
 `MEDIATORE_NODE_ATTESTATION=x509pop` in `/etc/mediatore-guest/env` tells the guest to read
-its names from that certificate and leave the TPM alone. The three go together with the
+its provider (the leaf's one `x509pop://` URI SAN) and its subject from that certificate and
+leave the TPM alone. The three go together with the
 pool's line in `watcher.x509pop_pools`: a guest that attests one way while the broker
 expects the other gets no SVID and never registers. banlieue's EK-certificate layer has no
 use on such a pool. The agent's unit keeps its two TPM device lines; systemd starts a unit
 whose allowed device does not exist (checked with `systemd-run` on Debian 13's systemd
 257). No member has booted from this layer yet: the server's side, the agent's
-configuration and the registration run in kind (`make kind-e2e-x509pop`, [testing
-tiers](testing.md)), and the certificate fetch was proven against banlieue's signer on its
-own.
+configuration, OpenBao's signing and the registration run in kind (`make
+kind-e2e-x509pop`, [testing tiers](testing.md)), with the tier standing in for the
+provider.
 
 **When nothing is declared.** A listed machine gets no node entry at all while something
 its entry is made from is missing or refused, and the broker's log names the machine and
@@ -1101,13 +1136,9 @@ the reason. It never falls back to the machine's EK. The reasons, as the log giv
 - missing, which may pass, so the watcher looks again: `machine <ns>/<name> is of an
   x509pop pool and publishes no attestationSubject`; `... is not placed on a Provider
   yet`; `... its Provider <name> was not found`;
-- refused, which waiting does not cure: `Provider <ns>/<name> asserts no
-  spec.attestation.hostCa, so its guests have no x509pop identity`; `...
-  spec.attestation.hostCa must be inline; a configMapRef or secretRef is not read`; `...
-  spec.attestation.hostCa.inline is not set`; `... the host CA or machine <ns>/<name>'s
-  attestationSubject is unusable: <the rule>` (for a CA that may sign further CAs, `its
-  path length constraint must be 0`); `two Providers assert host CAs named "<cn>" with
-  different certificates (<ns/a> and <ns/b>); a host CA's common name must be unique`.
+- refused, which waiting does not cure: `Provider <ns>/<name> or machine <ns>/<name>'s
+  attestationSubject gives no x509pop agent ID: <the rule>` (a name or a subject outside the
+  path-segment alphabet).
 
 With `watcher.x509pop_pools` set, every `Bound` claim, of a TPM pool too, is resolved
 through the machine its `status.virtualMachineRef` names, since the machine's pool label
@@ -1161,27 +1192,36 @@ On the guest the agent may well attest, since the server only needs the CA in it
 bundle, but no entry is parented to it: the guest waits for an SVID, never registers,
 and never announces `GuestReady`. `spire-server
 agent list` showing an `x509pop` agent with no `mediatore-node-` entry under it is this
-case: compare the agent's ID with the Provider's certificate (`openssl x509 -noout
--subject`) and the machine's `status.attestationSubject`.
+case: compare the agent's ID with the provider's ServiceAccount name and the machine's
+`status.attestationSubject`, and the leaf's SAN (`openssl x509 -noout -ext
+subjectAltName`) with both.
 
-**Retiring a host, or rotating its CA.** Remove the host's key from the bundle ConfigMap
-and restart the servers: every identity that CA signed is refused at its agents' next
-re-attestation, about half an SVID lifetime away, so drain the host's machines first.
-Then remove `hostCa` from the Provider, which makes the broker retract that host's node
-entries at the next resync. Remove the field and keep the Provider while any of its
-machines exists: a Provider that is gone reads as "not found", which is one of the
-missing causes and the one with no time limit, so nothing of that host is retracted and
-the x509pop collection of every listed pool is held
-(see [Nodes of VMs that are gone](#nodes-of-vms-that-are-gone)) until its machines are
-deleted too. A rotation is a new CA under a
-*new* name (banlieue refuses to reuse one for another key): add the new certificate to the
-bundle, restart the servers, put it on the Provider, and keep the old certificate in the
-bundle until the certificates it signed have expired (the host's
-`--attestation-certificate-ttl`, an hour by default). The node keys of that host's
-machines change with the name, so their entries are declared afresh under new names, and
-a machine running across the change loses the identity it registered with: x509pop attestation
-leaves open how a host changes its CA without orphaning live guests, so drain the host
-before a rotation as before a retirement.
+**Revoking or retiring a host.** Two operations, neither a change to the bundle (more
+details [here](../adr/0104-openbao-signs-every-x509pop-node-certificate-and-no-host-holds-a-ca.md)):
+
+1. stop new certificates: disable the provider's entity in OpenBao, or delete its
+   ServiceAccount (Kubernetes auth refuses its next login). Every other host is untouched;
+2. cut what already attested. An attested agent renews its own SVID without presenting its
+   certificate again, so step 1 alone stops only new attestations. As a responder:
+
+   ```sh
+   mediatore revoke provider banlieue-provider-cloud-hypervisor-hv-01          # dry run: lists the nodes
+   mediatore revoke provider banlieue-provider-cloud-hypervisor-hv-01 --yes    # bans them
+   ```
+
+   The second run bans each node (never bound again, its claim released by the watcher) and
+   prints one `spire-server agent evict -spiffeID ...` command per agent, for you to run with
+   your own access to the SPIRE server: neither the broker nor the command holds a SPIRE admin
+   identity.
+
+A single guest is cut by evicting its agent (and `mediatore revoke node <key>`): the
+certificate lives the role's TTL, and SPIRE's `x509pop` reads no CRL.
+
+**Rotating the node CA.** Done in OpenBao. Add the next CA to the bundle beside the current
+one (`x509pop-bundle check` accepts two CAs of one name), restart the servers, switch the
+mount's default issuer, and remove the old CA once the leaves it signed have expired (the
+role's TTL, 24 hours in the reference). The agent IDs do not change: they carry the
+provider's name, not the CA's.
 
 ### Nodes of VMs that are gone
 
@@ -1211,8 +1251,8 @@ holds it. Two things hold a pass:
   machine that never gets its subject delays the collection by the grace at most, and is worth
   fixing or deleting for its own sake.
 
-A host CA you withdraw, rename or loosen is not "missing",
-and its entries are still retracted. `kubectl get sandboxnodes` should settle at
+A Provider that moves to another class is not "missing": its machines' old entries are
+still retracted. `kubectl get sandboxnodes` should settle at
 about the size of the pool plus the grace's worth of churn.
 
 ## 7. The egress gateways
@@ -1231,7 +1271,9 @@ kind.
 **The image.** `image/gateway/Dockerfile` is an overlay on the same VM base as the sandbox
 image (more details [here](../adr/0067-the-vm-images-are-overlays-on-a-replaceable-base.md)) with Envoy copied from its official image at the digest the kind tier runs
 (`dev/kind/gateway/kustomization.yaml`), the authorizer (`mediatore gateway`, the one
-binary), the agent and the plugin, `nftables`, and four service users. The Build workflow
+binary), the agent and the TPM plugin, the `x509pop` pieces (the two `mediatore
+node-cert` units, installed and not enabled, the agent's `x509pop` drop-in and configuration
+as references, the per-boot disk key script), `nftables`, and four service users. The Build workflow
 publishes it as `ghcr.io/firestoned/mediatore-gateway`, signed and attested; `make
 gateway-image` builds it locally and `make gateway-image-check` proves what it carries
 (all three Envoys unprivileged with no capability and a read-only root, the inject one
@@ -1246,10 +1288,10 @@ broker's addresses on the egress side, the broker's URL for the authorizer) and 
 throughout: the gateway is what resolves names for everyone else.
 
 **The layers and the objects** are `deploy/gateway/`, with placeholders: the `VMImage`
-(three cloud-config Secrets like the sandbox image's: `image/gateway/cloud-config.yaml`,
-banlieue's EK-certificate layer, your copy of
+(two cloud-config Secrets: `image/gateway/cloud-config.yaml` and your copy of
 `image/gateway/cloud-config-deployment.example.yaml` with the agent's configuration, the
-bundle and the env file), the two-interface `VMClass` (`egress` first, on a routable class
+bundle, the env file and the per-boot disk key step; since ADR-0105 there is no EK-certificate
+layer), the two-interface `VMClass` with no vTPM (`tpmEnabled: false`; `egress` first, on a routable class
 with the subnet's gateway and resolver, so it carries the static address and the default
 route; `sandbox` second, on the segment, with no address from banlieue), and the three
 `VirtualMachine`s: the egress address of each in `networkOverrides`, its sandbox address in
@@ -1267,12 +1309,32 @@ kubectl kustomize ~/.config/mediatore/gateway | less  # read it once
 kubectl apply -k ~/.config/mediatore/gateway
 ```
 
-**The identity.** Each gateway attests with its vTPM like a pool member (the same
-`deploy/spire-tpm` component, its host's CA in the ConfigMap), and the SPIRE server logs
-its agent ID, `spiffe://<td>/spire/agent/tpm/<ek-hash>` (`spire-server agent list` shows
-it). That hash goes into the `ClusterStaticEntry` objects of that VM
-(`deploy/gateway/clusterstaticentries.yaml`), one per user since one entry's selectors are
-a conjunction, and two identities between them:
+**The identity.** Since [ADR-0105](../adr/0105-gateways-attest-with-x509pop-and-keep-no-identity-on-disk.md)
+a gateway attests with `x509pop`, like a pool member without a vTPM: its host's banlieue
+provider has OpenBao sign a certificate for the gateway's own key over vsock
+([ADR-0104](../adr/0104-openbao-signs-every-x509pop-node-certificate-and-no-host-holds-a-ca.md)),
+the agent keeps its key in memory, and its agent ID is
+`spiffe://<td>/spire/agent/x509pop/<provider>/<VM UID>`. So the gateways run on Cloud
+Hypervisor hosts opted in to OpenBao signing (banlieue ADR-0193: the host's
+`[attestation.openbao]`), with the OpenBao side of the x509pop section above in place and
+OpenBao's node CA in the SPIRE server's bundle. A VM on a host that is not opted in publishes
+no `attestationSubject` and gets no certificate: its agent never starts.
+
+Both halves of that ID are known once the VM is placed, before it boots, so its entries are
+applied before its first boot. You apply them, not the broker, and the command reads what it
+needs with your kubeconfig and writes nothing:
+
+```sh
+mediatore gateway-entries --name gateway-01 --vm <namespace>/gateway-01 \
+  --trust-domain sandbox.home.example | kubectl apply -f -
+# --class-name (default spire-server-spire); --provider-namespace when the VM's namespace
+# holds no Provider (the broker's watcher.provider_namespace).
+```
+
+It names the agent on stderr and prints the three `ClusterStaticEntry` objects of that VM
+(the shape of `deploy/gateway/clusterstaticentries.yaml`), one per user since one entry's
+selectors are a conjunction, with two identities between them. It refuses a VM that is not
+placed yet or publishes no subject, and a Provider it cannot find:
 
 | Entry | `spiffeID` | selector | held by |
 | --- | --- | --- | --- |
@@ -1299,13 +1361,45 @@ earlier releases included. The relay gets no entry. The data plane refuses
 every peer that is not a claim of the trust domain before any check runs, so a sandbox
 cannot reach the relay's upstreams through it, and the authorizer asks the broker over
 `GET /v1/gateway/claims/{uid}` with its own SVID, on the egress side. The agent ID is
-the vTPM's, not the VM's name: a gateway recreated (a provider change, a host move, a
-deleted VM) comes back with a new vTPM, a new EK and a new agent ID, and its entries
-name a parent that no longer attests until you regenerate them from the new hash
-(`openssl x509 -pubkey -noout < ek.pem | openssl pkey -pubin -outform der | sha256sum` on
-the first RSA certificate in `.status.tpmEndorsementCertificates` gives it without the
-server). Its Envoy then has no SVID to serve and `8443` stays closed, or flaps if the
+the provider's and the VM's UID, not the VM's name: a gateway recreated (a provider change, a
+host move, a deleted VM) comes back with a new UID and so a new agent ID, and its entries name
+a parent that no longer attests until you run `mediatore gateway-entries` again and delete
+the old entries. Its Envoy then has no SVID to serve and `8443` stays closed, or flaps if the
 attestation itself fails (above).
+
+**The disk.** A gateway keeps nothing across a reboot: its configuration is rendered from the
+cloud-config at every boot, the agent's key is in memory, and Envoy and the authorizer keep
+no state. So its persistent partition is formatted at every boot under a key made at that
+boot and never stored (ADR-0105 decision 4): the deployment layer's `rootfs.after` step runs
+`/usr/libexec/mediatore-gateway/ephemeral-persistent` in the initramfs, which opens
+`COS_PERSISTENT` as AES-256-XTS under 512 random bits and mounts a fresh `COS_EPHEMERAL`
+filesystem at `/usr/local`. A copy of the disk or a snapshot holds nothing readable, and the
+journal of a past boot is gone with it: logs that must outlive a boot leave the gateway. The
+script fails closed: if it cannot find exactly one partition to use, or cannot open or format
+it, nothing from the disk is mounted, `/usr/local` is on tmpfs for that boot, and the reason
+is in `/run/mediatore-gateway/ephemeral-persistent` (`encrypted <device>` on a good boot,
+`tmpfs <reason>` otherwise). Read that file first on a gateway that lost its disk.
+
+**Moving a gateway from the TPM attestor.** An existing gateway's agent ID is its EK hash,
+and its disk is sealed to its vTPM; neither carries over, so a gateway is replaced, one at a
+time so the other two carry the traffic:
+
+1. opt its host in to OpenBao signing (banlieue ADR-0193) and put OpenBao's node CA in the
+   SPIRE server's bundle;
+2. apply the new image's layers (no EK-certificate Secret) and the class with
+   `tpmEnabled: false`, then recreate the gateway's `VirtualMachine` on them;
+3. once it is placed, run `mediatore gateway-entries` for it and apply the result;
+4. delete its old `gateway-NN-*` entries parented to `spiffe://<td>/spire/agent/tpm/...`.
+
+**Hosts without a signer** keep the TPM attestor: the image still carries it. Use
+`image/spire/agent.conf` in the deployment layer, drop its three `x509pop` steps (the
+drop-in's directory, the drop-in and the `rootfs.after` step), seal `COS_PERSISTENT` to the
+vTPM with `install.encrypted_partitions: [COS_PERSISTENT]`, put the EK-certificate layer back
+and `tpmEnabled: true` on the class. Its agent ID is then `spiffe://<td>/spire/agent/tpm/<EK
+hash>`, which the SPIRE server logs when it first attests (`openssl x509 -pubkey -noout <
+ek.pem | openssl pkey -pubin -outform der | sha256sum` on the first RSA certificate in
+`.status.tpmEndorsementCertificates` gives it without the server), and you write its three
+entries by hand under that parent.
 
 **What a gateway's own processes may dial.** The host table has an output chain keyed on the
 socket's owner, rendered from the same env file as the rest and

@@ -2,13 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # The egress gateway's VM image and class (ADR-0028 decision 10; the shape of the sandbox
-# pool's deploy/overlays/homelab-example/vmimage.yaml). The three cloud-config layers are
-# Secrets in banlieue's imagebuild namespace, created first:
+# pool's deploy/overlays/homelab-example/vmimage.yaml). Since ADR-0105 a gateway attests with
+# x509pop and has no vTPM: it runs on Cloud Hypervisor hosts opted in to OpenBao signing
+# (banlieue ADR-0193), and the EK-certificate layer it needed before is gone. The two
+# cloud-config layers are Secrets in banlieue's imagebuild namespace, created first:
 #
 #   kubectl -n banlieue-imagebuild create secret generic mediatore-gateway-base \
 #     --from-file=cloud-config.yaml=image/gateway/cloud-config.yaml
-#   kubectl -n banlieue-imagebuild create secret generic banlieue-guest-ek-certificate \
-#     --from-file=cloud-config.yaml=<banlieue>/examples/21-cloud-config-guest-ek-certificate.yaml
 #   kubectl -n banlieue-imagebuild create secret generic mediatore-gateway-deployment \
 #     --from-file=cloud-config.yaml=<your copy of image/gateway/cloud-config-deployment.example.yaml>
 #
@@ -36,17 +36,15 @@ spec:
   architecture: amd64
   guestAgent: cloud-init
   sources:
-    - providerClass: libvirt
+    - providerClass: cloud-hypervisor
       kind: Url
       ref: unused-for-url-sources # required by the schema; ignored for kind: Url
       importFrom: ghcr.io/firestoned/mediatore-gateway@sha256:0000000000000000000000000000000000000000000000000000000000000000 # placeholder: a release digest
   cloudConfigs:
     - secretRef: { name: mediatore-gateway-base, key: cloud-config.yaml }
-    - secretRef: { name: banlieue-guest-ek-certificate, key: cloud-config.yaml }
     - secretRef: { name: mediatore-gateway-deployment, key: cloud-config.yaml }
   template:
-    # Each gateway installs itself at first boot with its own vTPM present (banlieue
-    # ADR-0040), like a pool member.
+    # Each gateway installs itself at first boot (banlieue ADR-0040), like a pool member.
     installMode: deferred
 ---
 apiVersion: banlieue.io/v1alpha1
@@ -78,7 +76,7 @@ spec:
       - name: sandbox
         networkClass: sandbox-segment
         ipam: {}
-  firmware: efi # a vTPM needs EFI
-  features:
-    - vtpm
-  tpmEnabled: true
+  firmware: efi
+  # No vTPM (ADR-0105 decision 1): the gateway attests with x509pop, and its persistent
+  # partition is encrypted under a key made at each boot (decision 4), sealed to nothing.
+  tpmEnabled: false

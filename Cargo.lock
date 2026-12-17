@@ -314,7 +314,7 @@ dependencies = [
 [[package]]
 name = "banlieue-api"
 version = "0.7.4"
-source = "git+https://github.com/firestoned/banlieue?tag=v0.7.4#cdd26f51bb936f6d43af050bdf0ca9450a7e4880"
+source = "git+https://github.com/firestoned/banlieue?tag=v0.7.7#d5fc049a4e4296c432ebe1b12fa49e4664cbf15d"
 dependencies = [
  "k8s-openapi",
  "kube",
@@ -2274,7 +2274,6 @@ dependencies = [
  "mediatore-spire",
  "mediatore-store",
  "mediatore-testkit",
- "rcgen",
  "regex",
  "sandboxpolicy-bundle",
  "schemars 1.2.3",

@@ -91,7 +91,7 @@ data:
             "x509pop": {
               "plugin_data": {
                 "ca_bundle_path": "/x509pop/ca-bundle.pem",
-                "agent_path_template": "/x509pop/{{ .Issuer.CommonName }}/{{ .Subject.CommonName }}"
+                "agent_path_template": "/x509pop/{{ index .URISanSelectors \"provider\" }}/{{ .Subject.CommonName }}"
               }
             }
           }

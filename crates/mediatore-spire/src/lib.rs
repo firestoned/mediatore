@@ -830,7 +830,7 @@ mod tests {
 
     fn x509() -> NodeAttestation {
         NodeAttestation::X509pop {
-            issuer_cn: "hv-01".into(),
+            provider: "hv-01".into(),
             subject_cn: "vm-1".into(),
         }
     }
@@ -902,7 +902,7 @@ mod tests {
             Err(SpireError::Invalid(_))
         ));
         let bad_x509 = NodeAttestation::X509pop {
-            issuer_cn: "hv 01".into(),
+            provider: "hv 01".into(),
             subject_cn: "vm-1".into(),
         };
         assert!(matches!(

@@ -4435,20 +4435,20 @@ const CLIENT_TARGETS: [&str; 3] = [" reqwest::", " hyper_util::client::", " hype
 
 // ----- an x509pop node's registration (ADR-0049 decision 8) -------------------------------
 
-/// The common name of the host CA and the subject its signer gave the guest.
-const HOST_CA_CN: &str = "hv-01";
+/// The provider identity in the node leaf's URI SAN (ADR-0104 decision 2), and the subject.
+const PROVIDER_ID: &str = "hv-01";
 const GUEST_SUBJECT_CN: &str = "3f0c2a1e-7b1d-4e0a-9c55-0a1b2c3d4e5f";
 const DMI: &str = "6b0a3e9c-1f4d-4c2e-9a7b-0d1e2f3a4b5c";
 
 /// The identity an x509pop guest attested under: the node key and the agent ID the watcher
 /// declared its node entry with, from the same functions the broker uses.
-fn x509pop_identity(issuer_cn: &str, subject_cn: &str) -> mediatore_spire::NodeIdentity {
+fn x509pop_identity(provider: &str, subject_cn: &str) -> mediatore_spire::NodeIdentity {
     mediatore_spire::NodeIdentity::of(
         &Naming {
             trust_domain: TRUST_DOMAIN.into(),
         },
         &mediatore_spire::NodeAttestation::X509pop {
-            issuer_cn: issuer_cn.into(),
+            provider: provider.into(),
             subject_cn: subject_cn.into(),
         },
     )
@@ -4456,15 +4456,15 @@ fn x509pop_identity(issuer_cn: &str, subject_cn: &str) -> mediatore_spire::NodeI
 }
 
 /// The node SVID SPIRE issues under that node entry.
-fn x509pop_node_svid(issuer_cn: &str, subject_cn: &str) -> String {
+fn x509pop_node_svid(provider: &str, subject_cn: &str) -> String {
     format!(
         "spiffe://{TRUST_DOMAIN}/banlieue/node/{}",
-        x509pop_identity(issuer_cn, subject_cn).key
+        x509pop_identity(provider, subject_cn).key
     )
 }
 
-fn x509pop_attestation(issuer_cn: &str, subject_cn: &str) -> serde_json::Value {
-    serde_json::json!({ "kind": "x509pop", "issuer_cn": issuer_cn, "subject_cn": subject_cn })
+fn x509pop_attestation(provider: &str, subject_cn: &str) -> serde_json::Value {
+    serde_json::json!({ "kind": "x509pop", "provider": provider, "subject_cn": subject_cn })
 }
 
 /// A registration body around `extra` (the `ek_hash`, the `attestation`, or both).
@@ -4504,15 +4504,15 @@ impl Harness {
 async fn an_x509pop_node_registers_is_bound_and_its_claims_entry_is_parented_to_its_x509pop_agent()
 {
     let h = Harness::start().await;
-    let node = x509pop_identity(HOST_CA_CN, GUEST_SUBJECT_CN);
-    let svid = x509pop_node_svid(HOST_CA_CN, GUEST_SUBJECT_CN);
+    let node = x509pop_identity(PROVIDER_ID, GUEST_SUBJECT_CN);
+    let svid = x509pop_node_svid(PROVIDER_ID, GUEST_SUBJECT_CN);
     let agent =
-        format!("spiffe://{TRUST_DOMAIN}/spire/agent/x509pop/{HOST_CA_CN}/{GUEST_SUBJECT_CN}");
+        format!("spiffe://{TRUST_DOMAIN}/spire/agent/x509pop/{PROVIDER_ID}/{GUEST_SUBJECT_CN}");
     assert_eq!(node.agent_id, agent);
 
     // The guest sends the names of its leaf, exactly as the typed client serializes them.
     let reg = NodeRegistration::x509pop(
-        HOST_CA_CN.into(),
+        PROVIDER_ID.into(),
         GUEST_SUBJECT_CN.into(),
         DMI.parse().expect("dmi"),
         "pool-fc-1".into(),
@@ -4560,9 +4560,9 @@ async fn a_pending_claim_binds_when_an_x509pop_node_registers_later() {
     let h = Harness::start().await;
     let (_, claim) = h.create_claim(&h.login("octocat")).await;
     assert_eq!(claim.phase, mediatore_proto::ClaimPhase::Pending);
-    let svid = x509pop_node_svid(HOST_CA_CN, GUEST_SUBJECT_CN);
+    let svid = x509pop_node_svid(PROVIDER_ID, GUEST_SUBJECT_CN);
     let body = registration_body(&serde_json::json!({
-        "attestation": x509pop_attestation(HOST_CA_CN, GUEST_SUBJECT_CN)
+        "attestation": x509pop_attestation(PROVIDER_ID, GUEST_SUBJECT_CN)
     }));
     assert_eq!(h.post_node(&svid, &body).await.status(), 200);
     assert_eq!(h.me_status(&svid).await, 200, "bound on registration");
@@ -4573,15 +4573,15 @@ async fn x509pop_names_that_do_not_hash_to_the_peers_node_id_are_forbidden() {
     // The peer's SVID is the node entry's, declared for exactly one pair of names. A guest
     // that sends other names, or a TPM node that sends x509pop names, registers nothing.
     let h = Harness::start().await;
-    let attested = x509pop_node_svid(HOST_CA_CN, GUEST_SUBJECT_CN);
+    let attested = x509pop_node_svid(PROVIDER_ID, GUEST_SUBJECT_CN);
     for (peer, issuer, subject) in [
         // Another guest of the same host, and the same subject under another host.
-        (attested.clone(), HOST_CA_CN, "another-guest"),
+        (attested.clone(), PROVIDER_ID, "another-guest"),
         (attested.clone(), "hv-02", GUEST_SUBJECT_CN),
         // The names swapped.
-        (attested.clone(), GUEST_SUBJECT_CN, HOST_CA_CN),
+        (attested.clone(), GUEST_SUBJECT_CN, PROVIDER_ID),
         // A TPM node's identity claiming x509pop names.
-        (node_svid(), HOST_CA_CN, GUEST_SUBJECT_CN),
+        (node_svid(), PROVIDER_ID, GUEST_SUBJECT_CN),
     ] {
         let body = registration_body(&serde_json::json!({
             "attestation": x509pop_attestation(issuer, subject)
@@ -4605,10 +4605,10 @@ async fn x509pop_names_that_do_not_hash_to_the_peers_node_id_are_forbidden() {
 #[tokio::test]
 async fn an_x509pop_attestation_beside_an_ek_hash_is_a_bad_request() {
     let h = Harness::start().await;
-    let svid = x509pop_node_svid(HOST_CA_CN, GUEST_SUBJECT_CN);
+    let svid = x509pop_node_svid(PROVIDER_ID, GUEST_SUBJECT_CN);
     let body = registration_body(&serde_json::json!({
         "ek_hash": EK_HASH,
-        "attestation": x509pop_attestation(HOST_CA_CN, GUEST_SUBJECT_CN)
+        "attestation": x509pop_attestation(PROVIDER_ID, GUEST_SUBJECT_CN)
     }));
     // Refused whichever of the two identities sends it.
     for peer in [svid.clone(), node_svid()] {
@@ -4621,14 +4621,14 @@ async fn an_x509pop_attestation_beside_an_ek_hash_is_a_bad_request() {
 #[tokio::test]
 async fn an_unknown_attestation_kind_or_field_is_a_bad_request() {
     let h = Harness::start().await;
-    let svid = x509pop_node_svid(HOST_CA_CN, GUEST_SUBJECT_CN);
+    let svid = x509pop_node_svid(PROVIDER_ID, GUEST_SUBJECT_CN);
     for attestation in [
         serde_json::json!({ "kind": "join_token", "token": "abc" }),
-        serde_json::json!({ "kind": "X509POP", "issuer_cn": HOST_CA_CN, "subject_cn": GUEST_SUBJECT_CN }),
-        serde_json::json!({ "kind": "x509pop", "issuer_cn": HOST_CA_CN, "subject_cn": GUEST_SUBJECT_CN, "fingerprint": "00" }),
-        serde_json::json!({ "kind": "x509pop", "issuer_cn": HOST_CA_CN }),
+        serde_json::json!({ "kind": "X509POP", "provider": PROVIDER_ID, "subject_cn": GUEST_SUBJECT_CN }),
+        serde_json::json!({ "kind": "x509pop", "provider": PROVIDER_ID, "subject_cn": GUEST_SUBJECT_CN, "fingerprint": "00" }),
+        serde_json::json!({ "kind": "x509pop", "provider": PROVIDER_ID }),
         serde_json::json!({ "kind": "tpm", "ek_hash": EK_HASH, "subject_cn": GUEST_SUBJECT_CN }),
-        serde_json::json!({ "issuer_cn": HOST_CA_CN, "subject_cn": GUEST_SUBJECT_CN }),
+        serde_json::json!({ "provider": PROVIDER_ID, "subject_cn": GUEST_SUBJECT_CN }),
         serde_json::json!("x509pop"),
     ] {
         // With and without a valid top-level ek_hash beside it: an attestation that cannot
@@ -4655,7 +4655,7 @@ async fn an_unknown_attestation_kind_or_field_is_a_bad_request() {
 #[tokio::test]
 async fn a_registration_naming_no_attestation_a_disagreeing_one_or_a_bad_name_is_a_bad_request() {
     let h = Harness::start().await;
-    let svid = x509pop_node_svid(HOST_CA_CN, GUEST_SUBJECT_CN);
+    let svid = x509pop_node_svid(PROVIDER_ID, GUEST_SUBJECT_CN);
     // Neither an attestation nor an ek_hash: the bad EK hash it always was.
     for extra in [serde_json::json!({}), serde_json::json!({ "ek_hash": "" })] {
         let (status, code) =
@@ -4676,10 +4676,10 @@ async fn a_registration_naming_no_attestation_a_disagreeing_one_or_a_bad_name_is
     assert_eq!((status, code.error.as_str()), (400, "invalid_ek_hash"));
     // A common name that cannot be a path segment of the agent ID.
     for (issuer, subject) in [
-        (HOST_CA_CN, "../hv-02/other"),
+        (PROVIDER_ID, "../hv-02/other"),
         ("hv 01", GUEST_SUBJECT_CN),
         ("", GUEST_SUBJECT_CN),
-        (HOST_CA_CN, ".."),
+        (PROVIDER_ID, ".."),
     ] {
         let body = registration_body(&serde_json::json!({
             "attestation": x509pop_attestation(issuer, subject)
@@ -4821,11 +4821,11 @@ async fn a_key_first_registered_as_an_ek_is_a_conflict_for_its_honest_x509pop_re
     // TPM node of that hash would send). What must not follow is a later, honest
     // registration answered 200 with an agent ID the record does not hold.
     let h = Harness::start().await;
-    let node = x509pop_identity(HOST_CA_CN, GUEST_SUBJECT_CN);
-    let svid = x509pop_node_svid(HOST_CA_CN, GUEST_SUBJECT_CN);
+    let node = x509pop_identity(PROVIDER_ID, GUEST_SUBJECT_CN);
+    let svid = x509pop_node_svid(PROVIDER_ID, GUEST_SUBJECT_CN);
     let as_ek = registration_body(&serde_json::json!({ "ek_hash": node.key }));
     let honest = registration_body(&serde_json::json!({
-        "attestation": x509pop_attestation(HOST_CA_CN, GUEST_SUBJECT_CN)
+        "attestation": x509pop_attestation(PROVIDER_ID, GUEST_SUBJECT_CN)
     }));
 
     // Under its own key, as an EK: taken, and stored under the tpm agent ID of that key.
@@ -4869,10 +4869,10 @@ async fn a_key_first_registered_as_an_ek_is_a_conflict_for_its_honest_x509pop_re
 #[tokio::test]
 async fn the_reverse_conflict_a_key_registered_as_x509pop_refuses_a_later_ek_registration() {
     let h = Harness::start().await;
-    let node = x509pop_identity(HOST_CA_CN, GUEST_SUBJECT_CN);
-    let svid = x509pop_node_svid(HOST_CA_CN, GUEST_SUBJECT_CN);
+    let node = x509pop_identity(PROVIDER_ID, GUEST_SUBJECT_CN);
+    let svid = x509pop_node_svid(PROVIDER_ID, GUEST_SUBJECT_CN);
     let honest = registration_body(&serde_json::json!({
-        "attestation": x509pop_attestation(HOST_CA_CN, GUEST_SUBJECT_CN)
+        "attestation": x509pop_attestation(PROVIDER_ID, GUEST_SUBJECT_CN)
     }));
     assert_eq!(h.post_node(&svid, &honest).await.status(), 200);
     let as_ek = registration_body(&serde_json::json!({ "ek_hash": node.key }));

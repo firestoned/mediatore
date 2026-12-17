@@ -479,7 +479,7 @@ pub struct WatcherSection {
     /// The pools whose machines attest with `x509pop` and not with a TPM (ADR-0049
     /// decision 9), each as `<namespace>/<pool>`: the operator's statement, per pool, of the
     /// trust extended to its hosts. A machine of a listed pool gets an `x509pop` node entry
-    /// from its `attestationSubject` and its Provider's inline `hostCa`, and never a TPM
+    /// from its `attestationSubject` and its Provider's identity (ADR-0104), and never a TPM
     /// one; every other machine is `tpm`. Empty by default: every machine is `tpm`.
     #[serde(default)]
     pub x509pop_pools: Vec<String>,

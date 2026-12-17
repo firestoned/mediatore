@@ -77,10 +77,12 @@ The watcher runs three controllers and two timers (`watch::run`):
 
 **On `Bound`.** The claim carries the certificate banlieue mirrored from the VM. The watcher computes its EK hash
 (for a machine of a pool listed in `watcher.x509pop_pools` it reads the machine and its Provider instead, and computes
-the key of the `x509pop` agent ID that the host CA's common name and the machine's `attestationSubject` give.
+the key of the `x509pop` agent ID that the provider's name and the machine's `attestationSubject` give; the provider's
+name is its ServiceAccount's, computed from the Provider's class and name by banlieue's own
+`banlieue_api::naming::workload_name`, the name OpenBao stamps in the leaf (more details
+[here](../adr/0104-openbao-signs-every-x509pop-node-certificate-and-no-host-holds-a-ca.md)).
 With that list set, every `Bound` claim is resolved through the machine its `status.virtualMachineRef` names, whose pool
-label says which attestor applies; the Providers are listed in every namespace once per pass (`ProviderPass`, `watch.rs`),
-and two that assert different host CAs under one common name give neither's machines an entry),
+label says which attestor applies; the Providers are listed in every namespace once per pass (`ProviderPass`, `watch.rs`)),
 finds the node that registered under that key, declares the claim's registration entry for the sandbox user
 (`spiffe://<td>/banlieue/claim/<uid>`), waits for the SPIRE Controller Manager to report it set, and records the
 entry in the store. **The order is entry first, then refresh material**, on bind and on release: on release the
@@ -119,7 +121,7 @@ nothing. One that itself still lacks something (no subject, not placed) holds on
 (`Watcher::is_young`): its `metadata.creationTimestamp` is less than `node_grace` ago, the grace the node rule above
 already gives a young node, and a machine with no creation timestamp is not young. Past that it holds nothing and is
 logged at info as `an x509pop machine older than the node grace still gives no key; it does not hold the collection`.
-A host CA that is withdrawn, renamed or loosened is not "missing" and still retracts. What has no bound: a machine
+A Provider moved to another class is not "missing": its machines' old entries still retract. What has no bound: a machine
 whose published placement names a Provider that does not exist holds the x509pop collection until one of the two
 changes; placement is banlieue's status to write. Two listed machines that give one key share one node entry, kept until both are gone; only
 the first can register, the second being another DMI UUID under a registered key.

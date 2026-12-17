@@ -15,7 +15,7 @@ doctest = false
 [dependencies]
 mediatore-proto.workspace = true
 sha2.workspace = true
-x509-cert.workspace = true   # the per-host CA bundle's common names (ADR-0049)
+x509-cert.workspace = true   # the node CA bundle's checks (ADR-0104)
 async-trait.workspace = true
 futures.workspace = true
 kube.workspace = true

@@ -18,10 +18,17 @@
 #                                            name from it.
 #
 # One entry per user per VM, since a SPIRE entry's selectors are a conjunction; the parent
-# is the VM's own agent, spiffe://<td>/spire/agent/tpm/<sha256 of its EK's DER
-# SubjectPublicKeyInfo>, which the SPIRE server logs when the gateway first attests
-# (`spire-server agent list` shows it too). Applied by the platform team, never by the
-# broker. Their shape is pinned at admission for whoever applies them
+# is the VM's own agent. Since ADR-0105 a gateway attests with x509pop, so that is
+# spiffe://<td>/spire/agent/x509pop/<provider>/<VM UID> (ADR-0104 decision 2): the provider
+# its host's banlieue provider logs in to OpenBao as, banlieue-provider-<class>-<Provider>,
+# and the subject the VM publishes (status.attestationSubject). Both are known once the VM
+# is placed, before it boots, so the entries are applied before its first boot rather than
+# after it attests. `mediatore gateway-entries --name <gateway> --vm <namespace>/<vm>
+# --trust-domain <td>` reads them with your kubeconfig and prints these three entries for
+# the VM; pipe it to `kubectl apply -f -`. Applied by the platform team, never by the
+# broker. A gateway that still attests with the TPM attestor is parented to
+# spiffe://<td>/spire/agent/tpm/<sha256 of its EK's DER SubjectPublicKeyInfo> instead,
+# which the SPIRE server logs when it first attests. Their shape is pinned at admission for whoever applies them
 # (deploy/base/admission/clusterstaticentry-gateway.yaml): these two IDs, each with its own
 # users' selectors, and nothing else under /gateway. The listeners must never be given the
 # authorizer's ID, nor the authorizer the listeners': the broker refuses a listener's name,
@@ -50,7 +57,7 @@ spec:
   # the data plane, Envoy on gateway-01.
   className: spire-server-spire
   spiffeID: spiffe://sandbox.home.example/gateway
-  parentID: spiffe://sandbox.home.example/spire/agent/tpm/0000000000000000000000000000000000000000000000000000000000000001 # placeholder: gateway-01's EK hash
+  parentID: spiffe://sandbox.home.example/spire/agent/x509pop/banlieue-provider-cloud-hypervisor-host-01/00000000-0000-0000-0000-000000000001 # placeholder: gateway-01's provider and VM UID
   selectors:
     - unix:user:envoy
   x509SVIDTTL: 1h
@@ -65,7 +72,7 @@ spec:
   # the authorizer, mediatore gateway on gateway-01: its own ID, named as the object is.
   className: spire-server-spire
   spiffeID: spiffe://sandbox.home.example/gateway/authorizer/gateway-01
-  parentID: spiffe://sandbox.home.example/spire/agent/tpm/0000000000000000000000000000000000000000000000000000000000000001 # placeholder: gateway-01's EK hash
+  parentID: spiffe://sandbox.home.example/spire/agent/x509pop/banlieue-provider-cloud-hypervisor-host-01/00000000-0000-0000-0000-000000000001 # placeholder: gateway-01's provider and VM UID
   selectors:
     - unix:user:mediatore-gateway
   x509SVIDTTL: 1h
@@ -80,7 +87,7 @@ spec:
   # the inject listener, Envoy (ADR-0040; off until the deployment enables it) on gateway-01.
   className: spire-server-spire
   spiffeID: spiffe://sandbox.home.example/gateway
-  parentID: spiffe://sandbox.home.example/spire/agent/tpm/0000000000000000000000000000000000000000000000000000000000000001 # placeholder: gateway-01's EK hash
+  parentID: spiffe://sandbox.home.example/spire/agent/x509pop/banlieue-provider-cloud-hypervisor-host-01/00000000-0000-0000-0000-000000000001 # placeholder: gateway-01's provider and VM UID
   selectors:
     - unix:user:envoy-inject
   x509SVIDTTL: 1h
@@ -95,7 +102,7 @@ spec:
   # the data plane, Envoy on gateway-02.
   className: spire-server-spire
   spiffeID: spiffe://sandbox.home.example/gateway
-  parentID: spiffe://sandbox.home.example/spire/agent/tpm/0000000000000000000000000000000000000000000000000000000000000002 # placeholder: gateway-02's EK hash
+  parentID: spiffe://sandbox.home.example/spire/agent/x509pop/banlieue-provider-cloud-hypervisor-host-02/00000000-0000-0000-0000-000000000002 # placeholder: gateway-02's provider and VM UID
   selectors:
     - unix:user:envoy
   x509SVIDTTL: 1h
@@ -110,7 +117,7 @@ spec:
   # the authorizer, mediatore gateway on gateway-02: its own ID, named as the object is.
   className: spire-server-spire
   spiffeID: spiffe://sandbox.home.example/gateway/authorizer/gateway-02
-  parentID: spiffe://sandbox.home.example/spire/agent/tpm/0000000000000000000000000000000000000000000000000000000000000002 # placeholder: gateway-02's EK hash
+  parentID: spiffe://sandbox.home.example/spire/agent/x509pop/banlieue-provider-cloud-hypervisor-host-02/00000000-0000-0000-0000-000000000002 # placeholder: gateway-02's provider and VM UID
   selectors:
     - unix:user:mediatore-gateway
   x509SVIDTTL: 1h
@@ -125,7 +132,7 @@ spec:
   # the inject listener, Envoy (ADR-0040; off until the deployment enables it) on gateway-02.
   className: spire-server-spire
   spiffeID: spiffe://sandbox.home.example/gateway
-  parentID: spiffe://sandbox.home.example/spire/agent/tpm/0000000000000000000000000000000000000000000000000000000000000002 # placeholder: gateway-02's EK hash
+  parentID: spiffe://sandbox.home.example/spire/agent/x509pop/banlieue-provider-cloud-hypervisor-host-02/00000000-0000-0000-0000-000000000002 # placeholder: gateway-02's provider and VM UID
   selectors:
     - unix:user:envoy-inject
   x509SVIDTTL: 1h
@@ -140,7 +147,7 @@ spec:
   # the data plane, Envoy on gateway-03.
   className: spire-server-spire
   spiffeID: spiffe://sandbox.home.example/gateway
-  parentID: spiffe://sandbox.home.example/spire/agent/tpm/0000000000000000000000000000000000000000000000000000000000000003 # placeholder: gateway-03's EK hash
+  parentID: spiffe://sandbox.home.example/spire/agent/x509pop/banlieue-provider-cloud-hypervisor-host-03/00000000-0000-0000-0000-000000000003 # placeholder: gateway-03's provider and VM UID
   selectors:
     - unix:user:envoy
   x509SVIDTTL: 1h
@@ -155,7 +162,7 @@ spec:
   # the authorizer, mediatore gateway on gateway-03: its own ID, named as the object is.
   className: spire-server-spire
   spiffeID: spiffe://sandbox.home.example/gateway/authorizer/gateway-03
-  parentID: spiffe://sandbox.home.example/spire/agent/tpm/0000000000000000000000000000000000000000000000000000000000000003 # placeholder: gateway-03's EK hash
+  parentID: spiffe://sandbox.home.example/spire/agent/x509pop/banlieue-provider-cloud-hypervisor-host-03/00000000-0000-0000-0000-000000000003 # placeholder: gateway-03's provider and VM UID
   selectors:
     - unix:user:mediatore-gateway
   x509SVIDTTL: 1h
@@ -170,7 +177,7 @@ spec:
   # the inject listener, Envoy (ADR-0040; off until the deployment enables it) on gateway-03.
   className: spire-server-spire
   spiffeID: spiffe://sandbox.home.example/gateway
-  parentID: spiffe://sandbox.home.example/spire/agent/tpm/0000000000000000000000000000000000000000000000000000000000000003 # placeholder: gateway-03's EK hash
+  parentID: spiffe://sandbox.home.example/spire/agent/x509pop/banlieue-provider-cloud-hypervisor-host-03/00000000-0000-0000-0000-000000000003 # placeholder: gateway-03's provider and VM UID
   selectors:
     - unix:user:envoy-inject
   x509SVIDTTL: 1h

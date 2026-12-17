@@ -6,6 +6,7 @@
 //! the VM side, `login`, `sandbox` and `session` are the user's tools, `revoke` the responder's cuts (ADR-0099).
 
 mod config;
+mod gateway_entries;
 mod revoke;
 
 use std::path::PathBuf;
@@ -60,7 +61,7 @@ enum Cmd {
     Guest(mediatore_guest::guest::GuestArgs),
     /// On a guest with no vTPM: the x509pop certificate from the host, `fetch` before the SPIRE agent, `renew` beside it (ADR-0049).
     NodeCert(mediatore_guest::nodecert::NodeCertArgs),
-    /// For the operator, before a host CA goes into the SPIRE server's x509pop bundle: `check` refuses a bundle in which two CAs share a common name or one may sign further CAs (ADR-0049 decision 2).
+    /// For the operator, before `OpenBao`'s node CA goes into the SPIRE server's x509pop bundle: `check` refuses a bundle in which a CA may sign further CAs or has a key SPIRE cannot verify (ADR-0104 decision 1).
     X509popBundle {
         /// What to do.
         #[command(subcommand)]
@@ -83,46 +84,41 @@ enum Cmd {
     User(mediatore_client::cli::UserCmd),
     /// For a responder, with their own kubeconfig: end a claim, ban a node, end a subject's claims and block its next ones, list and lift blocks (ADR-0099).
     Revoke(revoke::RevokeArgs),
+    /// For the platform team, with their own kubeconfig: print a gateway's three registration entries, parented to the x509pop agent its VM will attest as, before it boots (ADR-0105).
+    GatewayEntries(gateway_entries::GatewayEntriesArgs),
 }
 
 /// `mediatore x509pop-bundle`.
 #[derive(Subcommand, Debug)]
 enum X509popBundleCmd {
-    /// Read the PEM files as one bundle, the way the server's init container joins them, and exit non-zero unless every certificate is a CA with a path length of zero under a common name of its own.
+    /// Read the PEM files as one bundle, the way the server's init container joins them, and exit non-zero unless every certificate is a CA with a path length of zero and an EC P-256 or P-384 key.
     Check {
-        /// The host CA certificates: one file per host, or one file holding several
+        /// The node CA certificates: `OpenBao`'s issuing CA, and its successor during a rotation
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
 }
 
-/// The common names of the CAs in `files`, read as one x509pop bundle, in order (ADR-0049
-/// decision 2): what `mediatore x509pop-bundle check` prints. The agent ID is
-/// issuer-qualified by name, so the bundle is refused when two CAs share a common name,
-/// when a name cannot be a segment of an agent ID, and when a member is not a CA with a path
-/// length of zero.
+/// The CAs in `files`, read as one x509pop bundle, in order, each named with its key type
+/// (ADR-0104 decision 1): what `mediatore x509pop-bundle check` prints. Every member must be
+/// a CA with a path length of zero, so no CA in the bundle can make another that issues
+/// leaves under any provider's name, outside `OpenBao`'s role.
 ///
 /// # Errors
 /// A file cannot be read, holds no certificate, or the bundle is refused; the message names
 /// the file or the certificate's common name, never a certificate body.
 fn check_x509pop_bundle(files: &[PathBuf]) -> anyhow::Result<Vec<String>> {
     use anyhow::Context as _;
-    use mediatore_spire::x509pop::{ca_bundle_common_names, refuse_duplicate_common_names};
-    let mut bundle = String::new();
+    use mediatore_spire::x509pop::check_node_ca_bundle;
+    let mut listed = Vec::new();
     for file in files {
         let pem = std::fs::read_to_string(file)
             .with_context(|| format!("x509pop bundle: cannot read {}", file.display()))?;
-        // Each file alone first, so the refusal of an empty or broken one names it.
-        ca_bundle_common_names(&pem)
-            .map_err(|e| anyhow::anyhow!("x509pop bundle: {}: {e}", file.display()))?;
-        bundle.push_str(&pem);
-        if !pem.ends_with('\n') {
-            bundle.push('\n');
-        }
+        let cas = check_node_ca_bundle(&pem)
+            .map_err(|e| anyhow::anyhow!("x509pop bundle refused: {}: {e}", file.display()))?;
+        listed.extend(cas.into_iter().map(|(name, kt)| format!("{name} ({kt})")));
     }
-    refuse_duplicate_common_names(&bundle)
-        .map_err(|e| anyhow::anyhow!("x509pop bundle refused: {e}"))?;
-    ca_bundle_common_names(&bundle).map_err(|e| anyhow::anyhow!("x509pop bundle: {e}"))
+    Ok(listed)
 }
 
 #[tokio::main]
@@ -154,7 +150,7 @@ async fn main() -> anyhow::Result<()> {
         } => {
             let names = check_x509pop_bundle(&files)?;
             println!(
-                "ok: {} host CA(s), each a CA with a path length of zero under a common name of its own: {}",
+                "ok: {} node CA(s), each a CA with a path length of zero and an accepted key: {}",
                 names.len(),
                 names.join(", ")
             );
@@ -173,6 +169,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::User(cmd) => mediatore_client::cli::run(cmd).await,
         Cmd::Revoke(args) => revoke::run(args).await,
+        Cmd::GatewayEntries(args) => gateway_entries::run(args).await,
     }
 }
 
@@ -1518,38 +1515,45 @@ mod tests {
     }
 
     #[test]
-    fn a_bundle_of_host_cas_under_names_of_their_own_passes_and_lists_them() {
-        use mediatore_testkit::x509pop::HostCa;
+    fn a_bundle_of_node_cas_passes_and_lists_them_in_order() {
+        use mediatore_testkit::x509pop::NodeCa;
         let dir = mediatore_testkit::tempfile::tempdir().unwrap();
         let write = |name: &str, pem: &str| {
             let path = dir.path().join(name);
             std::fs::write(&path, pem).unwrap();
             path
         };
-        let a = write("hv-01.pem", HostCa::new("hv-01").pem());
-        let b = write("hv-02.pem", HostCa::new("hv-02").pem());
-        // One file per host, and one file holding two; a file without a final newline.
+        // OpenBao's CA and its successor during a rotation, of one name: no longer refused.
+        let a = write("current.pem", NodeCa::new("x509pop node CA").pem());
+        let b = write("next.pem", NodeCa::new("x509pop node CA").pem());
         assert_eq!(
-            check_x509pop_bundle(&[a.clone(), b.clone()]).unwrap(),
-            ["hv-01", "hv-02"]
+            check_x509pop_bundle(&[a.clone(), b]).unwrap(),
+            [
+                "\"x509pop node CA\" (ec-p256)",
+                "\"x509pop node CA\" (ec-p256)"
+            ]
         );
         let joined = write(
             "both.pem",
             &format!(
                 "{}{}",
-                HostCa::new("hv-03").pem(),
-                HostCa::new("hv-04").pem().trim_end()
+                NodeCa::new("c").pem(),
+                NodeCa::new("d").pem().trim_end()
             ),
         );
         assert_eq!(
             check_x509pop_bundle(&[joined, a]).unwrap(),
-            ["hv-03", "hv-04", "hv-01"]
+            [
+                "\"c\" (ec-p256)",
+                "\"d\" (ec-p256)",
+                "\"x509pop node CA\" (ec-p256)"
+            ]
         );
     }
 
     #[test]
-    fn a_bundle_with_a_shared_name_a_loose_ca_or_an_unreadable_file_is_refused_by_name() {
-        use mediatore_testkit::x509pop::HostCa;
+    fn a_bundle_with_a_loose_ca_or_an_unreadable_file_is_refused_by_name() {
+        use mediatore_testkit::x509pop::NodeCa;
         use rcgen::{BasicConstraints, IsCa};
         let dir = mediatore_testkit::tempfile::tempdir().unwrap();
         let write = |name: &str, pem: &str| {
@@ -1558,22 +1562,14 @@ mod tests {
             path
         };
         let refused = |files: &[PathBuf]| check_x509pop_bundle(files).unwrap_err().to_string();
-        let good = write("hv-01.pem", HostCa::new("hv-01").pem());
-        // Two CAs of one common name, across two files: another key under a host's name.
-        let twin = write("twin.pem", HostCa::new("hv-01").pem());
-        let err = refused(&[good.clone(), twin]);
-        assert!(err.contains("share the common name") && err.contains("hv-01"));
+        let good = write("ca.pem", NodeCa::new("x509pop node CA").pem());
         // A CA with no path length of zero, and a certificate that is no CA.
-        let loose =
-            HostCa::with_constraints("loose-host", IsCa::Ca(BasicConstraints::Unconstrained));
+        let loose = NodeCa::with_constraints("loose", IsCa::Ca(BasicConstraints::Unconstrained));
         let err = refused(&[good.clone(), write("loose.pem", loose.pem())]);
-        assert!(err.contains("loose-host") && err.contains("path length constraint must be 0"));
-        let leaf = HostCa::with_constraints("not-a-ca", IsCa::ExplicitNoCa);
+        assert!(err.contains("loose") && err.contains("path length constraint must be 0"));
+        let leaf = NodeCa::with_constraints("not-a-ca", IsCa::ExplicitNoCa);
         let err = refused(&[write("leaf.pem", leaf.pem())]);
         assert!(err.contains("not-a-ca") && err.contains("is not a CA"));
-        // A name that cannot be a path segment.
-        let err = refused(&[write("spaced.pem", HostCa::new("hv 01").pem())]);
-        assert!(err.contains("common name"));
         // A file that is missing, empty, or no PEM: named, and never skipped.
         let missing = dir.path().join("missing.pem");
         let err = refused(&[good.clone(), missing]);

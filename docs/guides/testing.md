@@ -147,7 +147,7 @@ Suites today:
 | `make kind-e2e-gateway` | the real egress proxy tunnelling a claim's requests through a real Envoy on the gateway SVID to its one destination and nothing else, the authorizer's cache through a broker outage, the cut-off on release, below |
 | `make kind-e2e-gateway-policy` | the gateway tier under a notaio bundle: a direct egress entry refused under `policy.egress: shadow` and opened at the real Envoy under `enforce`, an entry with rules never served, below |
 | `make kind-e2e-gateway-audience` | the gateway-policy tier, then notaio's audience bundles serving under `policy.audience_definitions.mode: bundles`: a team `SandboxAudience`'s Secret reaching the claim's destination through the real Envoy and rotated with no broker restart (the destination logs a fingerprint of the credential, never the value), a platform audience read from OpenBao KV, the team audience refused from another namespace; replaces `kind-e2e-gateway-policy` in `make kind-e2e`, below |
-| `make kind-e2e-x509pop` | an agent attesting with `x509pop` on `image/spire/agent-x509pop.conf` under a host CA made for the run, refused while the server's bundle lacks that CA and when its certificate was signed by another key under the CA's name, listed as `x509pop/<host CA CN>/<machine UID>`; the node entry declared from the `Provider`'s inline host CA and the machine's subject for a pool in `watcher.x509pop_pools`, nothing for a listed machine without a subject or under a CA with no path length of zero; the guest registering with `--node-attestation x509pop` and only then announcing `GuestReady`; a fresh pod re-attesting as the same agent; a pool that is not listed still getting its `tpm` entry; `mediatore x509pop-bundle check` passing the server's bundle and refusing a shared name and a loose CA; a sandbox's claim bound under the x509pop node, its entry parented to that agent; needs nothing of the host, so part of `make kind-e2e` and of CI, below |
+| `make kind-e2e-x509pop` | `mediatore gateway-entries` printing a gateway's three entries under the x509pop agent a placed VM attested as, admitted by the gateway entry policy (ADR-0105); OpenBao's `x509pop` mount signing a guest's CSR for a provider's ServiceAccount (Kubernetes auth, audience `openbao`, one signing per login), the provider's name in the leaf's one URI SAN, and refusing a ServiceAccount outside `banlieue-system`, one not named as a provider's, another audience, another provider's name, no SAN and a second signing; an agent attesting with `x509pop` on `image/spire/agent-x509pop.conf`, refused while the server's bundle lacks OpenBao's CA, for another CA's leaf with the right SAN and for OpenBao's leaf with no SAN, listed as `x509pop/<provider>/<machine UID>`; the node entry declared from the `Provider`'s class and name and the machine's subject for a pool in `watcher.x509pop_pools`, nothing for a listed machine without a subject; the guest registering with `--node-attestation x509pop` and only then announcing `GuestReady`; a fresh pod re-attesting as the same agent; a pool that is not listed still getting its `tpm` entry; `mediatore x509pop-bundle check` passing the server's bundle and refusing a loose CA; a sandbox's claim bound under the x509pop node, its entry parented to that agent; needs nothing of the host, so part of `make kind-e2e` and of CI, below |
 | `make kind-e2e-tpm` | an agent attesting with a vTPM behind the kind node through the `tpm` plugin, on `image/spire/agent.conf`, refused under a CA that never signed its EK and listed under the EK's hash under the right one, the member's certificate becoming the node entry under that agent, the guest registering over the SVID it issues and only then announcing `GuestReady` (more details [here](../adr/0019-guestready-after-attestation-and-registration.md)), a fresh pod re-attesting as the same agent; since the trust anchor the agent's bundle is the OpenBao PKI root alone and the server's `bundle show` is asserted to be that root and nothing self-signed of its own; not part of `make kind-e2e` and not in CI (it needs `sudo`, swtpm and the kernel's vtpm proxy on the host), below |
 
 ### The store: the Kubernetes API, proven by every tier
@@ -591,6 +591,34 @@ MEDIATORE_PULL_IMAGE=docker.io/library/busybox:1.37 cargo test -p mediatore-gues
 
 Run them on the build host whenever `sandboxfs.rs` or `image.rs` changes.
 
+### The gateway's per-boot disk key: `make gateway-ephemeral-test`, as root on the build host
+
+`image/gateway/ephemeral-persistent` ([ADR-0105](../adr/0105-gateways-attest-with-x509pop-and-keep-no-identity-on-disk.md)
+decision 4) runs in a gateway's initramfs, so nothing in CI boots it. `make
+gateway-ephemeral-test` (`image/gateway/ephemeral-persistent-test.sh`) runs it on loop
+devices instead: a GPT disk laid out as a Kairos install leaves it (an OEM, a state and a
+persistent partition, each with its filesystem label), and the script run as boots. It needs
+root (loop devices, dm-crypt), `cryptsetup`, `sfdisk` and `mkfs.ext4`, so it runs by hand on
+the build host and fails loudly without them:
+
+```sh
+sudo make gateway-ephemeral-test
+```
+
+| Step | What must happen |
+| --- | --- |
+| boot 1 | `COS_PERSISTENT` marked and replaced: a `COS_EPHEMERAL` filesystem on a plain dm-crypt mapping, `aes-xts-plain64` with a 512-bit key, past the mark; the layout's `VOLUMES` names that label; the raw partition no longer carries a filesystem label; a canary written through the mapping is not on the raw partition |
+| boot 2 | the partition found by its mark, under a new key, with an empty filesystem: boot 1's file is gone; the OEM and state partitions byte for byte unchanged |
+| no candidate partition | refused: no `VOLUMES` and no state paths left bound to the disk, `/usr/local` on tmpfs in the layout, `tmpfs <reason>` recorded, no mapping opened |
+| two marked partitions (a cloned disk beside the first) | refused, naming both |
+| a disk whose third partition is neither marked nor `COS_PERSISTENT` | refused; that partition not written |
+
+What it does not do: a Kairos boot. That immucore reads the rewritten layout and mounts
+`COS_EPHEMERAL` at `/usr/local`, and that the deployment layer's `rootfs.after` step runs
+from `/oem`, are a booted gateway's to show (ADR-0105, Not proven). `make
+gateway-image-check` checks the built image carries the script, `cryptsetup` and
+`mkfs.ext4`.
+
 ### The VM images: built and checked in CI, booted by the live runs
 
 The sandbox VM image (more details [here](../adr/0023-sandbox-vm-image-kairos-derivative.md)) is a
@@ -846,49 +874,61 @@ after). `make kind-vtpm` says so and stops when the module is missing.
 ### x509pop attestation for a guest with no vTPM
 
 `make kind-e2e-x509pop` (`dev/kind/x509pop-e2e.sh`) runs the path a pool guest without a
-vTPM takes (more details [here](../adr/0049-a-guest-without-a-vtpm-attests-with-x509pop-and-a-certificate-its-host-signs.md)),
-against the same server as every tier: `make kind-spire` applies `deploy/spire-x509pop`
-beside the TPM component and asserts `Plugin loaded ... plugin_name=x509pop` from the
-server's log. The component's ConfigMap ships a placeholder that is no certificate, and a
-server whose x509pop bundle holds none does not start, so `dev/kind/spire` replaces it
-with a throwaway CA whose key was deleted when it was made
-(`x509pop-host-cas-patch.yaml`); the tier puts its own in for the run.
+vTPM takes (more details [here](../adr/0049-a-guest-without-a-vtpm-attests-with-x509pop-and-a-certificate-its-host-signs.md)
+and [here](../adr/0104-openbao-signs-every-x509pop-node-certificate-and-no-host-holds-a-ca.md)),
+against the same server and OpenBao as every tier: `make kind-spire` applies
+`deploy/spire-x509pop` beside the TPM component and asserts `Plugin loaded ...
+plugin_name=x509pop` from the server's log, and `make kind-openbao`
+(`dev/kind/openbao-setup.sh`) adds the `x509pop` PKI mount (an EC P-256 root with a path
+length of zero, written to `.kind/openbao/x509pop-node-ca.pem`), the role `node`, the policy
+`x509pop-provider` and the Kubernetes auth role `x509pop-provider`. The component's
+ConfigMap ships a placeholder that is no certificate, and a server whose x509pop bundle holds
+none does not start, so `dev/kind/spire` replaces it with a throwaway CA whose key was
+deleted when it was made (`x509pop-node-ca-patch.yaml`); the tier puts OpenBao's in for the
+run.
 
-There is no vsock in a pod, so the host's signer is not in this tier: the script is the
-host. It makes a host CA (EC P-256, CA:TRUE with a path length of zero, `keyCertSign`,
-`CN=kind-host`) and the certificate that CA's signer would issue the guest (CA:FALSE,
-`digitalSignature`, the common name a machine UID drawn for the run, no SAN) with
-`openssl`, under `.kind/x509pop`. The CA keys stay there and are deleted when the script
-ends; the leaf and its key go into a Secret of the tier's namespace, standing in for the
-files `mediatore node-cert` writes under `/run/spire/x509pop`. The guest's half of the
-real exchange was proven on the build host against banlieue's signer (#168). A Deployment
-plays the member: the SPIRE agent on `image/spire/agent-x509pop.conf` (its two
-placeholders replaced, the trust bundle the OpenBao root as in the TPM tier), root with
-`CAP_SYS_PTRACE` alone and no device, and beside it the guest with `--node-attestation
-x509pop`, reading the certificate and never the key. The broker runs the overlay's
-configuration plus `watcher.x509pop_pools: ["mediatore-e2e-x509pop/x509pop"]` for the
-run, and the overlay's is restored after. No banlieue controller runs: the script creates
-the `Provider`s and patches the machines' statuses.
+There is no vsock in a pod, so the provider's relay is not in this tier: the script is the
+provider. It creates a ServiceAccount named as banlieue names a provider's
+(`banlieue-system/banlieue-provider-cloud-hypervisor-kind-host`), asks the API server for a
+token of audience `openbao` for it, logs in to OpenBao and has the guest's CSR (EC P-256,
+made with `openssl` under `.kind/x509pop`, asking for a subject and a SAN of its own that
+OpenBao must ignore) signed with the machine UID drawn for the run as the common name. The
+keys stay in the state directory and are deleted when the script ends; the leaf and its key
+go into a Secret of the tier's namespace, standing in for the files `mediatore node-cert`
+writes under `/run/spire/x509pop`. A Deployment plays the member: the SPIRE agent on
+`image/spire/agent-x509pop.conf` (its two placeholders replaced, the trust bundle the
+OpenBao root as in the TPM tier), root with `CAP_SYS_PTRACE` alone and no device, and beside
+it the guest with `--node-attestation x509pop`, reading the certificate and never the key.
+The broker runs the overlay's configuration plus `watcher.x509pop_pools:
+["mediatore-e2e-x509pop/x509pop"]` for the run, and the overlay's is restored after. No
+banlieue controller runs: the script creates the `Provider`s and patches the machines'
+statuses. Nothing prints a key, a token or a certificate body.
 
 | Step | Expected |
 | --- | --- |
-| the broker's ServiceAccount, asked with `kubectl auth can-i` | `list` on `providers.banlieue.io`, and none of `get`, `watch`, `create`, `update`, `patch`, `delete` (decision 10) |
-| ConfigMap `spire-x509pop-host-cas` replaced with another host's CA, the server restarted, the agent started | the agent logs `certificate signed by unknown authority` and never `Node attestation was successful`; its ID is not in `spire-server agent list` |
-| the ConfigMap replaced with the host CA, the server restarted, an agent started whose certificate was signed by another key under the same common name | refused the same way: the name is not the trust |
-| `mediatore x509pop-bundle check` run in a pod on the files of the server's own ConfigMap, then on two bundles made for the run: the host CA beside another CA of the same common name, and beside a CA with no path length | the server's bundle passes, `ok: 1 host CA(s), ...` naming `kind-host`; the other two pods end `Failed`, the first naming the shared common name, the second `loose-host` and `path length constraint must be 0` (decision 2; the command an operator runs before applying the ConfigMap) |
-| the member's agent started, its certificate signed by the host CA | `Node attestation was successful`; the server lists `spiffe://<td>/spire/agent/x509pop/kind-host/<machine UID>` once, the ID the script computed before the pod existed: the server's `agent_path_template` and mediatore agree |
-| a `Provider` with the host CA in `spec.attestation.hostCa.inline`; `VirtualMachine` `member-1` in the listed pool patched with `status.scheduled.providerName` and `status.attestationSubject` | `ClusterStaticEntry` `mediatore-node-<key>` with `spiffeID` `spiffe://<td>/banlieue/node/<key>` and `parentID` the attested agent, where `<key>` is the SHA-256 of the agent ID as the script computes it with `openssl dgst` (decision 7) |
-| `member-nosubject`, listed, with an EK certificate and no subject; `member-loose`, listed, whose Provider's CA is CA:TRUE with no path length | no entry for either after two resyncs, and no entry with a `tpm` parent (no fallback to the EK, decision 9); the broker's log names `loose-host` and `path length constraint must be 0` |
-| the guest's log | `SVID from the Workload API` for `spiffe://<td>/banlieue/node/<key>`, `node registered`, then `GuestReady announced` with `file=announced`, in that order (more details [here](../adr/0019-guestready-after-attestation-and-registration.md)); one `SandboxNode` whose `nodeId` is the x509pop agent ID, and none carrying a `tpm` ID made from that key (decision 8) |
+| the broker's ServiceAccount, asked with `kubectl auth can-i` | `list` on `providers.banlieue.io`, and none of `get`, `watch`, `create`, `update`, `patch`, `delete` |
+| logins with a token of a ServiceAccount in `kube-system`, of one in `banlieue-system` not named `banlieue-provider-*`, and of the provider's for the API server's audience | each refused by OpenBao's Kubernetes auth |
+| the provider's login, then a request for another provider's name, a request with no SAN, a good request, and a second signing on the same login | the first two refused; the third signed: one URI SAN, `x509pop://<td>/provider/banlieue-provider-cloud-hypervisor-kind-host`, the CN the machine UID and not the CSR's, no `CA:TRUE`, no `keyCertSign`; the fourth refused (one use) |
+| a leaf with no SAN obtained with the root token; a CA outside the bundle and a leaf it signs with the right SAN; a CA with no path length | made for the refusals below |
+| ConfigMap `spire-x509pop-node-ca` replaced with the stranger CA, the server restarted, the agent started | the server logs `nodeattestor(x509pop): certificate verification failed` and the agent never `Node attestation was successful`; its ID is not in `spire-server agent list` |
+| `mediatore x509pop-bundle check` run in a pod on the server's own ConfigMap, then on OpenBao's CA beside the loose one | the server's bundle passes, `ok: 1 node CA(s), ...`; the other pod ends `Failed`, naming `loose-ca` and `path length constraint must be 0` (the command an operator runs before applying the ConfigMap) |
+| OpenBao's CA in the bundle, an agent whose leaf is the stranger CA's with the right SAN | refused the same way: the SAN is not the trust |
+| an agent whose leaf is OpenBao's with no SAN | the server logs `invalid agent path suffix`; not listed: the trust is not the name |
+| the member's agent started, its leaf OpenBao's | `Node attestation was successful`; the server lists `spiffe://<td>/spire/agent/x509pop/banlieue-provider-cloud-hypervisor-kind-host/<machine UID>` once, the ID the script computed before the pod existed: the server's `agent_path_template` and mediatore agree; the agent's key manager is the memory one |
+| a `Provider` `kind-host` of class `cloud-hypervisor`; `VirtualMachine` `member-1` in the listed pool patched with `status.scheduled.providerName` and `status.attestationSubject` | `ClusterStaticEntry` `mediatore-node-<key>` with `spiffeID` `spiffe://<td>/banlieue/node/<key>` and `parentID` the attested agent, where `<key>` is the SHA-256 of the agent ID as the script computes it with `openssl dgst` (ADR-0049 decision 7) |
+| `member-nosubject`, listed, with an EK certificate and no subject | no entry after two resyncs, and no entry with a `tpm` parent (no fallback to the EK, ADR-0049 decision 9) |
+| the guest's log | `SVID from the Workload API` for `spiffe://<td>/banlieue/node/<key>`, `node registered`, then `GuestReady announced` with `file=announced`, in that order (more details [here](../adr/0019-guestready-after-attestation-and-registration.md)); one `SandboxNode` whose `nodeId` is the x509pop agent ID, and none carrying a `tpm` ID made from that key |
 | the Deployment restarted (a new pod, empty agent state, the same key and certificate) | the new agent re-attests as the same ID, listed once; the new guest registers and announces again, no clone reported |
 | `elsewhere-1` in pool `e2e`, which is not listed, with the same subject, the same Provider and the fixture EK certificate | `mediatore-node-<EK hash>` under `spiffe://<td>/spire/agent/tpm/<EK hash>`, as in the watcher tier; still exactly one `x509pop` entry: the TPM path is untouched |
 | an `AgentSandbox` `sb-x509pop` created as the broker's ServiceAccount for the listed pool; its claim patched `Bound` with `virtualMachineRef` `member-1`, the subject and, as banlieue would mirror it, the EK certificate too | `ClusterStaticEntry` `mediatore-claim-<claim UID>` whose `parentID` is the x509pop agent, never a `tpm` one (the EK counts for nothing in a listed pool); the sandbox `Bound`, entry set, `Ready`; the guest logs `subject fetched` with the claim's UID over its node SVID; the entry retracted when the sandbox is deleted |
+| `mediatore gateway-entries --name gateway-01 --vm <ns>/member-1`, the host's `dist/mediatore` with the admin kubeconfig, `member-1` standing in for a placed gateway VM ([ADR-0105](../adr/0105-gateways-attest-with-x509pop-and-keep-no-identity-on-disk.md) decision 2); the output applied with `--dry-run=server`; the same entries under another trust domain's parent; a VM that does not exist | three entries, each parented to the agent ID `member-1`'s agent attested as, admitted by the gateway entry policy; the foreign parent refused; no entries for the missing VM |
 
-What the tier does not do: the vsock exchange with the host's signer, a renewal, an
+What the tier does not do: the vsock exchange with the provider and banlieue's code for it,
+`mediatore revoke provider` (its unit tests), a renewal, an
 expired certificate, a workload run under the bound claim (the claim is bound and fetched by
 the guest, no more), a registration conflict (`409 node_identity_conflict`, in `make check`:
-`crates/mediatore/tests/e2e_dev.rs`), two Providers under one name and the collection's hold
-(the watcher's unit tests), and a booted
+`crates/mediatore/tests/e2e_dev.rs`), a Provider moved to another class and the collection's
+hold (the watcher's unit tests), and a booted
 image, whose `image/cloud-config-deployment-x509pop.example.yaml` is checked for shape
 only (`image/check.sh`).
 

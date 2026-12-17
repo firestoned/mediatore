@@ -4112,8 +4112,8 @@ mod tests {
              "verbs": ["get", "list", "watch", "create", "delete"]},
             {"apiGroups": ["banlieue.io"], "resources": ["virtualmachines"],
              "verbs": ["get", "list", "watch"]},
-            // ADR-0049 decision 10: the host CA each Provider asserts inline, by one listing
-            // per pass, and nothing more (no get: no path reads one Provider by name).
+            // ADR-0104 decision 4: the class of the Provider a machine is placed on, by one
+            // listing per pass, and nothing more (no get: no path reads one Provider by name).
             {"apiGroups": ["banlieue.io"], "resources": ["providers"],
              "verbs": ["list"]},
             // The informer lists and watches; no path reads one entry by name.

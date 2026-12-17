@@ -34,7 +34,7 @@ use kube::runtime::{WatchStreamExt as _, watcher};
 use kube::{Api, Client, ResourceExt};
 use mediatore_proto::ClaimPhase;
 use mediatore_proto::ek::ek_hash_from_pems;
-use mediatore_spire::x509pop::{X509popInput, agent_id_for, certificate_identities, node_key};
+use mediatore_spire::x509pop::{X509popInput, agent_id_for, node_key};
 use mediatore_spire::{NODE_ENTRY_PREFIX, NodeAttestation, NodeIdentity, SpireError};
 use mediatore_store::StoreError;
 use tokio::sync::broadcast;
@@ -384,10 +384,9 @@ pub trait ClaimsApi: Send + Sync + 'static {
         namespace: &str,
         name: &str,
     ) -> Result<Option<VirtualMachine>, WatchError>;
-    /// Every `Provider` in the cluster, for the host CA each asserts (ADR-0049 decision
-    /// 10): the one a machine was placed on, and every other one, since two that assert
-    /// different CAs under one common name are refused both. A failed listing is an error,
-    /// never an empty list.
+    /// Every `Provider` in the cluster, for the class of the one a machine was placed on,
+    /// which with its name gives the provider's identity (ADR-0104 decision 4). A failed
+    /// listing is an error, never an empty list.
     async fn list_providers(&self) -> Result<Vec<Provider>, WatchError>;
     /// One claim, if it exists.
     async fn get_claim(
@@ -674,7 +673,7 @@ struct LiveKeys {
 /// name in the machine's namespace when that namespace holds any Provider at all, and only
 /// when it holds none, the one in `shared` (`watcher.provider_namespace`) if that is set
 /// (banlieue ADR-0133 decision 1, which the controller that placed the machine follows).
-fn provider_of<'p>(
+pub fn provider_of<'p>(
     all: &'p [Provider],
     namespace: &str,
     shared: Option<&str>,
@@ -695,38 +694,15 @@ fn provider_of<'p>(
         .map(|p| (from.to_owned(), p))
 }
 
-/// Another Provider than `own` that asserts, inline, a *different* certificate under the
-/// common name `cn`: `<namespace>/<name>` of the first in name order. The same certificate
-/// on two Providers is one CA said twice and is no rival. The agent ID is issuer-qualified
-/// by name (ADR-0049 decision 2), so two CAs under one name could each mint the other
-/// host's guests' identities: neither is given a node entry.
-fn rival_host_ca(
-    all: &[Provider],
-    own: (&str, &str),
-    cn: &str,
-    fingerprint: &str,
-) -> Option<String> {
-    let mut rivals: Vec<String> = all
-        .iter()
-        .filter(|p| {
-            (
-                p.namespace().unwrap_or_default().as_str(),
-                p.name_any().as_str(),
-            ) != own
-        })
-        .filter(|p| {
-            p.spec
-                .attestation
-                .as_ref()
-                .and_then(|a| a.host_ca.as_ref())
-                .and_then(|ca| ca.inline.as_deref())
-                .and_then(|pem| certificate_identities(pem).ok())
-                .is_some_and(|ids| ids.iter().any(|(n, f)| n == cn && f != fingerprint))
-        })
-        .map(|p| format!("{}/{}", p.namespace().unwrap_or_default(), p.name_any()))
-        .collect();
-    rivals.sort();
-    rivals.into_iter().next()
+/// The name a machine's provider logs in to `OpenBao` under, which `OpenBao` puts in every leaf
+/// it signs for that provider's guests (ADR-0104 decision 4): its `ServiceAccount`'s name,
+/// computed by banlieue's own function from the Provider's class and name, so the two sides
+/// cannot drift.
+pub fn provider_identity(provider: &Provider) -> String {
+    banlieue_api::naming::workload_name(
+        &provider.spec.provider_class_ref.name,
+        &provider.name_any(),
+    )
 }
 
 /// `<namespace>/<pool>` of a pool member: the pool its `banlieue.io/pool` label names.
@@ -936,10 +912,10 @@ impl Watcher {
         }
     }
 
-    /// The `x509pop` attestation of a machine of a listed pool (ADR-0049 decisions 9 and
-    /// 10): its `status.attestationSubject` under the common name of the host CA its
-    /// Provider asserts inline. Every cause for there being none is named, and none of them
-    /// falls back to the machine's EK.
+    /// The `x509pop` attestation of a machine of a listed pool (ADR-0049 decision 9, ADR-0104
+    /// decision 4): its `status.attestationSubject` under the name its Provider logs in to
+    /// `OpenBao` with. Every cause for there being none is named, and none of them falls back to
+    /// the machine's EK.
     ///
     /// # Errors
     /// A Provider could not be read. That is not a verdict on the machine.
@@ -982,59 +958,17 @@ impl Watcher {
                 "machine {namespace}/{name} is of an x509pop pool and its Provider {provider_name} was not found"
             )));
         };
-        let whose = format!("Provider {provider_namespace}/{provider_name}");
-        let Some(host_ca) = provider
-            .spec
-            .attestation
-            .as_ref()
-            .and_then(|a| a.host_ca.as_ref())
-        else {
-            return Ok(MachineNode::Unusable(format!(
-                "{whose} asserts no spec.attestation.hostCa, so its guests have no x509pop identity"
-            )));
-        };
-        if host_ca.config_map_ref.is_some() || host_ca.secret_ref.is_some() {
-            return Ok(MachineNode::Unusable(format!(
-                "{whose}: spec.attestation.hostCa must be inline; a configMapRef or secretRef is not read (ADR-0049 decision 10)"
-            )));
-        }
-        let Some(host_ca_pem) = host_ca.inline.clone() else {
-            return Ok(MachineNode::Unusable(format!(
-                "{whose}: spec.attestation.hostCa.inline is not set"
-            )));
-        };
         let input = X509popInput {
-            host_ca_pem,
+            provider: provider_identity(provider),
             attestation_subject: subject,
         };
-        let attestation = match input.attestation() {
-            Ok(att) => att,
-            // The message names the rule broken and the certificate's common name at most,
-            // never the certificate.
-            Err(e) => {
-                return Ok(MachineNode::Unusable(format!(
-                    "{whose}: the host CA or machine {namespace}/{name}'s attestationSubject is unusable: {e}"
-                )));
-            }
-        };
-        // Two Providers that assert different CAs under this one's common name: the name
-        // is what confines a host to its own guests (decision 2), so neither gets an entry.
-        if let NodeAttestation::X509pop { issuer_cn, .. } = &attestation
-            && let Some((_, fingerprint)) = certificate_identities(&input.host_ca_pem)
-                .ok()
-                .and_then(|ids| ids.into_iter().next())
-            && let Some(rival) = rival_host_ca(
-                all,
-                (&provider_namespace, provider_name),
-                issuer_cn,
-                &fingerprint,
-            )
-        {
-            return Ok(MachineNode::Unusable(format!(
-                "two Providers assert host CAs named {issuer_cn:?} with different certificates ({provider_namespace}/{provider_name} and {rival}); a host CA's common name must be unique"
-            )));
+        match input.attestation() {
+            Ok(attestation) => Ok(MachineNode::Known(attestation)),
+            // The message names the rule broken, never more than the two names.
+            Err(e) => Ok(MachineNode::Unusable(format!(
+                "Provider {provider_namespace}/{provider_name} or machine {namespace}/{name}'s attestationSubject gives no x509pop agent ID: {e}"
+            ))),
         }
-        Ok(MachineNode::Known(attestation))
     }
 
     /// Whether a machine was created less than the node grace ago (`store.node_grace_secs`,
@@ -1065,9 +999,8 @@ impl Watcher {
     /// The node key every pool member VM gives, of both kinds, computed with the functions
     /// that declare the node entries: what keeps a node and its entry from collection.
     ///
-    /// A listed machine whose host CA is unusable (withdrawn from its Provider, renamed, no
-    /// longer a CA with a path length of zero, a rival under its name) protects nothing:
-    /// that is an administrator's act, and the entries under the old name are meant to go.
+    /// A listed machine whose names give no agent ID (a Provider or subject outside the
+    /// segment alphabet) protects nothing: there was never an agent under it to keep.
     /// One for which something is only *missing* protects nothing either, but may mark the
     /// set incomplete, and a pass with an incomplete set removes no x509pop node or entry.
     /// Its Provider not found always does: a Provider deleted and applied again must not
@@ -1158,11 +1091,11 @@ impl Watcher {
     /// (ADR-0011 decision 5). No certificate, no entry. Declared once per resync.
     ///
     /// A member of an `x509pop` pool (ADR-0049 decision 9) gets the `x509pop` node entry of
-    /// its subject under its host's CA and never a TPM one; with no subject, no Provider or
-    /// no usable host CA it gets none at all, the cause is logged, and the pass comes back
-    /// at the resync interval, because what is missing is on another object (the Provider)
-    /// whose change raises no event here. The same interval picks up a host CA whose common
-    /// name changed: the new key's entry is declared, and the old one is retracted by
+    /// its subject under its provider's identity and never a TPM one; with no subject or no
+    /// Provider it gets none at all, the cause is logged, and the pass comes back at the
+    /// resync interval, because what is missing is on another object (the Provider) whose
+    /// change raises no event here. The same interval picks up a Provider whose class
+    /// changed: the new key's entry is declared, and the old one is retracted by
     /// [`Self::collect_node_entries`].
     pub async fn reconcile_machine(&self, vm: &VirtualMachine) -> Result<Action, WatchError> {
         let name = vm.name_any();
@@ -1226,10 +1159,10 @@ impl Watcher {
                 tracing::info!(vm = %name, ek_hash = %key, %entry, "node entry declared");
             }
             NodeAttestation::X509pop {
-                issuer_cn,
+                provider,
                 subject_cn,
             } => {
-                tracing::info!(vm = %name, node_key = %key, %issuer_cn, %subject_cn, %entry, "x509pop node entry declared");
+                tracing::info!(vm = %name, node_key = %key, %provider, %subject_cn, %entry, "x509pop node entry declared");
             }
         }
         Ok(after)
@@ -1402,10 +1335,10 @@ impl Watcher {
 
     /// Retract the node entries whose VM is gone (ADR-0039 decision 7), returning how
     /// many. A node entry is declared from a VM's endorsement certificate, or for a machine
-    /// of an `x509pop` pool from its subject and its host's CA (ADR-0049 decision 9), and
+    /// of an `x509pop` pool from its subject and its provider's identity (ADR-0104), and
     /// nothing else removed it, so one was left per VM ever created. An `x509pop` entry also
-    /// goes when its machine's key changed (its host CA's common name did) or its machine no
-    /// longer has a usable host CA. The decision is
+    /// goes when its machine's key changed (its provider's identity did) or its machine no
+    /// longer has a Provider. The decision is
     /// [`nodegc::node_entries_to_delete`]; on the replica holding the Lease, like the node
     /// collection. A failed listing retracts nothing; one failed retraction is logged and the
     /// pass goes on.
@@ -1887,8 +1820,6 @@ mod tests {
     use mediatore_spire::{EntryManager, claim_entry_name, node_entry_name};
     use mediatore_store::{ClaimRecord, ClaimStore};
     use mediatore_testkit::ek::{RSA_EK_HASH, RSA_EK_PEM};
-    use mediatore_testkit::x509pop::HostCa;
-    use rcgen::{BasicConstraints, IsCa};
     use serde_json::json;
 
     use super::*;
@@ -2845,6 +2776,8 @@ mod tests {
 
     const X509POP_POOL: &str = "fc";
     const HOST: &str = "hv-01";
+    /// What `OpenBao` signs [`HOST`]'s guests under: its `ServiceAccount`'s name (ADR-0104 decision 4).
+    const HOST_ID: &str = "banlieue-provider-cloud-hypervisor-hv-01";
     const SUBJECT: &str = "3f0c2a1e-7b1d-4e0a-9c55-0a1b2c3d4e5f";
 
     /// `watcher.x509pop_pools: [sandboxes/fc]`.
@@ -2881,15 +2814,12 @@ mod tests {
         member(X509POP_POOL, Some(SUBJECT), Some(HOST))
     }
 
-    /// A `Provider` whose `spec.attestation` is `attestation` (`null` for none).
-    fn provider(namespace: &str, name: &str, attestation: &serde_json::Value) -> Provider {
-        let mut spec = json!({
-            "providerClassRef": { "name": "cloud-hypervisor" },
+    /// A `Provider` of class `class`.
+    fn provider(namespace: &str, name: &str, class: &str) -> Provider {
+        let spec = json!({
+            "providerClassRef": { "name": class },
             "connection": { "endpoint": "https://hv-01.home.example:8443" }
         });
-        if !attestation.is_null() {
-            spec["attestation"] = attestation.clone();
-        }
         serde_json::from_value(json!({
             "apiVersion": "banlieue.io/v1alpha1", "kind": "Provider",
             "metadata": { "name": name, "namespace": namespace },
@@ -2898,13 +2828,10 @@ mod tests {
         .unwrap()
     }
 
-    /// The Provider `hv-01` in `sandboxes` asserting `ca` inline.
-    fn provider_with(ca: &HostCa) -> Provider {
-        provider(
-            "sandboxes",
-            HOST,
-            &json!({ "hostCa": { "inline": ca.pem() } }),
-        )
+    /// The Provider `hv-01` in `sandboxes`, of class `cloud-hypervisor`: its identity is
+    /// [`HOST_ID`].
+    fn host_provider() -> Provider {
+        provider("sandboxes", HOST, "cloud-hypervisor")
     }
 
     /// A `Bound` claim on `member-1`, carrying the machine's endorsement certificate as
@@ -2924,12 +2851,12 @@ mod tests {
         }
     }
 
-    /// The identity `subject` has under a host CA named `issuer`.
+    /// The identity `subject` has under the provider identity `provider`.
     fn x509pop_identity(issuer: &str, subject: &str) -> NodeIdentity {
         NodeIdentity::of(
             &naming(),
             &NodeAttestation::X509pop {
-                issuer_cn: issuer.into(),
+                provider: issuer.into(),
                 subject_cn: subject.into(),
             },
         )
@@ -2946,7 +2873,7 @@ mod tests {
     #[tokio::test]
     async fn a_machine_of_a_listed_pool_gets_an_x509pop_node_entry_and_never_a_tpm_one() {
         let r = rig(listed());
-        r.claims.put_provider(provider_with(&HostCa::new(HOST)));
+        r.claims.put_provider(host_provider());
         let action = r
             .watcher
             .reconcile_machine(&x509pop_member())
@@ -2954,7 +2881,7 @@ mod tests {
             .unwrap();
         // Polled: a change to the Provider raises no event on the machine.
         assert_eq!(action, Action::requeue(WatcherConfig::default().resync));
-        let id = x509pop_identity(HOST, SUBJECT);
+        let id = x509pop_identity(HOST_ID, SUBJECT);
         assert_eq!(
             r.entries.names(),
             vec![node_entry_name(&id.key)],
@@ -2963,7 +2890,7 @@ mod tests {
         assert_eq!(
             r.entries.parent_of(&node_entry_name(&id.key)),
             Some(format!(
-                "spiffe://sandbox.test/spire/agent/x509pop/{HOST}/{SUBJECT}"
+                "spiffe://sandbox.test/spire/agent/x509pop/{HOST_ID}/{SUBJECT}"
             ))
         );
         // Declared once.
@@ -2989,7 +2916,7 @@ mod tests {
                 x509pop_pools: pools.into_iter().collect(),
                 ..WatcherConfig::default()
             });
-            r.claims.put_provider(provider_with(&HostCa::new(HOST)));
+            r.claims.put_provider(host_provider());
             let vm = member("pool", Some(SUBJECT), Some(HOST));
             assert_eq!(
                 r.watcher.reconcile_machine(&vm).await.unwrap(),
@@ -3041,9 +2968,9 @@ mod tests {
     #[tokio::test]
     async fn a_bound_claim_of_a_listed_pool_is_bound_under_its_x509pop_node() {
         let r = rig(listed());
-        r.claims.put_provider(provider_with(&HostCa::new(HOST)));
+        r.claims.put_provider(host_provider());
         r.claims.put_machine(x509pop_member());
-        let id = x509pop_identity(HOST, SUBJECT);
+        let id = x509pop_identity(HOST_ID, SUBJECT);
         r.store.put_claim(record(uid())).await.unwrap();
         r.store.put_node(x509pop_node_record(&id)).await.unwrap();
         let action = r.watcher.reconcile_claim(&claim_on_member()).await.unwrap();
@@ -3066,7 +2993,7 @@ mod tests {
             requeue: Duration::from_millis(5),
             ..listed()
         });
-        r.claims.put_provider(provider_with(&HostCa::new(HOST)));
+        r.claims.put_provider(host_provider());
         r.claims.put_machine(x509pop_member());
         r.store.put_claim(record(uid())).await.unwrap();
         r.store.put_node(node(RSA_EK_HASH, false)).await.unwrap();
@@ -3086,9 +3013,9 @@ mod tests {
         // The record under the machine's key carries a tpm agent ID made from that key: what
         // a broker before ADR-0049 decision 8 would have stored. Nothing is parented to it.
         let r = rig(listed());
-        r.claims.put_provider(provider_with(&HostCa::new(HOST)));
+        r.claims.put_provider(host_provider());
         r.claims.put_machine(x509pop_member());
-        let id = x509pop_identity(HOST, SUBJECT);
+        let id = x509pop_identity(HOST_ID, SUBJECT);
         r.store.put_claim(record(uid())).await.unwrap();
         r.store.put_node(node(&id.key, false)).await.unwrap();
         let resolved = r.watcher.resolve(&claim_on_member()).await.unwrap();
@@ -3156,7 +3083,7 @@ mod tests {
     async fn a_listed_machine_with_no_attestation_subject_gets_no_entry_and_its_claim_is_not_bound()
     {
         let r = listed_rig();
-        r.claims.put_provider(provider_with(&HostCa::new(HOST)));
+        r.claims.put_provider(host_provider());
         let vm = member(X509POP_POOL, None, Some(HOST));
         refused_with(&r, vm, true, &["attestationSubject", "member-1"]).await;
     }
@@ -3164,7 +3091,7 @@ mod tests {
     #[tokio::test]
     async fn a_listed_machine_not_placed_on_a_provider_gets_no_entry_and_its_claim_is_not_bound() {
         let r = listed_rig();
-        r.claims.put_provider(provider_with(&HostCa::new(HOST)));
+        r.claims.put_provider(host_provider());
         let vm = member(X509POP_POOL, Some(SUBJECT), None);
         refused_with(&r, vm, true, &["not placed on a Provider", "member-1"]).await;
     }
@@ -3177,96 +3104,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_listed_machine_whose_provider_asserts_no_host_ca_gets_no_entry_and_its_claim_fails()
-    {
-        // No attestation block at all, and one that anchors only the TPM path.
-        for attestation in [
-            serde_json::Value::Null,
-            json!({ "ekTrustBundle": { "inline": HostCa::new(HOST).pem() } }),
-        ] {
-            let r = listed_rig();
-            r.claims
-                .put_provider(provider("sandboxes", HOST, &attestation));
-            refused_with(
-                &r,
-                x509pop_member(),
-                false,
-                &["Provider sandboxes/hv-01", "no spec.attestation.hostCa"],
-            )
-            .await;
-        }
-    }
-
-    #[tokio::test]
-    async fn a_listed_machine_whose_host_ca_is_a_reference_gets_no_entry_and_its_claim_fails() {
-        // Decision 10: inline only. A reference is refused by name, never resolved, and an
-        // inline value beside one does not rescue it.
-        let ca = HostCa::new(HOST);
-        for host_ca in [
-            json!({ "configMapRef": { "name": "host-ca" } }),
-            json!({ "secretRef": { "name": "host-ca", "key": "ca.crt" } }),
-            json!({ "inline": ca.pem(), "configMapRef": { "name": "host-ca" } }),
-        ] {
-            let r = listed_rig();
-            r.claims
-                .put_provider(provider("sandboxes", HOST, &json!({ "hostCa": host_ca })));
-            refused_with(
-                &r,
-                x509pop_member(),
-                false,
-                &[
-                    "Provider sandboxes/hv-01",
-                    "must be inline",
-                    "configMapRef or secretRef",
-                ],
-            )
-            .await;
-        }
-    }
-
-    #[tokio::test]
-    async fn a_listed_machine_whose_host_ca_is_refused_gets_no_entry_and_its_claim_fails() {
-        // What `host_ca_common_name` refuses (decision 2): a CA that may sign further CAs, a
-        // certificate that is no CA, two certificates, a name outside the alphabet, garbage.
-        let two = format!("{}{}", HostCa::new(HOST).pem(), HostCa::new("hv-02").pem());
-        for pem in [
-            HostCa::with_constraints(HOST, IsCa::Ca(BasicConstraints::Unconstrained))
-                .pem()
-                .to_owned(),
-            HostCa::with_constraints(HOST, IsCa::Ca(BasicConstraints::Constrained(1)))
-                .pem()
-                .to_owned(),
-            HostCa::with_constraints(HOST, IsCa::ExplicitNoCa)
-                .pem()
-                .to_owned(),
-            two,
-            HostCa::new("hv 01").pem().to_owned(),
-            "not a certificate".to_owned(),
-            String::new(),
-        ] {
-            let r = listed_rig();
-            r.claims.put_provider(provider(
-                "sandboxes",
-                HOST,
-                &json!({ "hostCa": { "inline": pem } }),
-            ));
-            refused_with(
-                &r,
-                x509pop_member(),
-                false,
-                &["Provider sandboxes/hv-01", "unusable"],
-            )
-            .await;
-        }
-    }
-
-    #[tokio::test]
     async fn a_listed_machine_whose_subject_cannot_be_a_path_segment_gets_no_entry_and_its_claim_fails()
      {
         let r = listed_rig();
-        r.claims.put_provider(provider_with(&HostCa::new(HOST)));
+        r.claims.put_provider(host_provider());
         let vm = member(X509POP_POOL, Some("../other-host/vm"), Some(HOST));
-        refused_with(&r, vm, false, &["attestationSubject", "unusable"]).await;
+        refused_with(
+            &r,
+            vm,
+            false,
+            &["attestationSubject", "gives no x509pop agent ID"],
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -3293,54 +3142,46 @@ mod tests {
     async fn the_provider_is_its_own_namespaces_and_the_provider_namespaces_only_when_that_holds_none()
      {
         // banlieue ADR-0133 decision 1, which placed the machine: a namespace holding any
-        // Provider is the whole candidate set.
-        let shared = |ca: &HostCa| {
-            provider(
-                "banlieue-providers",
-                HOST,
-                &json!({ "hostCa": { "inline": ca.pem() } }),
-            )
-        };
+        // Provider is the whole candidate set. The two Providers of one name are told apart
+        // by their class, which their identity follows.
+        let shared = || provider("banlieue-providers", HOST, "shared-class");
         let with_fallback = || {
             rig(WatcherConfig {
                 provider_namespace: Some("banlieue-providers".into()),
                 ..listed()
             })
         };
-        let known = |issuer: &str| {
+        let known = |provider: &str| {
             MachineNode::Known(NodeAttestation::X509pop {
-                issuer_cn: issuer.into(),
+                provider: provider.into(),
                 subject_cn: SUBJECT.into(),
             })
         };
         // None in its own namespace, no provider namespace configured: not found.
         let r = rig(listed());
-        r.claims.put_provider(shared(&HostCa::new("shared-ca")));
+        r.claims.put_provider(shared());
         assert!(matches!(
             r.watcher.x509pop_node(&x509pop_member()).await.unwrap(),
             MachineNode::NoProvider(_)
         ));
         // None in its own namespace, a provider namespace configured: found there.
         let r = with_fallback();
-        r.claims.put_provider(shared(&HostCa::new("shared-ca")));
+        r.claims.put_provider(shared());
         assert_eq!(
             r.watcher.x509pop_node(&x509pop_member()).await.unwrap(),
-            known("shared-ca")
+            known("banlieue-provider-shared-class-hv-01")
         );
         // Its own namespace holds the Provider: that one, not the shared one of the name.
-        r.claims.put_provider(provider_with(&HostCa::new("own-ca")));
+        r.claims.put_provider(host_provider());
         assert_eq!(
             r.watcher.x509pop_node(&x509pop_member()).await.unwrap(),
-            known("own-ca")
+            known(HOST_ID)
         );
         // Its own namespace holds another Provider only: no fallback to the shared one.
         let r = with_fallback();
-        r.claims.put_provider(shared(&HostCa::new("shared-ca")));
-        r.claims.put_provider(provider(
-            "sandboxes",
-            "another",
-            &json!({ "hostCa": { "inline": HostCa::new("another-ca").pem() } }),
-        ));
+        r.claims.put_provider(shared());
+        r.claims
+            .put_provider(provider("sandboxes", "another", "cloud-hypervisor"));
         assert!(matches!(
             r.watcher.x509pop_node(&x509pop_member()).await.unwrap(),
             MachineNode::NoProvider(_)
@@ -3351,8 +3192,8 @@ mod tests {
     async fn a_provider_that_cannot_be_read_is_an_error_and_nothing_is_declared_bound_or_collected()
     {
         let r = rig(listed());
-        r.claims.put_provider(provider_with(&HostCa::new(HOST)));
-        let id = x509pop_identity(HOST, SUBJECT);
+        r.claims.put_provider(host_provider());
+        let id = x509pop_identity(HOST_ID, SUBJECT);
         // A node and its entry, both an hour old, and the machine that gives their key.
         let mut registered = x509pop_node_record(&id);
         registered.registered_at = Timestamp::now() - jiff::SignedDuration::from_hours(1);
@@ -3387,8 +3228,8 @@ mod tests {
     #[tokio::test]
     async fn an_x509pop_node_and_its_entry_live_as_long_as_their_machine_gives_their_key() {
         let r = rig(listed());
-        r.claims.put_provider(provider_with(&HostCa::new(HOST)));
-        let id = x509pop_identity(HOST, SUBJECT);
+        r.claims.put_provider(host_provider());
+        let id = x509pop_identity(HOST_ID, SUBJECT);
         let mut registered = x509pop_node_record(&id);
         registered.registered_at = Timestamp::now() - jiff::SignedDuration::from_hours(1);
         r.store.put_node(registered).await.unwrap();
@@ -3420,7 +3261,7 @@ mod tests {
     async fn an_ek_a_listed_machine_publishes_keeps_no_tpm_node_or_entry_alive() {
         // The live set is computed by the pool list too: a listed machine's EK is no key.
         let r = rig(listed());
-        r.claims.put_provider(provider_with(&HostCa::new(HOST)));
+        r.claims.put_provider(host_provider());
         r.store.put_node(old_node(RSA_EK_HASH)).await.unwrap();
         r.entries
             .ensure_node_entry(&NodeAttestation::Tpm {
@@ -3435,25 +3276,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_host_ca_under_a_new_common_name_moves_the_node_entry_to_the_new_key() {
+    async fn a_provider_moved_to_another_class_moves_the_node_entry_to_the_new_key() {
+        // Its ServiceAccount, the name OpenBao signs under, follows the class (ADR-0104
+        // decision 4): the old entry goes, the new one comes.
         let r = rig(listed());
-        r.claims.put_provider(provider_with(&HostCa::new(HOST)));
+        r.claims.put_provider(host_provider());
         r.claims.put_machine(x509pop_member());
         r.watcher
             .reconcile_machine(&x509pop_member())
             .await
             .unwrap();
-        let old = x509pop_identity(HOST, SUBJECT);
+        let old = x509pop_identity(HOST_ID, SUBJECT);
         assert_eq!(r.entries.names(), vec![node_entry_name(&old.key)]);
-        // The administrator replaces the host's CA with one of another name.
         r.claims
-            .put_provider(provider_with(&HostCa::new("hv-01-2027")));
-        let new = x509pop_identity("hv-01-2027", SUBJECT);
+            .put_provider(provider("sandboxes", HOST, "cloud-hypervisor-2"));
+        let new = x509pop_identity("banlieue-provider-cloud-hypervisor-2-hv-01", SUBJECT);
         assert_ne!(old.key, new.key);
         // The old entry is no machine's: retracted, with nothing else live.
         assert_eq!(r.watcher.collect_node_entries().await.unwrap(), 1);
         assert_eq!(r.entries.names(), Vec::<String>::new());
-        // The machine's next pass declares the entry under the new key.
         r.watcher
             .reconcile_machine(&x509pop_member())
             .await
@@ -3464,12 +3305,32 @@ mod tests {
             Some(new.agent_id)
         );
         assert_eq!(r.watcher.collect_node_entries().await.unwrap(), 0);
-        // The host CA withdrawn from the Provider (banlieue's revocation): a deliberate act,
-        // the machine gives no key at all and its entry goes.
-        r.claims
-            .put_provider(provider("sandboxes", HOST, &serde_json::Value::Null));
-        assert_eq!(r.watcher.collect_node_entries().await.unwrap(), 1);
-        assert_eq!(r.entries.names(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_provider_identity_is_banlieues_service_account_name_truncated_as_banlieue_does() {
+        assert_eq!(provider_identity(&host_provider()), HOST_ID);
+        // Past 63 characters banlieue keeps a prefix and a hash of the whole name; the same
+        // function on both sides gives the same segment.
+        let long = "a-provider-name-long-enough-to-be-truncated-by-banlieue";
+        let id = provider_identity(&provider("sandboxes", long, "cloud-hypervisor"));
+        assert_eq!(id.len(), 63);
+        assert_eq!(
+            id,
+            banlieue_api::naming::workload_name("cloud-hypervisor", long)
+        );
+        mediatore_spire::x509pop::validate_common_name(&id).unwrap();
+        // The string banlieue's own tests pin (banlieue-api naming_tests): a change to the
+        // rule on either side moves the agent IDs of every node, so it fails here first.
+        let pinned = provider_identity(&provider(
+            "sandboxes",
+            &format!("{}end", "host-a-".repeat(6)),
+            "cloud-hypervisor",
+        ));
+        assert_eq!(
+            pinned,
+            "banlieue-provider-cloud-hypervisor-host-a-host-a-host-1efcbd78"
+        );
     }
 
     #[tokio::test]
@@ -3478,9 +3339,8 @@ mod tests {
         // give no key because something is missing, not because anything was withdrawn.
         // Nothing x509pop is collected on that; a TPM node whose VM is gone still is.
         let r = rig(listed());
-        let ca = HostCa::new(HOST);
-        r.claims.put_provider(provider_with(&ca));
-        let id = x509pop_identity(HOST, SUBJECT);
+        r.claims.put_provider(host_provider());
+        let id = x509pop_identity(HOST_ID, SUBJECT);
         let mut registered = x509pop_node_record(&id);
         registered.registered_at = Timestamp::now() - jiff::SignedDuration::from_hours(1);
         r.store.put_node(registered).await.unwrap();
@@ -3490,12 +3350,8 @@ mod tests {
             .await
             .unwrap();
         // Another host's machine of the pool, its Provider untouched throughout.
-        let other_ca = HostCa::new("hv-02");
-        r.claims.put_provider(provider(
-            "sandboxes",
-            "hv-02",
-            &json!({ "hostCa": { "inline": other_ca.pem() } }),
-        ));
+        r.claims
+            .put_provider(provider("sandboxes", "hv-02", "cloud-hypervisor"));
         let mut other = member(X509POP_POOL, Some("other-subject"), Some("hv-02"));
         other.metadata.name = Some("member-2".into());
         r.watcher.reconcile_machine(&other).await.unwrap();
@@ -3519,8 +3375,8 @@ mod tests {
             .unwrap();
         assert_eq!(r.entries.names(), both);
 
-        // Back, the same certificate: nothing to collect, and nothing to declare again.
-        r.claims.put_provider(provider_with(&ca));
+        // Back, the same Provider: nothing to collect, and nothing to declare again.
+        r.claims.put_provider(host_provider());
         assert_eq!(r.watcher.collect_nodes().await.unwrap(), 0);
         assert_eq!(r.watcher.collect_node_entries().await.unwrap(), 0);
         r.watcher
@@ -3544,8 +3400,8 @@ mod tests {
     /// the hour-old node of an x509pop machine that is gone: what a collection would take.
     async fn rig_with_a_dead_x509pop_node() -> crate::fakes::Rig {
         let r = rig(listed());
-        r.claims.put_provider(provider_with(&HostCa::new(HOST)));
-        let gone = x509pop_identity(HOST, "gone-subject");
+        r.claims.put_provider(host_provider());
+        let gone = x509pop_identity(HOST_ID, "gone-subject");
         let mut registered = x509pop_node_record(&gone);
         registered.registered_at = Timestamp::now() - jiff::SignedDuration::from_hours(1);
         r.store.put_node(registered).await.unwrap();
@@ -3596,8 +3452,8 @@ mod tests {
             node_grace: Duration::from_hours(2),
             ..listed()
         });
-        r.claims.put_provider(provider_with(&HostCa::new(HOST)));
-        let gone = x509pop_identity(HOST, "gone-subject");
+        r.claims.put_provider(host_provider());
+        let gone = x509pop_identity(HOST_ID, "gone-subject");
         let mut registered = x509pop_node_record(&gone);
         registered.registered_at = Timestamp::now() - jiff::SignedDuration::from_hours(3);
         r.store.put_node(registered).await.unwrap();
@@ -3636,101 +3492,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn two_providers_asserting_different_cas_under_one_name_get_no_entry_either() {
-        // Decision 2: the issuer's common name is what confines a host to its own guests.
-        // Two CAs under one name, on Providers of two namespaces: neither host's machines
-        // get an entry, and the reason names the name and both Providers.
-        let r = listed_rig();
-        r.claims.put_provider(provider_with(&HostCa::new(HOST)));
-        r.claims.put_provider(provider(
-            "team-b",
-            "hv-elsewhere",
-            &json!({ "hostCa": { "inline": HostCa::new(HOST).pem() } }),
-        ));
-        refused_with(
-            &r,
-            x509pop_member(),
-            false,
-            &[
-                "two Providers assert host CAs named \"hv-01\"",
-                "sandboxes/hv-01",
-                "team-b/hv-elsewhere",
-            ],
-        )
-        .await;
-        // The other Provider's own machine is refused the same way.
-        let r = rig(WatcherConfig {
-            x509pop_pools: ["team-b/fc".to_owned()].into(),
-            ..WatcherConfig::default()
-        });
-        r.claims.put_provider(provider_with(&HostCa::new(HOST)));
-        r.claims.put_provider(provider(
-            "team-b",
-            "hv-elsewhere",
-            &json!({ "hostCa": { "inline": HostCa::new(HOST).pem() } }),
-        ));
-        let mut theirs = member(X509POP_POOL, Some(SUBJECT), Some("hv-elsewhere"));
-        theirs.metadata.namespace = Some("team-b".into());
-        let found = r.watcher.x509pop_node(&theirs).await.unwrap();
-        assert!(
-            matches!(&found, MachineNode::Unusable(why) if why.contains("two Providers assert")),
-            "refused from the other side too"
-        );
-        r.watcher.reconcile_machine(&theirs).await.unwrap();
-        assert_eq!(r.entries.names(), Vec::<String>::new());
-    }
-
-    #[tokio::test]
-    async fn the_same_host_ca_on_two_providers_is_one_ca_and_a_rival_that_goes_frees_the_name() {
-        let r = rig(listed());
-        let ca = HostCa::new(HOST);
-        r.claims.put_provider(provider_with(&ca));
-        // The same certificate asserted again (a host serving two namespaces), and beside
-        // it CAs of other names and a Provider with nothing to say.
-        r.claims.put_provider(provider(
-            "team-b",
-            HOST,
-            &json!({ "hostCa": { "inline": ca.pem() } }),
-        ));
-        r.claims.put_provider(provider(
-            "team-b",
-            "hv-02",
-            &json!({ "hostCa": { "inline": HostCa::new("hv-02").pem() } }),
-        ));
-        r.claims
-            .put_provider(provider("team-b", "plain", &serde_json::Value::Null));
-        r.watcher
-            .reconcile_machine(&x509pop_member())
-            .await
-            .unwrap();
-        let id = x509pop_identity(HOST, SUBJECT);
-        assert_eq!(r.entries.names(), vec![node_entry_name(&id.key)]);
-        // A rival appears: the entry is retracted at the next collection (a withdrawal of
-        // trust, not something missing), and declared again once the rival is gone.
-        r.claims.put_machine(x509pop_member());
-        r.claims.put_provider(provider(
-            "team-c",
-            "impostor",
-            &json!({ "hostCa": { "inline": HostCa::new(HOST).pem() } }),
-        ));
-        assert_eq!(r.watcher.collect_node_entries().await.unwrap(), 1);
-        r.watcher
-            .reconcile_machine(&x509pop_member())
-            .await
-            .unwrap();
-        assert_eq!(r.entries.names(), Vec::<String>::new());
-        r.claims.remove_provider("team-c", "impostor");
-        r.watcher
-            .reconcile_machine(&x509pop_member())
-            .await
-            .unwrap();
-        assert_eq!(r.entries.names(), vec![node_entry_name(&id.key)]);
-    }
-
-    #[tokio::test]
     async fn the_providers_are_listed_once_for_a_whole_pass_however_many_machines_it_reads() {
         let r = rig(listed());
-        r.claims.put_provider(provider_with(&HostCa::new(HOST)));
+        r.claims.put_provider(host_provider());
         let machines: Vec<VirtualMachine> = (0..5)
             .map(|i| {
                 let mut vm = member(X509POP_POOL, Some(&format!("subject-{i}")), Some(HOST));
@@ -3757,18 +3521,18 @@ mod tests {
     #[tokio::test]
     async fn two_listed_machines_that_give_one_key_share_one_node_entry_until_both_are_gone() {
         // banlieue gives every machine its own subject (its UID). Two machines publishing
-        // one subject under one host CA are one x509pop identity as far as SPIRE can tell:
+        // one subject under one provider are one x509pop identity as far as SPIRE can tell:
         // one node entry, declared once, kept while either machine exists. What stops the
         // second machine from *being* the node is the registration: a second DMI UUID under
         // a registered node key is a 409 (the store's conformance cases).
         let r = rig(listed());
-        r.claims.put_provider(provider_with(&HostCa::new(HOST)));
+        r.claims.put_provider(host_provider());
         let first = x509pop_member();
         let mut second = x509pop_member();
         second.metadata.name = Some("member-2".into());
         r.watcher.reconcile_machine(&first).await.unwrap();
         r.watcher.reconcile_machine(&second).await.unwrap();
-        let id = x509pop_identity(HOST, SUBJECT);
+        let id = x509pop_identity(HOST_ID, SUBJECT);
         assert_eq!(r.entries.names(), vec![node_entry_name(&id.key)]);
         // A TPM machine beside them, so the VM list is never empty.
         let tpm = machine(&[RSA_EK_PEM]);
@@ -3789,8 +3553,8 @@ mod tests {
     #[tokio::test]
     async fn an_x509pop_node_entry_under_a_live_claim_is_kept_when_its_machine_is_gone() {
         let r = rig(listed());
-        r.claims.put_provider(provider_with(&HostCa::new(HOST)));
-        let id = x509pop_identity(HOST, SUBJECT);
+        r.claims.put_provider(host_provider());
+        let id = x509pop_identity(HOST_ID, SUBJECT);
         r.watcher
             .reconcile_machine(&x509pop_member())
             .await

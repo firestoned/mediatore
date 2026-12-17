@@ -116,7 +116,7 @@ RUN chmod 0755 /usr/bin/mediatore /usr/bin/envoy /usr/bin/spire-agent /usr/lib/s
     && echo "${TPM_PLUGIN_AGENT_SHA}  /usr/lib/spire/tpm_attestor_agent" | sha256sum -c - \
     && /usr/bin/envoy --version | grep -q "1.40.2"
 
-COPY image/gateway/render image/gateway/authorizer-start /usr/libexec/mediatore-gateway/
+COPY image/gateway/render image/gateway/authorizer-start image/gateway/ephemeral-persistent /usr/libexec/mediatore-gateway/
 COPY image/gateway/envoy/gateway.yaml.in image/gateway/envoy/relay.yaml.in image/gateway/envoy/inject.yaml.in /usr/share/mediatore-gateway/envoy/
 COPY image/gateway/nftables.conf.in image/gateway/network.in image/gateway/authorizer.in image/gateway/env.example image/gateway/env.inject.example image/gateway/vm.env.example /usr/share/mediatore-gateway/
 COPY image/gateway/systemd/spire-agent.service \
@@ -132,6 +132,11 @@ COPY image/gateway/systemd/spire-agent.service \
      image/gateway/systemd/mediatore-gateway-cut.path \
      image/gateway/systemd/mediatore-gateway-cut.timer \
      /etc/systemd/system/
+# x509pop (ADR-0105): the node certificate's two units, installed and enabled by nothing here:
+# the deployment's cloud-config chooses x509pop by writing the agent's drop-in, which requires
+# them (image/gateway/cloud-config-deployment.example.yaml).
+COPY image/systemd/mediatore-node-cert.service image/systemd/mediatore-node-cert-renew.service /etc/systemd/system/
+COPY image/gateway/systemd/spire-agent-x509pop.conf /usr/share/mediatore-gateway/spire-agent-x509pop.conf
 COPY image/gateway/sysctl/99-mediatore-gateway.conf /etc/sysctl.d/99-mediatore-gateway.conf
 # The runtime directories the units name bare in their mount options, made at boot before any
 # unit starts (a missing one fails a unit's start with 226/NAMESPACE, even its "+" steps).
@@ -143,10 +148,11 @@ COPY image/gateway/resolve/resolv.conf image/gateway/resolve/stub-resolv.conf /u
 # file write (threat model R-43).
 COPY image/gateway/qemu-ga.conf /etc/qemu/qemu-ga.conf
 COPY image/spire/agent.conf /usr/share/mediatore/agent.conf.example
+COPY image/spire/agent-x509pop.conf /usr/share/mediatore/agent-x509pop.conf.example
 # The examples render every template completely: a placeholder nobody documents fails the build.
 # And the example env starts the authorizer on its check socket: the unit's listen argument is
 # read from the same keys Envoy's bootstrap and the host table are rendered from (authorizer-start).
-RUN chmod 0755 /usr/libexec/mediatore-gateway/render /usr/libexec/mediatore-gateway/authorizer-start \
+RUN chmod 0755 /usr/libexec/mediatore-gateway/render /usr/libexec/mediatore-gateway/authorizer-start /usr/libexec/mediatore-gateway/ephemeral-persistent \
     && for t in envoy/gateway.yaml.in envoy/relay.yaml.in envoy/inject.yaml.in nftables.conf.in network.in authorizer.in; do \
          /usr/libexec/mediatore-gateway/render "/usr/share/mediatore-gateway/$t" - /usr/share/mediatore-gateway/env.example /usr/share/mediatore-gateway/vm.env.example > /dev/null; \
        done \

@@ -284,6 +284,8 @@ nav:
       - "ADR-0101: The sandbox username carries 96 bits of the subject hash": adr/0101-the-sandbox-username-carries-96-bits-of-the-subject-hash.md
       - "ADR-0102: A released claim's established tunnels are ended at the gateway": adr/0102-a-released-claims-established-tunnels-are-ended-at-the-gateway.md
       - "ADR-0103: Each gateway's authorizer has an identity of its own": adr/0103-each-gateways-authorizer-has-an-identity-of-its-own.md
+      - "ADR-0104: OpenBao signs every x509pop node certificate, and no host holds a CA": adr/0104-openbao-signs-every-x509pop-node-certificate-and-no-host-holds-a-ca.md
+      - "ADR-0105: Gateways attest with x509pop and keep no identity on disk": adr/0105-gateways-attest-with-x509pop-and-keep-no-identity-on-disk.md
   - Security:
       - Threat model: security/threat-model.md
       - NIST AI 800-1 crosswalk: security/nist-ai-800-1.md

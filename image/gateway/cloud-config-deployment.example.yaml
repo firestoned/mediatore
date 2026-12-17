@@ -8,18 +8,26 @@
 # repository, replace the placeholders, and store it as the third cloud-config Secret
 # deploy/gateway/vmimage.yaml names. Public material only: the bundle is the same for every
 # gateway by design (banlieue ADR-0108 decision 2), the env file holds addresses and ports,
-# and the agent's key is generated on each gateway's first boot onto the sealed persistent
-# partition and never appears here. The sandbox address of each gateway is not here either:
-# it is the VirtualMachine's userData (deploy/gateway/virtualmachines.yaml).
+# and the agent's keys are made at each boot, in memory and on tmpfs, and never appear here.
+# The sandbox address of each gateway is not here either: it is the VirtualMachine's
+# userData (deploy/gateway/virtualmachines.yaml).
+#
+# The gateway attests with x509pop (ADR-0105): its host's banlieue provider has OpenBao sign
+# a certificate for the gateway's own key over vsock (ADR-0104), the agent keeps its key in
+# memory, and the persistent partition is formatted at every boot under a key made at that
+# boot and never stored. The host must be opted in to OpenBao signing (banlieue ADR-0193)
+# and the gateway's VMClass have no vTPM (deploy/gateway/vmimage.yaml). The TPM attestor is
+# still in the image: a deployment whose hosts have no signer keeps image/spire/agent.conf,
+# drops the three x509pop steps below and seals COS_PERSISTENT to the vTPM instead
+# (`install.encrypted_partitions: [COS_PERSISTENT]`, the example before ADR-0105).
 install:
   auto: true
   device: auto
-  # Deferred mode (banlieue ADR-0040): each gateway runs this install at its own first
-  # boot, with its own vTPM attached, and seals the persistent partition to it.
+  # Deferred mode (banlieue ADR-0040): each gateway runs this install at its own first boot.
+  # No encrypted_partitions: that seals COS_PERSISTENT to a vTPM, which this gateway does
+  # not have; the rootfs.after step below encrypts it at every boot instead.
   reboot: true
   poweroff: false
-  encrypted_partitions:
-    - COS_PERSISTENT
 # Console break-glass only: the image has no sshd (ADR-0028 decision 8). A hashed
 # password, or `install.nousers: true` for a gateway nobody can log in to.
 users:
@@ -27,8 +35,28 @@ users:
     groups: ["admin"]
     passwd: "$6$replace-me$with-a-hash-from-mkpasswd"
 stages:
+  rootfs.after:
+    # ADR-0105 decision 4: the persistent partition under a key made at this boot. Runs in
+    # the initramfs after the image's layout step (/system/oem/00_rootfs.yaml, which this
+    # file sorts after) and before Kairos mounts the partition; the script marks the
+    # install's COS_PERSISTENT at the first boot, opens it as AES-256-XTS under 512 random
+    # bits every boot and points the layout at the new COS_EPHEMERAL filesystem. If it
+    # refuses, nothing from the disk is mounted and /usr/local is on tmpfs for that boot; the
+    # reason is in /run/mediatore-gateway/ephemeral-persistent. Active and passive boots
+    # only: never the installer or recovery. The image is mounted at /sysroot here.
+    - name: mediatore-gateway-ephemeral-persistent
+      if: '[ -e /run/cos/active_mode ] || [ -e /run/cos/passive_mode ]'
+      commands:
+        - sh /sysroot/usr/libexec/mediatore-gateway/ephemeral-persistent
   initramfs:
     # /etc is an ephemeral overlay on Kairos: written at every boot, from this layer.
+    - name: spire-agent-x509pop-unit
+      # The drop-in's directory with a directory's mode, before the file below.
+      directories:
+        - path: /etc/systemd/system/spire-agent.service.d
+          permissions: 0755
+          owner: 0
+          group: 0
     - name: spire-agent-config
       files:
         - path: /etc/spire/bundle.pem
@@ -44,9 +72,12 @@ stages:
           permissions: 0644
           owner: 0
           group: 0
-          # image/spire/agent.conf with the two placeholders replaced. The gateway reaches
-          # the SPIRE server on its egress side, directly: by address, since the gateway
-          # is what resolves names for everyone else and needs none itself.
+          # image/spire/agent-x509pop.conf with the two placeholders replaced (the image
+          # carries it as /usr/share/mediatore/agent-x509pop.conf.example). The gateway
+          # reaches the SPIRE server on its egress side, directly: by address, since the
+          # gateway is what resolves names for everyone else and needs none itself. The two
+          # x509pop paths are where mediatore node-cert writes; the data directory is on
+          # tmpfs and the key manager the memory one (ADR-0105 decision 3).
           content: |
             agent {
               trust_domain = "sandbox.home.example"
@@ -54,7 +85,7 @@ stages:
               server_port = "8081"
               trust_bundle_path = "/etc/spire/bundle.pem"
               socket_path = "/run/spire/sockets/agent.sock"
-              data_dir = "/var/lib/spire/agent"
+              data_dir = "/run/spire/agent"
               log_level = "INFO"
               # ADR-0087, roadmap 19 K-4: the agent offers X25519MLKEM768 alone to the server.
               experimental {
@@ -62,17 +93,14 @@ stages:
               }
             }
             plugins {
-              NodeAttestor "tpm" {
-                plugin_cmd = "/usr/lib/spire/tpm_attestor_agent"
-                plugin_checksum = "ffb7e266c7a10a7b1bdb349409d6c2ded8090715770287813055431cb692575c"
+              NodeAttestor "x509pop" {
                 plugin_data {
-                  pve { enabled = false }
+                  private_key_path = "/run/spire/x509pop/key.pem"
+                  certificate_path = "/run/spire/x509pop/cert.pem"
                 }
               }
-              KeyManager "disk" {
-                plugin_data {
-                  directory = "/var/lib/spire/agent"
-                }
+              KeyManager "memory" {
+                plugin_data {}
               }
               WorkloadAttestor "unix" {
                 plugin_data {
@@ -80,6 +108,26 @@ stages:
                 }
               }
             }
+        - path: /etc/systemd/system/spire-agent.service.d/x509pop.conf
+          permissions: 0644
+          owner: 0
+          group: 0
+          # image/gateway/systemd/spire-agent-x509pop.conf, as it is (the image carries it at
+          # /usr/share/mediatore-gateway/spire-agent-x509pop.conf): the agent requires the
+          # certificate fetch and wants its renewal, keeps no TPM device or group, refuses to
+          # start unless the per-boot key step ran this boot, and makes its data directory on
+          # tmpfs before it starts.
+          content: |
+            [Unit]
+            Description=SPIRE agent (x509pop node attestation) on an egress gateway (ADR-0105)
+            Requires=mediatore-node-cert.service
+            After=mediatore-node-cert.service
+            Wants=mediatore-node-cert-renew.service
+            [Service]
+            SupplementaryGroups=
+            DeviceAllow=
+            ExecStartPre=/bin/sh -c 'grep -Eq "^(encrypted|tmpfs) " /run/mediatore-gateway/ephemeral-persistent'
+            ExecStartPre=/usr/bin/install -d -m 0700 /run/spire/agent
     - name: mediatore-gateway-env
       files:
         - path: /etc/mediatore-gateway/env

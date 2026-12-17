@@ -365,7 +365,7 @@ impl From<ProviderArg> for Provider {
 pub enum NodeAttestationArg {
     /// The TPM attestor: the node is its endorsement key's hash
     Tpm,
-    /// The x509pop attestor: the node is its certificate's issuer and subject common names
+    /// The x509pop attestor: the node is its certificate's provider SAN and subject common name
     X509pop,
 }
 
@@ -395,7 +395,7 @@ async fn node_attestation(args: &GuestArgs) -> anyhow::Result<(String, Option<At
             Ok((
                 String::new(),
                 Some(Attestation::X509pop {
-                    issuer_cn: names.issuer_cn,
+                    provider: names.provider,
                     subject_cn: names.subject_cn,
                 }),
             ))
@@ -417,10 +417,10 @@ async fn connect(args: &GuestArgs) -> anyhow::Result<SandboxClient> {
 }
 
 /// Bring an `x509pop` node's registration up to the certificate as it is on disk now.
-/// `mediatore node-cert renew` replaces the file beside a running guest, and a host whose CA
-/// was replaced by one of another name issues a leaf under that name: the agent then
-/// attests under the new names, and a registration that kept sending the old ones would be
-/// refused for as long as it retried. A TPM node's registration never changes.
+/// `mediatore node-cert renew` replaces the file beside a running guest, and a provider whose
+/// identity changed (moved to another class) is issued a leaf under its new name: the agent
+/// then attests under the new names, and a registration that kept sending the old ones would
+/// be refused for as long as it retried. A TPM node's registration never changes.
 ///
 /// # Errors
 /// The certificate cannot be read or has no usable names: the same reason not to start.
@@ -430,7 +430,7 @@ fn refresh_attestation(args: &GuestArgs, reg: &mut NodeRegistration) -> anyhow::
     }
     let names = identity::x509pop_names(&args.node_cert_dir)?;
     let now = Some(Attestation::X509pop {
-        issuer_cn: names.issuer_cn,
+        provider: names.provider,
         subject_cn: names.subject_cn,
     });
     if reg.attestation != now {
@@ -599,10 +599,10 @@ pub async fn run(args: GuestArgs) -> anyhow::Result<()> {
     );
     match &reg.attestation {
         Some(Attestation::X509pop {
-            issuer_cn,
+            provider,
             subject_cn,
         }) => {
-            tracing::info!(attestation = "x509pop", %issuer_cn, %subject_cn, dmi = %reg.dmi_uuid, "node identity read from the node certificate");
+            tracing::info!(attestation = "x509pop", %provider, %subject_cn, dmi = %reg.dmi_uuid, "node identity read from the node certificate");
         }
         _ => {
             tracing::info!(attestation = "tpm", ek_hash = %reg.ek_hash, dmi = %reg.dmi_uuid, "node identity computed");
@@ -1389,10 +1389,10 @@ mod tests {
     #[tokio::test]
     async fn an_x509pop_node_sends_its_leafs_names_and_never_opens_the_tpm() {
         let dir = mediatore_testkit::tempfile::tempdir().unwrap();
-        let ca = mediatore_testkit::x509pop::HostCa::new("hv-01");
+        let ca = mediatore_testkit::x509pop::NodeCa::new("x509pop node CA");
         std::fs::write(
             dir.path().join(crate::nodecert::CERT_FILE),
-            format!("{}{}", ca.leaf_pem("vm-uid-1"), ca.pem()),
+            format!("{}{}", ca.leaf_pem("host-a", "vm-uid-1"), ca.pem()),
         )
         .unwrap();
         // A TPM device that does not exist: reading it would fail the call.
@@ -1411,7 +1411,7 @@ mod tests {
         assert_eq!(
             attestation,
             Some(mediatore_proto::Attestation::X509pop {
-                issuer_cn: "hv-01".into(),
+                provider: "host-a".into(),
                 subject_cn: "vm-uid-1".into()
             })
         );
@@ -1433,7 +1433,7 @@ mod tests {
         let cert = dir.path().join(crate::nodecert::CERT_FILE);
         std::fs::write(
             &cert,
-            mediatore_testkit::x509pop::HostCa::new("hv-01").leaf_pem("a/b"),
+            mediatore_testkit::x509pop::NodeCa::new("ca").leaf_pem("host-a", "a/b"),
         )
         .unwrap();
         let err = super::node_attestation(&args(&[])).await.unwrap_err();
@@ -1442,7 +1442,7 @@ mod tests {
         // good certificate on disk.
         std::fs::write(
             &cert,
-            mediatore_testkit::x509pop::HostCa::new("hv-01").leaf_pem("vm-uid-1"),
+            mediatore_testkit::x509pop::NodeCa::new("ca").leaf_pem("host-a", "vm-uid-1"),
         )
         .unwrap();
         let err = super::node_attestation(&args(&["--dev-ek-hash", EK]))
@@ -1454,10 +1454,11 @@ mod tests {
     #[tokio::test]
     async fn each_registration_attempt_carries_the_names_of_the_certificate_as_it_is_then() {
         use mediatore_proto::{Attestation, NodeRegistration};
-        use mediatore_testkit::x509pop::HostCa;
+        use mediatore_testkit::x509pop::NodeCa;
         let dir = mediatore_testkit::tempfile::tempdir().unwrap();
         let cert = dir.path().join(crate::nodecert::CERT_FILE);
-        std::fs::write(&cert, HostCa::new("hv-01").leaf_pem("vm-uid-1")).unwrap();
+        let ca = NodeCa::new("x509pop node CA");
+        std::fs::write(&cert, ca.leaf_pem("host-a", "vm-uid-1")).unwrap();
         let args = guest_args(&[
             "--node-attestation",
             "x509pop",
@@ -1475,20 +1476,17 @@ mod tests {
         );
         let names = |reg: &NodeRegistration| match &reg.attestation {
             Some(Attestation::X509pop {
-                issuer_cn,
+                provider,
                 subject_cn,
-            }) => (issuer_cn.clone(), subject_cn.clone()),
+            }) => (provider.clone(), subject_cn.clone()),
             _ => panic!("not an x509pop registration"),
         };
         super::refresh_attestation(&args, &mut reg).unwrap();
-        assert_eq!(names(&reg), ("hv-01".to_owned(), "vm-uid-1".to_owned()));
-        // The host's CA was replaced by one of another name, and node-cert renewed.
-        std::fs::write(&cert, HostCa::new("hv-01-2027").leaf_pem("vm-uid-1")).unwrap();
+        assert_eq!(names(&reg), ("host-a".to_owned(), "vm-uid-1".to_owned()));
+        // The provider moved to another class (another ServiceAccount), and node-cert renewed.
+        std::fs::write(&cert, ca.leaf_pem("host-a-2", "vm-uid-1")).unwrap();
         super::refresh_attestation(&args, &mut reg).unwrap();
-        assert_eq!(
-            names(&reg),
-            ("hv-01-2027".to_owned(), "vm-uid-1".to_owned())
-        );
+        assert_eq!(names(&reg), ("host-a-2".to_owned(), "vm-uid-1".to_owned()));
         assert_eq!(reg.ek_hash, "", "still no EK hash beside it");
         // The certificate gone or unusable: no attempt is made with stale names.
         std::fs::remove_file(&cert).unwrap();

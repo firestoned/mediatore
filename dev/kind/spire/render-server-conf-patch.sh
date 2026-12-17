@@ -5,7 +5,7 @@
 # The kind tier's server.conf, as a kustomize patch: the rendered ConfigMap's
 # server.conf (one JSON key of one ConfigMap, so a patch replaces it whole) plus the
 # `tpm` NodeAttestor block, read from deploy/spire-tpm/server.conf.fragment.hcl, the
-# `x509pop` NodeAttestor block (ADR-0049), read from
+# `x509pop` NodeAttestor block (ADR-0049, ADR-0104), read from
 # deploy/spire-x509pop/server.conf.fragment.hcl, and the `vault` UpstreamAuthority block
 # (ADR-0031), read from deploy/spire-upstream/server.conf.fragment.hcl with its vault_addr
 # replaced by the kind OpenBao Service's, so the components stay the single source of
@@ -40,10 +40,13 @@ if [ -z "$bundle" ] || [ -z "$template" ]; then
   echo "render-server-conf-patch: ca_bundle_path or agent_path_template missing from $x509pop" >&2
   exit 1
 fi
-# ADR-0049 decision 2: the issuer-qualified template and no other. A fragment edited to
-# the CN-only or the fingerprint form must not reach a tier that would then prove it.
-if [ "$template" != '/x509pop/{{ .Issuer.CommonName }}/{{ .Subject.CommonName }}' ]; then
-  echo "render-server-conf-patch: agent_path_template in $x509pop is not the template of ADR-0049 decision 2: $template" >&2
+# HCL escapes the quotes inside the template; the JSON jq writes must carry them plain.
+template=$(printf '%s' "$template" | sed 's/\\"/"/g')
+# ADR-0104 decision 2: the provider-qualified template and no other. A fragment edited to
+# the issuer form of ADR-0049, the CN-only or the fingerprint form must not reach a tier
+# that would then prove it.
+if [ "$template" != '/x509pop/{{ index .URISanSelectors "provider" }}/{{ .Subject.CommonName }}' ]; then
+  echo "render-server-conf-patch: agent_path_template in $x509pop is not the template of ADR-0104 decision 2: $template" >&2
   exit 1
 fi
 mount=$(field "$upstream" pki_mount_point)

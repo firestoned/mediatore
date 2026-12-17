@@ -2,38 +2,40 @@
 # Copyright (c) 2026 Erick Bourgeois, mediatore
 # SPDX-License-Identifier: Apache-2.0
 #
-# ADR-0049 against a real SPIRE and the real broker (`make kind-e2e-x509pop`): the path a
-# pool guest with no vTPM takes, from the server's x509pop attestor (deploy/spire-x509pop)
-# to the node registered at the broker. A pod runs the SPIRE agent on the image's own
-# configuration for such a pool (image/spire/agent-x509pop.conf, the two placeholders
-# replaced, the trust bundle the OpenBao PKI root, ADR-0031) and beside it the guest with
-# --node-attestation x509pop.
+# ADR-0049 and ADR-0104 against a real SPIRE, a real OpenBao and the real broker
+# (`make kind-e2e-x509pop`): the path a pool guest with no vTPM takes, from the leaf OpenBao
+# signs on its provider's request to the node registered at the broker. A pod runs the SPIRE
+# agent on the image's own configuration for such a pool (image/spire/agent-x509pop.conf, the
+# two placeholders replaced, the trust bundle the OpenBao PKI root, ADR-0031) and beside it
+# the guest with --node-attestation x509pop.
 #
-# What stands in for the host: a pod has no vsock, so the host's signer is not in this
-# tier. The guest's half of that exchange, `mediatore node-cert`, was proven against
-# banlieue's real signer and a real server and agent on the build host (#168). Here the
-# script is the host: it makes a throwaway host CA (EC P-256, CA:TRUE with a path length of
-# zero, keyCertSign) and a leaf for the guest (CA:FALSE, digitalSignature, the subject's
-# common name a machine UID, no SAN) with openssl, the shape banlieue's signer issues
-# (ADR-0049 decision 3). The CA keys never leave the tier's state directory and are deleted
-# when it ends; a leaf and its key go into a Secret of the tier's namespace, the pod's
-# stand-in for the files node-cert writes under /run/spire/x509pop. Nothing prints a key or
-# a certificate body.
+# What stands in for the host: a pod has no vsock, so the provider's vsock relay is not in
+# this tier (banlieue's half, proven in banlieue). Here the script is the provider: it holds a
+# ServiceAccount named as banlieue names a provider's (banlieue-system/banlieue-provider-
+# <class>-<Provider>), asks the API server for a token of audience openbao for it, logs in to
+# the kind OpenBao's Kubernetes auth (role x509pop-provider, dev/kind/openbao-setup.sh) and
+# has the guest's CSR signed on the x509pop mount, which puts the provider's name in the
+# leaf's one URI SAN (ADR-0104 decisions 2 to 4). No host CA exists. The guest's key and
+# any throwaway CA live in the tier's state directory and are deleted when it ends; a leaf
+# and its key go into a Secret of the tier's namespace, the pod's stand-in for the files
+# node-cert writes under /run/spire/x509pop. Nothing prints a key, a token or a
+# certificate body.
 #
-# In order: an agent is refused while the server's bundle lacks its host CA, and again when
-# its leaf was signed by another key under the host CA's own name; with the host CA in the
-# bundle it attests as spiffe://<td>/spire/agent/x509pop/<host CA CN>/<subject>, the ID the
-# script computed before the pod existed. A Provider carrying that CA inline and a
-# VirtualMachine of a pool listed in watcher.x509pop_pools get the node entry under that
-# agent, named by the SHA-256 of the agent ID (decision 7); a listed machine with an EK and
-# no subject, and one whose Provider's CA may sign further CAs, get nothing. The bundle the
-# server was given passes `mediatore x509pop-bundle check`, and the two bundles decision 2
-# forbids (two CAs under one name, a CA free to sign further CAs) are refused by it. The guest
-# registers the node over the SVID the agent issues and only then announces GuestReady
-# (ADR-0019). The pod is replaced: the same agent ID, registered again. Last, a machine of
-# a pool that is not listed, with the same subject and an EK certificate, gets the tpm
-# entry it always got and no x509pop one (decision 9). Last of all a sandbox's claim, Bound
-# to the listed machine, is bound under the x509pop node: its entry's parent is that agent.
+# In order: OpenBao refuses a ServiceAccount outside banlieue-system, one not named as a
+# provider's, a token of another audience, another provider's name, a second signing on one
+# login and a request with no SAN. The server refuses an agent while its bundle lacks the
+# node CA, an agent whose leaf was signed by another CA with the right SAN, and one whose leaf
+# carries no provider SAN; with OpenBao's CA in the bundle it attests as
+# spiffe://<td>/spire/agent/x509pop/<provider>/<subject>, the ID the script computed before
+# the pod existed. A Provider and a VirtualMachine of a pool listed in watcher.x509pop_pools
+# get the node entry under that agent, named by the SHA-256 of the agent ID (ADR-0049 decision
+# 7); a listed machine with an EK and no subject gets nothing. The bundle the server was given
+# passes `mediatore x509pop-bundle check`, and a CA free to sign further CAs is refused by
+# it. The guest registers the node over the SVID the agent issues and only then announces
+# GuestReady (ADR-0019). The pod is replaced: the same agent ID, registered again. Last, a
+# machine of a pool that is not listed, with the same subject and an EK certificate, gets the
+# tpm entry it always got and no x509pop one (ADR-0049 decision 9), and a sandbox's claim,
+# Bound to the listed machine, is bound under the x509pop node.
 #
 # The broker runs with the overlay's configuration plus watcher.x509pop_pools for the run;
 # the overlay's is restored after. No banlieue controller runs: the statuses are patched.
@@ -60,8 +62,17 @@ ENTRY_SELECTOR=app.kubernetes.io/managed-by=mediatore
 # The pool the broker is told attests with x509pop, and one it is not told about.
 POOL=x509pop
 OTHER_POOL=e2e
-# The host CA's common name: the issuer segment of every agent ID it can mint (decision 2).
-HOST_CN=kind-host
+# The Provider the member is placed on, its class, and the name OpenBao signs its guests
+# under: its ServiceAccount's, as banlieue's workload_name gives it (ADR-0104 decision 4).
+PROVIDER=kind-host
+CLASS=cloud-hypervisor
+PROVIDER_ID=banlieue-provider-$CLASS-$PROVIDER
+PROVIDER_NS=banlieue-system
+# The OpenBao state `make kind-openbao` left beside the upstream root: the node CA and the
+# root token (a throwaway cluster's, used only to show OpenBao's role alone would sign a
+# leaf with no SAN, which the policy refuses a provider).
+OPENBAO_STATE=$(dirname "$UPSTREAM_ROOT")
+NODE_CA=$OPENBAO_STATE/x509pop-node-ca.pem
 # A DMI UUID of its own: the node's record is keyed by the node key, not by this.
 DMI=5c2e9b1a-7d3f-4e6a-9b8c-0a1f2e3d4c5b
 AGENT_IMAGE=$(sed -n 's/.*image: "\(ghcr.io\/spiffe\/spire-agent:[^"]*\)".*/\1/p' dev/kind/spire/spire.yaml | head -1)
@@ -73,14 +84,15 @@ plain() { sed "s/$(printf '\033')\[[0-9;]*m//g"; }
 command -v jq >/dev/null || { echo "jq is required" >&2; exit 1; }
 command -v openssl >/dev/null || { echo "openssl is required" >&2; exit 1; }
 [ -r "$UPSTREAM_ROOT" ] || { echo "$UPSTREAM_ROOT missing: run make kind-openbao" >&2; exit 1; }
+[ -r "$NODE_CA" ] || { echo "$NODE_CA missing: run make kind-openbao (dev/kind/openbao-setup.sh makes the x509pop mount)" >&2; exit 1; }
 [ -r "$EK_PEM" ] || { echo "$EK_PEM missing: run make kind-banlieue-crds" >&2; exit 1; }
 [ -n "$AGENT_IMAGE" ] || { echo "no spire-agent image in dev/kind/spire/spire.yaml" >&2; exit 1; }
 
-# The machine's UID, what banlieue publishes as status.attestationSubject and the host's
-# signer sets as the leaf's common name. New at every run, so a second run in the same
+# The machine's UID, what banlieue publishes as status.attestationSubject and the provider
+# asks OpenBao for as the leaf's common name. New at every run, so a second run in the same
 # cluster never finds its agent already attested by the first.
 SUBJECT=$(openssl rand -hex 16 | sed -E 's/^(.{8})(.{4})(.{4})(.{4})(.{12})$/\1-\2-\3-\4-\5/')
-AGENT_ID="spiffe://$TD/spire/agent/x509pop/$HOST_CN/$SUBJECT"
+AGENT_ID="spiffe://$TD/spire/agent/x509pop/$PROVIDER_ID/$SUBJECT"
 # Decision 7: the node key is the lowercase hex SHA-256 of the agent ID, computed here as
 # `node_key` computes it in crates/mediatore-spire/src/x509pop.rs, from nothing the cluster said.
 NODE_KEY=$(printf '%s' "$AGENT_ID" | openssl dgst -sha256 -r | cut -d' ' -f1)
@@ -104,6 +116,7 @@ dump() {
   printf '\n--- spire-server (last 30 lines)\n'; server_logs | tail -30
   printf '\n--- agent, refused pod (last 20 lines)\n'; agent_logs refused | tail -20
   printf '\n--- agent, impostor pod (last 20 lines)\n'; agent_logs impostor | tail -20
+  printf '\n--- agent, nosan pod (last 20 lines)\n'; agent_logs nosan | tail -20
   printf '\n--- agent, member pod (last 30 lines)\n'; agent_logs member | tail -30
   printf '\n--- guest (last 20 lines)\n'; guest_logs member | tail -20
   printf '\n--- broker (last 40 lines)\n'; broker_logs | tail -40
@@ -113,12 +126,15 @@ dump() {
 
 # The CA keys by name, never the directory with a wildcard: the state directory is the
 # Makefile's .kind/x509pop and holds nothing else, but a path given by hand might.
-KEYS=(host-ca.key stranger-ca.key impostor-ca.key loose-ca.key member.key impostor.key)
+KEYS=(stranger-ca.key loose-ca.key member.key member-again.key impostor.key nosan.key)
 cleanup() {
   local k
   for k in "${KEYS[@]}"; do rm -f "$STATE/$k"; done
   "${K[@]}" -n "$SPIRE_NS" delete pod x509pop-bundle-check --ignore-not-found --wait=false >/dev/null 2>&1 || true
   "${K[@]}" delete namespace "$NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  "${K[@]}" -n "$PROVIDER_NS" delete serviceaccount "$PROVIDER_ID" banlieue-provider-$CLASS-other-host --ignore-not-found >/dev/null 2>&1 || true
+  "${K[@]}" -n kube-system delete serviceaccount "$PROVIDER_ID" --ignore-not-found >/dev/null 2>&1 || true
+  "${K[@]}" -n "$PROVIDER_NS" delete serviceaccount not-a-provider --ignore-not-found >/dev/null 2>&1 || true
   "${K[@]}" delete clusterstaticentries -l "$ENTRY_SELECTOR" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   # The broker's configuration as the overlay ships it, for the tiers after this one.
   "${K[@]}" apply -k dev/kind/broker >/dev/null 2>&1 || true
@@ -135,17 +151,20 @@ wait_for() { # <seconds> <description> <command...>
 log_has() { broker_logs | grep -F "$1" | grep -qF "${2:-}"; }
 
 # openssl's extensions, from a file of the tier's own: the distribution's openssl.cnf adds
-# a basicConstraints of its own to a self-signed certificate, and what a host CA carries
-# is the point here.
+# a basicConstraints of its own to a self-signed certificate, and what a bundle CA carries
+# is the point here. Only the throwaway CAs that must be refused are made with openssl.
 umask 077
 mkdir -p "$STATE"
+# The leaf section's SAN: openssl resolves ${ENV::...} whenever it parses the file, for every
+# command, so the variable is set for the whole script.
+export LEAF_SAN="x509pop://$TD/provider/$PROVIDER_ID"
 cat > "$STATE/openssl.cnf" <<'CNF'
 [req]
 distinguished_name = dn
 prompt = no
 [dn]
 CN = replaced-by-subj
-[host_ca]
+[node_ca]
 basicConstraints = critical, CA:TRUE, pathlen:0
 keyUsage = critical, keyCertSign
 subjectKeyIdentifier = hash
@@ -156,32 +175,63 @@ subjectKeyIdentifier = hash
 [leaf]
 basicConstraints = critical, CA:FALSE
 keyUsage = critical, digitalSignature
+subjectAltName = URI:${ENV::LEAF_SAN}
 CNF
 make_ca() { # <file stem> <common name> <extensions section>
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj "/CN=$2" \
     -config "$STATE/openssl.cnf" -extensions "$3" -keyout "$STATE/$1.key" -out "$STATE/$1.pem" >/dev/null 2>&1 \
     || { echo "openssl could not make the CA $2" >&2; exit 1; }
 }
-# What the host's signer does with a guest's request: the subject is the machine's UID,
-# CA:FALSE, digitalSignature, nothing else (decision 3).
+# A leaf from a CA outside the bundle, with the right provider SAN: what a signer that is not
+# OpenBao would have to present.
 make_leaf() { # <file stem> <CA file stem> <subject common name>
   if ! { openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=$3" \
       -config "$STATE/openssl.cnf" -keyout "$STATE/$1.key" -out "$STATE/$1.csr" \
-    && openssl x509 -req -in "$STATE/$1.csr" -CA "$STATE/$2.pem" -CAkey "$STATE/$2.key" -CAcreateserial -days 1 \
-      -extfile "$STATE/openssl.cnf" -extensions leaf -out "$STATE/$1.pem"; } >/dev/null 2>&1; then
+    && openssl x509 -req -in "$STATE/$1.csr" -CA "$STATE/$2.pem" \
+      -CAkey "$STATE/$2.key" -CAcreateserial -days 1 -extfile "$STATE/openssl.cnf" -extensions leaf -out "$STATE/$1.pem"; } >/dev/null 2>&1; then
     echo "openssl could not make the leaf $1" >&2; exit 1
   fi
   rm -f "$STATE/$1.csr"
 }
-describe() { # <certificate>: its subject, issuer and constraints on one line, never its body
-  openssl x509 -in "$1" -noout -subject -issuer -ext basicConstraints,keyUsage 2>/dev/null | tr -s ' \n' ' '
+# What the provider does with a guest's request (ADR-0104 decision 3): a token of audience
+# openbao for its own ServiceAccount, one login, one signing. The CSR goes into the OpenBao
+# pod as a file and the token on stdin, never on a command line; the leaf comes back into
+# <stem>.pem, and OpenBao's refusal, if any, into <stem>.err (its first line only is shown).
+# The CSR asks for a subject and a SAN of its own, which OpenBao must ignore.
+OB=("${K[@]}" -n mediatore-system exec -i deploy/mediatore-openbao --)
+sa_token() { # <namespace> <service account> [audience]
+  "${K[@]}" -n "$1" create token "$2" --audience "${3:-openbao}" --duration 10m
+}
+bao_login() { # <namespace> <service account> [audience]: the client token on stdout, or nothing
+  sa_token "$@" | "${OB[@]}" sh -c 'read -r jwt; bao write -field=token auth/kubernetes/login role=x509pop-provider jwt="$jwt"' 2>/dev/null || true
+}
+csr() { # <stem>: a fresh EC P-256 key and its CSR, put in the OpenBao pod as /tmp/<stem>.csr
+  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=asked-by-the-guest" \
+    -addext "subjectAltName=URI:x509pop://$TD/provider/someone-else" \
+    -keyout "$STATE/$1.key" -out "$STATE/$1.csr" >/dev/null 2>&1 || { echo "openssl could not make a CSR" >&2; exit 1; }
+  "${OB[@]}" sh -c "cat > /tmp/$1.csr" < "$STATE/$1.csr"
+  rm -f "$STATE/$1.csr"
+}
+bao_sign() { # <token> <stem> <subject> [uri san]: 0 and <stem>.pem when OpenBao signed
+  local san=""; [ -n "${4:-}" ] && san="uri_sans=$4"
+  # A refusal writes no leaf, so one left from an earlier call or run must not read as signed.
+  rm -f "$STATE/$2.pem" "$STATE/$2.err"
+  printf '%s\n' "$1" | "${OB[@]}" sh -c "read -r t; BAO_TOKEN=\$t bao write -format=json x509pop/sign/node csr=@/tmp/$2.csr common_name='$3' exclude_cn_from_sans=true ttl=24h $san" \
+    > "$STATE/$2.json" 2> "$STATE/$2.err" || return 1
+  jq -r .data.certificate "$STATE/$2.json" > "$STATE/$2.pem"; rm -f "$STATE/$2.json"
+  grep -q 'BEGIN CERTIFICATE' "$STATE/$2.pem"
+}
+refusal() { grep -m1 -oE '\* .*' "$STATE/$1.err" | cut -c1-160; }
+sans() { openssl x509 -in "$1" -noout -ext subjectAltName 2>/dev/null | tail -n +2 | tr -d ' '; }
+describe() { # <certificate>: its subject, issuer, constraints and SAN on one line, never its body
+  openssl x509 -in "$1" -noout -subject -issuer -ext basicConstraints,keyUsage,subjectAltName 2>/dev/null | tr -s ' \n' ' '
 }
 
-# The x509pop bundle on the server: ConfigMap spire-x509pop-host-cas replaced whole, then
+# The x509pop bundle on the server: ConfigMap spire-x509pop-node-ca replaced whole, then
 # the server restarted, since the init container joins the files and the attestor loads
 # the result when the server starts (deploy/spire-x509pop).
-host_cas() { # <key> <pem>
-  "${K[@]}" -n "$SPIRE_NS" create configmap spire-x509pop-host-cas --from-file="$1=$2" --dry-run=client -o yaml \
+node_ca() { # <key> <pem>
+  "${K[@]}" -n "$SPIRE_NS" create configmap spire-x509pop-node-ca --from-file="$1=$2" --dry-run=client -o yaml \
     | "${K[@]}" apply -f - >/dev/null
   "${K[@]}" -n "$SPIRE_NS" rollout restart statefulset/spire-server >/dev/null
   "${K[@]}" -n "$SPIRE_NS" rollout status statefulset/spire-server --timeout=300s >/dev/null
@@ -189,15 +239,15 @@ host_cas() { # <key> <pem>
   wait_for "$TIMEOUT" "the x509pop attestor loaded on the restarted server" plugin_loaded
 }
 
-# `mediatore x509pop-bundle check` (decision 2: no two CAs under one common name, every CA
-# with a path length of zero) over keys of a ConfigMap, run from the broker's own image in
+# `mediatore x509pop-bundle check` (ADR-0104 decision 1: every CA with a path length of zero
+# and an accepted key) over keys of a ConfigMap, run from the broker's own image in
 # a pod, so the binary under test is the one the cluster runs. The pod's end is left in
 # BUNDLE_PHASE and what it printed in BUNDLE_OUT; common names only, never a certificate.
 BUNDLE_PHASE=""
 BUNDLE_OUT=""
 bundle_check() { # <namespace> <configmap> <key>...
   local ns=$1 cm=$2 pod=x509pop-bundle-check files; shift 2
-  files=$(printf '"/host-cas/%s", ' "$@")
+  files=$(printf '"/cas/%s", ' "$@")
   "${K[@]}" -n "$ns" delete pod "$pod" --ignore-not-found --wait=true >/dev/null
   "${K[@]}" -n "$ns" apply -f - >/dev/null <<YAML
 apiVersion: v1
@@ -220,9 +270,9 @@ spec:
         readOnlyRootFilesystem: true
         capabilities: { drop: ["ALL"] }
       volumeMounts:
-        - { name: host-cas, mountPath: /host-cas, readOnly: true }
+        - { name: cas, mountPath: /cas, readOnly: true }
   volumes:
-    - { name: host-cas, configMap: { name: $cm } }
+    - { name: cas, configMap: { name: $cm } }
 YAML
   bundle_phase() { BUNDLE_PHASE=$("${K[@]}" -n "$ns" get pod "$pod" -o jsonpath='{.status.phase}' 2>/dev/null || true); [ "$BUNDLE_PHASE" = Succeeded ] || [ "$BUNDLE_PHASE" = Failed ]; }
   wait_for "$TIMEOUT" "the bundle check over $ns/$cm to end" bundle_phase
@@ -318,16 +368,17 @@ $guest
 YAML
 }
 node_files() { # <secret> <file stem>: cert.pem and key.pem, the names agent-x509pop.conf reads
-  "${K[@]}" -n "$NS" create secret generic "$1" --from-file=cert.pem="$STATE/$2.pem" --from-file=key.pem="$STATE/$2.key" >/dev/null
+  "${K[@]}" -n "$NS" create secret generic "$1" --from-file=cert.pem="$STATE/$2.pem" --from-file=key.pem="$STATE/$2.key" \
+    --dry-run=client -o yaml | "${K[@]}" apply -f - >/dev/null
 }
 
 # The overlay's configuration with watcher.x509pop_pools added under its watcher section,
 # applied, and the broker restarted on it.
 say "broker: watcher.x509pop_pools lists $NS/$POOL; its role lists Providers and no more; the watcher Lease is held by the running pod"
 "${K[@]}" get crd providers.banlieue.io >/dev/null 2>&1 \
-  || fail "no Provider CRD (providers.banlieue.io): the watcher reads the host CA from the Provider, so make kind-banlieue-crds must render it from the pinned banlieue-api"
+  || fail "no Provider CRD (providers.banlieue.io): the watcher reads the Provider's class for its identity, so make kind-banlieue-crds must render it from the pinned banlieue-api"
 may() { [ "$("${K[@]}" auth can-i "$1" providers.banlieue.io -n "$NS" --as="$BROKER_SA" 2>/dev/null || true)" = yes ]; }
-may list || fail "the broker's ServiceAccount may not list providers.banlieue.io (deploy/base/rbac.yaml, ADR-0049 decision 10)"
+may list || fail "the broker's ServiceAccount may not list providers.banlieue.io (deploy/base/rbac.yaml, ADR-0104 decision 4)"
 for verb in get watch create update patch delete; do
   may "$verb" && fail "the broker's ServiceAccount may $verb providers.banlieue.io: decision 10 grants listing, nothing more"
 done
@@ -346,28 +397,54 @@ wait_for "$TIMEOUT" "lease mediatore-watcher held by ${BROKER_POD#pod/}" holder_
 wait_for "$TIMEOUT" "'claim watcher running' in the broker log" log_has "claim watcher running"
 echo "held by ${BROKER_POD#pod/}; controllers running; providers: listed, nothing else"
 
-say "the host's side, made here: a host CA named $HOST_CN and the leaf its signer would issue to machine $SUBJECT"
+say "OpenBao signs for $PROVIDER_ID alone: the provider's ServiceAccount, its audience, its own name, one signing per login"
 "${K[@]}" delete namespace "$NS" --ignore-not-found --wait=true >/dev/null
 "${K[@]}" delete clusterstaticentries -l "$ENTRY_SELECTOR" --ignore-not-found --wait=true >/dev/null
 "${K[@]}" create namespace "$NS" >/dev/null
-make_ca host-ca "$HOST_CN" host_ca
-# Another host's CA, which never signed anything of this guest's.
-make_ca stranger-ca stranger-host host_ca
-# The host CA's name on another key: what a signer outside the bundle would have to present.
-make_ca impostor-ca "$HOST_CN" host_ca
-# A CA free to sign further CAs: no path length (decision 2, amended 2026-11-26).
-make_ca loose-ca loose-host loose_ca
-make_leaf member host-ca "$SUBJECT"
-make_leaf impostor impostor-ca "$SUBJECT"
-openssl verify -CAfile "$STATE/host-ca.pem" "$STATE/member.pem" >/dev/null 2>&1 || fail "the leaf does not chain to the host CA"
-openssl verify -CAfile "$STATE/host-ca.pem" "$STATE/impostor.pem" >/dev/null 2>&1 && fail "the impostor's leaf chains to the host CA"
-openssl x509 -in "$STATE/host-ca.pem" -noout -ext basicConstraints 2>/dev/null | grep -q 'CA:TRUE, pathlen:0' || fail "the host CA does not carry CA:TRUE with a path length of zero"
+"${K[@]}" get namespace "$PROVIDER_NS" >/dev/null 2>&1 || "${K[@]}" create namespace "$PROVIDER_NS" >/dev/null
+for sa in "$PROVIDER_ID" "banlieue-provider-$CLASS-other-host" not-a-provider; do
+  "${K[@]}" -n "$PROVIDER_NS" create serviceaccount "$sa" --dry-run=client -o yaml | "${K[@]}" apply -f - >/dev/null
+done
+"${K[@]}" -n kube-system create serviceaccount "$PROVIDER_ID" --dry-run=client -o yaml | "${K[@]}" apply -f - >/dev/null
+[ -z "$(bao_login kube-system "$PROVIDER_ID")" ] || fail "a provider-named ServiceAccount outside $PROVIDER_NS logged in"
+[ -z "$(bao_login "$PROVIDER_NS" not-a-provider)" ] || fail "a ServiceAccount not named banlieue-provider-* logged in"
+[ -z "$(bao_login "$PROVIDER_NS" "$PROVIDER_ID" https://kubernetes.default.svc.cluster.local)" ] || fail "a token of the API server's audience logged in"
+echo "refused at login: a ServiceAccount outside $PROVIDER_NS, one not named banlieue-provider-*, a token of another audience"
+csr member
+T=$(bao_login "$PROVIDER_NS" "$PROVIDER_ID"); [ -n "$T" ] || fail "$PROVIDER_ID could not log in to OpenBao"
+bao_sign "$T" member "$SUBJECT" "x509pop://$TD/provider/banlieue-provider-$CLASS-other-host" && fail "$PROVIDER_ID obtained another provider's name"
+echo "refused another provider's name: $(refusal member)"
+T=$(bao_login "$PROVIDER_NS" "$PROVIDER_ID")
+bao_sign "$T" member "$SUBJECT" || true
+grep -q 'BEGIN CERTIFICATE' "$STATE/member.pem" 2>/dev/null && fail "OpenBao signed a request with no SAN for a provider"
+echo "refused a request with no SAN: $(refusal member)"
+T=$(bao_login "$PROVIDER_NS" "$PROVIDER_ID")
+bao_sign "$T" member "$SUBJECT" "x509pop://$TD/provider/$PROVIDER_ID" || fail "OpenBao refused $PROVIDER_ID its own name: $(refusal member)"
+csr member-again
+bao_sign "$T" member-again "$SUBJECT" "x509pop://$TD/provider/$PROVIDER_ID" 2>/dev/null && fail "one login signed twice"
+[ "$(sans "$STATE/member.pem")" = "URI:x509pop://$TD/provider/$PROVIDER_ID" ] || fail "the leaf's SAN is $(sans "$STATE/member.pem"), not its provider's alone"
+openssl x509 -in "$STATE/member.pem" -noout -subject -nameopt multiline | grep -q "commonName *= *$SUBJECT" || fail "the leaf's subject is not the machine's UID"
+openssl x509 -in "$STATE/member.pem" -noout -text | grep -qE 'CA:TRUE|Certificate Sign' && fail "the leaf may sign certificates"
+openssl verify -CAfile "$NODE_CA" "$STATE/member.pem" >/dev/null 2>&1 || fail "the leaf does not chain to OpenBao's node CA"
+echo "signed: $(describe "$STATE/member.pem"); a second signing on the same login refused"
+# A leaf with no SAN from the role itself, by the root token: the policy is what keeps a
+# provider from asking for one, and the server must refuse it anyway.
+ROOT=$(jq -r .root_token "$OPENBAO_STATE/init.json")
+csr nosan
+bao_sign "$ROOT" nosan "$SUBJECT" || fail "the root token could not obtain a leaf with no SAN: $(refusal nosan)"
+[ -z "$(sans "$STATE/nosan.pem")" ] || fail "the root's leaf carries a SAN"
+# Another CA, outside the bundle, that signs a leaf with the right SAN; and a CA free to sign
+# further CAs, for the bundle check.
+make_ca stranger-ca stranger node_ca
+make_ca loose-ca loose-ca loose_ca
+make_leaf impostor stranger-ca "$SUBJECT"
+openssl verify -CAfile "$NODE_CA" "$STATE/impostor.pem" >/dev/null 2>&1 && fail "the impostor's leaf chains to the node CA"
 openssl x509 -in "$STATE/loose-ca.pem" -noout -ext basicConstraints 2>/dev/null | grep -q 'pathlen' && fail "the loose CA carries a path length"
-openssl x509 -in "$STATE/member.pem" -noout -ext basicConstraints,keyUsage 2>/dev/null | tr -s ' \n' ' ' | grep -q 'CA:FALSE.*Digital Signature' || fail "the leaf is not CA:FALSE with digitalSignature"
-echo "host CA: $(describe "$STATE/host-ca.pem")"
-echo "leaf:    $(describe "$STATE/member.pem")"
+openssl x509 -in "$NODE_CA" -noout -ext basicConstraints 2>/dev/null | grep -q 'CA:TRUE, pathlen:0' || fail "OpenBao's node CA does not carry CA:TRUE with a path length of zero"
+echo "node CA: $(describe "$NODE_CA")"
 node_files x509pop-member member
 node_files x509pop-impostor impostor
+node_files x509pop-nosan nosan
 # The two placeholders, and the port: a VM reaches the server on 8081 where the operator
 # exposes it; a pod reaches the Service, which maps 443 to the pod's 8081. The bundle: the
 # image's configuration names the file its boot-time fetch writes, in the SPIFFE format
@@ -385,7 +462,7 @@ grep -q 'trust_bundle_path = "/etc/spire/bundle.pem"' "$STATE/agent.conf" || fai
 grep -q 'NodeAttestor "x509pop"' "$STATE/agent.conf" || fail "image/spire/agent-x509pop.conf names no x509pop attestor"
 grep -q 'private_key_path = "/run/spire/x509pop/key.pem"' "$STATE/agent.conf" || fail "image/spire/agent-x509pop.conf does not read the key where node-cert writes it"
 grep -q 'certificate_path = "/run/spire/x509pop/cert.pem"' "$STATE/agent.conf" || fail "image/spire/agent-x509pop.conf does not read the certificate where node-cert writes it"
-! grep -qE '^ *intermediates_path *=' "$STATE/agent.conf" || fail "image/spire/agent-x509pop.conf sets intermediates_path, which SPIRE refuses for a self-signed host CA"
+! grep -qE '^ *intermediates_path *=' "$STATE/agent.conf" || fail "image/spire/agent-x509pop.conf sets intermediates_path, which SPIRE refuses for a self-signed node CA"
 # A member with no vTPM cannot seal its disk: the agent's SVID key stays in memory and its
 # data directory is on tmpfs (ADR-0049, amended 2026-11-27). The agent here runs on exactly
 # that, so its restart below is the proof that it attests again from nothing.
@@ -396,40 +473,45 @@ grep -v '^ *#' "$STATE/agent.conf" | grep -q '/var/lib' && fail "image/spire/age
 "${K[@]}" -n "$NS" create configmap x509pop-agent --from-file=agent.conf="$STATE/agent.conf" --from-file=bundle.pem="$UPSTREAM_ROOT" >/dev/null
 echo "agent.conf for $TD at spire-server.$SPIRE_NS:443 from image/spire/agent-x509pop.conf; the agent this leaf can become is $AGENT_ID"
 
-say "refused: the bundle holds another host's CA, then the host CA while the leaf was signed by another key under its name"
+say "refused: the bundle without OpenBao's CA, a leaf from another CA with the right SAN, a leaf of OpenBao's with no provider SAN"
 # The refusal is read on the server: its x509pop attestor saying the certificate did not
-# verify. The agent's own "certificate signed by unknown authority" is also what a wrong TLS
-# trust bundle looks like, and proves nothing about the attestor. Each attempt follows a
-# server restart (host_cas), so the server's log holds this attempt's lines alone; that it
-# holds none yet is checked before the agent exists.
+# verify, or that the template gave no ID. The agent's own "certificate signed by unknown
+# authority" is also what a wrong TLS trust bundle looks like, and proves nothing about the
+# attestor. Each attempt follows a server restart (node_ca), so the server's log holds this
+# attempt's lines alone; that it holds none yet is checked before the agent exists.
 SERVER_REFUSAL='nodeattestor(x509pop): certificate verification failed'
+NOSAN_REFUSAL='invalid agent path suffix'
 server_refused() { server_logs | grep -qiF "$SERVER_REFUSAL"; }
-refuse() { # <role> <secret> <what>
-  server_refused && fail "the server already logged an x509pop refusal before the agent started ($3): the attempt cannot be told from an earlier one"
+nosan_refused() { server_logs | grep -qiF "$NOSAN_REFUSAL"; }
+refuse() { # <role> <secret> <what> [the server's line, default SERVER_REFUSAL]
+  local line=${4:-$SERVER_REFUSAL}
+  seen() { server_logs | grep -qiF "$line"; }
+  seen && fail "the server already logged '$line' before the agent started ($3): the attempt cannot be told from an earlier one"
   member "$1" "$2" no | "${K[@]}" apply -f - >/dev/null
-  wait_for "$TIMEOUT" "the server's '$SERVER_REFUSAL' ($3)" server_refused
+  wait_for "$TIMEOUT" "the server's '$line' ($3)" seen
   agent_logs "$1" | grep -q 'Node attestation was successful' && fail "the agent attested ($3)"
   x509pop_agents | grep -qxF "$AGENT_ID" && fail "$AGENT_ID is listed ($3)"
   "${K[@]}" -n "$NS" delete deploy "$1" --wait=true >/dev/null
-  echo "refused by the server's attestor: $(server_logs | grep -iF "$SERVER_REFUSAL" | tail -1 | grep -oiE 'nodeattestor\(x509pop\)[^"]*' | cut -c1-200) ($3); $AGENT_ID not in spire-server agent list"
+  echo "refused by the server's attestor: $(server_logs | grep -iF "$line" | tail -1 | grep -oiE 'nodeattestor\(x509pop\)[^"]*|invalid agent path suffix[^"]*' | head -1 | cut -c1-200) ($3); $AGENT_ID not in spire-server agent list"
 }
-host_cas stranger.pem "$STATE/stranger-ca.pem"
+node_ca stranger.pem "$STATE/stranger-ca.pem"
 refuse refused x509pop-member "the bundle is a CA that never signed this leaf"
-host_cas "$HOST_CN.pem" "$STATE/host-ca.pem"
-# The bundle the server now runs on is one decision 2 allows, by the command an operator
-# runs before adding a host; the two it forbids are refused by the same command.
-bundle_check "$SPIRE_NS" spire-x509pop-host-cas "$HOST_CN.pem"
+node_ca node-ca.pem "$NODE_CA"
+# The bundle the server now runs on is one ADR-0104 allows, by the command an operator runs
+# before applying it; a CA free to sign further CAs is refused by the same command.
+bundle_check "$SPIRE_NS" spire-x509pop-node-ca node-ca.pem
 [ "$BUNDLE_PHASE" = Succeeded ] || fail "mediatore x509pop-bundle check refused the server's own bundle: $BUNDLE_OUT"
-grep -F "ok: 1 host CA" <<<"$BUNDLE_OUT" | grep -qF "$HOST_CN" || fail "the bundle check did not name the one host CA: $BUNDLE_OUT"
+grep -qF "ok: 1 node CA" <<<"$BUNDLE_OUT" || fail "the bundle check did not pass one node CA: $BUNDLE_OUT"
 echo "the server's bundle: $(grep -F 'ok:' <<<"$BUNDLE_OUT" | tail -1)"
-"${K[@]}" -n "$NS" create configmap twin-cas --from-file=a.pem="$STATE/host-ca.pem" --from-file=b.pem="$STATE/impostor-ca.pem" >/dev/null
-bundle_refused "share the common name" "$HOST_CN" twin-cas a.pem b.pem
-"${K[@]}" -n "$NS" create configmap loose-cas --from-file=a.pem="$STATE/host-ca.pem" --from-file=b.pem="$STATE/loose-ca.pem" >/dev/null
-bundle_refused "path length constraint must be 0" loose-host loose-cas a.pem b.pem
-# The name is not the trust: the same common name on another key is no host CA.
-refuse impostor x509pop-impostor "the host CA is in the bundle, the leaf is another key's under the same name"
+"${K[@]}" -n "$NS" create configmap loose-cas --from-file=a.pem="$NODE_CA" --from-file=b.pem="$STATE/loose-ca.pem" >/dev/null
+bundle_refused "path length constraint must be 0" loose-ca loose-cas a.pem b.pem
+# The SAN is not the trust: the right SAN from a CA outside the bundle is refused.
+refuse impostor x509pop-impostor "OpenBao's CA is in the bundle, the leaf is another CA's with the right SAN"
+# And the trust is not the name: OpenBao's own leaf with no provider SAN gives no agent ID.
+node_ca node-ca.pem "$NODE_CA"
+refuse nosan x509pop-nosan "OpenBao's leaf with no provider SAN" "$NOSAN_REFUSAL"
 
-say "attested: with the host CA in the bundle, the agent is $AGENT_ID"
+say "attested: with OpenBao's CA in the bundle, the agent is $AGENT_ID"
 member member x509pop-member yes | "${K[@]}" apply -f - >/dev/null
 # The newest member pod's own agent, and under which ID: the line carries it.
 attested() { agent_logs member | grep -F 'Node attestation was successful' | grep -qF "$AGENT_ID"; }
@@ -438,20 +520,21 @@ listed() { x509pop_agents | grep -qxF "$AGENT_ID"; }
 wait_for "$TIMEOUT" "$AGENT_ID in spire-server agent list" listed
 n=$(x509pop_agents | grep -cxF "$AGENT_ID" || true)
 [ "$n" -eq 1 ] || fail "expected $AGENT_ID once, the server lists it $n times"
-x509pop_agents | grep -qF "/spire/agent/x509pop/stranger-host/" && fail "an agent attested under the stranger CA's name"
+n=$(x509pop_agents | grep -c "/spire/agent/x509pop/" || true)
+[ "$n" -eq 1 ] || fail "expected one x509pop agent, the server lists $n"
 # The agent that attested is the one with no key on disk: the catalog says which key
 # manager it loaded.
 memory_km() { agent_logs member | grep -F 'Plugin loaded' | grep -F 'plugin_type=KeyManager' | grep -qF 'plugin_name=memory'; }
 memory_km || fail "the agent did not load the memory key manager: $(agent_logs member | grep -F 'plugin_type=KeyManager' | tail -2)"
 agent_logs member | grep -F 'plugin_type=KeyManager' | grep -qF 'plugin_name=disk' && fail "the agent loaded the disk key manager"
-echo "attested as $AGENT_ID: the server's agent_path_template gives the ID computed from the host CA's name and the machine's UID; the agent's key manager is the memory one, its data directory tmpfs"
+echo "attested as $AGENT_ID: the server's agent_path_template gives the ID computed from the provider's ServiceAccount name and the machine's UID; the agent's key manager is the memory one, its data directory tmpfs"
 
-say "the Provider's host CA and the member's subject become the node entry under that agent"
-provider() { # <name> <CA pem>: the administrator's statement of a host's CA, inline (decision 10)
-  jq -n --arg name "$1" --arg ns "$NS" --rawfile ca "$2" '{
+say "the Provider's identity and the member's subject become the node entry under that agent"
+provider() { # <name> <class>: a Provider; its identity is banlieue-provider-<class>-<name>
+  jq -n --arg name "$1" --arg ns "$NS" --arg class "$2" '{
     apiVersion: "banlieue.io/v1alpha1", kind: "Provider", metadata: {name: $name, namespace: $ns},
-    spec: {providerClassRef: {name: "cloud-hypervisor"}, connection: {endpoint: "https://hv-01.home.example:8443"},
-           attestation: {hostCa: {inline: $ca}}}}' | "${K[@]}" apply -f - >/dev/null
+    spec: {providerClassRef: {name: $class}, connection: {endpoint: "https://hv-01.home.example:8443"}}}' \
+    | "${K[@]}" apply -f - >/dev/null
 }
 machine() { # <name> <pool>
   "${K[@]}" -n "$NS" apply -f - >/dev/null <<YAML
@@ -469,30 +552,24 @@ status() { # <machine> <status as a jq program over \$ek>
   jq -n --rawfile ek "$EK_PEM" "{status: $2}" \
     | "${K[@]}" -n "$NS" patch virtualmachine "$1" --subresource=status --type=merge --patch-file=/dev/stdin >/dev/null
 }
-scheduled() { printf '{providerName: "%s", providerClass: "cloud-hypervisor", failureDomain: "%s"}' "$1" "$1"; }
-provider kind-host "$STATE/host-ca.pem"
+scheduled() { printf '{providerName: "%s", providerClass: "%s", failureDomain: "%s"}' "$1" "$CLASS" "$1"; }
+provider "$PROVIDER" "$CLASS"
 machine member-1 "$POOL"
-status member-1 "{scheduled: $(scheduled kind-host), attestationSubject: \"$SUBJECT\"}"
+status member-1 "{scheduled: $(scheduled "$PROVIDER"), attestationSubject: \"$SUBJECT\"}"
 node_entry() { entries | grep -qxF "mediatore-node-$NODE_KEY $NODE_ID $AGENT_ID"; }
 wait_for "$TIMEOUT" "node entry mediatore-node-$NODE_KEY with parent $AGENT_ID" node_entry
 echo "mediatore-node-$NODE_KEY declared: $NODE_ID under $AGENT_ID"
 
-say "fail closed: a listed machine with an EK and no subject, and one whose Provider's CA may sign further CAs, get no entry"
-provider loose-host "$STATE/loose-ca.pem"
+say "fail closed: a listed machine with an EK and no subject gets no entry, and no tpm one"
 machine member-nosubject "$POOL"
-status member-nosubject "{scheduled: $(scheduled kind-host), tpmEndorsementCertificates: [\$ek]}"
-machine member-loose "$POOL"
-status member-loose "{scheduled: $(scheduled loose-host), attestationSubject: \"$SUBJECT\"}"
-# The reason the broker gives for the loose CA is the check's own (refuse_unconfined_ca).
-wait_for "$TIMEOUT" "the broker naming loose-host's path length as the reason" log_has "loose-host" "path length constraint must be 0"
+status member-nosubject "{scheduled: $(scheduled "$PROVIDER"), tpmEndorsementCertificates: [\$ek]}"
 # Two resyncs of the kind configuration (watcher.resync_secs: 15) for anything to appear.
 sleep 30
 n=$(entries | wc -l | tr -d ' ')
 [ "$n" -eq 1 ] || fail "expected the one node entry, saw $n"
-entries | grep -qF "/spire/agent/x509pop/loose-host/" && fail "a node entry was declared under a host CA that may sign further CAs"
 entries | grep -qF "/spire/agent/tpm/" && fail "a listed machine fell back to its EK: a tpm entry was declared"
-"${K[@]}" -n "$NS" delete virtualmachine member-nosubject member-loose --wait=true >/dev/null
-echo "one entry still; the broker: $(broker_logs | grep -F loose-host | grep -F 'path length constraint must be 0' | tail -1 | cut -c1-240)"
+"${K[@]}" -n "$NS" delete virtualmachine member-nosubject --wait=true >/dev/null
+echo "one entry still"
 
 say "the guest registers the node over the SVID the attested agent issues, then announces GuestReady"
 registered() { guest_logs member | grep -qF "node registered"; }
@@ -545,7 +622,7 @@ echo "re-attested as $AGENT_ID (${OLD_POD} replaced by $(member_pod member); the
 
 say "the TPM path is untouched: a machine of a pool that is not listed, with the same subject and an EK certificate, gets its tpm entry and no x509pop one"
 machine elsewhere-1 "$OTHER_POOL"
-status elsewhere-1 "{scheduled: $(scheduled kind-host), attestationSubject: \"$SUBJECT\", tpmEndorsementCertificates: [\$ek]}"
+status elsewhere-1 "{scheduled: $(scheduled "$PROVIDER"), attestationSubject: \"$SUBJECT\", tpmEndorsementCertificates: [\$ek]}"
 tpm_entry() { entries | grep -qxF "mediatore-node-$EK_HASH spiffe://$TD/banlieue/node/$EK_HASH $TPM_AGENT_ID"; }
 wait_for "$TIMEOUT" "node entry mediatore-node-$EK_HASH with parent $TPM_AGENT_ID" tpm_entry
 sleep 30
@@ -596,4 +673,27 @@ echo "mediatore-claim-$CLAIM_UID declared under $AGENT_ID through the admission 
 claim_entry_gone() { ! entries | grep -qF "mediatore-claim-$CLAIM_UID "; }
 wait_for "$TIMEOUT" "claim entry for $CLAIM_UID retracted after the sandbox's deletion" claim_entry_gone
 
-say "PASS: ADR-0049 holds against a real SPIRE and the real broker (deploy/spire-x509pop and the image's agent-x509pop.conf; refused under a bundle without the host CA and under the host CA's name on another key; attested as x509pop/<host CA CN>/<machine UID>; the node entry named by the SHA-256 of that agent ID, declared from the Provider's inline host CA and the machine's subject for a pool in watcher.x509pop_pools only; no entry without a subject or under a CA with no path length of zero; the guest registered with --node-attestation x509pop and the record holds the x509pop agent ID; re-attestation under the same ID with a new SVID; a pool not listed still tpm; a claim bound under the x509pop node with its entry parented to that agent; the bundle check passing the server's bundle and refusing a shared name and a loose CA), and ADR-0019's GuestReady follows the registration"
+say "a gateway's entries, printed before it boots (ADR-0105 decision 2): parented to the x509pop agent member-1 attested as, admitted by the gateway entry policy"
+# member-1 stands in for a gateway VM: placed, its subject published, its agent attested.
+# The host's binary (make dist, linux like this host) reads the VM and its Provider with the
+# admin kubeconfig and prints the three entries; the server dry-runs them through the policy.
+GW_BIN=${MEDIATORE_BIN:-dist/mediatore}
+[ -x "$GW_BIN" ] || fail "no $GW_BIN: make dist builds it"
+KUBECONFIG="$KUBECONFIG_PATH" "$GW_BIN" gateway-entries --name gateway-01 --vm "$NS/member-1" \
+  --trust-domain "$TD" > "$STATE/gateway-entries.yaml" 2> "$STATE/gateway-entries.err" \
+  || fail "gateway-entries refused: $(tail -1 "$STATE/gateway-entries.err")"
+[ "$(grep -c "parentID: $AGENT_ID\$" "$STATE/gateway-entries.yaml")" = 3 ] \
+  || fail "the gateway's entries are not all parented to $AGENT_ID: $(grep parentID "$STATE/gateway-entries.yaml" | sort -u)"
+"${K[@]}" apply --dry-run=server -f "$STATE/gateway-entries.yaml" > "$STATE/gateway-entries.apply" 2>&1 \
+  || fail "the gateway entry policy refused the printed entries: $(tail -2 "$STATE/gateway-entries.apply")"
+# The policy is not vacuous here: the same entries under another trust domain's agent are refused.
+sed "s|parentID: spiffe://$TD/|parentID: spiffe://other.test/|" "$STATE/gateway-entries.yaml" > "$STATE/gateway-entries-foreign.yaml"
+"${K[@]}" apply --dry-run=server -f "$STATE/gateway-entries-foreign.yaml" >/dev/null 2>&1 \
+  && fail "the gateway entry policy admitted entries parented to another trust domain's agent"
+# A VM that publishes no subject gets no entries (fail closed): elsewhere-1 has one, so a VM
+# that does not exist stands in for the refusal path.
+KUBECONFIG="$KUBECONFIG_PATH" "$GW_BIN" gateway-entries --name gateway-02 --vm "$NS/no-such-vm" \
+  --trust-domain "$TD" > /dev/null 2>&1 && fail "gateway-entries printed entries for a VM that does not exist"
+echo "printed and admitted: gateway-01-envoy, -authorizer, -envoy-inject under $AGENT_ID; another trust domain's parent refused; no VM, no entries"
+
+say "PASS: ADR-0049 and ADR-0104 hold against a real SPIRE, a real OpenBao and the real broker (deploy/spire-x509pop and the image's agent-x509pop.conf; OpenBao signing for banlieue-system/banlieue-provider-* with audience openbao alone, under the caller's own name, once per login, never without the SAN; the server refusing a bundle without OpenBao's CA, another CA's leaf with the right SAN and OpenBao's leaf with no SAN; attested as x509pop/<provider ServiceAccount>/<machine UID>; the node entry named by the SHA-256 of that agent ID, declared from the Provider's class and name and the machine's subject for a pool in watcher.x509pop_pools only; no entry without a subject; the guest registered with --node-attestation x509pop and the record holds the x509pop agent ID; re-attestation under the same ID with a new SVID; a pool not listed still tpm; a claim bound under the x509pop node with its entry parented to that agent; the bundle check passing the server's bundle and refusing a loose CA; a gateway's entries printed by mediatore gateway-entries under that agent and admitted, ADR-0105), and ADR-0019's GuestReady follows the registration"

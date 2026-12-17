@@ -79,10 +79,10 @@ pub enum Attestation {
         /// SHA-256 of the TPM endorsement public key, as the SPIRE TPM attestor computes it.
         ek_hash: String,
     },
-    /// A guest without one (ADR-0049): the two common names of the leaf its host signed.
+    /// A guest without one (ADR-0049, ADR-0104): the names its OpenBao-signed leaf carries.
     X509pop {
-        /// Common name of the leaf's issuer, the host's signing CA.
-        issuer_cn: String,
+        /// The provider named by the leaf's `x509pop://<td>/provider/<name>` URI SAN.
+        provider: String,
         /// Common name of the leaf's subject, which the host's signer set.
         subject_cn: String,
     },
@@ -149,16 +149,11 @@ impl NodeRegistration {
 
     /// An `x509pop` node's registration: the attestation and no `ek_hash`.
     #[must_use]
-    pub fn x509pop(
-        issuer_cn: String,
-        subject_cn: String,
-        dmi_uuid: Uuid,
-        hostname: String,
-    ) -> Self {
+    pub fn x509pop(provider: String, subject_cn: String, dmi_uuid: Uuid, hostname: String) -> Self {
         Self {
             ek_hash: String::new(),
             attestation: Some(Attestation::X509pop {
-                issuer_cn,
+                provider,
                 subject_cn,
             }),
             dmi_uuid,
@@ -198,7 +193,7 @@ impl NodeRegistration {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct NodeRegistered {
     /// The SPIFFE ID of the node's SPIRE agent, as the broker derived it from the attestation
-    /// and stored it: `spire/agent/tpm/<ek hash>` or `spire/agent/x509pop/<issuer>/<subject>`.
+    /// and stored it: `spire/agent/tpm/<ek hash>` or `spire/agent/x509pop/<provider>/<subject>`.
     pub node_id: String,
 }
 
@@ -3499,7 +3494,7 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&reg).unwrap(),
             format!(
-                r#"{{"attestation":{{"kind":"x509pop","issuer_cn":"hv-01","subject_cn":"3f0c"}},"dmi_uuid":"{DMI}","hostname":"member-1"}}"#
+                r#"{{"attestation":{{"kind":"x509pop","provider":"hv-01","subject_cn":"3f0c"}},"dmi_uuid":"{DMI}","hostname":"member-1"}}"#
             )
         );
         let back: NodeRegistration =
@@ -3507,7 +3502,7 @@ mod tests {
         assert_eq!(
             back.resolve(),
             Ok(Attestation::X509pop {
-                issuer_cn: "hv-01".into(),
+                provider: "hv-01".into(),
                 subject_cn: "3f0c".into()
             })
         );
@@ -3549,19 +3544,18 @@ mod tests {
             Err(AttestationError::Disagree)
         );
         // x509pop alone, and beside a hash.
-        let x =
-            serde_json::json!({ "kind": "x509pop", "issuer_cn": "hv-01", "subject_cn": "vm-1" });
+        let x = serde_json::json!({ "kind": "x509pop", "provider": "hv-01", "subject_cn": "vm-1" });
         assert_eq!(
             with(serde_json::json!({ "attestation": x })),
             Ok(Attestation::X509pop {
-                issuer_cn: "hv-01".into(),
+                provider: "hv-01".into(),
                 subject_cn: "vm-1".into()
             })
         );
         assert_eq!(
             with(serde_json::json!({ "attestation": x, "ek_hash": "" })),
             Ok(Attestation::X509pop {
-                issuer_cn: "hv-01".into(),
+                provider: "hv-01".into(),
                 subject_cn: "vm-1".into()
             })
         );
@@ -3575,11 +3569,14 @@ mod tests {
     fn an_unknown_kind_an_unknown_field_and_a_missing_one_do_not_parse() {
         for bad in [
             serde_json::json!({ "kind": "join_token", "token": "x" }),
-            serde_json::json!({ "kind": "x509pop", "issuer_cn": "a", "subject_cn": "b", "sha1": "c" }),
-            serde_json::json!({ "kind": "tpm", "ek_hash": EK, "issuer_cn": "a" }),
-            serde_json::json!({ "kind": "x509pop", "issuer_cn": "a" }),
-            serde_json::json!({ "kind": "X509POP", "issuer_cn": "a", "subject_cn": "b" }),
-            serde_json::json!({ "issuer_cn": "a", "subject_cn": "b" }),
+            serde_json::json!({ "kind": "x509pop", "provider": "a", "subject_cn": "b", "sha1": "c" }),
+            serde_json::json!({ "kind": "tpm", "ek_hash": EK, "provider": "a" }),
+            serde_json::json!({ "kind": "x509pop", "provider": "a" }),
+            serde_json::json!({ "kind": "X509POP", "provider": "a", "subject_cn": "b" }),
+            serde_json::json!({ "provider": "a", "subject_cn": "b" }),
+            // ADR-0049's issuer common name is gone with the host CA (ADR-0104): a guest
+            // that still sends it is refused, never read as a provider.
+            serde_json::json!({ "kind": "x509pop", "issuer_cn": "a", "subject_cn": "b" }),
             serde_json::json!("x509pop"),
         ] {
             assert!(

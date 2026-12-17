@@ -5,7 +5,7 @@
 //! guest with no vTPM attests with, through SPIRE's `x509pop` node attestor.
 //!
 //! The guest makes a key ([`NodeKeyType`], EC P-256 by default), sends only a CSR to its own host on vsock port 1025, and
-//! writes what comes back (the leaf, then the host CA's chain, possibly empty) as one file
+//! writes what comes back (the leaf, then `OpenBao`'s chain below its root, possibly empty) as one file
 //! beside the key
 //! for the agent to read. The host's signer (banlieue ADR-0146, `banlieue-attestation-ca`)
 //! takes only the public key, chooses the subject (the VM's UID) and the lifetime, and
@@ -38,7 +38,7 @@ pub const VSOCK_SIGNER_PORT: u32 = 1025;
 pub const DEFAULT_DIR: &str = "/run/spire/x509pop";
 /// The private key, PKCS#8 PEM, `0600`. The agent's `private_key_path`.
 pub const KEY_FILE: &str = "key.pem";
-/// The leaf followed by the host CA's chain (none for a self-signed host CA). The agent's
+/// The leaf followed by the signing CA's chain (none when `OpenBao`'s node CA is a root). The agent's
 /// `certificate_path`, which takes "the identity certificate followed by any intermediate
 /// certificates"; no separate `intermediates_path`.
 pub const CERT_FILE: &str = "cert.pem";
@@ -259,7 +259,7 @@ impl Issued {
             .map_err(|_| ReplyError::NotCertificates)
     }
 
-    /// The chain, PEM, concatenated; empty for a self-signed host CA.
+    /// The chain, PEM, concatenated; empty when the signing CA is a root.
     ///
     /// # Errors
     /// As [`Issued::leaf_pem`].
@@ -273,7 +273,7 @@ impl Issued {
 
     /// The leaf followed by the chain: what the agent's `certificate_path` holds. One file,
     /// never a separate `intermediates_path`, which SPIRE refuses when it holds no
-    /// certificate, as it would for every self-signed host CA.
+    /// certificate, as it would whenever the signing CA is a root.
     ///
     /// # Errors
     /// As [`Issued::leaf_pem`].
@@ -616,12 +616,12 @@ mod tests {
         time::OffsetDateTime::from_unix_timestamp(i64::try_from(d.as_secs()).unwrap()).unwrap()
     }
 
-    /// A host CA, as the signer holds one.
+    /// A signing CA, as `OpenBao`'s node CA stands to the guest (ADR-0104).
     fn ca(cn: &str) -> (CertificateParams, KeyPair) {
         ca_of(cn, NodeKeyType::EcP256)
     }
 
-    /// A host CA whose key is of `key_type` (ADR-0050 decision 7's profile).
+    /// A signing CA whose key is of `key_type`.
     fn ca_of(cn: &str, key_type: NodeKeyType) -> (CertificateParams, KeyPair) {
         let key = new_key(key_type).unwrap();
         let mut p = CertificateParams::default();
@@ -719,7 +719,7 @@ mod tests {
                 csr.info.public_key.to_der().unwrap(),
                 key.subject_public_key_info()
             );
-            // A host CA of either type issues for it, and the guest accepts the reply.
+            // A CA of either type issues for it, and the guest accepts the reply.
             for ca_type in [NodeKeyType::EcP256, NodeKeyType::EcP384] {
                 let n = unix_now();
                 let host = ca_of("host-a", ca_type);
@@ -812,7 +812,7 @@ mod tests {
     }
 
     #[test]
-    fn a_leaf_and_the_host_cas_chain_are_split() {
+    fn a_leaf_and_the_signing_cas_chain_are_split() {
         let key = new_key(NodeKeyType::EcP256).unwrap();
         let host = ca("host-a");
         let host_cert = host.0.self_signed(&host.1).unwrap().pem();

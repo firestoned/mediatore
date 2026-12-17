@@ -30,7 +30,7 @@ install:
   # SVID's key is in memory (KeyManager "memory") and its data directory on tmpfs
   # (/run/spire/agent, made by the drop-in below), both gone with the agent or the boot.
   # Nothing needs them to last: the attestation key is new at each boot, on tmpfs, the
-  # agent's ID is the host CA's name and the machine's UID (ADR-0049 decisions 2 and 5),
+  # agent's ID is the provider's name and the machine's UID (ADR-0104 decision 2),
   # and an agent that starts with no key attests again under that ID.
 # Console break-glass only: the image has no sshd (ADR-0010). A hashed password, or
 # `install.nousers: true` for a member nobody can log in to.
@@ -61,7 +61,7 @@ stages:
           # domain and the server's address (with egress gateways a gateway's sandbox
           # address and the control relay's SPIRE port, as in the other example). The two
           # paths are where mediatore node-cert writes; there is no intermediates_path,
-          # which SPIRE refuses when the host CA is self-signed and the file empty.
+          # which SPIRE refuses when OpenBao's node CA is the root and the file empty.
           content: |
             agent {
               trust_domain = "sandbox.home.example"
@@ -116,9 +116,10 @@ stages:
           owner: 0
           group: 0
           # image/env.example, as in the other example, plus the attestor: under x509pop
-          # the guest reads the host CA's name and its own from the certificate node-cert
-          # wrote and never opens a TPM (ADR-0049 decision 8). Whole-line comments only:
-          # systemd's EnvironmentFile keeps an inline comment as part of the value.
+          # the guest reads its provider (the one x509pop:// URI SAN) and its own name from
+          # the certificate node-cert wrote and never opens a TPM (ADR-0049 decision 8).
+          # Whole-line comments only: systemd's EnvironmentFile keeps an inline comment as
+          # part of the value.
           content: |
             MEDIATORE_URL=https://198.51.100.1:3130
             SPIFFE_ENDPOINT_SOCKET=/run/spire/sockets/agent.sock

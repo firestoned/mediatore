@@ -150,6 +150,14 @@ pub enum RevokeCmd {
         /// The node key: the `SandboxNode`'s name
         node: String,
     },
+    /// Ban every x509pop node a provider's guests attested under (ADR-0104 decision 5): lists them, and bans them only with `--yes`; then prints the SPIRE evictions for the operator to run.
+    Provider {
+        /// The provider's identity, as the agent IDs carry it: its `ServiceAccount`'s name (`banlieue-provider-<class>-<Provider>`)
+        provider: String,
+        /// Ban the nodes listed; without it nothing is changed
+        #[arg(long)]
+        yes: bool,
+    },
     /// End every claim of a subject and block its next claims until the block expires.
     Subject {
         /// The issuer the subject logged in at, as its claims record it (`spec.subject.issuer`)
@@ -279,6 +287,48 @@ pub fn node_key_of<'a>(nodes: &'a [NodeRecord], agent_id: &str) -> Option<&'a st
         .map(|n| n.ek_hash.as_str())
 }
 
+/// The x509pop nodes attested under `provider` (ADR-0104 decision 2): those whose agent ID is
+/// `spiffe://<td>/spire/agent/x509pop/<provider>/<subject>`, in the order given. A provider
+/// name that is not one agent-ID segment is refused, so a prefix can never match more than
+/// one provider's nodes.
+///
+/// # Errors
+/// `provider` is not one agent-ID segment.
+pub fn nodes_of_provider<'a>(
+    nodes: &'a [NodeRecord],
+    provider: &str,
+) -> anyhow::Result<Vec<&'a NodeRecord>> {
+    mediatore_spire::x509pop::validate_common_name(provider)
+        .map_err(|e| anyhow::anyhow!("provider {provider:?}: {e}"))?;
+    let under = |agent_id: &str| {
+        agent_id
+            .strip_prefix("spiffe://")
+            .and_then(|rest| rest.split_once('/'))
+            .and_then(|(_, path)| path.strip_prefix("spire/agent/x509pop/"))
+            .and_then(|path| path.split_once('/'))
+            .is_some_and(|(p, subject)| {
+                p == provider && !subject.is_empty() && !subject.contains('/')
+            })
+    };
+    Ok(nodes.iter().filter(|n| under(&n.node_id)).collect())
+}
+
+/// What `revoke provider` prints for the SPIRE side, which it does not do itself: one
+/// eviction per agent, for an operator with access to the SPIRE server (the broker and this
+/// command hold none).
+#[must_use]
+pub fn spire_evictions(nodes: &[&NodeRecord]) -> String {
+    let mut out = String::new();
+    for n in nodes {
+        let _ = writeln!(
+            out,
+            "  kubectl -n spire-server exec spire-server-0 -c spire-server -- spire-server agent evict -spiffeID {}",
+            n.node_id
+        );
+    }
+    out
+}
+
 /// `<namespace>/<name>`, both parts present.
 fn split_target(target: &str) -> anyhow::Result<(&str, &str)> {
     target
@@ -332,6 +382,9 @@ pub async fn run(args: RevokeArgs) -> anyhow::Result<()> {
             println!(
                 "banned node {node}: it is never bound again, and the claim bound to it is released by the watcher"
             );
+        }
+        RevokeCmd::Provider { provider, yes } => {
+            revoke_provider(store.as_ref(), &namespace, &provider, yes).await?;
         }
         RevokeCmd::Subject {
             issuer,
@@ -421,6 +474,53 @@ async fn old_claim(
         Some(Err(e)) => Err(e),
         None => Ok(()),
     }
+}
+
+/// `revoke provider` (ADR-0104 decision 5): list the provider's x509pop nodes, ban them with
+/// `yes`, then print the SPIRE evictions the operator runs.
+///
+/// # Errors
+/// The provider name is not one agent-ID segment, or the store refused a list or a ban.
+async fn revoke_provider(
+    store: &dyn ClaimStore,
+    namespace: &str,
+    provider: &str,
+    yes: bool,
+) -> anyhow::Result<()> {
+    let all = store.list_nodes().await?;
+    let nodes = nodes_of_provider(&all, provider)?;
+    if nodes.is_empty() {
+        println!(
+            "no SandboxNode in {namespace} attested under provider {provider}: nothing to ban"
+        );
+        return Ok(());
+    }
+    for n in &nodes {
+        let state = if n.banned { " (already banned)" } else { "" };
+        println!("node {} agent {}{state}", n.ek_hash, n.node_id);
+    }
+    if !yes {
+        println!(
+            "dry run: {} node(s) of provider {provider} would be banned; run again with --yes",
+            nodes.len()
+        );
+        return Ok(());
+    }
+    for n in nodes.iter().filter(|n| !n.banned) {
+        store
+            .ban_node(&n.ek_hash)
+            .await
+            .map_err(|e| anyhow::anyhow!("ban of node {}: {e}", n.ek_hash))?;
+    }
+    println!(
+        "banned {} node(s) of provider {provider}: never bound again, their claims released by the watcher",
+        nodes.len()
+    );
+    println!(
+        "an attested agent keeps renewing its own SVID: evict each from SPIRE, after disabling the provider in OpenBao (ADR-0104 decision 5):\n{}",
+        spire_evictions(&nodes).trim_end()
+    );
+    Ok(())
 }
 
 /// Ban the node the claim of `<namespace>/<name>` is bound to; the node key banned.
@@ -744,6 +844,74 @@ mod tests {
             registered_at: at(0),
             username_hash_len: None,
         }
+    }
+
+    #[test]
+    fn a_providers_nodes_are_those_under_its_name_and_no_others() {
+        let p = "banlieue-provider-cloud-hypervisor-host-a";
+        let nodes = [
+            node(
+                "a1",
+                &format!("spiffe://sandbox.test/spire/agent/x509pop/{p}/uid-1"),
+            ),
+            node(
+                "b1",
+                "spiffe://sandbox.test/spire/agent/x509pop/banlieue-provider-cloud-hypervisor-host-ab/uid-2",
+            ),
+            node("t1", "spiffe://sandbox.test/spire/agent/tpm/aa"),
+            node(
+                "a2",
+                &format!("spiffe://other.test/spire/agent/x509pop/{p}/uid-3"),
+            ),
+            node(
+                "x1",
+                &format!("spiffe://sandbox.test/spire/agent/x509pop/{p}/uid-4/extra"),
+            ),
+            node(
+                "x2",
+                &format!("spiffe://sandbox.test/spire/agent/x509pop/{p}/"),
+            ),
+        ];
+        let keys: Vec<_> = nodes_of_provider(&nodes, p)
+            .unwrap()
+            .iter()
+            .map(|n| n.ek_hash.as_str())
+            .collect();
+        assert_eq!(
+            keys,
+            ["a1", "a2"],
+            "a longer name sharing the prefix is another provider"
+        );
+        for bad in ["", "a/b", "*", "..", "host a"] {
+            assert!(nodes_of_provider(&nodes, bad).is_err(), "{bad:?}");
+        }
+        let evictions = spire_evictions(&nodes_of_provider(&nodes, p).unwrap());
+        assert_eq!(evictions.lines().count(), 2);
+        assert!(evictions.contains(&format!(
+            "agent evict -spiffeID spiffe://sandbox.test/spire/agent/x509pop/{p}/uid-1"
+        )));
+    }
+
+    #[test]
+    fn revoke_provider_is_dry_unless_told_yes() {
+        let parsed = |argv: &[&str]| {
+            use clap::Parser as _;
+            #[derive(clap::Parser)]
+            struct Cli {
+                #[command(subcommand)]
+                cmd: RevokeCmd,
+            }
+            Cli::try_parse_from(argv).map(|c| c.cmd)
+        };
+        assert!(matches!(
+            parsed(&["r", "provider", "host-a"]),
+            Ok(RevokeCmd::Provider { ref provider, yes: false }) if provider == "host-a"
+        ));
+        assert!(matches!(
+            parsed(&["r", "provider", "host-a", "--yes"]),
+            Ok(RevokeCmd::Provider { yes: true, .. })
+        ));
+        assert!(parsed(&["r", "provider"]).is_err());
     }
 
     #[test]
