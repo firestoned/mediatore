@@ -21,8 +21,10 @@ one place they are built and parsed.
 
 A node's `<node key>` is 64 hex characters. For a TPM node it is the hash of the VM's endorsement key, so the identity
 is anchored in the vTPM. For an x509pop node, in a pool the operator listed in `watcher.x509pop_pools`, it is the
-SHA-256 of the agent ID `spiffe://<td>/spire/agent/x509pop/<host CA common name>/<machine UID>`, so it is anchored in
-a certificate the VM's host signed for the guest's own key. Either way it is not
+SHA-256 of the agent ID `spiffe://<td>/spire/agent/x509pop/<provider>/<machine UID>`, so it is anchored in a
+certificate OpenBao signed for the guest's own key on its provider's request; `<provider>` is the provider's
+ServiceAccount name, which OpenBao puts in the leaf's one `x509pop://<td>/provider/<name>` URI SAN from the provider's
+login (more details [here](../adr/0104-openbao-signs-every-x509pop-node-certificate-and-no-host-holds-a-ca.md)). Either way it is not
 anything the VM says about itself. A claim's `<uid>` is the banlieue claim's UID. The gateway is not a claim, so the
 claim identity space never overlaps it: a route that must be answered to the gateway alone can check one exact ID.
 
@@ -33,7 +35,7 @@ SPIRE admin identity. Instead `KubeEntryManager` writes each as a `ClusterStatic
 the **SPIRE Controller Manager** renders it into the server, reporting back when it is set. The two kinds:
 
 - the **node entry**, parented to the VM's agent ID (the TPM one, computable from the EK hash, or the x509pop one,
-  computable from the host CA's common name and the machine's UID), selecting the guest binary
+  computable from the Provider's class and name and the machine's UID), selecting the guest binary
   at its pinned path as uid 0;
 - the **claim entry**, parented to the same agent, selecting the per-claim sandbox user, with a short lifetime
   (`MAX_CLAIM_SVID_TTL`).

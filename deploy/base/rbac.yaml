@@ -13,14 +13,13 @@
 #   itself, so nothing is granted on the status subresource.
 # - VirtualMachine: read-only, for node resolution and the EK certificate
 #   (banlieue ADR-0045) the node entry is derived from.
-# - Provider: list, nothing else, for the one public certificate a host's
-#   administrator asserts inline (spec.attestation.hostCa), whose common name
-#   names the x509pop agents of that host's guests (ADR-0049 decision 10).
-#   Listed in every namespace, once per pass, and only while
-#   watcher.x509pop_pools lists a pool: every Provider is read, not the
-#   machine's alone, because two that assert different CAs under one common
-#   name are refused both. No ConfigMap and no Secret is read for it: a hostCa
-#   given as a reference is refused, not resolved.
+# - Provider: list, nothing else, for a machine's Provider and its class, which
+#   give the provider's ServiceAccount name that names the x509pop agents of
+#   that host's guests (ADR-0104 decision 4; banlieue's workload_name). Listed
+#   in every namespace, once per pass, and only while watcher.x509pop_pools
+#   lists a pool, since a machine's Provider may be in its own namespace or in
+#   watcher.provider_namespace. Nothing else on a Provider is read, and no
+#   ConfigMap or Secret.
 # - ClusterStaticEntry: declare and retract the two entry shapes (ADR-0006), and
 #   list/watch them for the informer. No get (no path reads one entry by name), no
 #   update/patch (entries are replaced, never edited) and nothing on

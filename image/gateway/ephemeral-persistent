@@ -1,0 +1,133 @@
+#!/bin/sh
+# Copyright (c) 2026 Erick Bourgeois, mediatore
+# SPDX-License-Identifier: Apache-2.0
+#
+# The gateway's persistent partition under a key made at this boot and never stored
+# (ADR-0105 decision 4). Run by the deployment's cloud-config in Kairos' `rootfs.after`
+# stage, in the initramfs, before the persistent partition is mounted
+# (image/gateway/cloud-config-deployment.example.yaml): after the image's own
+# /system/oem/00_rootfs.yaml has written /run/cos/cos-layout.env and grown COS_PERSISTENT.
+#
+# What it does, every boot:
+#   1. finds the partition: on the first boot after install the one ext4 filesystem labelled
+#      COS_PERSISTENT, which it marks; on every later boot the one partition carrying that
+#      mark (a fixed string in its first sector). It refuses when there are none or two, and
+#      never touches a partition that is neither;
+#   2. opens it, past its first MiB (the mark, the rest zeroed), as plain dm-crypt
+#      (AES-256-XTS, a 512-bit key read from the kernel's random source), the key kept only
+#      in the kernel;
+#   3. makes a new ext4 filesystem labelled COS_EPHEMERAL on the mapping;
+#   4. points the layout's VOLUMES at that label, so /usr/local and every persistent state
+#      path Kairos binds under it live on the mapping, unreadable once the VM stops.
+#
+# Fail closed: if any step fails, no filesystem on the disk is mounted at all. The layout is
+# rewritten to keep /usr/local and the state paths on tmpfs (the shape Kairos itself uses
+# for recovery), and the reason is left in /run/mediatore-gateway/ephemeral-persistent,
+# which the running gateway logs. Nothing is ever written to the disk in the clear.
+#
+# Uses only what the Kairos initramfs carries: sh, blkid, lsblk, dd, cryptsetup, mkfs.ext4.
+# Every path is a variable so that image/gateway/ephemeral-persistent-test.sh can run it on
+# loop devices.
+
+set -u
+
+LAYOUT=${EPHEMERAL_LAYOUT:-/run/cos/cos-layout.env}
+STATE_DIR=${EPHEMERAL_STATE_DIR:-/run/mediatore-gateway}
+MAP=${EPHEMERAL_MAP:-cos_ephemeral}
+LABEL=${EPHEMERAL_LABEL:-COS_EPHEMERAL}
+# The partitions it may consider: every block device lsblk lists, or the ones given (tests).
+CANDIDATES=${EPHEMERAL_CANDIDATES:-}
+RANDOM_SOURCE=${EPHEMERAL_RANDOM_SOURCE:-/dev/urandom}
+
+# 1 MiB in 512-byte sectors: the mark's room, which dm-crypt never covers.
+OFFSET_SECTORS=2048
+MARK="mediatore-gateway ephemeral persistent v1"
+
+say() {
+  echo "mediatore-gateway ephemeral-persistent: $*" >&2
+  { [ -w /dev/kmsg ] && echo "mediatore-gateway ephemeral-persistent: $*" > /dev/kmsg; } 2>/dev/null || true
+}
+
+record() { # <state> <detail>
+  mkdir -p "$STATE_DIR" && printf '%s %s\n' "$1" "$2" > "$STATE_DIR/ephemeral-persistent"
+}
+
+# The layout without the persistent partition: nothing from the disk mounted, the state
+# paths on tmpfs. Kairos' recovery shape, plus the paths the active layout would have bound.
+fail_closed() {
+  say "refused: $*; /usr/local and the state paths are on tmpfs this boot, the disk is not mounted"
+  if [ -f "$LAYOUT" ]; then
+    sed -i -e '/^VOLUMES=/d' -e '/^PERSISTENT_STATE_PATHS=/d' -e '/^RW_PATHS=/d' "$LAYOUT"
+  fi
+  echo 'RW_PATHS="/var /etc /srv /home /opt /root /usr/local"' >> "$LAYOUT"
+  record tmpfs "$*"
+  exit 1
+}
+
+has_mark() { # <device>
+  [ "$(dd if="$1" bs=512 count=1 2>/dev/null | head -c ${#MARK})" = "$MARK" ]
+}
+
+candidates() {
+  if [ -n "$CANDIDATES" ]; then
+    printf '%s\n' $CANDIDATES
+  else
+    lsblk -lnpo NAME,TYPE 2>/dev/null | while read -r name type; do
+      [ "$type" = part ] && echo "$name"
+    done
+  fi
+}
+
+find_partition() {
+  marked=""
+  labelled=""
+  for d in $(candidates); do
+    if has_mark "$d"; then
+      marked="$marked $d"
+    elif [ "$(blkid -p -o value -s LABEL "$d" 2>/dev/null)" = COS_PERSISTENT ] \
+      && [ "$(blkid -p -o value -s TYPE "$d" 2>/dev/null)" = ext4 ]; then
+      labelled="$labelled $d"
+    fi
+  done
+  set -- $marked
+  if [ $# -gt 1 ]; then fail_closed "two partitions carry the mark:$marked"; fi
+  if [ $# -eq 1 ]; then
+    if [ -n "$labelled" ]; then fail_closed "a marked partition ($1) and a COS_PERSISTENT one ($labelled) both present"; fi
+    echo "$1"
+    return
+  fi
+  set -- $labelled
+  if [ $# -gt 1 ]; then fail_closed "two COS_PERSISTENT filesystems:$labelled"; fi
+  if [ $# -eq 0 ]; then fail_closed "no COS_PERSISTENT filesystem and no marked partition"; fi
+  # The first boot after install: mark it. Its filesystem is lost from here on, by design.
+  # The whole first MiB is zeroed first: the old superblock (at 1 KiB) would otherwise stay
+  # outside the mapping, and the partition would still read as COS_PERSISTENT to blkid and
+  # to Kairos' own "Grow persistent" step.
+  if ! dd if=/dev/zero of="$1" bs=512 count="$OFFSET_SECTORS" conv=notrunc 2>/dev/null \
+    || ! printf '%s' "$MARK" | dd of="$1" bs=512 count=1 conv=sync,notrunc 2>/dev/null || ! has_mark "$1"; then
+    fail_closed "could not mark $1"
+  fi
+  say "marked $1 (the COS_PERSISTENT filesystem of the install, replaced at every boot from now on)"
+  echo "$1"
+}
+
+[ -f "$LAYOUT" ] || fail_closed "no layout at $LAYOUT"
+dev=$(find_partition) || exit 1
+[ -n "$dev" ] || fail_closed "no partition"
+
+if [ -e "/dev/mapper/$MAP" ]; then fail_closed "/dev/mapper/$MAP already exists"; fi
+modprobe dm_crypt 2>/dev/null || true
+if ! cryptsetup open --type plain --cipher aes-xts-plain64 --key-size 512 \
+    --key-file "$RANDOM_SOURCE" --offset "$OFFSET_SECTORS" \
+    "$dev" "$MAP" 2>/dev/null; then
+  fail_closed "cryptsetup could not open $dev"
+fi
+if ! mkfs.ext4 -q -F -L "$LABEL" "/dev/mapper/$MAP" >/dev/null 2>&1; then
+  cryptsetup close "$MAP" 2>/dev/null || true
+  fail_closed "mkfs.ext4 failed on /dev/mapper/$MAP"
+fi
+
+sed -i '/^VOLUMES=/d' "$LAYOUT"
+echo "VOLUMES=\"LABEL=$LABEL:/usr/local\"" >> "$LAYOUT"
+record encrypted "$dev"
+say "$dev is /dev/mapper/$MAP under a key made at this boot; /usr/local is LABEL=$LABEL"

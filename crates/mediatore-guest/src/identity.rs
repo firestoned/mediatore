@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use anyhow::Context as _;
-use mediatore_proto::x509pop::{LeafNames, leaf_common_names};
+use mediatore_proto::x509pop::{LeafNames, leaf_names};
 use uuid::Uuid;
 
 use crate::nodecert::CERT_FILE;
@@ -49,14 +49,14 @@ pub async fn ek_hash(tpm: &Path) -> anyhow::Result<String> {
     Ok(String::from_utf8(out.stdout)?.trim().to_owned())
 }
 
-/// The names this node attested under with `x509pop` (ADR-0049 decision 8): the issuer and
-/// subject common names of the leaf `mediatore node-cert` wrote to `dir` (the first
-/// certificate of [`CERT_FILE`]; the chain follows it). The SPIRE server named the agent
-/// from these two, so they are what the broker is told.
+/// The names this node attested under with `x509pop` (ADR-0049 decision 8, ADR-0104 decision
+/// 2): the provider named by the URI SAN of the leaf `mediatore node-cert` wrote to `dir`
+/// (the first certificate of [`CERT_FILE`]; the chain follows it) and its subject common
+/// name. The SPIRE server named the agent from these two, so they are what the broker is told.
 ///
 /// # Errors
-/// The file is missing or unreadable, holds no certificate, or its leaf has no single
-/// common name inside the path-segment alphabet on either side. Each is a reason not to
+/// The file is missing or unreadable, holds no certificate, its leaf has no single
+/// `x509pop://<td>/provider/<name>` URI SAN, or a name is outside the path-segment alphabet. Each is a reason not to
 /// start: the guest never guesses its names, and never falls back to a TPM.
 pub fn x509pop_names(dir: &Path) -> anyhow::Result<LeafNames> {
     let path = dir.join(CERT_FILE);
@@ -67,7 +67,7 @@ pub fn x509pop_names(dir: &Path) -> anyhow::Result<LeafNames> {
         )
     })?;
     // The error names the rule broken, never the certificate.
-    leaf_common_names(&pem).map_err(|e| {
+    leaf_names(&pem).map_err(|e| {
         anyhow::anyhow!(
             "x509pop node attestation: the node certificate {} is unusable: {e}",
             path.display()
@@ -77,17 +77,19 @@ pub fn x509pop_names(dir: &Path) -> anyhow::Result<LeafNames> {
 
 #[cfg(test)]
 mod tests {
-    use mediatore_testkit::x509pop::HostCa;
+    use mediatore_testkit::x509pop::NodeCa;
 
     use super::*;
+
+    const PROVIDER: &str = "banlieue-provider-cloud-hypervisor-hv-01";
 
     #[test]
     fn the_names_are_those_of_the_leaf_node_cert_wrote_whatever_follows_it() {
         let dir = mediatore_testkit::tempfile::tempdir().unwrap();
-        let ca = HostCa::new("hv-01");
-        let leaf = ca.leaf_pem("3f0c2a1e-7b1d-4e0a-9c55-0a1b2c3d4e5f");
+        let ca = NodeCa::new("x509pop node CA");
+        let leaf = ca.leaf_pem(PROVIDER, "3f0c2a1e-7b1d-4e0a-9c55-0a1b2c3d4e5f");
         let want = LeafNames {
-            issuer_cn: "hv-01".into(),
+            provider: PROVIDER.into(),
             subject_cn: "3f0c2a1e-7b1d-4e0a-9c55-0a1b2c3d4e5f".into(),
         };
         std::fs::write(dir.path().join(CERT_FILE), &leaf).unwrap();
@@ -114,14 +116,21 @@ mod tests {
                 "an unparsable file is said to be unusable"
             );
         }
-        // A subject the server's template could not render into one path segment, and an
-        // issuer whose name is outside the alphabet.
-        for (issuer, subject) in [("hv-01", "a/b"), ("hv 01", "vm-1"), ("hv-01", "..")] {
-            std::fs::write(&cert, HostCa::new(issuer).leaf_pem(subject)).unwrap();
+        let ca = NodeCa::new("x509pop node CA");
+        // A subject the server's template could not render into one path segment, a
+        // provider name outside the alphabet, and a leaf with no provider SAN at all (an
+        // ADR-0049 leaf, named by its issuer).
+        for leaf in [
+            ca.leaf_pem(PROVIDER, "a/b"),
+            ca.leaf_pem(PROVIDER, ".."),
+            ca.leaf_pem("hv 01", "vm-1"),
+            ca.leaf_pem_with_uris("vm-1", &[]),
+        ] {
+            std::fs::write(&cert, leaf).unwrap();
             let err = x509pop_names(dir.path()).unwrap_err().to_string();
             assert!(
-                err.contains("unusable") && err.contains("common name"),
-                "a bad name on either side is said to be unusable"
+                err.contains("unusable"),
+                "a bad name or no provider is said to be unusable: {err}"
             );
             assert!(!err.contains("BEGIN CERTIFICATE"), "no certificate body");
         }

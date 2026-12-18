@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Prints the banlieue CRDs the kind tiers install (`VirtualMachine`, `VirtualMachineClaim`,
-//! and `Provider`, whose inline host CA the watcher reads for an x509pop pool, ADR-0049),
+//! and `Provider`, whose class the watcher reads for an x509pop pool, ADR-0104),
 //! rendered from the pinned `banlieue-api` so the cluster has exactly the schema the
 //! watcher was compiled against. JSON, as a `v1/List`, which `kubectl apply -f` takes.
 

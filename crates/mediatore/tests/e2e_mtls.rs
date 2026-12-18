@@ -652,7 +652,7 @@ async fn an_x509pop_node_registers_over_mtls_under_the_key_its_svid_names_and_no
                 trust_domain: TRUST_DOMAIN.into(),
             },
             &mediatore_spire::NodeAttestation::X509pop {
-                issuer_cn: issuer.into(),
+                provider: issuer.into(),
                 subject_cn: subject.into(),
             },
         )

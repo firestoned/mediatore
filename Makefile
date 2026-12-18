@@ -315,6 +315,9 @@ attest-verify-check: ## Every documented `gh attestation verify` names the Build
 	  if [ $$w -lt $$v ] || [ $$r -lt $$v ]; then echo "$$f: gh attestation verify without --signer-workflow and --source-ref refs/tags/v<version>"; fail=1; fi; \
 	done; exit $$fail
 
+gateway-ephemeral-test: ## Run image/gateway/ephemeral-persistent on loop devices as three boots and its refusals (ADR-0105 decision 4); needs root, cryptsetup and sfdisk: run with sudo on the build host
+	@./image/gateway/ephemeral-persistent-test.sh
+
 gateway-render-check: attest-verify-check ## Fail when dev/kind/gateway/envoy.yaml drifted from the image's template, an example env leaves a placeholder unfilled, or the host table's drop counters (ADR-0070) changed a verdict
 	@./image/gateway/render image/gateway/envoy/gateway.yaml.in - dev/kind/gateway/envoy.env | diff -u dev/kind/gateway/envoy.yaml - \
 	  || { echo "dev/kind/gateway/envoy.yaml drifted from image/gateway/envoy/gateway.yaml.in: run make kind-gateway-envoy"; exit 1; }
@@ -781,10 +784,10 @@ kind-rehearse-migration: kind-banlieue-crds kind-broker ## ADR-0056 decision 7 r
 	$(KIND_KUBECTL) -n mediatore-system rollout status deploy/mediatore --timeout=300s
 	./dev/kind/migration-rehearsal.sh $(KIND_KUBECONFIG) $(SPIRE_TRUST_DOMAIN) $(KIND_DIR)/ek.pem $(KIND_DIR)/ek.hash $(KIND_DIR)
 
-# No vTPM, no sudo, no kernel module: openssl is the host here, so the tier runs wherever the
-# others do and is part of kind-e2e and of CI's core shard. It restarts the SPIRE server twice
-# (the bundle) and the broker twice (watcher.x509pop_pools for the run, the overlay's after).
-kind-e2e-x509pop: kind-banlieue-crds kind-broker ## ADR-0049 live: an agent attesting with x509pop on the image's agent-x509pop.conf under a host CA made for the run, refused without it in the bundle and under its name on another key, the node entry from the Provider's host CA and the machine's subject for a listed pool, the guest registering with --node-attestation x509pop, re-attestation, an unlisted pool still tpm
+# No vTPM, no sudo, no kernel module: the script is the provider and the kind OpenBao the
+# signer, so the tier runs wherever the others do and is part of kind-e2e and of CI's core
+# shard. It restarts the SPIRE server three times (the bundle) and the broker twice (watcher.x509pop_pools for the run, the overlay's after).
+kind-e2e-x509pop: kind-banlieue-crds kind-broker ## ADR-0049 and ADR-0104 live: OpenBao signing a guest's leaf for a provider's ServiceAccount (audience openbao, its own name in the URI SAN, one signing per login, refusals for anything else), the agent attesting on the image's agent-x509pop.conf as x509pop/<provider>/<machine UID>, refused without OpenBao's CA in the bundle, for another CA's leaf and for a leaf with no SAN, the node entry from the Provider's class and the machine's subject for a listed pool, the guest registering with --node-attestation x509pop, re-attestation, an unlisted pool still tpm
 	UPSTREAM_ROOT=$(KIND_DIR)/openbao/upstream-root.pem ./dev/kind/x509pop-e2e.sh $(KIND_KUBECONFIG) $(SPIRE_TRUST_DOMAIN) $(KIND_DIR)/x509pop $(KIND_DIR)/ek.pem $(KIND_DIR)/ek.hash
 
 kind-e2e-trap-catalogue: kind-create ## ADR-0080 live: the broker's token reads the one Secret <name>-traps in notaio's namespace through deploy/trap-catalogue and admits it with its own reader, verifier and floor; another Secret, a list, a write and a policy bundle in its place refused; a tenant's ServiceAccount refused

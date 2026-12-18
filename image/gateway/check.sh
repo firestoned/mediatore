@@ -54,6 +54,10 @@ check "the user systemd-networkd runs as exists, so the table's WireServer row f
   'id -u systemd-network >/dev/null && grep -qx "User=systemd-network" /usr/lib/systemd/system/systemd-networkd.service && grep -q "meta skuid \"systemd-network\" udp sport 68 udp dport 67 accept" /usr/share/mediatore-gateway/nftables.conf.in && grep -q "ip daddr 169.254.169.254 counter name \"gateway_output_imds\" log prefix \"mediatore-gateway out imds: \" drop" /usr/share/mediatore-gateway/nftables.conf.in'
 check "the six units installed and enabled, and the inject Envoy's installed and NOT enabled (it is off until a deployment turns it on, ADR-0040)" \
   'for u in spire-agent mediatore-gateway-network mediatore-gateway-nft envoy-gateway envoy-relay mediatore-gateway; do test -f /etc/systemd/system/$u.service && test -L /etc/systemd/system/multi-user.target.wants/$u.service || exit 1; done && test -f /etc/systemd/system/envoy-inject.service && ! test -e /etc/systemd/system/multi-user.target.wants/envoy-inject.service'
+check "x509pop (ADR-0105): the node certificate's two units installed and NOT enabled, the fetch on vsock alone; the agent's drop-in and configuration shipped as references" \
+  'for u in mediatore-node-cert mediatore-node-cert-renew; do test -f /etc/systemd/system/$u.service && ! test -e /etc/systemd/system/multi-user.target.wants/$u.service && ! test -e /etc/systemd/system/spire-agent.service.wants/$u.service || exit 1; done && grep -qx "ExecStart=/usr/bin/mediatore node-cert fetch" /etc/systemd/system/mediatore-node-cert.service && grep -qx "RestrictAddressFamilies=AF_VSOCK AF_UNIX" /etc/systemd/system/mediatore-node-cert.service && d=/usr/share/mediatore-gateway/spire-agent-x509pop.conf && grep -qx "Requires=mediatore-node-cert.service" $d && grep -qx "SupplementaryGroups=" $d && grep -qx "DeviceAllow=" $d && grep -q "install -d -m 0700 /run/spire/agent" $d && grep -q "/run/mediatore-gateway/ephemeral-persistent" $d && c=/usr/share/mediatore/agent-x509pop.conf.example && grep -q "NodeAttestor \"x509pop\"" $c && grep -q "KeyManager \"memory\"" $c && ! grep -q "KeyManager \"disk\"" $c && ! test -e /etc/systemd/system/spire-agent.service.d/x509pop.conf'
+check "the persistent partition under a boot key (ADR-0105 decision 4): the script parses, opens AES-256-XTS from the kernel random source, mounts COS_EPHEMERAL, and falls back to tmpfs" \
+  'f=/usr/libexec/mediatore-gateway/ephemeral-persistent; test -x $f && sh -n $f && grep -q -- "--cipher aes-xts-plain64 --key-size 512" $f && grep -q "RANDOM_SOURCE=\${EPHEMERAL_RANDOM_SOURCE:-/dev/urandom}" $f && grep -q "LABEL=\${EPHEMERAL_LABEL:-COS_EPHEMERAL}" $f && grep -q "RW_PATHS=\"/var /etc /srv /home /opt /root /usr/local\"" $f && command -v cryptsetup >/dev/null && command -v mkfs.ext4 >/dev/null'
 check "the units point at the paths the image has" \
   'grep -q "^ExecStart=/usr/bin/envoy -c /run/mediatore-gateway/gateway.yaml" /etc/systemd/system/envoy-gateway.service && grep -q "^ExecStart=/usr/bin/envoy -c /run/mediatore-gateway/relay.yaml" /etc/systemd/system/envoy-relay.service && grep -qx "ExecStart=/usr/libexec/mediatore-gateway/authorizer-start exec /etc/mediatore-gateway/env /etc/mediatore-gateway/vm.env" /etc/systemd/system/mediatore-gateway.service && grep -q "exec) exec /usr/bin/mediatore gateway " /usr/libexec/mediatore-gateway/authorizer-start && ! grep -q "^ExecStart=.*--listen" /etc/systemd/system/mediatore-gateway.service && grep -q "^ExecStart=/usr/sbin/nft -f /run/mediatore-gateway/nftables.conf" /etc/systemd/system/mediatore-gateway-nft.service'
 check "all three Envoys unprivileged, no capability, read-only root, no new privileges (ADR-0028 decision 8, ADR-0040 decision 3)" \
@@ -149,6 +153,12 @@ systemd-tmpfiles --create /usr/lib/tmpfiles.d/mediatore-gateway.conf >/dev/null 
 for f in /etc/systemd/system/*.service; do
   own=" /var/lib/spire "
   for d in $(sed -n "s/^RuntimeDirectory=//p" "$f"); do own="$own/run/$d "; done
+  # A unit this one both requires and starts after has made its RuntimeDirectory= first
+  # (the node certificate's renewal after its fetch, ADR-0105).
+  for r in $(sed -n "s/^Requires=//p" "$f"); do
+    grep -q "^After=.*$r" "$f" && test -f "/etc/systemd/system/$r" || continue
+    for d in $(sed -n "s/^RuntimeDirectory=//p" "/etc/systemd/system/$r"); do own="$own/run/$d "; done
+  done
   for p in $(sed -n "s/^\(ReadWritePaths\|ReadOnlyPaths\|InaccessiblePaths\|ExecPaths\|NoExecPaths\)=//p" "$f"); do
     case $p in -*) continue ;; esac
     p=${p#+}
@@ -157,7 +167,7 @@ for f in /etc/systemd/system/*.service; do
   done
 done
 SH
-check "every path a unit names bare in its mount options exists before the unit starts (made by the tmpfiles.d entry, the unit's own RuntimeDirectory=, or Kairos's bind mount of /var/lib/spire), so no unit fails with 226/NAMESPACE on a missing directory" \
+check "every path a unit names bare in its mount options exists before the unit starts (made by the tmpfiles.d entry, the unit's own RuntimeDirectory= or that of a unit it requires and starts after, or Kairos's bind mount of /var/lib/spire), so no unit fails with 226/NAMESPACE on a missing directory" \
   "$BARE_PATHS"
 check "the authorizer's name (ADR-0062 decision 3, amended 2026-11-27): the unit copies the VM's SMBIOS UUID, as root and allowed to fail, to the file the authorizer reads by default, readable by its group; MEDIATORE_GATEWAY_NAME stays the override and the image sets it nowhere" \
   'a=/etc/systemd/system/mediatore-gateway.service; grep -q "^ExecStartPre=-+/bin/sh -c .umask 027; u=\$\$(cat /sys/class/dmi/id/product_uuid) && printf .*> /run/mediatore-gateway/machine-uuid && chgrp mediatore-gateway /run/mediatore-gateway/machine-uuid.$" $a && /usr/bin/mediatore gateway --help | grep -q -- "--machine-uuid-file" && /usr/bin/mediatore gateway --help | grep -q "/run/mediatore-gateway/machine-uuid" && ! grep -rq "^MEDIATORE_GATEWAY_NAME=" /usr/share/mediatore-gateway /etc/mediatore-gateway /etc/systemd/system'

@@ -41,6 +41,8 @@ mediatore-sts.workspace = true
 mediatore-spire.workspace = true
 mediatore-tls.workspace = true
 kube.workspace = true
+# The gateway entries' VirtualMachine and Provider (ADR-0105 decision 2); already in the graph through mediatore-claims.
+banlieue-api.workspace = true
 mediatore-store.workspace = true
 mediatore-policy.workspace = true
 mediatore-openbao.workspace = true
@@ -71,7 +73,6 @@ dev = ["mediatore-guest/dev", "mediatore-gateway/dev"]
 mediatore-proto.workspace = true
 async-trait.workspace = true
 base64.workspace = true
-banlieue-api.workspace = true
 k8s-openapi.workspace = true
 serde_json.workspace = true
 rustls.workspace = true
@@ -79,7 +80,7 @@ mediatore-testkit.workspace = true
 reqwest.workspace = true
 jsonwebtoken.workspace = true
 uuid.workspace = true
-# The basicConstraints of the host CA fixtures the x509pop bundle check is tested on (ADR-0049).
+# The basicConstraints of the node CA fixtures the x509pop bundle check is tested on (ADR-0104).
 rcgen.workspace = true
 sandboxpolicy-bundle.workspace = true
 envoy-types.workspace = true

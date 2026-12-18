@@ -1,0 +1,30 @@
+# Copyright (c) 2026 Erick Bourgeois, mediatore
+# SPDX-License-Identifier: Apache-2.0
+#
+# The x509pop trust bundle (ADR-0104 decision 1): the CA of the OpenBao PKI mount that signs
+# every node certificate, on a provider's request, and nothing per host. During a rotation
+# it holds the current CA and its successor, one key each; once every leaf under the old
+# one has expired (the role's TTL), the old one is removed.
+#
+# Every certificate here must be basicConstraints CA:TRUE with a path length of zero and an
+# EC P-256 or P-384 key: a CA here that could sign a further CA could issue leaves under any
+# provider's name, outside OpenBao's role, which is all that confines a host to its own
+# guests. Check before applying:
+#
+#   mediatore x509pop-bundle check node-ca.pem
+#
+# Placeholder: replace the body with OpenBao's CA (`bao read -field=certificate
+# <mount>/cert/ca`) before applying, since a server whose bundle holds no certificate does
+# not start (kustomization.yaml); the init container joins the files at start, so a change
+# takes a restart.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-x509pop-node-ca
+  namespace: spire-server
+  labels: { app.kubernetes.io/name: spire-server, app.kubernetes.io/component: x509pop-attestor }
+data:
+  node-ca.pem: |
+    -----BEGIN CERTIFICATE-----
+    MIIB...the OpenBao node PKI mount's CA certificate, pathlen 0...
+    -----END CERTIFICATE-----

@@ -1,17 +1,21 @@
 // Copyright (c) 2026 Erick Bourgeois, mediatore
 // SPDX-License-Identifier: Apache-2.0
 
-//! The names an `x509pop` node attests under (ADR-0049 decisions 2 and 8): the common name
-//! of a certificate's subject and of its issuer, and the alphabet both must stay in.
+//! The names an `x509pop` node attests under (ADR-0049 decision 8, ADR-0104 decision 2): the
+//! provider named by the leaf's one `x509pop://<td>/provider/<name>` URI SAN, the common name
+//! of its subject, and the alphabet both must stay in.
 //!
-//! One place for both sides. The broker's watcher reads a host CA's subject common name to
-//! declare a node entry, the guest reads its own leaf's issuer and subject common names to
-//! say which node it is, and the two must agree byte for byte or the names the guest sends
-//! do not hash to the identity SPIRE issued it.
+//! One place for both sides. The broker's watcher computes the provider's name to declare a
+//! node entry, the guest reads its own leaf's provider SAN and subject common name to say which
+//! node it is, and the two must agree byte for byte or the names the guest sends do not hash to
+//! the identity SPIRE issued it. `OpenBao` sets the SAN from the provider's login, never from the
+//! request (ADR-0104 decision 3).
 
 use x509_cert::Certificate;
 use x509_cert::der::asn1::{PrintableStringRef, Utf8StringRef};
 use x509_cert::der::oid::ObjectIdentifier;
+use x509_cert::ext::pkix::SubjectAltName;
+use x509_cert::ext::pkix::name::GeneralName;
 use x509_cert::name::Name;
 
 /// `id-at-commonName` (2.5.4.3).
@@ -19,6 +23,20 @@ const COMMON_NAME_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.3"
 
 /// Longest common name accepted (X.509 `ub-common-name`).
 pub const MAX_COMMON_NAME_LEN: usize = 64;
+
+/// The scheme SPIRE's `x509pop` attestor reads URI SAN selectors from
+/// (`x509pop://<trust domain>/<key>/<value>`).
+pub const SAN_SCHEME: &str = "x509pop://";
+
+/// The selector key the provider's name is under: the server's `agent_path_template` reads
+/// `index .URISanSelectors "provider"` (ADR-0104 decision 2).
+pub const PROVIDER_SAN_KEY: &str = "provider";
+
+/// `x509pop://<td>/provider/<provider>`: the one URI SAN `OpenBao` puts in every node leaf.
+#[must_use]
+pub fn provider_san(trust_domain: &str, provider: &str) -> String {
+    format!("{SAN_SCHEME}{trust_domain}/{PROVIDER_SAN_KEY}/{provider}")
+}
 
 /// Why a common name, or the certificate it was read from, cannot name an `x509pop` agent.
 /// No variant carries certificate bytes.
@@ -43,6 +61,10 @@ pub enum CommonNameError {
     /// The PEM holds no certificate, or does not parse.
     #[error("certificate: {0}")]
     Parse(String),
+    /// The leaf carries no `x509pop://` URI SAN, more than one, or one that is not
+    /// `x509pop://<td>/provider/<name>` (ADR-0104 decision 2).
+    #[error("node certificate: {0}")]
+    ProviderSan(&'static str),
 }
 
 /// Refuse a common name that is not a SPIFFE path segment: non-empty, at most
@@ -94,36 +116,79 @@ pub fn single_common_name(name: &Name) -> Result<String, CommonNameError> {
     }
 }
 
-/// The issuer and subject common names of a leaf certificate, as the SPIRE server's
-/// `agent_path_template` reads them (`.Issuer.CommonName`, `.Subject.CommonName`).
+/// The names a node leaf attests under, as the SPIRE server's `agent_path_template` reads
+/// them: `index .URISanSelectors "provider"` and `.Subject.CommonName` (ADR-0104 decision 2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeafNames {
-    /// Common name of the leaf's immediate issuer: the host's signing CA.
-    pub issuer_cn: String,
-    /// Common name of the leaf's subject: what the host's signer set.
+    /// The provider named by the leaf's one `x509pop://<td>/provider/<name>` URI SAN.
+    pub provider: String,
+    /// Common name of the leaf's subject: the machine's UID, which the provider asked for.
     pub subject_cn: String,
+}
+
+/// The provider a certificate's URI SANs name. Exactly one SAN may use the `x509pop://`
+/// scheme, it must be `x509pop://<td>/provider/<name>` with a non-empty trust domain, and the
+/// name must be one agent-ID segment. Any other `x509pop://` SAN would give the server a
+/// second selector, so it is refused rather than ignored; SANs of other schemes or types are
+/// not read.
+///
+/// # Errors
+/// [`CommonNameError::ProviderSan`], or the segment's own error.
+pub fn provider_of(cert: &Certificate) -> Result<String, CommonNameError> {
+    let sans = cert
+        .tbs_certificate()
+        .get_extension::<SubjectAltName>()
+        .map_err(|_| CommonNameError::ProviderSan("its subjectAltName does not parse"))?;
+    let mut found = Vec::new();
+    for name in sans.map(|(_, san)| san.0).unwrap_or_default() {
+        if let GeneralName::UniformResourceIdentifier(uri) = name
+            && let Some(rest) = uri.as_str().strip_prefix(SAN_SCHEME)
+        {
+            found.push(rest.to_owned());
+        }
+    }
+    let [rest] = <[String; 1]>::try_from(found).map_err(|all| {
+        CommonNameError::ProviderSan(if all.is_empty() {
+            "no x509pop:// URI SAN names its provider"
+        } else {
+            "more than one x509pop:// URI SAN"
+        })
+    })?;
+    let shape = "its x509pop:// URI SAN is not x509pop://<td>/provider/<name>";
+    let (td, path) = rest
+        .split_once('/')
+        .ok_or(CommonNameError::ProviderSan(shape))?;
+    let provider = path
+        .strip_prefix(PROVIDER_SAN_KEY)
+        .and_then(|p| p.strip_prefix('/'))
+        .ok_or(CommonNameError::ProviderSan(shape))?;
+    if td.is_empty() {
+        return Err(CommonNameError::ProviderSan(shape));
+    }
+    validate_common_name(provider)?;
+    Ok(provider.to_owned())
 }
 
 /// The names of the **first** certificate in `pem`: the file `mediatore node-cert` writes is
 /// the leaf followed by its chain (ADR-0049 decision 6), and the agent attests with the
-/// leaf. Each side must carry exactly one common name, inside the alphabet.
+/// leaf. The provider comes from its URI SAN ([`provider_of`]); the subject carries exactly
+/// one common name, inside the alphabet. The issuer is not read: one `OpenBao` CA signs every
+/// node leaf (ADR-0104 decision 1).
 ///
 /// # Errors
 /// [`CommonNameError`]: no certificate, an unparsable one, or a name that cannot be a
 /// segment of the agent ID.
-pub fn leaf_common_names(pem: &[u8]) -> Result<LeafNames, CommonNameError> {
+pub fn leaf_names(pem: &[u8]) -> Result<LeafNames, CommonNameError> {
     let certs =
         Certificate::load_pem_chain(pem).map_err(|e| CommonNameError::Parse(e.to_string()))?;
     let leaf = certs
         .first()
         .ok_or_else(|| CommonNameError::Parse("no certificate in the file".into()))?;
-    let tbs = leaf.tbs_certificate();
-    let issuer_cn = single_common_name(tbs.issuer())?;
-    validate_common_name(&issuer_cn)?;
-    let subject_cn = single_common_name(tbs.subject())?;
+    let provider = provider_of(leaf)?;
+    let subject_cn = single_common_name(leaf.tbs_certificate().subject())?;
     validate_common_name(&subject_cn)?;
     Ok(LeafNames {
-        issuer_cn,
+        provider,
         subject_cn,
     })
 }
@@ -132,6 +197,7 @@ pub fn leaf_common_names(pem: &[u8]) -> Result<LeafNames, CommonNameError> {
 mod tests {
     use rcgen::{
         BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
+        SanType, string::Ia5String,
     };
 
     use super::*;
@@ -146,45 +212,99 @@ mod tests {
         p
     }
 
-    /// A leaf with the subject common names `subject`, signed by a CA named `issuer`, and
-    /// that CA: both as PEM.
-    fn leaf_and_ca(issuer: &str, subject: &[&str]) -> (String, String) {
+    /// A leaf with the subject common names `subject` and the URI SANs `uris`, signed by a CA,
+    /// and that CA: both as PEM.
+    fn leaf_and_ca(subject: &[&str], uris: &[&str]) -> (String, String) {
         let ca_key = KeyPair::generate().unwrap();
-        let mut ca = named(&[issuer]);
+        let mut ca = named(&["x509pop node CA"]);
         ca.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
         let ca_pem = ca.clone().self_signed(&ca_key).unwrap().pem();
         let signer = Issuer::new(ca, ca_key);
         let leaf_key = KeyPair::generate().unwrap();
-        let leaf = named(subject).signed_by(&leaf_key, &signer).unwrap().pem();
+        let mut leaf = named(subject);
+        leaf.subject_alt_names = uris
+            .iter()
+            .map(|u| SanType::URI(Ia5String::try_from(*u).unwrap()))
+            .collect();
+        let leaf = leaf.signed_by(&leaf_key, &signer).unwrap().pem();
         (leaf, ca_pem)
     }
 
+    const SAN: &str = "x509pop://sandbox.test/provider/banlieue-provider-cloud-hypervisor-host-a";
+
     #[test]
-    fn the_leafs_issuer_and_subject_common_names_are_read_from_the_first_certificate() {
-        let (leaf, ca) = leaf_and_ca("hv-01", &["3f0c2a"]);
+    fn the_provider_san_is_the_shape_the_server_reads() {
+        assert_eq!(
+            provider_san("sandbox.test", "banlieue-provider-cloud-hypervisor-host-a"),
+            SAN
+        );
+    }
+
+    #[test]
+    fn the_leafs_provider_and_subject_are_read_from_the_first_certificate() {
+        let (leaf, ca) = leaf_and_ca(&["3f0c2a"], &[SAN]);
         let want = LeafNames {
-            issuer_cn: "hv-01".into(),
+            provider: "banlieue-provider-cloud-hypervisor-host-a".into(),
             subject_cn: "3f0c2a".into(),
         };
-        assert_eq!(leaf_common_names(leaf.as_bytes()).unwrap(), want);
+        assert_eq!(leaf_names(leaf.as_bytes()).unwrap(), want);
         // The leaf followed by its chain, as node-cert writes it: the leaf is what counts.
         let bundle = format!("{leaf}{ca}");
-        assert_eq!(leaf_common_names(bundle.as_bytes()).unwrap(), want);
-        // The chain first is another certificate's names: the CA is its own issuer.
+        assert_eq!(leaf_names(bundle.as_bytes()).unwrap(), want);
+        // The chain first is another certificate: the CA has no provider SAN.
         let reversed = format!("{ca}{leaf}");
+        assert!(matches!(
+            leaf_names(reversed.as_bytes()),
+            Err(CommonNameError::ProviderSan(_))
+        ));
+    }
+
+    #[test]
+    fn other_sans_are_not_read_and_a_second_x509pop_san_is_refused() {
+        let (leaf, _) = leaf_and_ca(&["vm-1"], &["spiffe://sandbox.test/x", SAN]);
         assert_eq!(
-            leaf_common_names(reversed.as_bytes()).unwrap().subject_cn,
-            "hv-01"
+            leaf_names(leaf.as_bytes()).unwrap().provider,
+            "banlieue-provider-cloud-hypervisor-host-a"
         );
+        let (two, _) = leaf_and_ca(&["vm-1"], &[SAN, "x509pop://sandbox.test/provider/host-b"]);
+        assert_eq!(
+            leaf_names(two.as_bytes()),
+            Err(CommonNameError::ProviderSan(
+                "more than one x509pop:// URI SAN"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_leaf_without_a_provider_san_or_with_another_shape_is_refused() {
+        let shape = Err(CommonNameError::ProviderSan(
+            "its x509pop:// URI SAN is not x509pop://<td>/provider/<name>",
+        ));
+        let (none, _) = leaf_and_ca(&["vm-1"], &[]);
+        assert_eq!(
+            leaf_names(none.as_bytes()),
+            Err(CommonNameError::ProviderSan(
+                "no x509pop:// URI SAN names its provider"
+            ))
+        );
+        for bad in [
+            "x509pop://sandbox.test/host/host-a",
+            "x509pop://sandbox.test/provider",
+            "x509pop:///provider/host-a",
+            "x509pop://sandbox.test",
+        ] {
+            let (leaf, _) = leaf_and_ca(&["vm-1"], &[bad]);
+            assert_eq!(leaf_names(leaf.as_bytes()), shape, "{bad}");
+        }
+        // A name SPIRE would take whole ("a/b") is not one segment.
+        let (slash, _) = leaf_and_ca(&["vm-1"], &["x509pop://sandbox.test/provider/a/b"]);
+        assert_eq!(leaf_names(slash.as_bytes()), Err(CommonNameError::Alphabet));
     }
 
     #[test]
     fn a_leaf_with_no_common_name_is_refused_and_so_is_a_name_with_two() {
-        let (none, _) = leaf_and_ca("hv-01", &[]);
-        assert_eq!(
-            leaf_common_names(none.as_bytes()),
-            Err(CommonNameError::Count(0))
-        );
+        let (none, _) = leaf_and_ca(&[], &[SAN]);
+        assert_eq!(leaf_names(none.as_bytes()), Err(CommonNameError::Count(0)));
         // rcgen keeps one attribute per type, so the two-name case is a name built directly.
         let two: Name = "CN=a,CN=b".parse().unwrap();
         assert_eq!(single_common_name(&two), Err(CommonNameError::Count(2)));
@@ -193,15 +313,10 @@ mod tests {
     }
 
     #[test]
-    fn a_name_outside_the_alphabet_on_either_side_is_refused() {
-        let (bad_subject, _) = leaf_and_ca("hv-01", &["a/b"]);
+    fn a_subject_outside_the_alphabet_is_refused() {
+        let (bad_subject, _) = leaf_and_ca(&["a/b"], &[SAN]);
         assert_eq!(
-            leaf_common_names(bad_subject.as_bytes()),
-            Err(CommonNameError::Alphabet)
-        );
-        let (bad_issuer, _) = leaf_and_ca("hv 01", &["vm-1"]);
-        assert_eq!(
-            leaf_common_names(bad_issuer.as_bytes()),
+            leaf_names(bad_subject.as_bytes()),
             Err(CommonNameError::Alphabet)
         );
     }
@@ -214,10 +329,7 @@ mod tests {
             "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
         ] {
             assert!(
-                matches!(
-                    leaf_common_names(bad.as_bytes()),
-                    Err(CommonNameError::Parse(_))
-                ),
+                matches!(leaf_names(bad.as_bytes()), Err(CommonNameError::Parse(_))),
                 "{bad:?}"
             );
         }

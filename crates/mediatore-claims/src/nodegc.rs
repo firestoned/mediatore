@@ -134,8 +134,8 @@ pub struct EntryInputs<'a> {
 /// certificate, ADR-0011; or its attestation subject under its host's CA, ADR-0049), so it
 /// lives as long as some VM gives its key; past that it gives an agent that cannot exist, or
 /// may no longer attest, an identity, and nothing else will ever remove it. An x509pop
-/// entry's key changes when its host CA's common name does, and the entry under the old name
-/// goes by this same rule.
+/// entry's key changes when its machine moves to a Provider of another identity (ADR-0104),
+/// and the entry under the old name goes by this same rule.
 ///
 /// Kept: an entry whose key a VM gives, one an unended claim's node is under, one whose
 /// node registered inside the grace. An empty VM list is believed only as
