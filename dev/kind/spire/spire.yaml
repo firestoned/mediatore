@@ -9,8 +9,9 @@ metadata:
     helm.sh/chart: spiffe-csi-driver-0.1.0
     app.kubernetes.io/name: spiffe-csi-driver
     app.kubernetes.io/instance: spire
-    app.kubernetes.io/version: "0.2.7"
+    app.kubernetes.io/version: "0.4.0"
     app.kubernetes.io/managed-by: Helm
+automountServiceAccountToken: false
 ---
 # Source: spire/charts/spire-agent/templates/serviceaccount.yaml
 apiVersion: v1
@@ -22,7 +23,7 @@ metadata:
     helm.sh/chart: "spire-agent-0.1.0"
     app.kubernetes.io/name: "agent"
     app.kubernetes.io/instance: "spire"
-    app.kubernetes.io/version: "1.15.3"
+    app.kubernetes.io/version: "1.16.0"
     app.kubernetes.io/managed-by: "Helm"
 ---
 # Source: spire/charts/spire-server/templates/serviceaccount.yaml
@@ -35,7 +36,7 @@ metadata:
     helm.sh/chart: spire-server-0.1.0
     app.kubernetes.io/name: server
     app.kubernetes.io/instance: spire
-    app.kubernetes.io/version: "1.15.3"
+    app.kubernetes.io/version: "1.16.0"
     app.kubernetes.io/managed-by: Helm
 ---
 # Source: spire/charts/spire-agent/templates/configmap.yaml
@@ -93,6 +94,7 @@ data:
             "k8s": {
               "plugin_data": {
                 "disable_container_selectors": false,
+                "enable_namespace_labels": false,
                 "skip_kubelet_verification": true,
                 "use_new_container_locator": true,
                 "verbose_container_locator_logs": false
@@ -260,7 +262,7 @@ data:
         helm.sh/chart: spire-server-0.1.0
         app.kubernetes.io/name: server
         app.kubernetes.io/instance: spire
-        app.kubernetes.io/version: "1.15.3"
+        app.kubernetes.io/version: "1.16.0"
         app.kubernetes.io/managed-by: Helm
     metrics:
       bindAddress: 0.0.0.0:8082
@@ -500,7 +502,7 @@ metadata:
     helm.sh/chart: spire-server-0.1.0
     app.kubernetes.io/name: server
     app.kubernetes.io/instance: spire
-    app.kubernetes.io/version: "1.15.3"
+    app.kubernetes.io/version: "1.16.0"
     app.kubernetes.io/managed-by: Helm
 spec:
   type: ClusterIP
@@ -523,7 +525,7 @@ metadata:
     helm.sh/chart: spire-server-0.1.0
     app.kubernetes.io/name: server
     app.kubernetes.io/instance: spire
-    app.kubernetes.io/version: "1.15.3"
+    app.kubernetes.io/version: "1.16.0"
     app.kubernetes.io/managed-by: Helm
 spec:
   type: ClusterIP
@@ -546,7 +548,7 @@ metadata:
     helm.sh/chart: spiffe-csi-driver-0.1.0
     app.kubernetes.io/name: spiffe-csi-driver
     app.kubernetes.io/instance: spire
-    app.kubernetes.io/version: "0.2.7"
+    app.kubernetes.io/version: "0.4.0"
     app.kubernetes.io/managed-by: Helm
 spec:
   selector:
@@ -569,7 +571,7 @@ spec:
       containers:
         # This is the container which runs the SPIFFE CSI driver.
         - name: spiffe-csi-driver
-          image: "ghcr.io/spiffe/spiffe-csi-driver:0.2.7"
+          image: "ghcr.io/spiffe/spiffe-csi-driver:0.4.0"
           imagePullPolicy: IfNotPresent
           args: [
             "-workload-api-socket-dir", "/spire-agent-socket",
@@ -609,8 +611,18 @@ spec:
         # of all the little details required to register a CSI driver with
         # the kubelet.
         - name: node-driver-registrar
-          image: "registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.15.0"
+          image: "registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.18.0"
           imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            readOnlyRootFilesystem: true
+            runAsNonRoot: false
+            runAsUser: 0
+            seccompProfile:
+              type: RuntimeDefault
           args: [
             "-csi-address", "/spiffe-csi/csi.sock",
             "-kubelet-registration-path", "/var/lib/kubelet/plugins/csi.spiffe.io/csi.sock",
@@ -668,7 +680,7 @@ metadata:
     helm.sh/chart: "spire-agent-0.1.0"
     app.kubernetes.io/name: "agent"
     app.kubernetes.io/instance: "spire"
-    app.kubernetes.io/version: "1.15.3"
+    app.kubernetes.io/version: "1.16.0"
     app.kubernetes.io/managed-by: "Helm"
     app.kubernetes.io/component: "default"
 spec:
@@ -684,8 +696,8 @@ spec:
   template:
     metadata:
       annotations:
-        kubectl.kubernetes.io/default-container: spire-agent
-        checksum/config: "2906b90de0d9c160e30d457f13b3e029b3ca8f0bbfbb2dc87c09bc5b76824dce"
+        kubectl.kubernetes.io/default-container: "spire-agent"
+        checksum/config: "eb4bb094f882ec12d220344b9ef51351a45215f5a8a65b7415aa294d0abffa64"
       labels:
         app.kubernetes.io/name: "agent"
         app.kubernetes.io/instance: "spire"
@@ -704,9 +716,9 @@ spec:
       priorityClassName: system-node-critical
       initContainers:
         - name: ensure-alternate-names
-          image: "cgr.dev/chainguard/bash:latest@sha256:90041f375e30f41aa7e0390075d8a69dc61900771d52fa98d63ee5d03d866a58"
+          image: "cgr.dev/chainguard/bash:latest@sha256:2d2c16c60135177c694a1a013f403fba5c92252a7d0b7a02c5a875d2a69f45ec"
           imagePullPolicy: "IfNotPresent"
-          command: ["bash", "-xc"]
+          command: ["sh", "-xc"]
           args:
             - |
               cd /run/spire/agent-sockets
@@ -727,9 +739,9 @@ spec:
             runAsUser: 0
             runAsGroup: 0
         - name: fsgroupfix
-          image: "cgr.dev/chainguard/bash:latest@sha256:90041f375e30f41aa7e0390075d8a69dc61900771d52fa98d63ee5d03d866a58"
+          image: "cgr.dev/chainguard/bash:latest@sha256:2d2c16c60135177c694a1a013f403fba5c92252a7d0b7a02c5a875d2a69f45ec"
           imagePullPolicy: "IfNotPresent"
-          command: ["bash", "-c"]
+          command: ["sh", "-c"]
           args:
             - |
               chown -R "1000:1000" /run/spire/agent-sockets /tmp/spire-agent/private
@@ -751,7 +763,7 @@ spec:
             runAsGroup: 0
       containers:
         - name: "spire-agent"
-          image: "ghcr.io/spiffe/spire-agent:1.15.5@sha256:3652c732b0f0d36f4dd78394230a1b1cd0ddcc29548a46c67a996b1a78c14481"
+          image: "ghcr.io/spiffe/spire-agent:1.16.1@sha256:9b3cc5ecf69dfb4ae942a5910614600d5ec6aff4a86e1eb71662949bf9a80c7a"
           imagePullPolicy: "IfNotPresent"
           args: ["-config", "/opt/spire/conf/agent/agent.conf"]
           securityContext:
@@ -827,7 +839,7 @@ metadata:
     helm.sh/chart: spire-server-0.1.0
     app.kubernetes.io/name: server
     app.kubernetes.io/instance: spire
-    app.kubernetes.io/version: "1.15.3"
+    app.kubernetes.io/version: "1.16.0"
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/component: server
 spec:
@@ -844,7 +856,7 @@ spec:
         kubectl.kubernetes.io/default-container: spire-server
         checksum/config: a855d8d2a89c79d038bc7a6cf9e2454a7302e7f848c5ff9fb5bdaa48f0e66b47
         checksum/config2: 01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b
-        checksum/config3: c543c2440e4f144bf94d35c78c135dfa08cdc650b638dd5cd7f518d89344d987
+        checksum/config3: 68ae9ec3506ee86974cb7fd4b5f17a2031ff979238799fb9465de73e7f4705e7
         checksum/configTornjak: 01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b
       labels:
         app.kubernetes.io/name: server
@@ -874,7 +886,7 @@ spec:
             runAsNonRoot: true
             seccompProfile:
               type: RuntimeDefault
-          image: "ghcr.io/spiffe/spire-server:1.15.5@sha256:584a9c5cc95b9457f5033e7e4488d603fffe5ec48a80c4dba14b05c5e1c2c384"
+          image: "ghcr.io/spiffe/spire-server:1.16.1@sha256:8b10b89e4bde50ffb6ea9c0881e0a9de43d44cbfab597ef438c864801a2bafff"
           imagePullPolicy: IfNotPresent
           args:
             - -expandEnv
@@ -931,7 +943,7 @@ spec:
             runAsNonRoot: true
             seccompProfile:
               type: RuntimeDefault
-          image: "ghcr.io/spiffe/spire-controller-manager:0.7.0"
+          image: "ghcr.io/spiffe/spire-controller-manager:0.8.1"
           imagePullPolicy: IfNotPresent
           args:
             - --config=controller-manager-config.yaml

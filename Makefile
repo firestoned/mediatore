@@ -56,7 +56,7 @@ KIND_KUBECTL       := kubectl --kubeconfig $(KIND_KUBECONFIG)
 # manager the className `spire-server-spire`. Bump a version here, re-render, read the
 # diff. SPIRE_TRUST_DOMAIN must agree with dev/kind/spire/values.yaml.
 SPIRE_CHART_REPO    ?= https://spiffe.github.io/helm-charts-hardened/
-SPIRE_CHART_VERSION ?= 0.30.2
+SPIRE_CHART_VERSION ?= 0.31.1
 SPIRE_CRDS_VERSION  ?= 0.6.1
 SPIRE_KUSTOMIZATION := dev/kind/spire
 SPIRE_TRUST_DOMAIN  ?= sandbox.test

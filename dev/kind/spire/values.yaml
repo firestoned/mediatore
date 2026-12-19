@@ -31,14 +31,15 @@ global:
     recommendations:
       enabled: true
 spire-server:
-  # SPIRE 1.15.5 in place of the chart's appVersion (1.15.3): 1.15.4 hands the server's
-  # TLS policy to its API listener (spiffe/spire#7167, below). Tag and digest together, as
+  # SPIRE 1.16.1 in place of the chart's appVersion (1.16.0), which fixes 1.16.0's agent
+  # sync and CSR handling; 1.15.4 first handed the server's TLS policy to its API listener
+  # (spiffe/spire#7167, below). Tag and digest together, as
   # image/Dockerfile pins the agent; the chart's labels keep its own appVersion.
   image:
-    tag: "1.15.5@sha256:584a9c5cc95b9457f5033e7e4488d603fffe5ec48a80c4dba14b05c5e1c2c384"
-  # The strongest key type SPIRE 1.15.5 offers for its CA (and, with no jwt_key_type set,
+    tag: "1.16.1@sha256:8b10b89e4bde50ffb6ea9c0881e0a9de43d44cbfab597ef438c864801a2bafff"
+  # The strongest classical key type SPIRE offers for its CA (and, with no jwt_key_type set,
   # its JWT signing key): the chart's default is rsa-2048. A stand-in until SPIRE issues
-  # ML-DSA SVIDs (roadmap 19, row S-4).
+  # ML-DSA SVIDs; 1.16.1 takes ml-dsa-* for ca_key_type, not adopted yet (roadmap 19, row S-4).
   caKeyType: ec-p384
   # Roadmap 19, row K-4: `experimental { require_pq_kem = true }` (pkg/common/tlspolicy)
   # narrows a TLS config's groups to X25519MLKEM768, SecP256r1MLKEM768 and
@@ -71,9 +72,9 @@ spire-agent:
     allowPrivilegeEscalation: false
   # The same SPIRE release as the server and as image/Dockerfile's SPIRE_AGENT_IMG.
   image:
-    tag: "1.15.5@sha256:3652c732b0f0d36f4dd78394230a1b1cd0ddcc29548a46c67a996b1a78c14481"
+    tag: "1.16.1@sha256:9b3cc5ecf69dfb4ae942a5910614600d5ec6aff4a86e1eb71662949bf9a80c7a"
   # Roadmap 19, row K-4: the agent's connections to the server negotiate an ML-KEM group or
-  # fail (`experimental { require_pq_kem = true }`, applied by 1.15.5's
+  # fail (`experimental { require_pq_kem = true }`, applied by 1.16.1's
   # pkg/agent/client/dial.go to every client it dials); sync_interval stays SPIRE's 5s.
   experimental:
     enabled: true
