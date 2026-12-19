@@ -493,6 +493,20 @@ replace every such member before the following release, which refuses them (ADR-
 decision 4). To find them at any time:
 `kubectl get sandboxnodes -o json | jq -r '.items[] | select(.spec.usernameHashLen == null) | .metadata.name'`.
 
+An upgrade to the release that runs the egress proxy as a user of its own
+([ADR-0110](../adr/0110-the-egress-proxy-runs-as-a-user-of-its-own-and-the-claim-entry-selects-it.md))
+follows the same staging, with no order between the broker and the images: a guest of that release
+declares `proxy_user: true` when it registers, the broker selects the proxy's `sp-` user on the
+node's claim entries and names it back on `GET /v1/me`, and a VM on an older image keeps running its
+proxy as the sandbox user. Apply the CRDs and the admission policy with the broker, as one `kubectl
+apply -k` of the overlay does (the `SandboxNode` CRD gains `proxyUser`, and the entries policy admits
+`unix:user:sp-<24 hex>`; an older policy refuses every such entry, so a broker applied before it binds
+no claim on a current image, and an older CRD prunes the field, so every node reads as an older guest's
+until the CRD is applied). Each node still on an older image is named at its registration by the
+warning `node registered by a guest that declares no proxy user`; replace every such member before
+the following release, which refuses them. To find them:
+`kubectl get sandboxnodes -o json | jq -r '.items[] | select(.spec.proxyUser != true) | .metadata.name'`.
+
 An upgrade to the release that pins notaio v0.13.0 moves `policy.signatures` to `hybrid` by
 default (ADR-0085): a `policy` section that trusts notaio's Ed25519 key alone and leaves
 `signatures` out stops the start. Before upgrading, trust notaio's ML-DSA-65 key beside it

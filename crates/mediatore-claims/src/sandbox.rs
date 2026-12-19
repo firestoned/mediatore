@@ -5582,7 +5582,7 @@ mod tests {
     /// by what it is: every one must still be there. Two were reworded when the policy took
     /// a second parent shape (ADR-0049 decision 11): the node's key is no longer always an
     /// EK hash, and the parent may be an x509pop agent. One when the claim's user widened to
-    /// 24 hex (ADR-0101).
+    /// 24 hex (ADR-0101), and again when it became the proxy's own (ADR-0110).
     const KEPT_ENTRY_VALIDATIONS: [&str; 15] = [
         "mediatore may only declare entries named mediatore-*",
         "spiffeID must be spiffe://<td>/banlieue/node/<node-key> or spiffe://<td>/banlieue/claim/<uuid>",
@@ -5591,7 +5591,7 @@ mod tests {
         "a node entry's EK hash must equal its parent agent's EK hash",
         "selectors must be unix workload selectors",
         "a node entry must select unix:uid:0",
-        "a claim entry must select exactly one unix:user:sb-<24 hex> (or, for one release, sb-<12 hex>; ADR-0101)",
+        "a claim entry must select exactly one unix:user:sp-<24 hex> (or, for one release, sb-<24 hex> or sb-<12 hex>; ADR-0101, ADR-0110)",
         "mediatore entries are never admin",
         "mediatore entries are never downstream",
         "mediatore entries never use an SVIDStore",

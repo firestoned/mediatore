@@ -233,9 +233,24 @@ pub struct NodeRecord {
     /// width.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username_hash_len: Option<u8>,
+    /// Whether the node's guest declared at its first registration that it runs the egress
+    /// proxy as a user of its own (ADR-0110 decision 3): its claim entries then select that
+    /// user. `false` for a guest that declared nothing, and on a record an older broker wrote.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub proxy_user: bool,
 }
 
 impl NodeRecord {
+    /// What the node's guest declared of the users it creates: the one input of the claim
+    /// entry's selector and of `GET /v1/me`'s names (ADR-0101, ADR-0110).
+    #[must_use]
+    pub fn user_scheme(&self) -> mediatore_proto::UserScheme {
+        mediatore_proto::UserScheme {
+            username_hash_len: self.username_hash_len,
+            proxy_user: self.proxy_user,
+        }
+    }
+
     /// Why `new` may not be registered while this record stands under the same node key,
     /// or `None` when it is the same node registering again (a reboot), which changes
     /// nothing. The one rule both stores apply in `put_node`:

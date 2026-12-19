@@ -90,15 +90,17 @@ impl Reconciler {
     /// only if none is set. A claim released (or gone) under the bind gets the entry it has
     /// just been given retracted before this returns, and the bind is an error.
     ///
-    /// The entry selects the subject's sandbox user at the width the node's guest declared
-    /// when it registered (`username_hash_len`, ADR-0101 decision 3): the 96-bit name for a
-    /// guest that declared it, the 48-bit one for a guest that predates the declaration and
-    /// can create no other. A width this release does not take binds nothing.
+    /// The entry selects the user the node's guest declared when it registered (`scheme`,
+    /// ADR-0101 decision 3, ADR-0110 decision 3): the subject's proxy user, `sp-<24 hex>`, for
+    /// a guest that runs the egress proxy as a user of its own; otherwise the sandbox user, at
+    /// the 96-bit width for a guest that declared it and the 48-bit one for a guest that
+    /// predates the declaration and can create no other. A scheme this release does not take
+    /// (a width it refuses, a proxy user beside the legacy width) binds nothing.
     pub async fn bind(
         &self,
         claim_uid: Uuid,
         node: &NodeIdentity,
-        username_hash_len: Option<u8>,
+        scheme: mediatore_proto::UserScheme,
     ) -> anyhow::Result<()> {
         let rec = self.store.get_claim(claim_uid).await?;
         if rec.entry_id.is_some() {
@@ -107,14 +109,13 @@ impl Reconciler {
         if rec.revoked_at.is_some() {
             anyhow::bail!("claim {claim_uid} is released; no entry is declared for it");
         }
-        let user = mediatore_proto::username_hash_len(username_hash_len)
-            .and_then(|len| rec.subject.sandbox_username_of_width(len))
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "node {} declared a sandbox username width this release does not take; no entry is declared for claim {claim_uid} (ADR-0101)",
-                    node.key
-                )
-            })?;
+        let users = scheme.claim_users(&rec.subject).ok_or_else(|| {
+            anyhow::anyhow!(
+                "node {} declared users this release does not take (a sandbox username width, or a proxy user beside the legacy width); no entry is declared for claim {claim_uid} (ADR-0101, ADR-0110)",
+                node.key
+            )
+        })?;
+        let user = users.selected().to_owned();
         // The SVID never outlives the claim (ADR-0027 decision 7): the clock starts now.
         let claim_ttl = std::time::Duration::from_secs(u64::from(rec.ttl_seconds));
         let entry = self
@@ -365,7 +366,24 @@ mod tests {
     }
 
     /// The width a node of this release declares (ADR-0101).
-    const WIDE: Option<u8> = Some(mediatore_proto::USERNAME_HASH_LEN_DECLARED);
+    const WIDE: mediatore_proto::UserScheme = mediatore_proto::UserScheme {
+        username_hash_len: Some(mediatore_proto::USERNAME_HASH_LEN_DECLARED),
+        proxy_user: false,
+    };
+
+    /// A node whose guest runs the egress proxy as a user of its own (ADR-0110).
+    const SPLIT: mediatore_proto::UserScheme = mediatore_proto::UserScheme {
+        username_hash_len: Some(mediatore_proto::USERNAME_HASH_LEN_DECLARED),
+        proxy_user: true,
+    };
+
+    /// A node whose guest declared `username_hash_len` and nothing else, or nothing at all.
+    fn width(declared: Option<u8>) -> mediatore_proto::UserScheme {
+        mediatore_proto::UserScheme {
+            username_hash_len: declared,
+            proxy_user: false,
+        }
+    }
 
     /// Entries that remember the user each claim entry selects.
     #[derive(Default)]
@@ -407,7 +425,7 @@ mod tests {
 
     /// The user the entry of a claim bound on a node that declared `declared` selects, or the
     /// bind's error.
-    async fn selected_user(declared: Option<u8>) -> Result<String, String> {
+    async fn selected_user(declared: mediatore_proto::UserScheme) -> Result<String, String> {
         let users = Arc::new(Users {
             inner: MemoryEntries::in_trust_domain("sandbox.test"),
             users: std::sync::Mutex::default(),
@@ -437,7 +455,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_node_that_declared_nothing_gets_the_legacy_name_its_guest_creates() {
-        let user = selected_user(None).await.unwrap();
+        let user = selected_user(width(None)).await.unwrap();
         assert_eq!(user.len(), 15);
         assert!(
             record(Uuid::nil())
@@ -450,8 +468,29 @@ mod tests {
     #[tokio::test]
     async fn a_width_this_release_does_not_take_binds_nothing() {
         for declared in [Some(12), Some(16), Some(0)] {
-            let err = selected_user(declared).await.unwrap_err();
+            let err = selected_user(width(declared)).await.unwrap_err();
             assert!(err.contains("ADR-0101"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_node_that_runs_the_proxy_as_its_own_user_gets_an_entry_selecting_that_user() {
+        // ADR-0110 decision 2: the workload's uid matches no entry; the proxy's does.
+        let user = selected_user(SPLIT).await.unwrap();
+        let subject = record(Uuid::nil()).subject;
+        assert_eq!(user, subject.proxy_username());
+        assert_ne!(user, subject.sandbox_username());
+    }
+
+    #[tokio::test]
+    async fn a_proxy_user_beside_the_legacy_width_binds_nothing() {
+        for declared in [None, Some(12)] {
+            let scheme = mediatore_proto::UserScheme {
+                username_hash_len: declared,
+                proxy_user: true,
+            };
+            let err = selected_user(scheme).await.unwrap_err();
+            assert!(err.contains("ADR-0110"), "{err}");
         }
     }
 

@@ -908,6 +908,7 @@ pub(crate) mod tests {
                 banned: false,
                 registered_at: Timestamp::now(),
                 username_hash_len: None,
+                proxy_user: false,
             })
             .await
             .unwrap();

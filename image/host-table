@@ -16,8 +16,9 @@
 # MEDIATORE_RELAY_REGISTRIES (ADR-0038's leg, removed), is refused. Forward is dropped. Every entry
 # must be an IPv4 address and a port: the segment has no resolver, and a name here would be
 # a rule that admits nothing while looking like one. Loaded in one transaction by
-# mediatore-host-nft.service before the agent and the guest start; the sandbox uid's
-# per-claim table (mediatore_sandbox) sits beside it as the second layer.
+# mediatore-host-nft.service before the agent and the guest start; the claim's per-claim
+# table (mediatore_sandbox: the sandbox uid to the proxy alone, the proxy's own uid to what it
+# dials, ADR-0110) sits beside it as the second layer.
 #
 #   host-table [--render] [gateways-file] [registries-file] [guest-env] [agent-conf]
 #
@@ -127,9 +128,9 @@ if [ -n "$bg" ]; then
 fi
 
 # The gateways' inject port (ADR-0040): a claim with a gateway-placed audience has its egress proxy dial each
-# gateway at this port, as the sandbox uid, to send the request the gateway adds the credential to. Every uid like
-# the data port; the sandbox uid's own per-claim table (mediatore_sandbox) is the second layer and lists the port
-# only for a claim that needs it. Unset on a pool with no gateway-placed audience: nothing is admitted.
+# gateway at this port, as the proxy's own uid (ADR-0110), to send the request the gateway adds the credential to.
+# Every uid like the data port; the claim's per-claim table (mediatore_sandbox) is the second layer and lists the
+# port, in the proxy's chain, only for a claim that needs it. Unset on a pool with no gateway-placed audience: nothing is admitted.
 inject_port=$(sed -n 's/^MEDIATORE_INJECT_PORT=//p' "$guest_env" | tail -1)
 if [ -n "$inject_port" ]; then
   printf '%s' "$inject_port" | grep -Eq '^[1-9][0-9]{0,4}$' && [ "$inject_port" -le 65535 ] || die "$guest_env: MEDIATORE_INJECT_PORT '$inject_port' is not a port"

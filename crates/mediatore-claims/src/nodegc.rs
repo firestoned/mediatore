@@ -240,6 +240,7 @@ mod tests {
             banned: false,
             registered_at: at(registered),
             username_hash_len: None,
+            proxy_user: false,
         }
     }
 

@@ -30,6 +30,13 @@
 //! and counted by port in a set the guest reads as a use. With no decoy none of it is rendered
 //! and the script is, byte for byte, what it was before the ADR.
 //!
+//! With the egress proxy on a uid of its own (ADR-0110, [`Ruleset::with_proxy_uid`]) the table
+//! has two chains: the sandbox uid's admits the proxy's loopback port and, armed, the trap
+//! listener, and keeps the chaff and the `denied` sets; the proxy's uid's admits what the proxy
+//! dials (the broker, the gateways and the inject ports, or the egress and DNS without
+//! gateways). The workload's uid then reaches nothing the proxy does. Without a proxy uid the
+//! script is the one-uid script above, byte for byte.
+//!
 //! Every `nft` process goes through an [`NftRunner`], so the scripts and the reads are tested
 //! against a recorder and the guest runs [`SystemNft`].
 //!
@@ -59,6 +66,9 @@ pub const RESOLV_CONF: &str = "/etc/resolv.conf";
 pub const GATEWAYS_FILE: &str = "/etc/mediatore/gateways";
 /// Prefix of the kernel log line for a dropped packet.
 const LOG_PREFIX: &str = "mediatore-sandbox drop: ";
+/// The prefix of the proxy's chain's drops (ADR-0110 decision 4): what the egress proxy dialled
+/// outside its list, never read as a use of the workload's.
+const LOG_PROXY_PREFIX: &str = "mediatore-sandbox proxy drop: ";
 /// Prefix of the kernel log line for a packet to a decoy port from a uid that is not the
 /// sandbox's (ADR-0069 decision 2, amended): dropped, counted, and never a trip.
 const LOG_DECOY_OTHER_UID: &str = "mediatore-sandbox decoy other uid: ";
@@ -234,6 +244,12 @@ pub struct Ruleset {
     /// address and in either family, is dropped and counted in [`CHAFF_USED`], which the
     /// guest reads as a use. Empty with no traps armed.
     pub chaff_ports: BTreeSet<u16>,
+    /// The egress proxy's own uid, when it runs as a user of its own (ADR-0110 decision 4):
+    /// then the sandbox uid's chain admits the proxy's port (and the trap listener) alone, and
+    /// [`Self::allow`]'s other destinations and the resolvers are this uid's, in a chain of its
+    /// own. `None`, or the sandbox uid itself, renders the one-uid script, byte for byte what
+    /// it was before the ADR.
+    pub proxy_uid: Option<u32>,
 }
 
 impl Ruleset {
@@ -325,6 +341,7 @@ impl Ruleset {
             metadata: false,
             trap_port: None,
             chaff_ports: BTreeSet::new(),
+            proxy_uid: None,
         })
     }
 
@@ -487,6 +504,33 @@ impl Ruleset {
         Ok(self)
     }
 
+    /// The list with the egress proxy on a uid of its own (ADR-0110 decision 4): the sandbox
+    /// uid keeps the proxy's loopback port and, armed, the trap listener; every other
+    /// destination of the list, and the resolvers, become `proxy_uid`'s. Every other uid is
+    /// still refused the proxy's port and the decoys.
+    ///
+    /// # Errors
+    /// `proxy_uid` is root (the guest's own, never a sandbox's), or the sandbox uid itself
+    /// (that is the one-uid list, built without this call).
+    pub fn with_proxy_uid(mut self, proxy_uid: u32) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            proxy_uid != 0,
+            "the egress proxy's uid is root's: refused (ADR-0110 decision 1)"
+        );
+        anyhow::ensure!(
+            proxy_uid != self.uid,
+            "the egress proxy's uid is the sandbox uid: a list of one uid is built without a proxy uid (ADR-0110 decision 4)"
+        );
+        self.proxy_uid = Some(proxy_uid);
+        Ok(self)
+    }
+
+    /// The proxy's own uid when it differs from the sandbox uid (ADR-0110).
+    #[must_use]
+    pub fn split_proxy_uid(&self) -> Option<u32> {
+        self.proxy_uid.filter(|p| *p != self.uid)
+    }
+
     /// Every port the list uses: each destination's and the proxy's. What a draw must
     /// reserve (`DrawInputs::reserved_ports`) so that no decoy is drawn on one.
     #[must_use]
@@ -517,10 +561,14 @@ impl Ruleset {
     /// The `nft -f` script: creates the table if absent, deletes it, defines it again, so
     /// a stale table from an earlier claim is replaced in the same transaction.
     #[must_use]
+    #[allow(clippy::too_many_lines)] // one script, top to bottom: split, the order of its rules is no longer read in one place
     pub fn render(&self) -> String {
         let uid = self.uid;
         let proxy = self.proxy_port;
         let mut out = String::new();
+        if let Some(proxy_uid) = self.split_proxy_uid() {
+            return self.render_split(proxy_uid);
+        }
         match self.shape {
             Shape::Direct => {
                 let _ = writeln!(
@@ -617,6 +665,137 @@ impl Ruleset {
             render_denied_rules(&mut out);
         }
         let _ = writeln!(out, "    log prefix \"{LOG_PREFIX}\" counter drop");
+        let _ = writeln!(out, "  }}");
+        if let Some(trap) = self.trap_port {
+            render_redirect(&mut out, uid, trap, self.metadata);
+        }
+        let _ = writeln!(out, "}}");
+        out
+    }
+
+    /// The script with the proxy on a uid of its own (ADR-0110 decision 4): two chains, the
+    /// sandbox uid's (`sandbox`: the proxy's port, the trap listener when armed, the chaff and
+    /// the `denied` sets, then a logged drop) and the proxy's (`proxy`: the broker, the gateways
+    /// or the claim's egress and DNS, the inject ports, then a logged drop that is no use of
+    /// the workload's). The output chain's refusals of other uids and the redirect are the
+    /// one-uid script's.
+    #[allow(clippy::too_many_lines)] // one script, top to bottom, as `render`
+    fn render_split(&self, proxy_uid: u32) -> String {
+        let uid = self.uid;
+        let proxy = self.proxy_port;
+        let loopback = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let mut out = String::new();
+        match self.shape {
+            Shape::Direct => {
+                let _ = writeln!(
+                    out,
+                    "# mediatore guest (ADR-0020, ADR-0025, ADR-0110): uid {uid} reaches the egress proxy alone; the proxy's uid {proxy_uid} reaches the broker, the claim's egress and DNS; nothing else, and nobody else reaches the proxy"
+                );
+            }
+            Shape::Gateways => {
+                let _ = writeln!(
+                    out,
+                    "# mediatore guest (ADR-0020, ADR-0025, ADR-0028 decision 6, ADR-0110): uid {uid} reaches the egress proxy alone; the proxy's uid {proxy_uid} reaches the broker through the control relay and the egress gateways; no DNS, nothing else, and nobody else reaches the proxy"
+                );
+            }
+        }
+        let _ = writeln!(out, "table inet {TABLE}");
+        let _ = writeln!(out, "delete table inet {TABLE}");
+        let _ = writeln!(out, "table inet {TABLE} {{");
+        // The proxy's destinations: the list without its own port and the trap listener,
+        // which are the sandbox uid's.
+        let theirs: Vec<&(IpAddr, u16)> = self
+            .allow
+            .iter()
+            .filter(|(ip, port)| {
+                !(*ip == loopback && (*port == proxy || Some(*port) == self.trap_port))
+            })
+            .collect();
+        let (v4, v6): (Vec<_>, Vec<_>) = theirs.into_iter().partition(|(ip, _)| ip.is_ipv4());
+        let pairs = |v: &[&(IpAddr, u16)]| {
+            v.iter()
+                .map(|(ip, port)| format!("{ip} . {port}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        set(&mut out, "allow4", "ipv4_addr . inet_service", &pairs(&v4));
+        set(&mut out, "allow6", "ipv6_addr . inet_service", &pairs(&v6));
+        if self.shape == Shape::Direct {
+            let (d4, d6): (Vec<_>, Vec<_>) = self.dns.iter().partition(|ip| ip.is_ipv4());
+            let addrs = |v: &[&IpAddr]| {
+                v.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            set(&mut out, "dns4", "ipv4_addr", &addrs(&d4));
+            set(&mut out, "dns6", "ipv6_addr", &addrs(&d6));
+        }
+        let armed = self.is_armed();
+        if armed {
+            self.render_draw_sets(&mut out);
+        }
+        let _ = writeln!(out, "  chain output {{");
+        let _ = writeln!(
+            out,
+            "    type filter hook output priority filter; policy accept;"
+        );
+        let _ = writeln!(
+            out,
+            "    oifname \"lo\" tcp dport {proxy} meta skuid != {uid} drop"
+        );
+        if let Some(trap) = self.trap_port {
+            let _ = writeln!(
+                out,
+                "    oifname \"lo\" tcp dport @{DECOYS} meta skuid != {uid} ct state new log prefix \"{LOG_DECOY_OTHER_UID}\" counter drop"
+            );
+            let _ = writeln!(
+                out,
+                "    oifname \"lo\" tcp dport {trap} ct original proto-dst {trap} log prefix \"{LOG_TRAP_DIRECT}\" counter drop"
+            );
+        }
+        let _ = writeln!(out, "    meta skuid {uid} jump sandbox");
+        let _ = writeln!(out, "    meta skuid {proxy_uid} jump proxy");
+        let _ = writeln!(out, "  }}");
+        // The workload's: the proxy, and a decoy's connection already redirected to the trap
+        // listener. Nothing the proxy dials.
+        let _ = writeln!(out, "  chain sandbox {{");
+        let _ = writeln!(out, "    ct state established,related accept");
+        let _ = writeln!(out, "    ip daddr 127.0.0.1 tcp dport {proxy} accept");
+        if let Some(trap) = self.trap_port {
+            let _ = writeln!(out, "    ip daddr 127.0.0.1 tcp dport {trap} accept");
+        }
+        if !self.chaff_ports.is_empty() {
+            let _ = writeln!(
+                out,
+                "    tcp dport @{CHAFF} ct state new update @{CHAFF_USED} {{ tcp dport }} counter drop"
+            );
+        }
+        if armed {
+            render_denied_rules(&mut out);
+        }
+        let _ = writeln!(out, "    log prefix \"{LOG_PREFIX}\" counter drop");
+        let _ = writeln!(out, "  }}");
+        // The proxy's: what it dials, and its drops are no use of the workload's (no `denied`).
+        let _ = writeln!(out, "  chain proxy {{");
+        for rule in [
+            "ct state established,related accept",
+            "ip daddr . tcp dport @allow4 accept",
+            "ip6 daddr . tcp dport @allow6 accept",
+        ] {
+            let _ = writeln!(out, "    {rule}");
+        }
+        if self.shape == Shape::Direct {
+            for rule in [
+                "ip daddr @dns4 udp dport 53 accept",
+                "ip daddr @dns4 tcp dport 53 accept",
+                "ip6 daddr @dns6 udp dport 53 accept",
+                "ip6 daddr @dns6 tcp dport 53 accept",
+            ] {
+                let _ = writeln!(out, "    {rule}");
+            }
+        }
+        let _ = writeln!(out, "    log prefix \"{LOG_PROXY_PREFIX}\" counter drop");
         let _ = writeln!(out, "  }}");
         if let Some(trap) = self.trap_port {
             render_redirect(&mut out, uid, trap, self.metadata);
@@ -1200,6 +1379,7 @@ mod tests {
             metadata: false,
             trap_port: None,
             chaff_ports: BTreeSet::new(),
+            proxy_uid: None,
         }
     }
 
@@ -1719,6 +1899,7 @@ table inet mediatore_sandbox {
             metadata: false,
             trap_port: None,
             chaff_ports: BTreeSet::new(),
+            proxy_uid: None,
         }
     }
 
@@ -1749,6 +1930,114 @@ table inet mediatore_sandbox {
         assert_eq!(text, expected);
         assert!(!text.contains("53"), "no DNS rule of any kind");
         assert!(!text.contains("dns"), "no DNS set either");
+    }
+
+    /// `gateways()` with the proxy on a uid of its own (ADR-0110).
+    fn split() -> Ruleset {
+        gateways()
+            .with_inject_ports(&gateway_list(), &BTreeSet::from([3133]))
+            .unwrap()
+            .with_proxy_uid(1235)
+            .unwrap()
+    }
+
+    #[test]
+    fn with_the_proxy_on_its_own_uid_the_sandbox_uid_reaches_the_proxy_alone() {
+        // ADR-0110 decision 4: the workload's uid reaches the proxy's port and nothing the
+        // proxy dials; the proxy's uid reaches the relay, the gateways and the inject port.
+        let expected = "\
+# mediatore guest (ADR-0020, ADR-0025, ADR-0028 decision 6, ADR-0110): uid 1234 reaches the egress proxy alone; the proxy's uid 1235 reaches the broker through the control relay and the egress gateways; no DNS, nothing else, and nobody else reaches the proxy
+table inet mediatore_sandbox
+delete table inet mediatore_sandbox
+table inet mediatore_sandbox {
+  set allow4 { type ipv4_addr . inet_service; elements = { 198.51.100.1 . 3130, 198.51.100.1 . 3133, 198.51.100.1 . 8443, 198.51.100.2 . 3133, 198.51.100.2 . 8443 } }
+  set allow6 { type ipv6_addr . inet_service; elements = { 2001:db8::3 . 3133, 2001:db8::3 . 8443 } }
+  chain output {
+    type filter hook output priority filter; policy accept;
+    oifname \"lo\" tcp dport 3128 meta skuid != 1234 drop
+    meta skuid 1234 jump sandbox
+    meta skuid 1235 jump proxy
+  }
+  chain sandbox {
+    ct state established,related accept
+    ip daddr 127.0.0.1 tcp dport 3128 accept
+    log prefix \"mediatore-sandbox drop: \" counter drop
+  }
+  chain proxy {
+    ct state established,related accept
+    ip daddr . tcp dport @allow4 accept
+    ip6 daddr . tcp dport @allow6 accept
+    log prefix \"mediatore-sandbox proxy drop: \" counter drop
+  }
+}
+";
+        assert_eq!(split().render(), expected);
+    }
+
+    #[test]
+    fn armed_with_the_proxy_on_its_own_uid_the_draw_and_denied_are_the_sandbox_uid_s_alone() {
+        let armed = split()
+            .with_decoys(&[41_000, 6379], true, 41_001)
+            .unwrap()
+            .with_chaff(&[50_001])
+            .unwrap();
+        let text = armed.render();
+        let chain = |name: &str| -> String {
+            let start = text
+                .find(&format!("  chain {name} {{\n"))
+                .unwrap_or_else(|| panic!("no chain {name}: {text}"));
+            let rest = &text[start..];
+            rest[..rest.find("\n  }\n").unwrap()].to_owned()
+        };
+        let sandbox = chain("sandbox");
+        let proxy = chain("proxy");
+        assert!(sandbox.contains("    ip daddr 127.0.0.1 tcp dport 41001 accept"));
+        assert!(sandbox.contains("@chaff ct state new update @chaff_used"));
+        assert!(sandbox.contains("update @denied4"));
+        assert!(sandbox.contains("update @denied6"));
+        for absent in ["@allow4", "@allow6", "3130", "8443", "3133", "dns"] {
+            assert!(!sandbox.contains(absent), "{absent} in the sandbox chain");
+        }
+        for absent in ["denied", "chaff", "41001", "3128"] {
+            assert!(!proxy.contains(absent), "{absent} in the proxy chain");
+        }
+        // The other uids' refusals and the redirect stay the sandbox uid's.
+        assert!(text.contains("tcp dport @decoys meta skuid != 1234 ct state new"));
+        assert!(text.contains("meta skuid 1234 ip daddr 127.0.0.1 tcp dport @decoys dnat"));
+        assert!(text.contains("meta skuid 1234 ip daddr 169.254.169.254 tcp dport 80 dnat"));
+        assert!(
+            !text.contains("meta skuid 1235 ip daddr"),
+            "nothing redirected for the proxy"
+        );
+        assert!(!text.contains("allow4 { type ipv4_addr . inet_service; elements = { 127.0.0.1"));
+        // The public hash still hides the draw.
+        assert_eq!(armed.public_sha256(), split().sha256());
+    }
+
+    #[test]
+    fn with_the_proxy_on_its_own_uid_and_no_gateway_the_proxy_has_the_egress_and_dns() {
+        let text = full().with_proxy_uid(1235).unwrap().render();
+        let proxy = &text[text.find("  chain proxy {").unwrap()..];
+        let sandbox =
+            &text[text.find("  chain sandbox {").unwrap()..text.find("  chain proxy {").unwrap()];
+        assert!(proxy.contains("ip daddr @dns4 udp dport 53 accept"));
+        assert!(!sandbox.contains("dns"), "the workload resolves nothing");
+        assert!(sandbox.contains("ip daddr 127.0.0.1 tcp dport 3128 accept"));
+        assert!(text.contains("198.51.100.7 . 443"));
+    }
+
+    #[test]
+    fn the_one_uid_script_is_unchanged_and_a_proxy_uid_of_root_or_the_sandbox_is_refused() {
+        for rs in [full(), gateways(), drawn()] {
+            let same = Ruleset {
+                proxy_uid: Some(rs.uid),
+                ..rs.clone()
+            };
+            assert_eq!(same.render(), rs.render(), "one uid, one script");
+            assert!(rs.clone().with_proxy_uid(rs.uid).is_err());
+            assert!(rs.clone().with_proxy_uid(0).is_err());
+        }
+        assert!(!gateways().render().contains("chain proxy"));
     }
 
     fn gateway_list() -> Vec<Endpoint> {
@@ -1882,6 +2171,7 @@ table inet mediatore_sandbox {
             metadata: false,
             trap_port: None,
             chaff_ports: BTreeSet::new(),
+            proxy_uid: None,
             ..gateways()
         };
         let err = direct
@@ -1984,6 +2274,7 @@ table inet mediatore_sandbox {
             metadata: false,
             trap_port: None,
             chaff_ports: BTreeSet::new(),
+            proxy_uid: None,
         };
         let text = rs.render();
         assert!(text.contains(
@@ -2311,8 +2602,15 @@ table inet mediatore_sandbox {
             metadata: false,
             trap_port: None,
             chaff_ports: BTreeSet::new(),
+            proxy_uid: None,
         };
-        for rs in [full(), empty, gateways()] {
+        for rs in [
+            full(),
+            empty,
+            gateways(),
+            split(),
+            full().with_proxy_uid(8).unwrap(),
+        ] {
             check(program, &args, &rs.render()).await;
         }
     }
@@ -2368,6 +2666,11 @@ table inet mediatore_sandbox {
                 .unwrap()
                 .with_chaff(&[50_000, 1024, 65_535])
                 .unwrap(),
+            split()
+                .with_decoys(&[6379, 41_000], true, 41_001)
+                .unwrap()
+                .with_chaff(&[50_000])
+                .unwrap(),
         ] {
             check(&program, &args, &rs.render()).await;
         }
@@ -2380,5 +2683,11 @@ table inet mediatore_sandbox {
         let (program, args) = live_nft();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         check(&program, &args, &crate::trip::drop_all_ruleset(1234)).await;
+        check(
+            &program,
+            &args,
+            &crate::trip::drop_all_ruleset_of(&[1234, 1235]),
+        )
+        .await;
     }
 }

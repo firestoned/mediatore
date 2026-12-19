@@ -298,6 +298,14 @@ live!(
     teardown_after_a_trip_keeps_the_tmpfs_read_only_under_quarantine
 );
 live!(
+    /// ADR-0110 decisions 4 and 5: with the egress proxy on a user of its own, a process of the sandbox uid (as one
+    /// that left the jail would be) can neither list the claim's `egress/` nor read a file in it; the real
+    /// `mediatore egress-proxy` makes itself non-dumpable, so not even its own uid reads its environment; and the
+    /// loaded two-uid table lets the sandbox uid reach the proxy's port and nothing the proxy dials, the proxy's uid
+    /// what it dials and not the proxy's port.
+    the_proxy_s_files_memory_and_destinations_are_out_of_the_sandbox_uid_s_reach
+);
+live!(
     /// ADR-0081: under `shadow` with `traps.attribution`, each use of a drawn port names the executable that took
     /// it, from the kernel: `nc` of the image in the jail, a copy under `/work` (`writable`), a binary removed after
     /// its exec (`deleted`), a non-dumpable process, a client of the proxy's port (the `route` path), a process of
@@ -319,7 +327,7 @@ mod tripwires {
     use std::time::{Duration, Instant};
 
     use mediatore_guest::arm::{self, Arming, Loaded};
-    use mediatore_guest::egress::Phantom;
+    use mediatore_guest::egress::{self, Phantom};
     use mediatore_guest::jail::JailSpec;
     use mediatore_guest::logs::{Capture, Queue};
     use mediatore_guest::net::{self, Ruleset, Shape};
@@ -594,6 +602,7 @@ while True:
                 metadata: false,
                 trap_port: None,
                 chaff_ports: BTreeSet::new(),
+                proxy_uid: None,
             }
         }
 
@@ -619,6 +628,7 @@ while True:
                 mode,
                 uid: self.uid,
                 gid: self.gid,
+                proxy_uid: self.uid,
                 routes: &[],
                 proxy_port: PROXY_PORT,
                 pull_port: PULL_PORT,
@@ -690,6 +700,7 @@ while True:
                 Arc::new(Capture::new(spec.secret_values(), queue.clone()).without_console());
             let outcome = supervise::run(
                 &spec,
+                &self.user,
                 jiff::Timestamp::now() + jiff::SignedDuration::from_mins(1),
                 proxy,
                 RestartPolicy::Never,
@@ -833,7 +844,7 @@ while True:
         );
         drop(loaded);
         let _ = proxy.start_kill();
-        supervise::teardown_after(&live.root, &live.user, false).await;
+        supervise::teardown_after(&live.root, &[live.user.as_str()], false).await;
     }
 
     pub async fn nothing_is_open_under_off() {
@@ -895,7 +906,7 @@ while True:
         );
         drop(loaded);
         let _ = proxy.start_kill();
-        supervise::teardown_after(&live.root, &live.user, false).await;
+        supervise::teardown_after(&live.root, &[live.user.as_str()], false).await;
     }
 
     /// The jail's own mountinfo lines for its home, `/tmp` and `/work`, with what names a mount
@@ -954,7 +965,7 @@ while True:
             "LIVE the_jails_home_tmp_and_work_mount_alike_armed_and_off: {}",
             off.join(" | ")
         );
-        supervise::teardown_after(&live.root, &live.user, false).await;
+        supervise::teardown_after(&live.root, &[live.user.as_str()], false).await;
     }
 
     /// The run a trip ends, with a broker or none: what both tests check.
@@ -1005,7 +1016,7 @@ while True:
         );
         assert!(live.connects(reachable, false), "root's own path is cut");
         // The teardown keeps the cut and the user it is keyed on.
-        supervise::teardown_after(&live.root, &live.user, true).await;
+        supervise::teardown_after(&live.root, &[live.user.as_str()], true).await;
         assert!(
             table().contains(&format!("meta skuid {}", live.uid)),
             "the teardown removed the cut"
@@ -1162,7 +1173,7 @@ while True:
         );
         drop(loaded);
         let _ = proxy.start_kill();
-        supervise::teardown_after(&live.root, &live.user, false).await;
+        supervise::teardown_after(&live.root, &[live.user.as_str()], false).await;
     }
 
     pub async fn a_closed_loopback_port_is_refused_by_landlock_and_trips_nothing() {
@@ -1208,7 +1219,7 @@ while True:
         );
         drop(loaded);
         let _ = proxy.start_kill();
-        supervise::teardown_after(&live.root, &live.user, false).await;
+        supervise::teardown_after(&live.root, &[live.user.as_str()], false).await;
     }
 
     pub async fn the_jail_cannot_read_its_connect_ports_or_list_the_listeners() {
@@ -1283,7 +1294,7 @@ while True:
         );
         drop(loaded);
         let _ = proxy.start_kill();
-        supervise::teardown_after(&live.root, &live.user, false).await;
+        supervise::teardown_after(&live.root, &[live.user.as_str()], false).await;
     }
 
     pub async fn no_unix_socket_under_run_is_reachable_from_the_jail() {
@@ -1352,7 +1363,7 @@ while True:
         );
         drop(loaded);
         let _ = proxy.start_kill();
-        supervise::teardown_after(&live.root, &live.user, false).await;
+        supervise::teardown_after(&live.root, &[live.user.as_str()], false).await;
         drop(listener);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1428,7 +1439,218 @@ while True:
         );
         drop(loaded);
         let _ = proxy.start_kill();
-        supervise::teardown_after(&live.root, &live.user, false).await;
+        supervise::teardown_after(&live.root, &[live.user.as_str()], false).await;
+    }
+
+    /// Whether `python3 -I -c code arg` exits `0`, run as `ids` (uid, gid) or as root.
+    fn succeeds_as(ids: Option<(u32, u32)>, code: &str, arg: &str) -> bool {
+        use std::os::unix::process::CommandExt as _;
+        let mut probe = std::process::Command::new("python3");
+        probe.args(["-I", "-c", code, arg]).current_dir("/");
+        if let Some((uid, gid)) = ids {
+            probe.uid(uid).gid(gid);
+        }
+        probe
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("python3")
+            .success()
+    }
+
+    const CONNECT: &str =
+        "import socket,sys; socket.create_connection(('127.0.0.1', int(sys.argv[1])), 1)";
+    const LIST: &str = "import os,sys; os.listdir(sys.argv[1])";
+    const READ: &str = "import sys; open(sys.argv[1], 'rb').read()";
+
+    #[allow(clippy::too_many_lines)] // one live sequence: the user, the files, the real proxy, the table
+    pub async fn the_proxy_s_files_memory_and_destinations_are_out_of_the_sandbox_uid_s_reach() {
+        use tokio::io::AsyncBufReadExt as _;
+        let live = Live::start().await;
+        // The proxy's own user, made as the guest makes it (ADR-0110 decision 1).
+        let proxy_user = format!("sbp-{}", &live.user[4..]);
+        let made = sh(
+            "useradd",
+            &[
+                "--system",
+                "--user-group",
+                "--no-create-home",
+                "--home-dir",
+                "/nonexistent",
+                "--shell",
+                "/usr/sbin/nologin",
+                &proxy_user,
+            ],
+        );
+        assert!(made.status.success(), "useradd failed for the proxy's user");
+        let id = |flag: &str| -> u32 {
+            String::from_utf8_lossy(&sh("id", &[flag, &proxy_user]).stdout)
+                .trim()
+                .parse()
+                .expect("an id")
+        };
+        let (puid, proxy_group) = (id("-u"), id("-g"));
+        let sandbox = Some((live.uid, live.gid));
+        let proxy_ids = Some((puid, proxy_group));
+        let proxy_uid_text = puid.to_string();
+
+        // Decision 5: egress/ and its files are the proxy user's.
+        let layout =
+            sandboxfs::prepare_split(&live.root, (live.uid, live.gid), (puid, proxy_group))
+                .expect("the split layout");
+        let files = egress::write_files(
+            &layout.egress,
+            &[],
+            &[],
+            &Phantom::generate().expect("a phantom"),
+            puid,
+            proxy_group,
+        )
+        .expect("the proxy's files");
+        let egress_dir = layout.egress.to_str().expect("a path");
+        let phantom = files.phantom.to_str().expect("a path");
+        assert!(
+            succeeds_as(proxy_ids, READ, phantom),
+            "the proxy reads its phantom"
+        );
+        assert!(
+            !succeeds_as(sandbox, LIST, egress_dir),
+            "the sandbox uid listed egress/"
+        );
+        for f in [&files.routes, &files.gateways, &files.phantom] {
+            assert!(
+                !succeeds_as(sandbox, READ, f.to_str().expect("a path")),
+                "the sandbox uid read {}",
+                f.display()
+            );
+        }
+
+        // Decision 5: the real proxy, as its user, makes itself non-dumpable before anything else. It then waits
+        // for a Workload API that is not there, long enough to be looked at.
+        let args = egress::command_args(
+            std::net::SocketAddr::from(([127, 0, 0, 1], PROXY_PORT)),
+            "https://broker.invalid",
+            "unix:///nonexistent/agent.sock",
+            &files,
+            &egress::UpstreamArgs::default(),
+        );
+        // A copy the proxy's user may execute: the build tree is the invoking user's own.
+        let binary = live
+            .root
+            .parent()
+            .expect("the scratch directory")
+            .join("mediatore-egress-proxy");
+        mediatore_testkit::exec::copy_executable(
+            Path::new(env!("CARGO_BIN_EXE_mediatore")),
+            &binary,
+            0o755,
+        );
+        let mut real = tokio::process::Command::new(&binary)
+            .args(&args)
+            .uid(puid)
+            .gid(proxy_group)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir("/")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("the egress proxy");
+        let proxy_pid = real.id().expect("a pid");
+        let mut lines = tokio::io::BufReader::new(real.stderr.take().expect("stderr")).lines();
+        let said = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Ok(Some(line)) = lines.next_line().await {
+                println!("LIVE proxy: {line}");
+                if line.contains("not dumpable") {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        assert_eq!(
+            said.ok(),
+            Some(true),
+            "the proxy did not say it is not dumpable"
+        );
+        let proc_dir = format!("/proc/{proxy_pid}");
+        let status = std::fs::read_to_string(format!("{proc_dir}/status")).expect("its status");
+        assert!(
+            status.lines().any(|l| l.starts_with("Uid:")
+                && l.split_whitespace().nth(1) == Some(proxy_uid_text.as_str())),
+            "the proxy runs as its own user: {status}"
+        );
+        // The directory keeps the process's uid on purpose (the kernel's `task_dump_owner`);
+        // its private files are root's once the process is not dumpable.
+        let environ = format!("{proc_dir}/environ");
+        for private in [
+            environ.as_str(),
+            &format!("{proc_dir}/mem"),
+            &format!("{proc_dir}/fd"),
+        ] {
+            assert_eq!(
+                std::fs::metadata(private)
+                    .expect("a file of its /proc")
+                    .uid(),
+                0,
+                "{private} of a non-dumpable process is root's"
+            );
+        }
+        assert!(
+            !succeeds_as(proxy_ids, READ, &environ),
+            "the proxy's own uid read its environment: it is dumpable"
+        );
+        assert!(
+            !succeeds_as(sandbox, READ, &environ),
+            "the sandbox uid read the proxy's environment"
+        );
+        let _ = real.start_kill();
+        let _ = real.wait().await;
+
+        // Decision 4: the table of two uids, loaded. Root listens on the proxy's port and on a destination of the
+        // proxy's (a stand-in for the broker's relay).
+        let at_proxy =
+            std::net::TcpListener::bind(("127.0.0.1", PROXY_PORT)).expect("the proxy's port");
+        let dialled = std::net::TcpListener::bind("127.0.0.1:0").expect("a destination");
+        let dest = dialled.local_addr().expect("an address").port();
+        let loopback = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let mut rs = live.unarmed();
+        rs.allow.insert((loopback, PROXY_PORT));
+        rs.allow.insert((loopback, dest));
+        let rs = rs.with_proxy_uid(puid).expect("two uids");
+        net::load(&rs).await.expect("the two-uid table loads");
+        let reach =
+            |ids: Option<(u32, u32)>, port: u16| succeeds_as(ids, CONNECT, &port.to_string());
+        assert!(
+            reach(sandbox, PROXY_PORT),
+            "the sandbox uid did not reach the proxy"
+        );
+        assert!(
+            !reach(sandbox, dest),
+            "the sandbox uid reached a destination of the proxy's"
+        );
+        assert!(
+            reach(proxy_ids, dest),
+            "the proxy's uid did not reach its destination"
+        );
+        assert!(
+            !reach(proxy_ids, PROXY_PORT),
+            "the proxy's uid reached the proxy's port, which is the workload's alone"
+        );
+        drop((at_proxy, dialled));
+        println!(
+            "LIVE the_proxy_s_files_memory_and_destinations_are_out_of_the_sandbox_uid_s_reach: egress/ unlistable and its three files unreadable to the sandbox uid; the real proxy non-dumpable (its environ, mem and fd root's, its environ unreadable to its own uid); the two-uid table: sandbox uid to the proxy only, proxy uid to its destination only"
+        );
+        supervise::teardown_after(
+            &live.root,
+            &[live.user.as_str(), proxy_user.as_str()],
+            false,
+        )
+        .await;
+        let _ = sh("pkill", &["-KILL", "-U", &proxy_uid_text]);
+        let _ = sh("userdel", &["--force", &proxy_user]);
     }
 
     pub async fn the_metadata_address_trips_from_the_jail_where_it_is_routed() {
@@ -1633,7 +1855,7 @@ while True:
             route.lines().next().unwrap_or_default().trim(),
             started.elapsed().as_millis()
         );
-        supervise::teardown_after(&live.root, &live.user, true).await;
+        supervise::teardown_after(&live.root, &[live.user.as_str()], true).await;
     }
 
     /// The chaff ports of the loaded ruleset.
@@ -1730,7 +1952,7 @@ while True:
         );
         drop(loaded);
         let _ = proxy.start_kill();
-        supervise::teardown_after(&live.root, &live.user, false).await;
+        supervise::teardown_after(&live.root, &[live.user.as_str()], false).await;
     }
 
     pub async fn a_probe_of_a_chaff_port_ends_the_run_under_enforce() {
@@ -1775,7 +1997,7 @@ while True:
             "LIVE a_probe_of_a_chaff_port_ends_the_run_under_enforce: tripped as port/chaff; containment_ms={containment}; every process of the uid gone {killed_ms} ms after the reader's verdict; the run ended {} ms after it started",
             ended.as_millis()
         );
-        supervise::teardown_after(&live.root, &live.user, true).await;
+        supervise::teardown_after(&live.root, &[live.user.as_str()], true).await;
     }
 
     pub async fn teardown_after_a_trip_keeps_the_tmpfs_read_only_under_quarantine() {
@@ -1804,7 +2026,7 @@ while True:
             .await
             .expect("the broker has the report");
         // The teardown under the hold.
-        supervise::teardown_held(&live.root, &live.user, true, true).await;
+        supervise::teardown_held(&live.root, &[live.user.as_str()], true, true).await;
         // Containment is what it was: nobody of the uid, the cut loaded, the user kept.
         assert_eq!(live.processes(), 0, "a process of the sandbox uid survived");
         assert!(
@@ -1859,7 +2081,7 @@ while True:
         );
         // Clean up the way the VM's destruction would: the mount goes, then everything else.
         sandboxfs::unmount(&live.root).await;
-        supervise::teardown_after(&live.root, &live.user, false).await;
+        supervise::teardown_after(&live.root, &[live.user.as_str()], false).await;
     }
 
     // ---------- ADR-0081: the executable that took the bait ----------
@@ -2157,7 +2379,7 @@ while True:
                 process,
                 report_ms,
             ));
-            supervise::teardown_after(&live.root, &live.user, true).await;
+            supervise::teardown_after(&live.root, &[live.user.as_str()], true).await;
         }
         let median = |attributing: bool| {
             let mut ms: Vec<u32> = figures

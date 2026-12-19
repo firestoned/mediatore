@@ -353,11 +353,27 @@ pub fn cleanup_held(survivors: bool, tripped: bool, quarantine: bool) -> Cleanup
     }
 }
 
-/// Kill every process of the sandbox user except `spare` and wait for them to be gone
+/// Kill every process of each of the claim's `users` (the sandbox user and the egress proxy's,
+/// ADR-0110 decision 1; one name twice is one user) except `spare`, and wait for them to be
+/// gone; whether any is left. Not knowing counts as survivors ([`kill_user_processes`]).
+pub async fn kill_sandbox_processes(users: &[&str], spare: Option<u32>) -> bool {
+    let mut survivors = false;
+    let mut seen: Vec<&str> = Vec::with_capacity(users.len());
+    for username in users {
+        if seen.contains(username) {
+            continue;
+        }
+        seen.push(username);
+        survivors |= kill_user_processes(username, spare).await;
+    }
+    survivors
+}
+
+/// Kill every process of one user except `spare` and wait for them to be gone
 /// (`user::kill_all`); whether any is left. Not knowing (no uid for the name, a process
 /// table that cannot be read) counts as survivors: the teardown fails closed on it. Logs
 /// the count alone, never a command line or an environment.
-async fn kill_sandbox_processes(username: &str, spare: Option<u32>) -> bool {
+async fn kill_user_processes(username: &str, spare: Option<u32>) -> bool {
     let uid = match user::uid(username).await {
         Ok(uid) => uid,
         Err(e) => {
@@ -447,19 +463,21 @@ async fn tripped(
 /// proxy failing. A jail is never started after a trip.
 pub async fn run(
     spec: &JailSpec,
+    proxy_user: &str,
     expires_at: Timestamp,
     proxy: &mut tokio::process::Child,
     policy: RestartPolicy,
     capture: Option<&Arc<Capture>>,
     trip: Option<&mut tokio::sync::watch::Receiver<Option<crate::trip::Cause>>>,
 ) -> anyhow::Result<Outcome> {
+    let users = &[spec.user.as_str(), proxy_user];
     supervise(
         || {
             let (child, output) = spawn_jail(spec, capture)?;
             tracing::info!(pid = child.id(), user = %spec.user, logs = capture.is_some(), "jail started");
             Ok((child, output))
         },
-        |spare| kill_sandbox_processes(&spec.user, spare),
+        |spare| kill_sandbox_processes(users, spare),
         expires_at,
         proxy,
         policy,
@@ -584,22 +602,23 @@ where
     }
 }
 
-/// Best-effort teardown: kill whatever still runs as the sandbox user (the caller has
-/// stopped the egress proxy by now, so nothing is spared), drop the ruleset, unmount the
-/// sandbox tmpfs (ADR-0021), wipe whatever is left under the root when there was no mount,
-/// and remove the user. With a survivor the ruleset and the user stay ([`cleanup_after`]);
+/// Best-effort teardown: kill whatever still runs as any of the claim's `users` (the sandbox
+/// user first, then the egress proxy's own, ADR-0110; the caller has stopped the proxy by now,
+/// so nothing is spared), drop the ruleset, unmount the sandbox tmpfs (ADR-0021), wipe
+/// whatever is left under the root when there was no mount, and remove the users. With a
+/// survivor the ruleset and the users stay ([`cleanup_after`]);
 /// the unmount is still tried, lazily. Failures are logged, never fatal; the VM is about to
 /// be destroyed anyway.
-pub async fn teardown(sandbox_root: &Path, username: &str) {
-    teardown_after(sandbox_root, username, false).await;
+pub async fn teardown(sandbox_root: &Path, users: &[&str]) {
+    teardown_after(sandbox_root, users, false).await;
 }
 
 /// [`teardown`] for a run a trip may have ended (ADR-0069 decision 7). With `tripped` the
 /// table stays, whoever is left: it is the cut, and deleting it would give the sandbox uid
 /// its network back ([`cleanup_for`]). The user stays with it, so the uid the cut is keyed
 /// on is not freed for another name. Everything else is torn down as ever.
-pub async fn teardown_after(sandbox_root: &Path, username: &str, tripped: bool) {
-    teardown_held(sandbox_root, username, tripped, false).await;
+pub async fn teardown_after(sandbox_root: &Path, users: &[&str], tripped: bool) {
+    teardown_held(sandbox_root, users, tripped, false).await;
 }
 
 /// [`teardown_after`] for a claim the broker said is held after a trip (`traps.quarantine`,
@@ -608,8 +627,9 @@ pub async fn teardown_after(sandbox_root: &Path, username: &str, tripped: bool) 
 /// tmpfs stays mounted, remounted read-only and `noexec`, with nothing removed: the VM is
 /// held, and its files go when it is destroyed. A remount that fails is logged and the tree
 /// is wiped as it would be without the hold: nothing writable or executable is kept.
-pub async fn teardown_held(sandbox_root: &Path, username: &str, tripped: bool, quarantine: bool) {
-    let survivors = kill_sandbox_processes(username, None).await;
+pub async fn teardown_held(sandbox_root: &Path, users: &[&str], tripped: bool, quarantine: bool) {
+    let username = users.first().copied().unwrap_or_default();
+    let survivors = kill_sandbox_processes(users, None).await;
     let mut cleanup = cleanup_held(survivors, tripped, quarantine);
     if cleanup.keeps_files() {
         if survivors {
@@ -659,10 +679,19 @@ pub async fn teardown_held(sandbox_root: &Path, username: &str, tripped: bool, q
             }
         }
     }
-    if cleanup.removes_user()
-        && let Err(e) = user::remove(username).await
-    {
-        tracing::warn!(user = username, error = %e, "could not remove sandbox user");
+    if cleanup.removes_user() {
+        // Every user of the claim goes together, or none does (ADR-0110 decision 1): the cut
+        // and the processes key on all of them.
+        let mut removed: Vec<&str> = Vec::with_capacity(users.len());
+        for name in users {
+            if removed.contains(name) {
+                continue;
+            }
+            removed.push(name);
+            if let Err(e) = user::remove(name).await {
+                tracing::warn!(user = name, error = %e, "could not remove sandbox user");
+            }
+        }
     }
     tracing::info!(user = username, ?cleanup, tripped, "teardown complete");
 }
@@ -932,6 +961,7 @@ os._exit(0 if os.read(r, 1) == b"x" else 4)
             metadata: false,
             trap_port: None,
             chaff_ports: std::collections::BTreeSet::new(),
+            proxy_uid: None,
         }
     }
 
@@ -960,6 +990,7 @@ os._exit(0 if os.read(r, 1) == b"x" else 4)
     /// guest uses); it fails, never skips, anywhere else.
     #[tokio::test]
     #[ignore = "needs root, Linux, nft, useradd and python3; loads and deletes the sandbox table: run on the build host"]
+    #[allow(clippy::too_many_lines)] // one live sequence: the users, the table, the survivors, the teardown, the checks
     async fn teardown_ends_processes_that_outlived_the_jail_before_the_table_and_the_user_go() {
         assert_eq!(
             std::env::consts::OS,
@@ -992,25 +1023,64 @@ os._exit(0 if os.read(r, 1) == b"x" else 4)
             .expect("create the sandbox user");
         let uid = user::uid(&name).await.expect("the user's uid");
         let gid = user::gid(&name).await.expect("the user's gid");
-        let loaded = net::load(&live_ruleset(uid)).await;
+        // ADR-0110: the egress proxy's own user, torn down with the sandbox user.
+        let proxy = user::ensure(&subject, &subject.proxy_username())
+            .await
+            .expect("create the proxy user");
+        let proxy_ids = (
+            user::uid(&proxy).await.expect("the proxy user's uid"),
+            user::gid(&proxy).await.expect("the proxy user's gid"),
+        );
+        let proxy_uid = proxy_ids.0;
+        let loaded = net::load(
+            &live_ruleset(uid)
+                .with_proxy_uid(proxy_uid)
+                .expect("two uids"),
+        )
+        .await;
         let started = start_survivors(uid, gid).await;
-        // The spawned process is reaped; what is left of the uid is the two it left behind.
+        let proxy_started = start_survivors(proxy_ids.0, proxy_ids.1).await;
+        // The spawned process is reaped; what is left of each uid is the two it left behind.
         let before = user::processes_of(Path::new(user::PROC_ROOT), uid).map(|pids| pids.len());
+        let proxy_before =
+            user::processes_of(Path::new(user::PROC_ROOT), proxy_uid).map(|pids| pids.len());
 
         let root = mediatore_testkit::tempdir();
-        teardown(&root, &name).await;
+        teardown(&root, &[name.as_str(), proxy.as_str()]).await;
 
         let after = user::processes_of(Path::new(user::PROC_ROOT), uid).map(|pids| pids.len());
+        let proxy_after =
+            user::processes_of(Path::new(user::PROC_ROOT), proxy_uid).map(|pids| pids.len());
         let table_left = succeeds(net::NFT, &table).await;
         let user_left = succeeds("id", &[name.as_str()]).await;
+        let proxy_left = succeeds("id", &[proxy.as_str()]).await;
         // Whatever the answers, leave the host as it was before asserting on them.
         let _ = user::kill_all(uid, None).await;
+        let _ = user::kill_all(proxy_uid, None).await;
         if table_left {
             net::unload().await;
         }
         if user_left {
             let _ = user::remove(&name).await;
         }
+        if proxy_left {
+            let _ = user::remove(&proxy).await;
+        }
+        assert!(
+            proxy_started
+                .as_ref()
+                .is_ok_and(std::process::ExitStatus::success),
+            "the stand-in did not start as the proxy user: {proxy_started:?}"
+        );
+        assert_eq!(
+            (proxy_before.ok(), proxy_after.ok()),
+            (Some(2), Some(0)),
+            "the proxy user's processes are killed with the sandbox user's"
+        );
+        assert!(
+            !proxy_left,
+            "the proxy user still exists after the teardown"
+        );
 
         assert!(
             loaded.is_ok(),

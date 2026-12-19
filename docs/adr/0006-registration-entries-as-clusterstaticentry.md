@@ -168,7 +168,9 @@ bound to requests from `system:serviceaccount:banlieue-system:mediatore`, reject
 - selectors are all `unix:*`; a node entry contains `unix:uid:0`; a claim entry is exactly
   one `unix:user:sb-<12 hex>` (`sb-<24 hex>` since
   [ADR-0101](0101-the-sandbox-username-carries-96-bits-of-the-subject-hash.md), which admits
-  both for one release);
+  both for one release; `sp-<24 hex>`, the egress proxy's own user, since
+  [ADR-0110](0110-the-egress-proxy-runs-as-a-user-of-its-own-and-the-claim-entry-selects-it.md),
+  which keeps both `sb-` forms for the same release);
 - `admin`, `downstream`, `storeSVID` absent or false; `federatesWith`, `dnsNames` absent or
   empty; `className` present; `x509SVIDTTL`, when set, at most 4 h.
 

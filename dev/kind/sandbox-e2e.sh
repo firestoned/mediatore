@@ -8,7 +8,8 @@
 # VirtualMachineClaim and a store record; when the claim is patched Bound with the
 # fixture endorsement certificate of a node that registered over mTLS, the claim entry
 # is declared and the sandbox turns Ready; the guest in the node pod fetches the subject;
-# the entry selects the 24-hex sandbox user the guest declared and was handed (ADR-0101);
+# the entry selects the egress proxy's own user, sp- and 24 hex, the guest declared and was
+# handed beside the 24-hex sandbox user (ADR-0101, ADR-0110);
 # deleting the sandbox retracts the entry, deletes the claim and lets the object go. A
 # sandbox naming an audience outside the broker's configuration fails without a claim.
 # ADR-0044: a sandbox with `poolSelector: {}` is admitted and its claim carries the empty
@@ -444,12 +445,15 @@ wait_for "$TIMEOUT" "sb-e2e Ready" ready
 subject_fetched() { node_logs | grep -F "subject fetched" | grep -qF "$CLAIM_UID"; }
 wait_for "$TIMEOUT" "'subject fetched' with claim $CLAIM_UID in the node pod log" subject_fetched
 node_logs | grep -F "subject fetched" | grep -qF "subject=octocat" || fail "the guest did not get octocat as the subject"
-# ADR-0101: the guest registered declaring the 96-bit name; the entry selects it, through the
-# admission policy, and GET /v1/me handed the guest the same name.
+# ADR-0101 and ADR-0110: the guest registered declaring the 96-bit name and a proxy user of its
+# own; the entry selects the proxy's user, sp- and the same 24 hex, through the admission
+# policy, and GET /v1/me handed the guest both names: the workload's sb- and the proxy's sp-.
 SELECTOR=$("${K[@]}" get clusterstaticentry "mediatore-claim-$CLAIM_UID" -o jsonpath='{.spec.selectors[0]}')
-[[ "$SELECTOR" =~ ^unix:user:sb-[0-9a-f]{24}$ ]] || fail "the claim entry selects '$SELECTOR', not sb- and 24 hex (ADR-0101)"
-node_logs | grep -F "subject fetched" | grep -qF "user=${SELECTOR#unix:user:}" || fail "the guest was not handed the user the entry selects ($SELECTOR)"
-echo "entry declared through the admission policy, selecting $SELECTOR; sandbox Bound, entry set, Ready; the guest fetched octocat's claim $CLAIM_UID"
+[[ "$SELECTOR" =~ ^unix:user:sp-[0-9a-f]{24}$ ]] || fail "the claim entry selects '$SELECTOR', not the proxy's sp- and 24 hex (ADR-0110)"
+PROXY_USER=${SELECTOR#unix:user:}
+node_logs | grep -F "subject fetched" | grep -qF "proxy_user=$PROXY_USER" || fail "the guest was not handed the proxy user the entry selects ($SELECTOR)"
+node_logs | grep -F "subject fetched" | grep -qF "user=sb-${PROXY_USER#sp-}" || fail "the guest was not handed the sandbox user beside the proxy's (sb-${PROXY_USER#sp-})"
+echo "entry declared through the admission policy, selecting $SELECTOR; the guest handed sb-${PROXY_USER#sp-} for the workload; sandbox Bound, entry set, Ready; the guest fetched octocat's claim $CLAIM_UID"
 
 say "restart: the broker comes back on the store, the Kubernetes API; the record, the node and the entry survive (ADR-0034)"
 "${K[@]}" -n "$BROKER_NS" rollout restart deploy/mediatore >/dev/null

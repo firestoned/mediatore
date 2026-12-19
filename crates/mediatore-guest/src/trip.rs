@@ -99,14 +99,43 @@ const OUTSIDE_THE_GRAMMAR: &str = "invalid";
 /// touched.
 #[must_use]
 pub fn drop_all_ruleset(uid: u32) -> String {
+    drop_all_ruleset_of(&[uid])
+}
+
+/// [`drop_all_ruleset`] for every uid of a claim (ADR-0110 decision 4): the sandbox uid and the
+/// egress proxy's own, one drop each, in one transaction. One uid (or the same uid twice) is
+/// [`drop_all_ruleset`]'s script, byte for byte.
+#[must_use]
+pub fn drop_all_ruleset_of(uids: &[u32]) -> String {
+    let mut unique: Vec<u32> = Vec::with_capacity(uids.len());
+    for uid in uids {
+        if !unique.contains(uid) {
+            unique.push(*uid);
+        }
+    }
+    let named = unique
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" and ");
+    let drops = unique.iter().fold(String::new(), |mut out, uid| {
+        use std::fmt::Write as _;
+        let _ = writeln!(out, "\x20   meta skuid {uid} counter drop");
+        out
+    });
+    let subject = if unique.len() == 1 {
+        format!("uid {named} tripped; nothing it sends leaves")
+    } else {
+        format!("uids {named} tripped; nothing they send leaves")
+    };
     format!(
-        "# mediatore guest (ADR-0069 decision 7): uid {uid} tripped; nothing it sends leaves\n\
+        "# mediatore guest (ADR-0069 decision 7): {subject}\n\
          table inet {TABLE}\n\
          delete table inet {TABLE}\n\
          table inet {TABLE} {{\n\
          \x20 chain output {{\n\
          \x20   type filter hook output priority filter; policy accept;\n\
-         \x20   meta skuid {uid} counter drop\n\
+         {drops}\
          \x20 }}\n\
          }}\n"
     )
@@ -901,11 +930,26 @@ pub fn start_with(
     nft: Arc<dyn NftRunner>,
     timing: Timing,
 ) -> Tripwire {
+    start_cutting(mode, denied, &[uid], sink, nft, timing)
+}
+
+/// [`start_with`] for a claim with more than one uid (ADR-0110 decision 4): the cut drops
+/// everything each of `uids` sends, the sandbox uid's and the egress proxy's.
+#[must_use]
+pub fn start_cutting(
+    mode: TripMode,
+    denied: DeniedSwitches,
+    uids: &[u32],
+    sink: Arc<dyn TripSink>,
+    nft: Arc<dyn NftRunner>,
+    timing: Timing,
+) -> Tripwire {
+    let script = drop_all_ruleset_of(uids);
     let (tx, rx) = tokio::sync::mpsc::channel(NOTE_QUEUE);
     let (first, first_rx) = tokio::sync::mpsc::channel(1);
     let shared = Arc::new(Shared::new(mode, denied, timing.cut));
     let tripped = shared.tripped.subscribe();
-    tokio::spawn(decide(shared.clone(), nft, uid, timing, first_rx, rx));
+    tokio::spawn(decide(shared.clone(), nft, script, timing, first_rx, rx));
     tokio::spawn(report(shared.clone(), sink, timing));
     Tripwire {
         trips: Trips { tx, first, shared },
@@ -945,12 +989,11 @@ async fn cut(nft: &dyn NftRunner, script: &str, cause: &Cause, within: Duration)
 async fn decide(
     shared: Arc<Shared>,
     nft: Arc<dyn NftRunner>,
-    uid: u32,
+    script: String,
     timing: Timing,
     mut first: tokio::sync::mpsc::Receiver<Noted>,
     mut rx: tokio::sync::mpsc::Receiver<Noted>,
 ) {
-    let script = drop_all_ruleset(uid);
     loop {
         // The cause that ends the run first, whatever waits in the queue.
         let (
@@ -1534,12 +1577,12 @@ async fn converse(
 /// loopback is `loopback_port`, the private and link-local ranges are `private_range`.
 /// `None` for any other destination: refused and logged by the chain, and no class.
 ///
-/// The source is always `workload`, though the egress proxy's own sockets carry the same uid
-/// (ADR-0040 decision 7) and the chain, which keys on that uid alone, cannot tell its drops
-/// from the jail's. In the direct shape a proxy that re-resolves an audience's name to a
-/// private address the ruleset did not resolve is dropped and read here as the workload's
-/// `private_range`. Both share one uid by design; telling them apart would need a mark the
-/// proxy sets on its sockets, which the jail could not, and is not done here.
+/// The source is always `workload`. With the egress proxy on a uid of its own (ADR-0110
+/// decision 4) that is exact: the sets are updated in the sandbox uid's chain alone, and the
+/// proxy's drops go to a chain of their own that updates none. With one uid (a node whose guest
+/// predates ADR-0110) the proxy's sockets carry the workload's uid (ADR-0040 decision 7), and in
+/// the direct shape a proxy that re-resolves an audience's name to a private address the
+/// ruleset did not resolve is dropped and read here as the workload's `private_range`.
 #[must_use]
 pub fn denied_cause(denied: &Denied, at: Timestamp) -> Option<Cause> {
     let private = match denied.address {
@@ -1819,6 +1862,20 @@ table inet mediatore_sandbox {\n  chain output {\n    type filter hook output pr
         );
         assert!(!drop_all_ruleset(1234).contains("established"));
         assert!(!drop_all_ruleset(1234).contains("accept;\n    meta skuid 1234 jump"));
+        assert_eq!(drop_all_ruleset_of(&[1234]), drop_all_ruleset(1234));
+        assert_eq!(drop_all_ruleset_of(&[1234, 1234]), drop_all_ruleset(1234));
+    }
+
+    #[test]
+    fn the_cut_of_a_claim_with_its_proxy_on_its_own_uid_drops_both() {
+        // ADR-0110 decision 4: the proxy is cut with the workload.
+        assert_eq!(
+            drop_all_ruleset_of(&[1234, 1235]),
+            "# mediatore guest (ADR-0069 decision 7): uids 1234 and 1235 tripped; nothing they send leaves\n\
+table inet mediatore_sandbox\n\
+delete table inet mediatore_sandbox\n\
+table inet mediatore_sandbox {\n  chain output {\n    type filter hook output priority filter; policy accept;\n    meta skuid 1234 counter drop\n    meta skuid 1235 counter drop\n  }\n}\n"
+        );
     }
 
     /// An `nft` and a broker that write down the order they were called in, and whether the

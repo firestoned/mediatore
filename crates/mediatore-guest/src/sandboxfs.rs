@@ -237,8 +237,9 @@ pub struct Layout {
     pub work: PathBuf,
     /// Where layers are staged while they are hashed, root's, mode 0700.
     pub layers: PathBuf,
-    /// The egress proxy's files (the routes, the phantom; ADR-0025), the sandbox user's,
-    /// mode 0700, outside the jail's mounts.
+    /// The egress proxy's files (the routes, the phantom; ADR-0025), the proxy's user's,
+    /// mode 0700, outside the jail's mounts: the sandbox user cannot list it when the proxy
+    /// runs as a user of its own (ADR-0110 decision 5).
     pub egress: PathBuf,
     /// Bound at `/tmp`, the sandbox user's, mode 0700: on the claim's tmpfs, so it shares
     /// the claim's size bound with `/work`, and a held VM freezes it with the rest (ADR-0079
@@ -251,8 +252,27 @@ pub struct Layout {
 /// home. The teardown removes each when there was no mount to take them.
 pub const WIPED_DIRS: [&str; 6] = ["work", "layers", "rootfs", "egress", "tmp", HOME_DIR];
 
-/// Create the layout under `root` for the sandbox user `uid`:`gid`.
+/// Create the layout under `root` for the sandbox user `uid`:`gid`, the egress proxy running
+/// as the same user (a claim whose guest predates ADR-0110's split, and the tests).
 pub fn prepare(root: &Path, uid: u32, gid: u32) -> anyhow::Result<Layout> {
+    prepare_split(root, (uid, gid), (uid, gid))
+}
+
+/// Who owns each of the layout's directories that is not root's (ADR-0021, ADR-0110 decision
+/// 5): `work/` and `tmp/` the sandbox user, `egress/` the proxy's user.
+#[must_use]
+pub fn owners(sandbox: (u32, u32), proxy: (u32, u32)) -> [(&'static str, (u32, u32)); 3] {
+    [("work", sandbox), ("tmp", sandbox), ("egress", proxy)]
+}
+
+/// Create the layout under `root` for the sandbox user `sandbox` (uid, gid) and the egress
+/// proxy's user `proxy` ([`owners`]): the proxy's files are then out of the sandbox user's
+/// reach, the directory mode 0700 and someone else's.
+pub fn prepare_split(
+    root: &Path,
+    sandbox: (u32, u32),
+    proxy: (u32, u32),
+) -> anyhow::Result<Layout> {
     let layout = Layout {
         rootfs: root.join("rootfs"),
         work: root.join("work"),
@@ -270,8 +290,8 @@ pub fn prepare(root: &Path, uid: u32, gid: u32) -> anyhow::Result<Layout> {
         std::fs::create_dir_all(dir)?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))?;
     }
-    for dir in [&layout.work, &layout.egress, &layout.tmp] {
-        std::os::unix::fs::chown(dir, Some(uid), Some(gid))?;
+    for (name, (uid, gid)) in owners(sandbox, proxy) {
+        std::os::unix::fs::chown(root.join(name), Some(uid), Some(gid))?;
     }
     Ok(layout)
 }
@@ -430,12 +450,50 @@ mod tests {
         assert_eq!(
             (egress.uid(), egress.gid()),
             (uid, gid),
-            "the proxy runs as the sandbox user and reads its files there (ADR-0025)"
+            "one user: the proxy runs as the sandbox user and reads its files there (ADR-0025)"
         );
         // Idempotent: a second call keeps the tree.
         std::fs::write(l.work.join("kept"), b"x").unwrap();
         prepare(&root, uid, gid).unwrap();
         assert!(l.work.join("kept").exists());
+    }
+
+    #[test]
+    fn the_proxy_s_directory_is_its_own_user_s_and_the_workload_s_are_the_sandbox_user_s() {
+        // ADR-0110 decision 5: the sandbox user is given work/ and tmp/, never egress/.
+        let plan = owners((1001, 1001), (1002, 1003));
+        assert_eq!(
+            plan,
+            [
+                ("work", (1001, 1001)),
+                ("tmp", (1001, 1001)),
+                ("egress", (1002, 1003))
+            ]
+        );
+        // Not root here, so a chown to another uid is refused: the plan is what is proven,
+        // and the root test below proves the tree.
+    }
+
+    #[tokio::test]
+    #[ignore = "needs root to chown to other uids: run by make jail-live-test"]
+    async fn the_split_layout_gives_egress_to_the_proxy_user_alone() {
+        use std::os::unix::fs::MetadataExt as _;
+        assert_eq!(
+            std::fs::metadata("/proc/self").unwrap().uid(),
+            0,
+            "this test chowns to other uids: it needs root"
+        );
+        let root = mediatore_testkit::tempdir();
+        let l = prepare_split(&root, (64_001, 64_001), (64_002, 64_003)).unwrap();
+        let owner = |p: &Path| {
+            let m = std::fs::metadata(p).unwrap();
+            (m.uid(), m.gid(), m.permissions().mode() & 0o7777)
+        };
+        assert_eq!(owner(&l.work), (64_001, 64_001, 0o700));
+        assert_eq!(owner(&l.tmp), (64_001, 64_001, 0o700));
+        assert_eq!(owner(&l.egress), (64_002, 64_003, 0o700));
+        assert_eq!(owner(&l.rootfs), (0, 0, 0o755));
+        assert_eq!(owner(&l.layers), (0, 0, 0o700));
     }
 
     #[test]

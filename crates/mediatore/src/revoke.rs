@@ -843,6 +843,7 @@ mod tests {
             banned: false,
             registered_at: at(0),
             username_hash_len: None,
+            proxy_user: false,
         }
     }
 
