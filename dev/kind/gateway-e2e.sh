@@ -295,9 +295,12 @@ YAML
   # not the one under test (dev/kind/spire/fallback-patch.yaml).
   proxy_logs "$name" | grep -F "SVID from the Workload API" | grep -qF "spiffe_id=spiffe://$TD/banlieue/${role%%-*}/" \
     || fail "$name: the proxy did not start on a ${role%%-*} SVID ($(proxy_logs "$name" | grep -F "SVID from the Workload API" | grep -o 'spiffe_id=[^ ]*' || echo 'none logged'))"
-  # The proxy runs beside the jail as the sandbox user: it starts only behind its
-  # address-family filter (crates/mediatore-guest/src/seccomp.rs, restrict_families, which
-  # proves the filter by asking for a socket it must refuse), and says so first.
+  # The proxy runs beside the jail: it makes itself non-dumpable before anything else
+  # (ADR-0110 decision 5, egress::undumpable, which reads the attribute back), then starts only
+  # behind its address-family filter (crates/mediatore-guest/src/seccomp.rs, restrict_families,
+  # which proves the filter by asking for a socket it must refuse), and says so.
+  proxy_logs "$name" | grep -qF "not dumpable: no process but root's may trace it" \
+    || fail "$name: the proxy did not report itself non-dumpable"
   proxy_logs "$name" | grep -qF "address families restricted to unix and inet" \
     || fail "$name: the proxy did not report its address-family filter"
   [ "$(pod_phase "$name")" = Succeeded ] || fail "$name did not end as expected"

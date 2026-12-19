@@ -3,7 +3,9 @@
 
 //! `mediatore egress-proxy`: the jail's only way out (ADR-0025).
 //!
-//! One process per claim, started by the guest as the sandbox user outside the jail. A
+//! One process per claim, started by the guest outside the jail as a user of its own, the
+//! claim's `sp-` user, which the claim entry selects and the workload's uid is not (ADR-0110;
+//! as the sandbox user on a node whose guest predates it), and not dumpable. A
 //! reverse proxy on loopback: the workload calls `http://127.0.0.1:<port>/<host>[:<port>]/<path>`
 //! with the phantom token in `Authorization`, the proxy finds the route the host names (one
 //! of the claim's audiences and its `egress` endpoint, or a direct egress entry of its
@@ -2155,7 +2157,8 @@ pub struct EgressFiles {
     pub phantom: PathBuf,
 }
 
-/// Write the routes, the gateways and the phantom into `dir` for the sandbox user: mode
+/// Write the routes, the gateways and the phantom into `dir` for the user the proxy runs as
+/// (its own user, ADR-0110 decision 5, or the sandbox user on a node that predates it): mode
 /// 0400, owned by `uid:gid`, outside the jail's mounts.
 ///
 /// # Errors
@@ -2185,7 +2188,7 @@ pub fn write_files(
 }
 
 /// The command line the guest starts the proxy with (decision 1): the pinned binary's
-/// `egress-proxy` role, as the sandbox user. Kept as data so it is testable.
+/// `egress-proxy` role, as the proxy's user (ADR-0110). Kept as data so it is testable.
 #[must_use]
 pub fn command_args(
     listen: SocketAddr,
@@ -2307,19 +2310,67 @@ pub async fn spawn(
     }
 }
 
+/// What the proxy does first, before anything is read or bound, each step logged once it took.
+///
+/// # Errors
+/// Either step failed: no proxy.
+fn harden() -> anyhow::Result<()> {
+    // First of all: nobody but root may trace this process or read its memory, environment or
+    // descriptors, its own uid included (ADR-0110 decision 5). The tokens it fetches live
+    // here and nowhere else. Not undumpable, no proxy.
+    undumpable().map_err(|e| anyhow::anyhow!("the egress proxy does not start: {e:#}"))?;
+    tracing::info!(
+        "not dumpable: no process but root's may trace it or read its memory (ADR-0110)"
+    );
+    // Then: this process runs beside the jail and parses what the workload sends, and no
+    // packet filter sees a socket that is not inet. It opens unix and inet sockets and no
+    // other kind, so every other family is closed to it for good, as to the workload
+    // (ADR-0051). No filter, no proxy.
+    crate::seccomp::restrict_families()
+        .map_err(|e| anyhow::anyhow!("the egress proxy does not start: {e:#}"))?;
+    tracing::info!("address families restricted to unix and inet (seccomp, all threads)");
+    Ok(())
+}
+
+/// Make this process non-dumpable, `prctl(PR_SET_DUMPABLE, 0)` (ADR-0110 decision 5), and
+/// prove it took: the private files of its `/proc/<pid>` (`mem`, `environ`, `fd`) become
+/// root's, and no process of any uid but root may `ptrace` it or read them, whatever Yama's
+/// scope. The kernel resets
+/// the attribute on `execve` when the credentials did not change, which is why the proxy sets it
+/// itself and the guest's spawn cannot.
+///
+/// # Errors
+/// The call failed, the attribute reads back dumpable, or this is not Linux: the proxy does not
+/// start.
+#[cfg(target_os = "linux")]
+pub fn undumpable() -> anyhow::Result<()> {
+    nix::sys::prctl::set_dumpable(false)
+        .map_err(|e| anyhow::anyhow!("prctl(PR_SET_DUMPABLE, 0) failed: {e}"))?;
+    let dumpable = nix::sys::prctl::get_dumpable()
+        .map_err(|e| anyhow::anyhow!("prctl(PR_GET_DUMPABLE) failed: {e}"))?;
+    anyhow::ensure!(
+        !dumpable,
+        "the process still reads as dumpable after PR_SET_DUMPABLE 0"
+    );
+    Ok(())
+}
+
+/// Not Linux: no `prctl`, no substitute (ADR-0110 decision 5).
+///
+/// # Errors
+/// Always.
+#[cfg(not(target_os = "linux"))]
+pub fn undumpable() -> anyhow::Result<()> {
+    anyhow::bail!("PR_SET_DUMPABLE needs Linux, not {}", std::env::consts::OS)
+}
+
 /// Run the role: read the routes, the gateways and the phantom, obtain the claim SVID (one
 /// source for the broker's client and the gateways' tunnels), listen, say so.
 ///
 /// # Errors
 /// Anything missing: no routes, gateways or phantom file, no Workload API, the port taken.
 pub async fn run(args: EgressArgs) -> anyhow::Result<()> {
-    // First, before anything is read or bound: this process runs beside the jail as the
-    // sandbox user and parses what the workload sends, and no packet filter sees a socket
-    // that is not inet. It opens unix and inet sockets and no other kind, so every other
-    // family is closed to it for good, as to the workload (ADR-0051). No filter, no proxy.
-    crate::seccomp::restrict_families()
-        .map_err(|e| anyhow::anyhow!("the egress proxy does not start: {e:#}"))?;
-    tracing::info!("address families restricted to unix and inet (seccomp, all threads)");
+    harden()?;
     let routes: Vec<Route> = serde_json::from_slice(&std::fs::read(&args.routes)?)?;
     let routes = Routes::new(routes)?;
     let gateways: Vec<Endpoint> = serde_json::from_slice(&std::fs::read(&args.gateways)?)?;

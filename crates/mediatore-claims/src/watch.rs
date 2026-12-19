@@ -626,9 +626,9 @@ impl From<anyhow::Error> for WatchError {
 /// Where a `Bound` claim stands with respect to a node.
 #[derive(Debug, PartialEq, Eq)]
 enum Resolution {
-    /// A registered, unbanned node: its key and its stored agent ID, and the sandbox
-    /// username width its guest declared (ADR-0101).
-    Node(NodeIdentity, Option<u8>),
+    /// A registered, unbanned node: its key and its stored agent ID, and the users its guest
+    /// declared it creates (ADR-0101, ADR-0110).
+    Node(NodeIdentity, mediatore_proto::UserScheme),
     /// Not resolvable yet; may become so (no certificate, node not registered).
     NotYet(String),
     /// Never resolvable: fail now.
@@ -804,8 +804,8 @@ impl Watcher {
                 Ok(Action::await_change())
             }
             Intent::Bind => match self.resolve(claim).await? {
-                Resolution::Node(node, username_hash_len) => {
-                    self.reconciler.bind(uid, &node, username_hash_len).await?;
+                Resolution::Node(node, scheme) => {
+                    self.reconciler.bind(uid, &node, scheme).await?;
                     self.forget(uid);
                     Ok(Action::await_change())
                 }
@@ -862,7 +862,7 @@ impl Watcher {
             ))),
             Ok(node) => Ok(Resolution::Node(
                 NodeIdentity::stored(&node.ek_hash, &node.node_id),
-                node.username_hash_len,
+                node.user_scheme(),
             )),
             Err(StoreError::NotFound(_)) => Ok(Resolution::NotYet(match attestation {
                 NodeAttestation::Tpm { .. } => "no node registered for the claim's EK".into(),

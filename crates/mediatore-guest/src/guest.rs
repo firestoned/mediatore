@@ -536,9 +536,9 @@ async fn wait_for_subject(client: &SandboxClient) -> anyhow::Result<Me> {
 /// The teardown after the claim's run. After a trip the claim's table is the cut and stays
 /// (ADR-0069 decision 7); with the hold on (`traps.quarantine`, ADR-0079 decision 2) the claim's
 /// files stay too, frozen read-only and noexec, and the guest says so once.
-async fn tear_down(sandbox_root: &std::path::Path, me: &Me, username: &str, tripped: bool) {
+async fn tear_down(sandbox_root: &std::path::Path, me: &Me, users: &[&str], tripped: bool) {
     let quarantine = me.traps.as_ref().is_some_and(|t| t.quarantine);
-    supervise::teardown_held(sandbox_root, username, tripped, quarantine).await;
+    supervise::teardown_held(sandbox_root, users, tripped, quarantine).await;
     if tripped && quarantine {
         tracing::warn!(
             claim_uid = %me.claim_uid,
@@ -547,15 +547,82 @@ async fn tear_down(sandbox_root: &std::path::Path, me: &Me, username: &str, trip
     }
 }
 
-/// The sandbox user the claim's subject runs as: created if it is not there, and its uid and gid.
+/// The claim's users and their ids (ADR-0110): the sandbox user the jail runs as, and the user
+/// the egress proxy runs as (its own, or the sandbox user on a broker that names none).
+#[derive(Debug, Clone)]
+struct ClaimIds {
+    /// The sandbox user's name.
+    sandbox: String,
+    /// Its uid.
+    uid: u32,
+    /// Its gid.
+    gid: u32,
+    /// The proxy's user's name: [`Self::sandbox`] when the claim entry selects the sandbox user.
+    proxy: String,
+    /// Its uid.
+    puid: u32,
+    /// Its gid.
+    pgid: u32,
+}
+
+impl ClaimIds {
+    /// Both names, the sandbox user's first: what the teardown kills and removes.
+    fn users(&self) -> [&str; 2] {
+        [self.sandbox.as_str(), self.proxy.as_str()]
+    }
+
+    /// Whether the proxy runs as a user of its own.
+    fn split(&self) -> bool {
+        self.puid != self.uid
+    }
+}
+
+/// The user the egress proxy runs as: the one the entry selects when the broker names it,
+/// checked to be the subject's (ADR-0110 decision 3); the sandbox user when the broker names
+/// none, since the entry then selects the sandbox user and no other user could fetch the SVID.
+///
+/// # Errors
+/// A proxy user that is not the subject's: the claim is refused.
+fn proxy_user_of(me: &Me, username: &str) -> anyhow::Result<String> {
+    if let Some(proxy) = me.proxy_username().map_err(anyhow::Error::msg)? {
+        return Ok(proxy);
+    }
+    tracing::warn!(
+        claim_uid = %me.claim_uid,
+        "the broker names no proxy user: the claim entry selects the sandbox user, so the egress proxy runs as the workload's uid until the broker and the node record carry it (ADR-0110)"
+    );
+    Ok(username.to_owned())
+}
+
+/// The claim's users, created if they are not there, with their ids (ADR-0110 decision 1): one
+/// user when the proxy runs as the sandbox user.
+async fn claim_ids(me: &Me, username: &str, proxy_username: &str) -> anyhow::Result<ClaimIds> {
+    let (uid, gid) = sandbox_user(me, username).await?;
+    let proxy_ids = if proxy_username == username {
+        (uid, gid)
+    } else {
+        sandbox_user(me, proxy_username).await?
+    };
+    Ok(ClaimIds {
+        sandbox: username.to_owned(),
+        uid,
+        gid,
+        proxy: proxy_username.to_owned(),
+        puid: proxy_ids.0,
+        pgid: proxy_ids.1,
+    })
+}
+
+/// A user of the claim's subject: created if it is not there, and its uid and gid.
 async fn sandbox_user(me: &Me, username: &str) -> anyhow::Result<(u32, u32)> {
     user::ensure(&me.subject, username).await?;
     Ok((user::uid(username).await?, user::gid(username).await?))
 }
 
 /// What this guest registers: how its agent attested, the VM's DMI UUID, the hostname and
-/// the hypervisor, and the width of the sandbox usernames it creates (ADR-0101 decision 3),
-/// so the broker selects that name on the node's claim entries.
+/// the hypervisor, the width of the sandbox usernames it creates (ADR-0101 decision 3), and
+/// that it runs the egress proxy as a user of its own (ADR-0110 decision 3), so the broker
+/// selects that user on the node's claim entries.
 fn registration(
     ek_hash: String,
     attestation: Option<Attestation>,
@@ -570,6 +637,7 @@ fn registration(
         hostname,
         provider,
         username_hash_len: Some(mediatore_proto::USERNAME_HASH_LEN_DECLARED),
+        proxy_user: true,
     }
 }
 
@@ -630,10 +698,12 @@ pub async fn run(args: GuestArgs) -> anyhow::Result<()> {
     // The name the claim entry selects, as the broker names it (ADR-0101 decision 3), once
     // it is checked to be the subject's.
     let username = me.sandbox_username().map_err(anyhow::Error::msg)?;
+    let proxy_username = proxy_user_of(&me, &username)?;
     tracing::info!(
         claim_uid = %me.claim_uid,
         subject = %me.subject.id,
         user = %username,
+        proxy_user = %proxy_username,
         expires_at = %me.expires_at,
         egress = me.egress.len(),
         routes = me.routes.len(),
@@ -664,25 +734,14 @@ pub async fn run(args: GuestArgs) -> anyhow::Result<()> {
         args.agent_binary.display()
     );
     let mut lap = Lap::new(me.claim_uid);
-    let (uid, gid) = sandbox_user(&me, &username).await?;
+    let ids = claim_ids(&me, &username, &proxy_username).await?;
     lap.done("user");
 
     // 5. Build and run the sandbox, then tear down. Also tear down on an error: no
     //    partial-trust mode.
     let mut tripped = false;
-    let result = serve_claim(
-        &args,
-        &client,
-        &me,
-        &username,
-        &reference,
-        uid,
-        gid,
-        lap,
-        &mut tripped,
-    )
-    .await;
-    tear_down(&args.sandbox_root, &me, &username, tripped).await;
+    let result = serve_claim(&args, &client, &me, &ids, &reference, lap, &mut tripped).await;
+    tear_down(&args.sandbox_root, &me, &ids.users(), tripped).await;
     match result {
         // The pull failed and the broker has the exit that ends the claim (ADR-0076 decision 4):
         // the guest stops without a failure, so systemd does not start it again to pull for a
@@ -815,19 +874,19 @@ async fn serve_claim(
     args: &GuestArgs,
     client: &Arc<SandboxClient>,
     me: &Me,
-    username: &str,
+    ids: &ClaimIds,
     reference: &mediatore_proto::image::ImageReference,
-    uid: u32,
-    gid: u32,
     mut lap: Lap,
     tripped: &mut bool,
 ) -> anyhow::Result<()> {
+    let (username, uid, gid) = (ids.sandbox.as_str(), ids.uid, ids.gid);
     let tmpfs = sandboxfs::Tmpfs {
         root: args.sandbox_root.clone(),
         size: args.sandbox_size.clone(),
     };
     tmpfs.mount().await?;
-    let layout = sandboxfs::prepare(&args.sandbox_root, uid, gid)?;
+    // The proxy's files are its user's, out of the sandbox user's reach (ADR-0110 decision 5).
+    let layout = sandboxfs::prepare_split(&args.sandbox_root, (uid, gid), (ids.puid, ids.pgid))?;
     lap.done("tmpfs");
     let bounds = pull_bounds(
         args.pull_idle_secs,
@@ -920,28 +979,42 @@ async fn serve_claim(
     )
     .await?;
     lap.done("ruleset_resolve");
-    // A gateway-placed route's request goes from the proxy to `gateway:INJECT_PORT`, and the
-    // proxy's sockets carry the sandbox uid (ADR-0040 decision 7): the uid's table names that
-    // port at each gateway for a claim that has such a route, and for no other.
+    // A gateway-placed route's request goes from the proxy to `gateway:INJECT_PORT` (ADR-0040
+    // decision 7): the proxy's table names that port at each gateway for a claim that has such
+    // a route, and for no other.
     let inject_ports = egress::inject_ports(&me.routes);
     let ruleset = ruleset.with_inject_ports(&gateways, &inject_ports)?;
+    // The proxy on a uid of its own (ADR-0110 decision 4): the workload's uid keeps the proxy's
+    // port, and what the proxy dials is the proxy's uid's.
+    let ruleset = if ids.split() {
+        ruleset.with_proxy_uid(ids.puid)?
+    } else {
+        ruleset
+    };
     if !inject_ports.is_empty() {
         tracing::info!(
             claim_uid = %me.claim_uid,
             ports = ?inject_ports,
             gateways = gateways.len(),
-            "gateway-placed routes: the sandbox uid may reach each gateway's inject port (ADR-0040 decision 7)"
+            "gateway-placed routes: the proxy may reach each gateway's inject port (ADR-0040 decision 7)"
         );
     }
     // The proxy's inputs (ADR-0025, ADR-0028): the routes, the gateways and a fresh
-    // phantom, in files of the sandbox user's outside the jail; the phantom also goes to
-    // the jail through nsjail's environment.
+    // phantom, in files of the proxy's user outside the jail (ADR-0110 decision 5); the
+    // phantom also goes to the jail through nsjail's environment.
     let phantom = egress::Phantom::generate()?;
     let routes = egress::Routes::new(me.routes.clone())?;
     if routes.is_empty() {
         tracing::warn!(claim_uid = %me.claim_uid, "the claim has no routes: the jail reaches nowhere");
     }
-    let files = egress::write_files(&layout.egress, &me.routes, &gateways, &phantom, uid, gid)?;
+    let files = egress::write_files(
+        &layout.egress,
+        &me.routes,
+        &gateways,
+        &phantom,
+        ids.puid,
+        ids.pgid,
+    )?;
     let listen = std::net::SocketAddr::from(([127, 0, 0, 1], args.egress_proxy_port));
     let proxy_args = egress::command_args(
         listen,
@@ -989,6 +1062,7 @@ async fn serve_claim(
         mode,
         uid,
         gid,
+        proxy_uid: ids.puid,
         routes: &me.routes,
         proxy_port: args.egress_proxy_port,
         pull_port: args.egress_pull_port,
@@ -1008,6 +1082,7 @@ async fn serve_claim(
         claim_uid = %me.claim_uid,
         user = username,
         uid,
+        proxy_uid = ids.puid,
         shape = %ruleset.shape,
         destinations,
         resolvers = ruleset.dns.len(),
@@ -1022,8 +1097,8 @@ async fn serve_claim(
         .start_proxy(arm::ProxyStart {
             binary: &args.agent_binary,
             args: &proxy_args,
-            uid,
-            gid,
+            uid: ids.puid,
+            gid: ids.pgid,
             ready: std::time::Duration::from_secs(PROXY_READY_SECS),
         })
         .await?;
@@ -1032,7 +1107,7 @@ async fn serve_claim(
     tracing::info!(
         claim_uid = %me.claim_uid,
         pid = proxy.id(),
-        user = username,
+        user = %ids.proxy,
         %listen,
         routes = routes.len(),
         gateways = gateways.len(),
@@ -1123,6 +1198,7 @@ async fn serve_claim(
     });
     let result = supervise::run(
         &spec,
+        &ids.proxy,
         me.expires_at,
         &mut proxy,
         me.workload.restart,
@@ -1508,6 +1584,14 @@ mod tests {
         );
         let json = serde_json::to_value(&reg).unwrap();
         assert_eq!(json["username_hash_len"], 24);
+    }
+
+    #[test]
+    fn the_guest_registers_declaring_the_proxy_user() {
+        // ADR-0110 decision 3: the broker selects the proxy's own user on this node's entries.
+        let reg = super::registration(EK.into(), None, uuid::Uuid::nil(), "member".into(), None);
+        assert!(reg.proxy_user);
+        assert_eq!(serde_json::to_value(&reg).unwrap()["proxy_user"], true);
     }
 
     #[test]

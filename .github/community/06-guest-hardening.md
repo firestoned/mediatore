@@ -227,3 +227,21 @@ with ADR-0024 and ADR-0051 amended the same day.
       that declared none, the 12-hex username refused by the guest, the admission policy and
       `validate_unix_user` (ADR-0101 decision 4, threat model R-122); every pool member replaced with
       a v0.6.0 image first
+
+## ADR-0110: the egress proxy runs as a user of its own (2026-12-19)
+
+[ADR-0110](../../docs/adr/0110-the-egress-proxy-runs-as-a-user-of-its-own-and-the-claim-entry-selects-it.md),
+accepted and built 2026-12-19. A process of the sandbox uid that leaves the jail no longer holds what the
+proxy holds.
+
+- [x] `sp-` and the sandbox user's 24 hex, declared at registration (`proxy_user`) and named back on
+      `GET /v1/me`; the claim entry selects it; the entries policy and `validate_unix_user` admit
+      `sp-<24 hex>` (unit, conformance, e2e; kind sandbox and entries tiers)
+- [x] The claim's table in two chains: the sandbox uid to the proxy's port alone (and the trap listener when
+      armed), the proxy's uid to what it dials; the cut drops both; `denied` read from the sandbox chain alone
+- [x] `egress/` and its files the proxy user's; the proxy non-dumpable (`PR_SET_DUMPABLE` 0, read back); the
+      trap socket admits the proxy's uid alone; the teardown kills and removes both users (`jail-live`)
+- [x] Threat model pass (2026-12-19): R-16 and R-92 rewritten, TB-12 and the actors
+- [ ] The release after v0.6.0, with ADR-0101's window: a registration without `proxy_user: true` refused, the
+      guest refusing an answer without `proxy_user`, the policy and `validate_unix_user` taking `sp-<24 hex>`
+      alone

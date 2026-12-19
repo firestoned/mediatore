@@ -239,6 +239,10 @@ pub struct SandboxNodeSpec {
     /// that declared none, whose claim entries select the legacy name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username_hash_len: Option<u8>,
+    /// Whether the node's guest runs the egress proxy as a user of its own (ADR-0110):
+    /// absent for a guest that declared nothing, whose claim entries select the sandbox user.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub proxy_user: bool,
 }
 
 /// The version floor of one notaio policy (ADR-0026 decision 5, ADR-0034 decision 3),
@@ -2150,6 +2154,7 @@ fn node_record_of(n: &SandboxNode) -> Result<NodeRecord, StoreError> {
         banned: n.spec.banned,
         registered_at: n.spec.registered_at.0,
         username_hash_len: n.spec.username_hash_len,
+        proxy_user: n.spec.proxy_user,
     })
 }
 
@@ -2170,6 +2175,7 @@ fn sandbox_node_of(rec: &NodeRecord) -> SandboxNode {
             banned: rec.banned,
             registered_at: time_of(rec.registered_at),
             username_hash_len: rec.username_hash_len,
+            proxy_user: rec.proxy_user,
         },
     );
     node.metadata.labels = Some(BTreeMap::from([(
@@ -5043,6 +5049,7 @@ mod tests {
             banned: false,
             registered_at: Timestamp::from_second(1_700_000_000).unwrap(),
             username_hash_len: Some(24),
+            proxy_user: true,
         };
         let res = sandbox_node_of(&node);
         assert_eq!(res.metadata.name.as_deref(), Some(node.ek_hash.as_str()));
@@ -5064,6 +5071,20 @@ mod tests {
         assert_eq!(node_record_of(&older).unwrap().username_hash_len, None);
         let json = serde_json::to_value(&res.spec).unwrap();
         assert_eq!(json["usernameHashLen"], 24);
+        // ADR-0110: the proxy user's declaration round trips, and a record without it is a
+        // guest that declared nothing.
+        assert!(back.proxy_user);
+        assert_eq!(json["proxyUser"], true);
+        let mut older = res.clone();
+        older.spec.proxy_user = false;
+        assert!(!node_record_of(&older).unwrap().proxy_user);
+        assert!(
+            serde_json::to_value(&older.spec)
+                .unwrap()
+                .get("proxyUser")
+                .is_none(),
+            "left off the resource"
+        );
 
         let floor = mediatore_store::PolicyFloor {
             namespace: "sandboxes".into(),
@@ -5102,6 +5123,7 @@ mod tests {
             banned: false,
             registered_at: Timestamp::from_second(1_700_000_000).unwrap(),
             username_hash_len: None,
+            proxy_user: false,
         };
         let res = sandbox_node_of(&node);
         assert_eq!(res.metadata.name.as_deref(), Some(node.ek_hash.as_str()));

@@ -96,6 +96,10 @@ nono         = { version = "=0.83.0", default-features = false }
 # The jail's third layer (ADR-0051): a seccomp-bpf denylist compiled and loaded in `jail-exec`.
 seccompiler  = { version = "0.5", default-features = false }
 libc         = "0.2"
+# `prctl(PR_SET_DUMPABLE, 0)` in the egress proxy (ADR-0110 decision 5), a safe wrapper over the
+# one call the workspace's `forbid(unsafe_code)` keeps us from making; already in the graph
+# through `nono` (same version), with the `process` feature it compiles `sys::prctl` under.
+nix          = { version = "0.31", default-features = false, features = ["process"] }
 arc-swap     = "1"
 # Envoy's external authorization over gRPC (ADR-0028 decision 4): the gateway's authorizer
 # serves Envoy's own Check call, Envoy's protos from envoy-types, tonic as the spiffe crate

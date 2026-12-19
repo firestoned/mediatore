@@ -480,6 +480,7 @@ impl Harness {
                 hostname: "pool-a-7".into(),
                 provider: Some(mediatore_proto::Provider::Libvirt),
                 username_hash_len: Some(mediatore_proto::USERNAME_HASH_LEN_DECLARED),
+                proxy_user: false,
             })
             .send()
             .await
@@ -1757,6 +1758,7 @@ async fn a_peer_cannot_register_someone_elses_ek() {
             hostname: "pool-a-7".into(),
             provider: None,
             username_hash_len: Some(mediatore_proto::USERNAME_HASH_LEN_DECLARED),
+            proxy_user: false,
         })
         .send()
         .await
@@ -1784,6 +1786,7 @@ async fn a_malformed_ek_hash_is_refused_at_registration() {
             hostname: "pool-a-7".into(),
             provider: None,
             username_hash_len: Some(mediatore_proto::USERNAME_HASH_LEN_DECLARED),
+            proxy_user: false,
         })
         .send()
         .await
@@ -1857,6 +1860,7 @@ async fn duplicate_ek_with_a_different_dmi_uuid_is_a_conflict() {
             hostname: "pool-a-8".into(),
             provider: None,
             username_hash_len: Some(mediatore_proto::USERNAME_HASH_LEN_DECLARED),
+            proxy_user: false,
         })
         .send()
         .await
@@ -3034,6 +3038,7 @@ impl Harness {
                 hostname: "pool-a-8".into(),
                 provider: Some(mediatore_proto::Provider::Libvirt),
                 username_hash_len: Some(mediatore_proto::USERNAME_HASH_LEN_DECLARED),
+                proxy_user: false,
             })
             .send()
             .await
@@ -4759,6 +4764,60 @@ async fn a_guest_that_declares_the_wide_name_is_handed_it_on_its_claim() {
     assert_eq!(wide.len(), 27);
     assert_eq!(me.sandbox_user.as_deref(), Some(wide.as_str()));
     assert_eq!(me.sandbox_username().unwrap(), wide);
+    // No proxy user declared (ADR-0110): the entry selects the sandbox user, and no proxy user
+    // is named, so the guest runs its proxy as that user.
+    let entry = mediatore_spire::claim_entry_name(claim.uid.expect("uid"));
+    assert_eq!(
+        h.entries.unix_user_of(&entry).as_deref(),
+        Some(wide.as_str())
+    );
+    assert_eq!(me.proxy_user, None);
+    assert_eq!(me.proxy_username().unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_guest_that_declares_the_proxy_user_has_its_claim_entry_select_that_user() {
+    // ADR-0110 decisions 2 and 3: the entry selects the proxy's own user, so the workload's
+    // uid matches no entry; GET /v1/me names both users, and the guest accepts them.
+    let h = Harness::start().await;
+    let body = registration_body(&serde_json::json!({
+        "ek_hash": EK_HASH,
+        "username_hash_len": mediatore_proto::USERNAME_HASH_LEN_DECLARED,
+        "proxy_user": true,
+    }));
+    assert_eq!(h.post_node(&node_svid(), &body).await.status(), 200);
+    let (_, claim) = h.create_claim(&h.login("octocat")).await;
+    assert_eq!(claim.phase, mediatore_proto::ClaimPhase::Bound);
+    let me = h.me_of_node().await;
+    let proxy = me.subject.proxy_username();
+    assert!(proxy.starts_with("sp-") && proxy.len() == 27, "{proxy}");
+    let entry = mediatore_spire::claim_entry_name(claim.uid.expect("uid"));
+    assert_eq!(
+        h.entries.unix_user_of(&entry).as_deref(),
+        Some(proxy.as_str())
+    );
+    assert_eq!(
+        me.sandbox_user.as_deref(),
+        Some(me.subject.sandbox_username().as_str())
+    );
+    assert_eq!(me.proxy_user.as_deref(), Some(proxy.as_str()));
+    assert_eq!(me.proxy_username().unwrap(), Some(proxy));
+}
+
+#[tokio::test]
+async fn a_proxy_user_without_the_wide_width_is_refused_at_registration() {
+    let h = Harness::start().await;
+    // Without the wide width (a width this release refuses is refused as one first).
+    for extra in [serde_json::json!({ "ek_hash": EK_HASH, "proxy_user": true })] {
+        let (status, code) =
+            refusal(h.post_node(&node_svid(), &registration_body(&extra)).await).await;
+        assert_eq!(
+            (status, code.error.as_str()),
+            (400, mediatore_proto::error_code::INVALID_PROXY_USER),
+            "{extra}"
+        );
+    }
+    assert_eq!(h.me_status(&node_svid()).await, 403, "nothing registered");
 }
 
 #[tokio::test]

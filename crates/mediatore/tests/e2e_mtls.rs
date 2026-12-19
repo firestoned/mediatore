@@ -233,6 +233,7 @@ impl Harness {
                 hostname: "pool-a-7".into(),
                 provider: Some(mediatore_proto::Provider::Libvirt),
                 username_hash_len: Some(mediatore_proto::USERNAME_HASH_LEN_DECLARED),
+                proxy_user: false,
             })
             .send()
             .await

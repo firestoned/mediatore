@@ -62,6 +62,9 @@ nono.workspace = true
 # rust-vmm, no TLS and no `ring`; `libc` for the syscall numbers it compiles against.
 seccompiler.workspace = true
 libc.workspace = true
+# The egress proxy makes itself non-dumpable (ADR-0110 decision 5): `nix::sys::prctl`, already in
+# the graph through `nono`.
+nix.workspace = true
 
 [dev-dependencies]
 mediatore-testkit.workspace = true

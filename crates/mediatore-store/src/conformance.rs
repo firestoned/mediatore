@@ -144,6 +144,7 @@ pub(crate) fn node(ek: &str, dmi: Uuid) -> NodeRecord {
         banned: false,
         registered_at: at(0),
         username_hash_len: Some(mediatore_proto::USERNAME_HASH_LEN_DECLARED),
+        proxy_user: true,
     }
 }
 
@@ -433,6 +434,8 @@ pub(crate) async fn a_node_round_trips_and_registers_once(s: &dyn ClaimStore) {
     // The width too (ADR-0101): `GET /v1/me` names the user from the record, so the guest
     // creates what the record's entries select whatever it declared the second time.
     again.username_hash_len = None;
+    // And the proxy user (ADR-0110), for the same reason.
+    again.proxy_user = false;
     s.put_node(again).await.unwrap();
 
     for got in [
@@ -447,13 +450,16 @@ pub(crate) async fn a_node_round_trips_and_registers_once(s: &dyn ClaimStore) {
         assert!(!got.banned);
         assert_eq!(got.registered_at, at(0));
         assert_eq!(got.username_hash_len, Some(24));
+        assert!(got.proxy_user);
     }
     let mut bare = node("ek2", Uuid::new_v4());
     bare.provider = None;
     bare.username_hash_len = None;
+    bare.proxy_user = false;
     s.put_node(bare).await.unwrap();
     assert_eq!(s.get_node("ek2").await.unwrap().provider, None);
     assert_eq!(s.get_node("ek2").await.unwrap().username_hash_len, None);
+    assert!(!s.get_node("ek2").await.unwrap().proxy_user);
     assert_eq!(s.list_nodes().await.unwrap().len(), 2);
     assert!(matches!(
         s.get_node("ek3").await,

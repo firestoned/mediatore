@@ -63,10 +63,15 @@ pub struct Arming<'a> {
     pub policy: &'a TrapsPolicy,
     /// `shadow` or `enforce`.
     pub mode: TripMode,
-    /// The sandbox user.
+    /// The sandbox user: the planted home is its, the decoys are redirected for it alone, and
+    /// trips are attributed among its processes.
     pub uid: u32,
     /// Its group.
     pub gid: u32,
+    /// The uid the egress proxy runs as (ADR-0110 decision 6): the one peer the trap socket
+    /// admits, and cut with the sandbox uid at a trip. The sandbox uid itself on a node whose
+    /// guest runs the proxy as the workload's user.
+    pub proxy_uid: u32,
     /// The claim's real routes.
     pub routes: &'a [Route],
     /// The egress proxy's loopback port.
@@ -302,10 +307,11 @@ async fn arm_once(
     let armed = async {
         let jail = JailTraps::new(&drawn, &format!("http://127.0.0.1:{}", arming.proxy_port))?
             .with_chaff(&chaff);
-        let wire = trip::start_with(
+        // The cut drops the proxy with the workload (ADR-0110 decision 4).
+        let wire = trip::start_cutting(
             arming.mode,
             arming.policy.denied,
-            arming.uid,
+            &[arming.uid, arming.proxy_uid],
             arming.sink.clone(),
             nft.clone(),
             timing,
@@ -331,9 +337,10 @@ async fn arm_once(
         )
         .await
         .map_err(|e| e.context(Unbound))?;
+        // The proxy's uid alone (ADR-0110 decision 6, R-92): never the workload's.
         let socket = trip::serve_socket(
             arming.socket_dir,
-            arming.uid,
+            arming.proxy_uid,
             proxy_traps,
             wire.trips.clone(),
         )
@@ -438,7 +445,7 @@ pub struct ProxyStart<'a> {
     pub binary: &'a Path,
     /// Its arguments with no tripwire ([`egress::command_args`], and the pull listener's).
     pub args: &'a [String],
-    /// The sandbox user.
+    /// The user it runs as: its own (ADR-0110), or the sandbox user on a node that predates it.
     pub uid: u32,
     /// Its group.
     pub gid: u32,
@@ -753,6 +760,7 @@ mod tests {
             metadata: false,
             trap_port: None,
             chaff_ports: std::collections::BTreeSet::new(),
+            proxy_uid: None,
         }
     }
 
@@ -778,6 +786,7 @@ mod tests {
         socket_dir: PathBuf,
         uid: u32,
         gid: u32,
+        proxy_uid: u32,
         policy: TrapsPolicy,
         routes: Vec<Route>,
     }
@@ -793,6 +802,7 @@ mod tests {
                 root,
                 uid: me.uid(),
                 gid: me.gid(),
+                proxy_uid: me.uid(),
                 policy: TrapsPolicy {
                     mode,
                     ..TrapsPolicy::default()
@@ -807,6 +817,7 @@ mod tests {
                 mode,
                 uid: self.uid,
                 gid: self.gid,
+                proxy_uid: self.proxy_uid,
                 routes: &self.routes,
                 proxy_port: 3128,
                 pull_port: 18129,
@@ -904,6 +915,76 @@ mod tests {
             cause.map(|c| c.kind),
             Some(mediatore_proto::trip::TripKind::Port)
         );
+    }
+
+    /// The first line the trap socket sends a connection of this test's own uid, if any.
+    async fn first_line_on(socket: &Path) -> Option<String> {
+        use tokio::io::AsyncBufReadExt as _;
+        let stream = tokio::net::UnixStream::connect(socket).await.ok()?;
+        let mut reader = tokio::io::BufReader::new(stream);
+        let mut line = String::new();
+        let read = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+            .await
+            .ok()?
+            .ok()?;
+        (read > 0).then_some(line)
+    }
+
+    #[tokio::test]
+    async fn the_trap_socket_admits_the_proxy_uid_and_the_cut_drops_both_uids() {
+        // ADR-0110 decision 6 (R-92): with the proxy on a uid of its own, the sandbox uid (this
+        // test's) is refused on the trap socket like any other peer; decision 4: a trip cuts
+        // the proxy's uid with the sandbox uid.
+        let _one = ONE_ARMING.lock().await;
+        let mut fixture = Fixture::new(TrapsMode::Enforce);
+        fixture.proxy_uid = fixture.uid.wrapping_add(1);
+        let nft = Arc::new(FakeNft::default());
+        let mut armed = arm_with(
+            &fixture.arming(TripMode::Enforce),
+            &unarmed(fixture.uid),
+            &test_vm(),
+            nft.clone(),
+            Timing::default(),
+        )
+        .await
+        .expect("armed");
+        assert_eq!(
+            first_line_on(armed.socket_path()).await,
+            None,
+            "the sandbox uid is not handed the draw"
+        );
+        let trap = armed.ruleset().trap_port.expect("a trap listener's port");
+        drop(tokio::net::TcpStream::connect(("127.0.0.1", trap)).await);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            armed.wire().tripped.wait_for(Option::is_some),
+        )
+        .await
+        .expect("the use reaches the supervision")
+        .expect("the tripwire is alive");
+        let cut = nft
+            .calls()
+            .last()
+            .and_then(|call| call.1.clone())
+            .expect("the cut's script");
+        assert_eq!(
+            cut,
+            trip::drop_all_ruleset_of(&[fixture.uid, fixture.proxy_uid])
+        );
+
+        // The proxy's uid is this test's: admitted and handed the draw.
+        let fixture = Fixture::new(TrapsMode::Enforce);
+        let armed = arm_with(
+            &fixture.arming(TripMode::Enforce),
+            &unarmed(fixture.uid),
+            &test_vm(),
+            Arc::new(FakeNft::default()),
+            Timing::default(),
+        )
+        .await
+        .expect("armed");
+        let line = first_line_on(armed.socket_path()).await.expect("the draw");
+        assert!(line.contains("\"arm\""), "the draw, as the proxy reads it");
     }
 
     #[tokio::test]

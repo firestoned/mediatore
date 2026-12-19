@@ -6,8 +6,9 @@
 //! mediatore creates exactly two kinds of registration entry:
 //! * a node bootstrap entry `spiffe://<td>/banlieue/node/<node key>` for the in-guest agent
 //!   (selectors `unix:uid:0` + `unix:path:/usr/bin/mediatore`, ADR-0014), and
-//! * a claim entry `spiffe://<td>/banlieue/claim/<uid>` for the jailed workload
-//!   (selector `unix:user:<sandbox user>`).
+//! * a claim entry `spiffe://<td>/banlieue/claim/<uid>` for the claim's egress proxy
+//!   (selector `unix:user:<proxy user>`, `sp-<24 hex>`, ADR-0110; `unix:user:<sandbox user>`
+//!   on a node whose guest runs the proxy as the workload's user).
 //!
 //! Both are parented to the node's agent ID: `spire/agent/tpm/<ek-hash>` for a guest with a
 //! vTPM, computable from the EK hash, or `spire/agent/x509pop/<issuer CN>/<subject CN>` for
@@ -349,20 +350,32 @@ pub fn validate_node_key(key: &str) -> Result<(), SpireError> {
     }
 }
 
-/// Refuse a user that is not `sb-` plus 24 lowercase hex (ADR-0101), or 12 (ADR-0004, the
-/// legacy width accepted for one release), as admission would.
+/// Refuse a user that is not the proxy's `sp-` plus 24 lowercase hex (ADR-0110), or the
+/// sandbox user's `sb-` plus 24 (ADR-0101) or 12 (ADR-0004, the legacy width accepted for one
+/// release), as admission would.
 pub fn validate_unix_user(user: &str) -> Result<(), SpireError> {
-    let ok = user.strip_prefix("sb-").is_some_and(|h| {
-        (h.len() == mediatore_proto::USERNAME_HASH_LEN
-            || h.len() == mediatore_proto::LEGACY_USERNAME_HASH_LEN)
+    let lower_hex = |h: &str, widths: &[usize]| {
+        widths.contains(&h.len())
             && h.bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    });
+    };
+    let ok = user
+        .strip_prefix(mediatore_proto::PROXY_USERNAME_PREFIX)
+        .is_some_and(|h| lower_hex(h, &[mediatore_proto::USERNAME_HASH_LEN]))
+        || user.strip_prefix("sb-").is_some_and(|h| {
+            lower_hex(
+                h,
+                &[
+                    mediatore_proto::USERNAME_HASH_LEN,
+                    mediatore_proto::LEGACY_USERNAME_HASH_LEN,
+                ],
+            )
+        });
     if ok {
         Ok(())
     } else {
         Err(SpireError::Invalid(
-            "unix user must be sb- followed by 24 (or, for one release, 12) lowercase hex characters".into(),
+            "unix user must be sp- followed by 24 lowercase hex characters, or sb- followed by 24 (or, for one release, 12)".into(),
         ))
     }
 }
@@ -461,6 +474,8 @@ pub struct MemoryEntries {
     /// `None` (the `Default`): node entries are parented under [`MEMORY_TRUST_DOMAIN`] and a
     /// claim entry's agent may be of any one trust domain.
     trust_domain: Option<String>,
+    /// The unix user each declared claim entry selects, by entry name.
+    users: Mutex<BTreeMap<String, String>>,
 }
 
 /// The trust domain a [`MemoryEntries`] built without one parents its node entries under:
@@ -522,6 +537,15 @@ impl MemoryEntries {
             .and_then(|e| e.parent_id.clone())
     }
 
+    /// The unix user a declared claim entry selects (`unix:user:<this>`).
+    ///
+    /// # Panics
+    /// If the lock is poisoned (a test already failed).
+    #[must_use]
+    pub fn unix_user_of(&self, name: &str) -> Option<String> {
+        self.users.lock().unwrap().get(name).cloned()
+    }
+
     fn naming(&self) -> Naming {
         Naming {
             trust_domain: self
@@ -570,6 +594,10 @@ impl EntryManager for MemoryEntries {
                 parent_id: Some(node.agent_id.clone()),
             },
         );
+        self.users
+            .lock()
+            .unwrap()
+            .insert(name.clone(), unix_user.to_owned());
         tracing::info!(name, %claim_uid, unix_user, parent = %node.agent_id, "memory: claim entry declared");
         Ok(name)
     }
@@ -580,6 +608,7 @@ impl EntryManager for MemoryEntries {
             return Err(SpireError::Api(why));
         }
         let removed = self.entries.lock().unwrap().remove(name).is_some();
+        self.users.lock().unwrap().remove(name);
         tracing::info!(name, removed, "memory: entry retracted");
         Ok(())
     }
@@ -816,6 +845,13 @@ mod tests {
         assert!(validate_unix_user("sb-0123456789abcdef").is_err());
         assert!(validate_unix_user("sb-0123456789abcdef012345678").is_err());
         assert!(validate_unix_user("sb-0123456789ABCDEF01234567").is_err());
+        // ADR-0110: the proxy's user at 24 hex alone.
+        assert!(validate_unix_user("sp-0123456789abcdef01234567").is_ok());
+        assert!(validate_unix_user("sp-0123456789ab").is_err());
+        assert!(validate_unix_user("sp-0123456789abcdef012345678").is_err());
+        assert!(validate_unix_user("sp-0123456789ABCDEF01234567").is_err());
+        assert!(validate_unix_user("sx-0123456789abcdef01234567").is_err());
+        assert!(validate_unix_user("sp-").is_err());
     }
 
     fn naming() -> Naming {

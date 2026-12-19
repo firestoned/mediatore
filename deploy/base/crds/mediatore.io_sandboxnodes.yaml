@@ -66,6 +66,11 @@ spec:
                 description: Informational.
                 nullable: true
                 type: string
+              proxyUser:
+                description: |-
+                  Whether the node's guest runs the egress proxy as a user of its own (ADR-0110):
+                  absent for a guest that declared nothing, whose claim entries select the sandbox user.
+                type: boolean
               registeredAt:
                 description: First registration time.
                 format: date-time

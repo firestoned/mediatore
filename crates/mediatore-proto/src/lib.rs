@@ -55,6 +55,60 @@ pub fn username_hash_len(declared: Option<u8>) -> Option<usize> {
     }
 }
 
+/// The prefix of the egress proxy's per-claim user (ADR-0110 decision 1), beside the sandbox
+/// user's `sb-`: `sp-` and the same [`USERNAME_HASH_LEN`] hex characters.
+pub const PROXY_USERNAME_PREFIX: &str = "sp-";
+
+/// What a node's guest declared at its first registration of the users it creates (ADR-0101
+/// decision 3, ADR-0110 decision 3), as the node record keeps it: the one input the claim
+/// entry's selector and `GET /v1/me`'s names are computed from, so the two cannot disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UserScheme {
+    /// [`NodeRegistration::username_hash_len`] as stored.
+    pub username_hash_len: Option<u8>,
+    /// [`NodeRegistration::proxy_user`] as stored.
+    pub proxy_user: bool,
+}
+
+/// The users of one claim on its node (ADR-0110): the workload's, and the egress proxy's when
+/// the node's guest runs the proxy as a user of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimUsers {
+    /// The sandbox user, `sb-<hex>`: the jail runs as it.
+    pub sandbox: String,
+    /// The proxy's user, `sp-<24 hex>`; `None` on a node whose guest runs the proxy as the
+    /// sandbox user (it predates ADR-0110).
+    pub proxy: Option<String>,
+}
+
+impl ClaimUsers {
+    /// The user the claim entry selects (ADR-0110 decision 2): the proxy's when there is one,
+    /// the sandbox user's otherwise.
+    #[must_use]
+    pub fn selected(&self) -> &str {
+        self.proxy.as_deref().unwrap_or(&self.sandbox)
+    }
+}
+
+impl UserScheme {
+    /// The claim's users for `subject` on a node with this scheme: the sandbox user at the
+    /// declared width ([`username_hash_len`]), and the proxy user when the guest declared it.
+    /// `None` for a scheme this release does not take: a width it refuses, or a proxy user
+    /// declared beside any width but [`USERNAME_HASH_LEN`] (only a guest of this release
+    /// declares the proxy user, and it declares the wide name). Refused, never guessed.
+    #[must_use]
+    pub fn claim_users(&self, subject: &Subject) -> Option<ClaimUsers> {
+        let len = username_hash_len(self.username_hash_len)?;
+        if self.proxy_user && len != USERNAME_HASH_LEN {
+            return None;
+        }
+        Some(ClaimUsers {
+            sandbox: subject.username_of(len),
+            proxy: self.proxy_user.then(|| subject.proxy_username()),
+        })
+    }
+}
+
 /// Which hypervisor a node runs on. Recorded for audit; identity does not depend on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -131,6 +185,13 @@ pub struct NodeRegistration {
     /// that name on the node's claim entries. Any other value is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username_hash_len: Option<u8>,
+    /// Whether this guest runs the egress proxy as a user of its own, `sp-<24 hex>`
+    /// (ADR-0110 decision 3): `true` from a guest of this release, beside
+    /// `username_hash_len: 24`. Absent (and left off the wire when `false`) from an older
+    /// guest, whose claim entries then select the sandbox user. `true` beside any other width
+    /// is refused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub proxy_user: bool,
 }
 
 impl NodeRegistration {
@@ -144,6 +205,7 @@ impl NodeRegistration {
             hostname,
             provider: None,
             username_hash_len: None,
+            proxy_user: false,
         }
     }
 
@@ -160,6 +222,7 @@ impl NodeRegistration {
             hostname,
             provider: None,
             username_hash_len: None,
+            proxy_user: false,
         }
     }
 
@@ -226,6 +289,15 @@ impl Subject {
     pub fn sandbox_username_of_width(&self, hash_len: usize) -> Option<String> {
         (hash_len == USERNAME_HASH_LEN || hash_len == LEGACY_USERNAME_HASH_LEN)
             .then(|| self.username_of(hash_len))
+    }
+
+    /// The egress proxy's user for this subject (ADR-0110 decision 1):
+    /// [`PROXY_USERNAME_PREFIX`] and the same first [`USERNAME_HASH_LEN`] hex characters the
+    /// sandbox user carries. Never the sandbox user's name, whose prefix is `sb-`.
+    #[must_use]
+    pub fn proxy_username(&self) -> String {
+        let sandbox = self.username_of(USERNAME_HASH_LEN);
+        format!("{PROXY_USERNAME_PREFIX}{}", &sandbox[3..])
     }
 
     fn username_of(&self, hash_len: usize) -> String {
@@ -1587,6 +1659,13 @@ pub struct Me {
     /// broker, which selects the [`LEGACY_USERNAME_HASH_LEN`] name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_user: Option<String>,
+    /// The egress proxy's user, when the claim entry selects it (ADR-0110 decision 3): the
+    /// subject's `sp-<24 hex>` on a node whose guest declared `proxy_user`. The guest runs the
+    /// proxy as exactly this user, once [`Me::proxy_username`] has checked it. Absent when the
+    /// entry selects the sandbox user (an older broker, or a node that declared nothing): the
+    /// proxy then runs as the sandbox user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_user: Option<String>,
 }
 
 impl Me {
@@ -1610,6 +1689,34 @@ impl Me {
                     "the broker named the sandbox user {named:?}, which is not the subject's at {USERNAME_HASH_LEN} or {LEGACY_USERNAME_HASH_LEN} hex characters (ADR-0101)"
                 )
             })
+    }
+
+    /// The user the guest runs the egress proxy as, when it is not the sandbox user
+    /// (ADR-0110 decision 3): [`Self::proxy_user`] when it is the subject's `sp-<24 hex>` and
+    /// the sandbox user is the wide one; `None` when the broker named no proxy user, so the
+    /// claim entry selects the sandbox user and the proxy runs as it.
+    ///
+    /// # Errors
+    /// A proxy user that is not the subject's, or one named beside a sandbox user that is not
+    /// the wide name (no guest that declares the proxy user creates the legacy one), or a
+    /// sandbox user [`Self::sandbox_username`] refuses: the claim is refused rather than run
+    /// with a proxy no entry of the subject selects.
+    pub fn proxy_username(&self) -> Result<Option<String>, String> {
+        let Some(named) = &self.proxy_user else {
+            return Ok(None);
+        };
+        let sandbox = self.sandbox_username()?;
+        if sandbox != self.subject.sandbox_username() {
+            return Err(format!(
+                "the broker named a proxy user beside the legacy sandbox user {sandbox:?}: a guest that runs the proxy as its own user creates the {USERNAME_HASH_LEN}-hex name (ADR-0110)"
+            ));
+        }
+        if *named != self.subject.proxy_username() {
+            return Err(format!(
+                "the broker named the proxy user {named:?}, which is not the subject's {PROXY_USERNAME_PREFIX}<{USERNAME_HASH_LEN} hex> (ADR-0110)"
+            ));
+        }
+        Ok(Some(named.clone()))
     }
 }
 
@@ -1725,6 +1832,8 @@ pub mod error_code {
     pub const INVALID_ATTESTATION: &str = "invalid_attestation";
     /// `POST /v1/nodes`: `username_hash_len` is not a width this release takes (ADR-0101).
     pub const INVALID_USERNAME_HASH_LEN: &str = "invalid_username_hash_len";
+    /// `POST /v1/nodes`: `proxy_user: true` beside a width other than 24 (ADR-0110 decision 3).
+    pub const INVALID_PROXY_USER: &str = "invalid_proxy_user";
     /// `POST /v1/nodes` for a node key already registered under another agent ID than this
     /// registration derives (`409`, ADR-0049 decision 8): the key was first presented under
     /// another attestor. Nothing is changed; an operator deletes the node's record.
@@ -2706,6 +2815,7 @@ mod tests {
             gateways: vec![],
             traps: None,
             sandbox_user,
+            proxy_user: None,
         }
     }
 
@@ -2749,6 +2859,142 @@ mod tests {
                 "candidate {i} accepted"
             );
         }
+    }
+
+    #[test]
+    fn the_proxy_user_is_sp_and_the_sandbox_user_s_96_bits() {
+        let s = octocat();
+        let proxy = s.proxy_username();
+        assert_eq!(proxy.len(), 27, "sp- and 24 hex characters (ADR-0110)");
+        assert!(proxy.len() <= 32, "Linux's username limit");
+        assert_eq!(&proxy[..3], PROXY_USERNAME_PREFIX);
+        assert_eq!(proxy[3..], s.sandbox_username()[3..]);
+        assert_ne!(proxy, s.sandbox_username());
+        let other = Subject {
+            id: "hexley".into(),
+            ..octocat()
+        };
+        assert_ne!(proxy, other.proxy_username());
+    }
+
+    #[test]
+    fn the_entry_selects_the_proxy_user_only_of_a_node_that_declared_it_at_24() {
+        let s = octocat();
+        let wide = UserScheme {
+            username_hash_len: Some(USERNAME_HASH_LEN_DECLARED),
+            proxy_user: false,
+        };
+        let users = wide.claim_users(&s).unwrap();
+        assert_eq!(users.sandbox, s.sandbox_username());
+        assert_eq!(users.proxy, None);
+        assert_eq!(users.selected(), s.sandbox_username());
+        let split = UserScheme {
+            proxy_user: true,
+            ..wide
+        };
+        let users = split.claim_users(&s).unwrap();
+        assert_eq!(users.sandbox, s.sandbox_username());
+        assert_eq!(users.proxy.as_deref(), Some(s.proxy_username().as_str()));
+        assert_eq!(users.selected(), s.proxy_username());
+        // An older guest: the legacy sandbox user, no proxy user.
+        let older = UserScheme::default().claim_users(&s).unwrap();
+        assert_eq!(older.selected().len(), 15);
+        // A proxy user declared beside the legacy width, or any width refused: nothing.
+        for scheme in [
+            UserScheme {
+                username_hash_len: None,
+                proxy_user: true,
+            },
+            UserScheme {
+                username_hash_len: Some(12),
+                proxy_user: true,
+            },
+            UserScheme {
+                username_hash_len: Some(16),
+                proxy_user: false,
+            },
+        ] {
+            assert_eq!(scheme.claim_users(&s), None, "{scheme:?}");
+        }
+    }
+
+    #[test]
+    fn a_registration_declares_the_proxy_user_and_an_older_one_reads_as_false() {
+        let older =
+            r#"{"ek_hash":"ab","dmi_uuid":"1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a","hostname":"h"}"#;
+        let reg: NodeRegistration = serde_json::from_str(older).unwrap();
+        assert!(!reg.proxy_user);
+        let json = serde_json::to_value(&reg).unwrap();
+        assert!(json.get("proxy_user").is_none(), "left off the wire");
+        let current = NodeRegistration {
+            proxy_user: true,
+            ..reg
+        };
+        assert_eq!(serde_json::to_value(&current).unwrap()["proxy_user"], true);
+    }
+
+    fn me_with_proxy(sandbox_user: Option<String>, proxy_user: Option<String>) -> Me {
+        Me {
+            proxy_user,
+            ..me_naming(sandbox_user)
+        }
+    }
+
+    #[test]
+    fn the_guest_runs_the_proxy_as_the_user_the_broker_named_when_it_is_the_subject_s() {
+        let s = octocat();
+        let me = me_with_proxy(Some(s.sandbox_username()), Some(s.proxy_username()));
+        assert_eq!(me.proxy_username().unwrap(), Some(s.proxy_username()));
+        // No proxy user named: the entry selects the sandbox user and the proxy runs as it.
+        let me = me_with_proxy(Some(s.sandbox_username()), None);
+        assert_eq!(me.proxy_username().unwrap(), None);
+    }
+
+    #[test]
+    fn a_proxy_user_that_is_not_the_subject_s_or_beside_a_legacy_name_is_refused() {
+        let s = octocat();
+        let other = Subject {
+            id: "hexley".into(),
+            ..octocat()
+        };
+        let legacy = s
+            .sandbox_username_of_width(LEGACY_USERNAME_HASH_LEN)
+            .unwrap();
+        let refused = [
+            (Some(s.sandbox_username()), other.proxy_username()),
+            (Some(s.sandbox_username()), s.sandbox_username()),
+            (Some(s.sandbox_username()), "root".to_owned()),
+            (
+                Some(s.sandbox_username()),
+                s.proxy_username().to_uppercase(),
+            ),
+            (Some(s.sandbox_username()), format!("sp-{}", &legacy[3..])),
+            (Some(legacy.clone()), s.proxy_username()),
+            (None, s.proxy_username()),
+            (Some(other.sandbox_username()), s.proxy_username()),
+        ];
+        for (i, (sandbox, proxy)) in refused.into_iter().enumerate() {
+            assert!(
+                me_with_proxy(sandbox, Some(proxy))
+                    .proxy_username()
+                    .is_err(),
+                "candidate {i} accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn me_carries_the_proxy_user_and_an_older_answer_reads_as_none() {
+        let s = octocat();
+        let me = me_with_proxy(Some(s.sandbox_username()), Some(s.proxy_username()));
+        let json = serde_json::to_value(&me).unwrap();
+        assert_eq!(json["proxy_user"], s.proxy_username());
+        let mut older = json;
+        older.as_object_mut().unwrap().remove("proxy_user");
+        let back: Me = serde_json::from_value(older).unwrap();
+        assert_eq!(back.proxy_user, None);
+        let none = serde_json::to_value(me_naming(None)).unwrap();
+        assert!(none.get("proxy_user").is_none(), "left off the wire");
     }
 
     #[test]

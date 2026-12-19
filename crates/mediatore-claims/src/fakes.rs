@@ -405,5 +405,6 @@ pub(crate) fn node(ek_hash: &str, banned: bool) -> NodeRecord {
         banned,
         registered_at: Timestamp::now(),
         username_hash_len: None,
+        proxy_user: false,
     }
 }

@@ -1804,7 +1804,7 @@ async fn dev_claim(
             .bind(
                 uid,
                 &NodeIdentity::stored(&node.ek_hash, &node.node_id),
-                node.username_hash_len,
+                node.user_scheme(),
             )
             .await
             .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -3017,6 +3017,19 @@ async fn register_node(
             ),
         ));
     }
+    // The proxy's own user (ADR-0110 decision 3): only a guest that creates the wide sandbox
+    // name declares it, and the entry would select an `sp-` name no such guest pairs with the
+    // legacy one.
+    if reg.proxy_user && reg.username_hash_len != Some(mediatore_proto::USERNAME_HASH_LEN_DECLARED)
+    {
+        return Err(ApiError::bad_request(
+            error_code::INVALID_PROXY_USER,
+            format!(
+                "proxy_user may be declared only beside username_hash_len {}",
+                mediatore_proto::USERNAME_HASH_LEN
+            ),
+        ));
+    }
     // A key already registered under another agent ID (first presented under the other
     // attestor): answering 200 with the ID derived here would tell the guest something the
     // record does not say, and its claims would be parented to the stored one. Refused, and
@@ -3048,25 +3061,33 @@ async fn register_node(
             banned: false,
             registered_at: Timestamp::now(),
             username_hash_len: reg.username_hash_len,
+            proxy_user: reg.proxy_user,
         })
         .await
         .map_err(|e| match e {
             StoreError::Conflict(d) => ApiError::new(StatusCode::CONFLICT, "duplicate_ek", Some(d)),
             other => ApiError::internal(other.to_string()),
         })?;
-    // The first record stands (a reboot changes nothing), its width included: what the
-    // node's entries select and GET /v1/me names is the stored width, not this request's.
-    let username_hash_len = st
+    // The first record stands (a reboot changes nothing), its width and proxy user included:
+    // what the node's entries select and GET /v1/me names is the stored scheme, not this
+    // request's.
+    let scheme = st
         .store
         .get_node(&node.key)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
-        .username_hash_len;
-    tracing::info!(node_key = %node.key, agent_id = %node.agent_id, dmi = %reg.dmi_uuid, ?username_hash_len, "node registered");
-    if username_hash_len.is_none() {
+        .user_scheme();
+    tracing::info!(node_key = %node.key, agent_id = %node.agent_id, dmi = %reg.dmi_uuid, username_hash_len = ?scheme.username_hash_len, proxy_user = scheme.proxy_user, "node registered");
+    if scheme.username_hash_len.is_none() {
         tracing::warn!(
             node_key = %node.key,
             "node registered by a guest that declares no sandbox username width: its claims select the 48-bit name until the pool member is replaced with a current image; the next release refuses it (ADR-0101)"
+        );
+    }
+    if !scheme.proxy_user {
+        tracing::warn!(
+            node_key = %node.key,
+            "node registered by a guest that declares no proxy user: its claim entries select the sandbox user, whose uid the jailed workload shares, until the pool member is replaced with a current image; the next release refuses it (ADR-0110)"
         );
     }
 
@@ -3078,9 +3099,7 @@ async fn register_node(
             .iter()
             .filter(|c| c.entry_id.is_none() && c.revoked_at.is_none())
             .min_by_key(|c| c.created_at)
-        && let Err(e) = reconciler(&st)
-            .bind(pending.uid, &node, username_hash_len)
-            .await
+        && let Err(e) = reconciler(&st).bind(pending.uid, &node, scheme).await
     {
         tracing::warn!(uid = %pending.uid, error = %e, "dev bind on registration failed");
     }
@@ -3601,13 +3620,15 @@ async fn me_answer(
     let expires_at = rec
         .expires_at
         .ok_or_else(|| ApiError::internal("bound claim has no deadline".to_owned()))?;
-    // The user the claim entry selects, from the same record the bind read (ADR-0101
-    // decision 3). A width no registration could have stored is refused, never guessed.
-    let sandbox_user = mediatore_proto::username_hash_len(node.username_hash_len)
-        .and_then(|len| rec.subject.sandbox_username_of_width(len))
+    // The users the claim entry selects from, from the same record the bind read (ADR-0101
+    // decision 3, ADR-0110 decision 3). A scheme no registration could have stored is
+    // refused, never guessed.
+    let users = node
+        .user_scheme()
+        .claim_users(&rec.subject)
         .ok_or_else(|| {
             ApiError::internal(format!(
-                "node {} holds a sandbox username width this release does not take (ADR-0101)",
+                "node {} holds users this release does not take (ADR-0101, ADR-0110)",
                 node.ek_hash
             ))
         })?;
@@ -3641,7 +3662,8 @@ async fn me_answer(
         routes,
         registry_credential,
         gateways: st.gateways.clone(),
-        sandbox_user: Some(sandbox_user),
+        sandbox_user: Some(users.sandbox),
+        proxy_user: users.proxy,
     })
 }
 
@@ -6257,6 +6279,7 @@ mod tests {
                 banned: false,
                 registered_at: Timestamp::now(),
                 username_hash_len: None,
+                proxy_user: false,
             })
             .await
             .unwrap();
@@ -7022,6 +7045,7 @@ mod tests {
                 banned: false,
                 registered_at: Timestamp::now(),
                 username_hash_len: None,
+                proxy_user: false,
             })
             .await
             .unwrap();
@@ -7194,6 +7218,7 @@ mod tests {
                 banned: false,
                 registered_at: Timestamp::now(),
                 username_hash_len: None,
+                proxy_user: false,
             })
             .await
             .unwrap();
@@ -7513,6 +7538,7 @@ mod tests {
                 banned: false,
                 registered_at: Timestamp::now(),
                 username_hash_len: None,
+                proxy_user: false,
             })
             .await
             .unwrap();
@@ -7578,6 +7604,7 @@ mod tests {
                 banned: false,
                 registered_at: Timestamp::now(),
                 username_hash_len: None,
+                proxy_user: false,
             })
             .await
             .unwrap();
@@ -9072,6 +9099,7 @@ mod tests {
                 banned: false,
                 registered_at: Timestamp::now(),
                 username_hash_len: None,
+                proxy_user: false,
             })
             .await
             .unwrap();
@@ -10439,6 +10467,7 @@ mod tests {
                 banned: false,
                 registered_at: Timestamp::now(),
                 username_hash_len: None,
+                proxy_user: false,
             })
             .await
             .unwrap();
@@ -10460,6 +10489,7 @@ mod tests {
                 banned: false,
                 registered_at: Timestamp::now(),
                 username_hash_len: None,
+                proxy_user: false,
             })
             .await
             .unwrap();
@@ -10826,6 +10856,7 @@ mod tests {
                 banned: false,
                 registered_at: Timestamp::now(),
                 username_hash_len: None,
+                proxy_user: false,
             })
             .await
             .unwrap();
@@ -11423,6 +11454,7 @@ mod tests {
                     banned: false,
                     registered_at: Timestamp::now(),
                     username_hash_len: None,
+                    proxy_user: false,
                 })
                 .await
                 .unwrap();
@@ -11557,6 +11589,7 @@ mod tests {
                     banned: false,
                     registered_at: Timestamp::now(),
                     username_hash_len: None,
+                    proxy_user: false,
                 })
                 .await
                 .unwrap();
@@ -11956,6 +11989,7 @@ mod tests {
                     banned: false,
                     registered_at: Timestamp::now(),
                     username_hash_len: None,
+                    proxy_user: false,
                 })
                 .await
                 .unwrap();
@@ -12168,6 +12202,7 @@ mod tests {
                 banned: false,
                 registered_at: Timestamp::now(),
                 username_hash_len: None,
+                proxy_user: false,
             })
             .await
             .unwrap();
