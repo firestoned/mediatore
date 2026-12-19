@@ -132,7 +132,10 @@ guest or the broker knew that some platforms have no segment at all.
    refuse every vendor it does not know, because the vendor is not evidence of a segment either way (a QEMU VM
    can run without one), Azure is a vendor the guest does not name and ADR-0068 prepared for, and the kind tiers
    run the guest in pods that read their host's vendor. The gate names what is known to be wrong; each platform's
-   own ADR adds its vendor to this refusal until its segment is checked.
+   own ADR adds its vendor to this refusal until its segment is checked. A guest started with `--dev-skip-setup`
+   (every kind tier's node pod) builds no jail and runs no workload, so nothing is left for a segment to bound: it
+   starts with a warning naming the platform instead of the refusal. Found when a kind tier's job landed on one of
+   GitHub's hosted runners on EC2 and its node pod refused to start.
 
 ### STRIDE
 
@@ -158,8 +161,9 @@ they are built: NitroTPM's EK and its activation (the classical TPM path of regi
 - No pool member registers on EC2. A deployment that has pointed banlieue's EC2 provider at a mediatore pool sees
   its members' guests exit at start with the ADR named, and the pool never fills: a refusal, not a silent
   degrade.
-- The kind tiers and `make jail-live-test` on an EC2 build host would see the refusal (they read the host's DMI);
-  the host table's tests pin the vendor file (`SYS_VENDOR_FILE`) so they render the same table anywhere.
+- The kind tiers' node pods read their host's DMI, and GitHub's hosted runners include EC2 hosts; they run with
+  `--dev-skip-setup`, so they start there with a warning (decision 5). The host table's tests pin the vendor file
+  (`SYS_VENDOR_FILE`) so they render the same table anywhere.
 - The host table's hash on an EC2 member differs from the pinned one (two added lines and a comment), as Azure's
   does; both renders are pinned.
 - Azure has the same shape as EC2 (a subnet, a network security group, a platform resolver at `168.63.129.16`),
