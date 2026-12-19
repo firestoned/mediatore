@@ -147,9 +147,9 @@ n=$(grep -cF "mtls handshake refused" <<<"$LOGS" || true)
 [ "$n" -ge 2 ] || fail "expected at least two refused handshakes in the broker log, saw $n"
 
 say "key exchange (roadmap 19, K-4): the SPIRE server takes X25519MLKEM768 and refuses classical; the API server accepts the hybrid"
-# Neither leg can be read from a log. The SPIRE agent and server are Go (1.15.5, Go 1.26.10)
+# Neither leg can be read from a log. The SPIRE agent and server are Go (1.16.1, Go 1.27.4)
 # and log no group. The agent runs with `experimental { require_pq_kem = true }`
-# (dev/kind/spire/values.yaml), which 1.15.5 applies to every client the agent dials: only
+# (dev/kind/spire/values.yaml), which 1.16.1 applies to every client the agent dials: only
 # ML-KEM groups (X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024), TLS 1.3, so an
 # agent that attested at all negotiated one of them, and the hybrid probe below shows the
 # server takes X25519MLKEM768. The server carries the same setting, and since 1.15.4
