@@ -1927,9 +1927,12 @@ while True:
         let port = decoy_ports(&loaded)[0];
         let mut seen = 0;
         let mut figures = Vec::new();
+        // `ls` runs with the decoy's socket closed (`3>&-`): it would otherwise inherit it, and
+        // an attributor that looks while `ls` runs sees two executables holding the socket and
+        // rightly answers `ambiguous` (seen in CI on 2026-12-17 and 2026-12-19).
         let take = |bin: &str| {
             format!(
-                "{bin} -c 'exec 3<>/dev/tcp/127.0.0.1/{port}; /usr/bin/ls -ld /proc/$$; read -r -t 1 -u 3 x; echo took'"
+                "{bin} -c 'exec 3<>/dev/tcp/127.0.0.1/{port}; /usr/bin/ls -ld /proc/$$ 3>&-; read -r -t 1 -u 3 x; echo took'"
             )
         };
         let cases: Vec<(&str, String, &str, ProcessOrigin, PathBuf)> = vec![
