@@ -5,7 +5,8 @@
 
 **Status:** Proposed · **Date:** 2026-12-18 · **Amends:** [ADR-0003](0003-token-backends.md) (a sixth backend), [ADR-0041](0041-a-requesters-own-username-and-password-or-token-from-the-os-credential-store.md) (no longer the path for a GitHub audience) · **Depends on:** [ADR-0015](0015-transit-sealer.md), [ADR-0040](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md), [ADR-0055](0055-audiences-from-signed-sandboxaudience-bundles.md), [ADR-0097](0097-a-subject-is-keyed-on-an-id-one-upstream-account-system-keeps-unique.md), [ADR-0099](0099-cutting-a-running-claim-without-waiting-for-its-deadline.md), [ADR-0100](0100-bounds-on-what-one-caller-can-make-the-broker-do.md)
 
-Roadmap 04 (the backends), roadmap 10 (the gateway) and roadmap 19 (post-quantum).
+Roadmap 21 (this decision's plan), roadmap 04 (the backends), roadmap 10 (the gateway) and
+roadmap 19 (post-quantum).
 
 ## Context
 
