@@ -30,9 +30,16 @@
 # explicit rule ahead of any accept, and admits the platform's WireServer (168.63.129.16) to
 # root alone at TCP 80 and 32526 (the provisioning ready report and the host plugin), and to
 # systemd-networkd's own user for the DHCP renewal (UDP 68 to 67). No sandbox uid and no other
-# daemon reaches either address; anywhere else the table is unchanged. On every platform a
+# daemon reaches either address; anywhere else (but EC2, below) the table is unchanged. On every platform a
 # link-local address or WireServer in the pool's files is refused: the every-uid set never
 # names them. CHASSIS_ASSET_TAG_FILE overrides the sysfs path for tests.
+#
+# On EC2 (ADR-0111 decision 2), read from the DMI system vendor (`Amazon EC2`, the word banlieue's EC2 guest
+# layer keys on), the output chain drops the instance metadata service at both its addresses, 169.254.169.254 and
+# fd00:ec2::254, for every uid, by explicit rules in the place Azure's IMDS drop takes; nothing is admitted to
+# anyone. The policy already dropped both; the rules make it a named, counted refusal a test pins. The guest
+# itself refuses to register on EC2 until the platform's segment exists (ADR-0111 decision 5).
+# SYS_VENDOR_FILE overrides the sysfs path for tests.
 #
 # Loopback is admitted by the out device and, for a connection the sandbox uid's per-claim table redirected to
 # the trap listener (ADR-0069 decision 13, amended 2026-12-04), by its destination: the output hook's out device
@@ -70,6 +77,14 @@ IMDS='169.254.169.254'
 tag_file=${CHASSIS_ASSET_TAG_FILE:-/sys/class/dmi/id/chassis_asset_tag}
 azure=0
 if [ -r "$tag_file" ] && [ "$(tr -d '[:space:]' < "$tag_file")" = "$AZURE_ASSET_TAG" ]; then azure=1; fi
+
+# EC2's metadata service at its IPv6 address, and the vendor that says the VM is on EC2 (ADR-0111).
+IMDS6='fd00:ec2::254'
+vendor_file=${SYS_VENDOR_FILE:-/sys/class/dmi/id/sys_vendor}
+aws=0
+if [ -r "$vendor_file" ]; then
+  case $(tr '[:upper:]' '[:lower:]' < "$vendor_file" | sed 's/^[[:space:]]*//') in 'amazon ec2'*) aws=1 ;; esac
+fi
 
 # An IPv4 address and a port, as `nft` elements want them.
 is_addr_port() {
@@ -158,8 +173,18 @@ if [ "$azure" = 1 ]; then
     ip daddr $WIRESERVER udp sport 68 udp dport 67 meta skuid \"systemd-network\" accept"
 fi
 
+# ADR-0111: the lines only an EC2 render carries; empty anywhere else.
+aws_comment='' aws_imds=''
+if [ "$aws" = 1 ]; then
+  aws_comment="
+# on EC2 (ADR-0111): IMDS dropped for every uid, at its IPv4 and IPv6 addresses"
+  aws_imds="
+    ip daddr $IMDS log prefix \"mediatore-host imds: \" counter drop
+    ip6 daddr $IMDS6 log prefix \"mediatore-host imds: \" counter drop"
+fi
+
 table=$(cat <<NFT
-# mediatore host table (ADR-0029, ADR-0063): every uid reaches the gateways' two planes and nothing else; nothing comes in$az_comment
+# mediatore host table (ADR-0029, ADR-0063): every uid reaches the gateways' two planes and nothing else; nothing comes in$az_comment$aws_comment
 table inet mediatore_host
 delete table inet mediatore_host
 table inet mediatore_host {
@@ -182,7 +207,7 @@ table inet mediatore_host {
   }
   chain output {
     type filter hook output priority filter; policy drop;
-    oif "lo" accept$az_imds
+    oif "lo" accept$az_imds$aws_imds
     ip daddr 127.0.0.1 ct status dnat accept
     ct state established,related accept
     ip daddr . tcp dport @allow4 accept$az_wireserver
@@ -196,5 +221,5 @@ if [ "$render" = 1 ]; then
   printf '%s\n' "$table"
 else
   printf '%s\n' "$table" | nft -f -
-  echo "host-table: loaded inet mediatore_host with $(printf '%s' "$elements" | tr ',' '\n' | wc -l | tr -d ' ') destinations$([ "$azure" = 1 ] && echo '; on Azure: IMDS dropped, WireServer for root and the DHCP renewal (ADR-0068)')"
+  echo "host-table: loaded inet mediatore_host with $(printf '%s' "$elements" | tr ',' '\n' | wc -l | tr -d ' ') destinations$([ "$azure" = 1 ] && echo '; on Azure: IMDS dropped, WireServer for root and the DHCP renewal (ADR-0068)')$([ "$aws" = 1 ] && echo '; on EC2: IMDS dropped at both addresses (ADR-0111)')"
 fi

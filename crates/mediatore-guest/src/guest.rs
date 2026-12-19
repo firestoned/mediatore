@@ -328,6 +328,19 @@ fn refuse_bypasses(args: &GuestArgs, with_gateways: bool) -> anyhow::Result<()> 
     Ok(())
 }
 
+/// Refuse to start on a platform with no network segment outside the VM (ADR-0111 decision 5): there nothing
+/// bounds guest root once it flushes the tables (R-13), so the guest never registers and the member is never
+/// handed out. The firmware vendor decides, not `--provider`, which is an audit hint. The vendor is handed back for
+/// the registration's provider hint.
+fn refuse_platform_without_segment(sys_vendor: String) -> anyhow::Result<String> {
+    if let Some(platform) = ready::platform_without_segment(&sys_vendor) {
+        anyhow::bail!(
+            "the firmware names {platform}, a platform with no network segment outside the VM: guest root would be bounded by nothing mediatore can see, so this guest does not register there (ADR-0111)"
+        );
+    }
+    Ok(sys_vendor)
+}
+
 fn tmpfs_size(s: &str) -> Result<String, String> {
     if sandboxfs::size_is_valid(s) {
         Ok(s.to_string())
@@ -644,8 +657,9 @@ fn registration(
 /// Run the guest role: register, wait for a claim, set up the user and the jail, supervise
 /// until the deadline, tear down.
 pub async fn run(args: GuestArgs) -> anyhow::Result<()> {
-    // 0. A pool with gateways reaches a registry only through a claim's proxy (ADR-0063 decision 4): an env file that
-    //    still names another way fails the boot loudly, before anything registers.
+    // 0. Before anything registers: a platform with no segment outside the VM is refused (ADR-0111), and so is, on a
+    //    pool with gateways, an env file that still names a way to a registry around the claim's proxy (ADR-0063).
+    let sys_vendor = refuse_platform_without_segment(ready::sys_vendor())?;
     refuse_bypasses(
         &args,
         !net::bootstrap_gateways(&args.gateways_file)?.is_empty(),
@@ -661,9 +675,9 @@ pub async fn run(args: GuestArgs) -> anyhow::Result<()> {
         attestation,
         dmi_uuid,
         identity::hostname().unwrap_or_else(|_| "unknown".into()),
-        args.provider.map(Into::into).or_else(|| {
-            ready::provider_of(&std::fs::read_to_string(ready::DMI_SYS_VENDOR).unwrap_or_default())
-        }),
+        args.provider
+            .map(Into::into)
+            .or_else(|| ready::provider_of(&sys_vendor)),
     );
     match &reg.attestation {
         Some(Attestation::X509pop {
@@ -1631,6 +1645,33 @@ mod tests {
             );
         }
         assert!(super::refuse_bypasses(&args(&[]), true).is_ok());
+    }
+
+    #[test]
+    fn a_guest_on_a_platform_with_no_segment_outside_the_vm_refuses_to_start() {
+        // ADR-0111 decision 5: on EC2 nothing outside the VM bounds guest root once it flushes the tables, so the
+        // guest never registers there, with or without gateways and whatever `--provider` says.
+        let err = super::refuse_platform_without_segment("Amazon EC2\n".into())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Amazon EC2") && err.contains("ADR-0111"),
+            "{err}"
+        );
+        // The platforms with a segment, a vendor this guest does not know (Azure's, a container's host) and no DMI at
+        // all start as before: the gate names the platforms known to lack one.
+        for vendor in [
+            "VMware, Inc.\n",
+            "QEMU\n",
+            "Cloud Hypervisor\n",
+            "Microsoft Corporation\n",
+            "",
+        ] {
+            assert!(
+                super::refuse_platform_without_segment(vendor.into()).is_ok(),
+                "{vendor:?}"
+            );
+        }
     }
 
     #[test]

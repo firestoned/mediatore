@@ -13,6 +13,8 @@ d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
 # itself be an Azure VM, so every render below names its tag file: absent here, so the pinned table is the
 # non-Azure one wherever the test runs.
 export CHASSIS_ASSET_TAG_FILE="$d/no-asset-tag"
+# The same for EC2 (ADR-0111), read from the DMI system vendor: a CI runner or build host may be an EC2 instance.
+export SYS_VENDOR_FILE="$d/no-sys-vendor"
 printf '# the pool bootstrap list\n198.51.100.1:8443\n198.51.100.2:8443\n\n  198.51.100.3:8443  \n' > "$d/gateways"
 printf '# no registry on the segment (ADR-0063)\n\n' > "$d/registries"
 printf 'MEDIATORE_URL=https://198.51.100.1:3130\nSPIFFE_ENDPOINT_SOCKET=/run/spire/sockets/agent.sock\nRUST_LOG=info\nSPIRE_BUNDLE_HOST=spire.home.example\nSPIRE_BUNDLE_PORT=3131\nSPIRE_BUNDLE_GATEWAY=198.51.100.1\n' > "$d/env"
@@ -252,5 +254,42 @@ printf 'agent {\n  server_address = "169.254.169.254"\n  server_port = "3129"\n}
 CHASSIS_ASSET_TAG_FILE="$d/tag-azure" "$here/host-table" --render "$d/gw-platform" "$d/registries" "$d/env" "$d/agent.conf" >/dev/null 2>&1 \
   && { echo "✗ WireServer in the gateway list was accepted on Azure"; exit 1; } || true
 echo "✓ a link-local address or WireServer in a pool's files is refused, on Azure too"
+
+# ADR-0111 decision 2: on EC2 (the DMI system vendor `Amazon EC2`) the output chain drops the metadata service at
+# both its addresses, for every uid, where Azure's IMDS drop sits; nothing else changes and nothing is admitted.
+for other in 'QEMU' 'Cloud Hypervisor' 'VMware, Inc.' 'Microsoft Corporation' 'Amazon' ''; do
+  printf '%s\n' "$other" > "$d/vendor-other"
+  [ "$(SYS_VENDOR_FILE="$d/vendor-other" "$here/host-table" --render "$d/gateways" "$d/registries" "$d/env" "$d/agent.conf")" = "$got" ] \
+    || { echo "✗ a system vendor of '$other' changed the table"; exit 1; }
+done
+echo "✓ off EC2 (no vendor file, another vendor, an empty one) the table is the pinned one, unchanged"
+want_aws=$(printf '%s\n' "$want" | sed '/^    oif "lo" accept$/a\
+    ip daddr 169.254.169.254 log prefix "mediatore-host imds: " counter drop\
+    ip6 daddr fd00:ec2::254 log prefix "mediatore-host imds: " counter drop
+/^# mediatore host table/a\
+# on EC2 (ADR-0111): IMDS dropped for every uid, at its IPv4 and IPv6 addresses')
+printf 'Amazon EC2\n' > "$d/vendor-ec2"
+aws=$(SYS_VENDOR_FILE="$d/vendor-ec2" "$here/host-table" --render "$d/gateways" "$d/registries" "$d/env" "$d/agent.conf")
+if [ "$aws" != "$want_aws" ]; then
+  echo "host-table: the EC2 table drifted:"; diff <(printf '%s\n' "$want_aws") <(printf '%s\n' "$aws") || true; exit 1
+fi
+echo "✓ on EC2 the table renders as pinned: the pinned table plus the IMDS drop at both addresses"
+printf '  amazon ec2  \n\n' > "$d/vendor-ec2-ws"
+[ "$(SYS_VENDOR_FILE="$d/vendor-ec2-ws" "$here/host-table" --render "$d/gateways" "$d/registries" "$d/env" "$d/agent.conf")" = "$aws" ] \
+  || { echo "✗ the EC2 vendor in another case, with the whitespace sysfs adds, was not recognised"; exit 1; }
+echo "✓ the vendor is read as sysfs writes it (trailing newline, blanks, any case)"
+out=$(printf '%s\n' "$aws" | sed -n '/chain output {/,/^  }/p')
+first_accept=$(printf '%s\n' "$out" | grep -n 'accept$' | grep -v 'oif "lo" accept' | head -1 | cut -d: -f1)
+for a in 169.254.169.254 fd00:ec2::254; do
+  n=$(printf '%s\n' "$out" | grep -nF "$a" | cut -d: -f1)
+  [ -n "$n" ] && [ "$(printf '%s\n' "$n" | wc -l | tr -d ' ')" = 1 ] && [ "$n" -lt "$first_accept" ] \
+    && printf '%s\n' "$out" | grep -F "$a" | grep -q 'counter drop$' \
+    || { echo "✗ IMDS at $a is not dropped explicitly, once, before the first accept"; exit 1; }
+done
+printf '%s\n' "$out" | grep -F 'imds' | grep -q skuid && { echo "✗ an EC2 IMDS drop is keyed on a uid"; exit 1; } || true
+[ "$(printf '%s\n' "$aws" | grep -c 'accept$')" = "$(printf '%s\n' "$got" | grep -c 'accept$')" ] \
+  || { echo "✗ the EC2 render accepts somewhere the pinned table does not"; exit 1; }
+printf '%s\n' "$aws" | grep -q '168.63.129.16' && { echo "✗ the EC2 render names WireServer"; exit 1; } || true
+echo "✓ on EC2 IMDS is dropped for every uid at both addresses before any accept, and nothing new is accepted"
 
 echo "host-table-test: ok"

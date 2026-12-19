@@ -61,6 +61,12 @@ impl Channels {
 /// Where the kernel exposes the firmware's system vendor.
 pub const DMI_SYS_VENDOR: &str = "/sys/class/dmi/id/sys_vendor";
 
+/// The firmware's system vendor, empty when the kernel exposes none.
+#[must_use]
+pub fn sys_vendor() -> String {
+    std::fs::read_to_string(DMI_SYS_VENDOR).unwrap_or_default()
+}
+
 /// Whether the firmware vendor is `VMware`: the one platform `vmware-rpctool` works on.
 #[must_use]
 pub fn is_vmware(sys_vendor: &str) -> bool {
@@ -82,6 +88,20 @@ pub fn provider_of(sys_vendor: &str) -> Option<mediatore_proto::Provider> {
     } else {
         None
     }
+}
+
+/// The platform the firmware vendor names when it is one with no network segment outside the
+/// VM (ADR-0111 decision 5): `Amazon EC2`, the vendor banlieue's EC2 guest layer keys on
+/// (banlieue ADR-0175). There, once guest root flushes the tables, only the security group and
+/// the VPC's routes bound it, and mediatore cannot see either. Any other vendor, a known one or
+/// not, is `None`: this names the platforms known to lack a segment, it does not prove one.
+#[must_use]
+pub fn platform_without_segment(sys_vendor: &str) -> Option<&'static str> {
+    sys_vendor
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("amazon ec2")
+        .then_some("Amazon EC2")
 }
 
 /// How one channel went.
@@ -259,6 +279,27 @@ mod tests {
         );
         assert_eq!(provider_of("Dell Inc.\n"), None);
         assert_eq!(provider_of(""), None);
+    }
+
+    #[test]
+    fn ec2_is_named_as_a_platform_with_no_segment_outside_the_vm_and_no_other_vendor_is() {
+        // ADR-0111 decision 5: the firmware's word, as banlieue's EC2 guest layer reads it (banlieue ADR-0175).
+        for ec2 in ["Amazon EC2\n", "Amazon EC2", "  amazon ec2  \n"] {
+            assert_eq!(platform_without_segment(ec2), Some("Amazon EC2"), "{ec2:?}");
+        }
+        for other in [
+            "VMware, Inc.\n",
+            "QEMU\n",
+            "Cloud Hypervisor\n",
+            "Microsoft Corporation\n",
+            "Dell Inc.\n",
+            "Amazon\n",
+            "",
+        ] {
+            assert_eq!(platform_without_segment(other), None, "{other:?}");
+        }
+        // Not a provider either: the audit hint stays none on EC2, never a guess.
+        assert_eq!(provider_of("Amazon EC2\n"), None);
     }
 
     /// A fresh directory under the workspace's `target/`, never the shared system

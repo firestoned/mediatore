@@ -84,6 +84,9 @@ Two more things the same address and its neighbour make true:
    platform `image/host-table` refuses a pool file (the gateway list, `MEDIATORE_URL`, the agent's
    `server_address`, the bundle gateway) that names a link-local address or WireServer: the every-uid set
    can never carry them.
+   *Amended 2026-12-19 by [the segment gate](0111-a-platform-without-a-segment-outside-the-vm-is-not-a-pool-target.md)
+   decision 2: on EC2, read from the DMI system vendor (`Amazon EC2`), the table renders the same IMDS drop and
+   a second one for `fd00:ec2::254`, in the same place; the guest itself refuses to start there.*
 
 4. **The gateway's output chain keeps both addresses to the one user that needs each, on every platform.**
    Ahead of every per-user row, for every user, root included:
