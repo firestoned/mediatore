@@ -18,6 +18,8 @@ transitions in sequence order. The flows modelled today, from the
 - **Claim a sandbox and act as the user** (`flow-claim-to-token`)
 - **Release and cut-off** (`flow-release-cutoff`)
 - **Node bootstrap: from EK certificate to node SVID** (`flow-node-bootstrap`)
+- **Node bootstrap without a vTPM: a node certificate OpenBao signs, then the node SVID (ADR-0049, ADR-0104)** (`flow-node-bootstrap-x509pop`)
+- **A gateway without a vTPM attests with x509pop and keeps no identity on disk (ADR-0105)** (`flow-gateway-bootstrap-x509pop`)
 - **A policy bundle, verified and compared in shadow** (`flow-policy-shadow`)
 - **A private image pulled with the person&#x27;s own credential, which the VM never sees (ADR-0043)** (`flow-registry-pull-placed`)
 - **A one-shot workload&#x27;s output read back by its owner (ADR-0045)** (`flow-workload-output`)
@@ -81,6 +83,41 @@ flowchart TD
 ```
 
 <sub>Source: flow `flow-node-bootstrap` in `architecture.json`.</sub>
+
+
+## Node bootstrap without a vTPM: a node certificate OpenBao signs, then the node SVID (ADR-0049, ADR-0104)
+
+How a guest of a listed x509pop pool gets its node SVID with no vTPM and no CA on its host: the provider has OpenBao sign a certificate under its own name, and the agent ID is declared before the guest boots.
+
+```mermaid
+flowchart TD
+    t1["1. Once the machine is placed, the watcher computes spiffe://<td>/spire/agent/x509pop/<provider ServiceAccount>/<machine UID> from the Provider's class and name (banlieue's naming) and the machine's attestationSubject, and declares the node entry under it."]
+    t2["2. At boot the guest makes a key and sends a CSR over vsock port 1025 to its host's provider."]
+    t3["3. The provider requests a ten-minute token of audience openbao for its own ServiceAccount."]
+    t4["4. From the host, it logs in to OpenBao with that token and posts the CSR to x509pop/sign/node."]
+    t5["5. OpenBao reviews the token with the API server (ServiceAccount, namespace, audience) before it issues a one-use token."]
+    t6["6. The node role signs a 24-hour leaf whose one URI SAN names the provider from the login, with the machine's UID as CN; the provider checks it and relays it to the guest."]
+    t7["7. The agent proves possession of the key; the server verifies the leaf against the node CA bundle and renders the agent ID from the SAN and the CN."]
+    t8["8. The bundle holds OpenBao's node CA alone, so a leaf no OpenBao role signed is refused."]
+    t1 --> t2 --> t3 --> t4 --> t5 --> t6 --> t7 --> t8
+```
+
+<sub>Source: flow `flow-node-bootstrap-x509pop` in `architecture.json`.</sub>
+
+
+## A gateway without a vTPM attests with x509pop and keeps no identity on disk (ADR-0105)
+
+How an egress gateway gets its SVIDs with no vTPM: the same signing as a pool guest, entries applied by the operator before first boot, and a persistent partition formatted every boot under a key held only in the kernel.
+
+```mermaid
+flowchart TD
+    t1["1. After the initramfs has opened the persistent partition under a per-boot key (or failed closed to tmpfs), the gateway makes a key and sends its CSR over vsock to its host's provider; the agent does not start without that disk step's record."]
+    t2["2. The provider has OpenBao sign it, exactly as for a pool guest (flow-node-bootstrap-x509pop steps 3 to 6)."]
+    t3["3. The gateway's agent attests under x509pop/<provider ServiceAccount>/<VM UID>, the parent of the three entries mediatore gateway-entries printed and the operator applied before the first boot, and serves the listeners' and the authorizer's SVIDs."]
+    t1 --> t2 --> t3
+```
+
+<sub>Source: flow `flow-gateway-bootstrap-x509pop` in `architecture.json`.</sub>
 
 
 ## A policy bundle, verified and compared in shadow

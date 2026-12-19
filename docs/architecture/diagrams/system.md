@@ -63,6 +63,7 @@ flowchart LR
     data-asset-os-credential-store["The requester's saved credential (OS credential store)"]
     data-asset-workload-output["Workload output (the Secret ring)"]
     data-asset-x509pop-node-ca-bundle["x509pop node CA bundle (OpenBao's node CA, ADR-0104)"]
+    data-asset-x509pop-node-ca-key["x509pop node CA key (inside OpenBao, ADR-0104)"]
     data-asset-trap-draw["The claim's tripwire draw (ADR-0069)"]
     data-asset-trap-catalogue["The deployment's trap catalogue and its slice key (ADR-0080)"]
     subgraph sg_system-mediatore [System Mediatore]
@@ -146,6 +147,7 @@ flowchart LR
     service-egress-proxy -->|HTTPS| ecosystem-downstream-api
     actor-sandbox-user --> data-asset-claim-store
     system-mediatore -->|TLS| service-openbao
+    service-openbao --> data-asset-sealing-key
     system-mediatore -->|HTTPS| service-openbao
     actor-sandbox-user --> data-asset-cluster-static-entries
     service-spire-server -->|HTTPS| service-openbao
@@ -177,6 +179,9 @@ flowchart LR
     end
     service-mediatore-watcher -->|HTTPS| system-mediatore-store-namespace
     system-banlieue -->|HTTPS| service-openbao
+    system-banlieue -->|HTTPS| service-kubernetes-api
+    service-openbao -->|HTTPS| service-kubernetes-api
+    service-openbao --> data-asset-x509pop-node-ca-key
     service-egress-gateway -->|TLS| service-spire-server
     service-egress-gateway --> system-banlieue
 ```
@@ -242,6 +247,8 @@ rows of roadmap 19's register of classical exceptions that apply to it
 | `rel-mediatore-otel-collector` | X25519MLKEM768 only (mediatore_tls::client_config): a collector without ML-KEM is refused | SPIRE X.509-SVIDs on both sides, classical from SPIRE (the verifiers accept ML-DSA) (the broker SVID and the collector's) | S-4  |
 | `rel-mediatore-store-namespace` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | the API server's certificate from the cluster CA, classical | K-2 S-9  |
 | `rel-banlieue-openbao-x509pop-sign` | hybrid-first, classical fallback (banlieue's client on aws-lc-rs; OpenBao chooses) | OpenBao's certificate, classical; the node leaf EC P-256 under OpenBao's node CA (S-5) | K-2 S-5  |
+| `rel-banlieue-kube-api-openbao-token` | banlieue's own TLS stack, not observed | the API server's certificate, classical | K-4 S-9  |
+| `rel-openbao-kube-tokenreview` | OpenBao's own TLS stack, not observed | the API server's certificate, classical | K-4 S-9  |
 | `rel-gateway-spire-server-x509pop` | the agent's ML-KEM groups only (experimental require_pq_kem: image/spire/agent.conf, image/spire/agent-x509pop.conf); the server's API listener refuses classical clients from SPIRE 1.15.4 (spiffe/spire#7167; kind pins 1.15.5, production through deploy/spire-pq, kept in step by scripts/spire-pq-check.sh), register row K-4 | SPIRE CA chain; the gateway's x509pop node certificate EC P-256 under OpenBao's node CA (S-5) | K-4 S-4 S-5  |
 
 <sub>Source: nodes and relationships in `architecture.json`.</sub>
