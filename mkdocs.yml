@@ -287,6 +287,7 @@ nav:
       - "ADR-0104: OpenBao signs every x509pop node certificate, and no host holds a CA": adr/0104-openbao-signs-every-x509pop-node-certificate-and-no-host-holds-a-ca.md
       - "ADR-0105: Gateways attest with x509pop and keep no identity on disk": adr/0105-gateways-attest-with-x509pop-and-keep-no-identity-on-disk.md
       - "ADR-0106: The jail's Landlock set comes from the claim's signed confinement": adr/0106-the-jails-landlock-set-comes-from-the-claims-signed-confinement.md
+      - "ADR-0107: A GitHub audience on per-claim App installation tokens, attributed by a hash join": adr/0107-a-github-audience-on-per-claim-app-installation-tokens-attributed-by-a-hash-join.md
   - Security:
       - Threat model: security/threat-model.md
       - NIST AI 800-1 crosswalk: security/nist-ai-800-1.md
