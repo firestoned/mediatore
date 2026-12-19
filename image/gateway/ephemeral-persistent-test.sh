@@ -5,13 +5,19 @@
 # image/gateway/ephemeral-persistent on loop devices (ADR-0105 decision 4): a GPT disk laid
 # out as a Kairos install leaves it (an OEM, a state and a persistent partition, each with
 # its filesystem label), and the script run as three boots. Proven:
-#   - boot 1 marks the COS_PERSISTENT partition and formats a COS_EPHEMERAL filesystem on a
-#     plain dm-crypt mapping past the mark; the layout's VOLUMES names that label;
+#   - boot 1 marks the COS_PERSISTENT partition and formats a new COS_PERSISTENT filesystem on
+#     a plain dm-crypt mapping past the mark; the layout's VOLUMES names that label, which
+#     immucore mounts read-write (it mounts every other VOLUMES source read-only: immucore
+#     v0.12.0, pkg/state/steps_shared.go, seen on a gateway 2026-12-19);
 #   - what boot 1 wrote is not on the raw partition (a known string is searched for), and
 #     boot 2, under its own key, finds the partition by its mark and gets an empty filesystem;
 #   - the OEM and state partitions are never touched (their checksums do not move);
 #   - fail closed: with no candidate, or with two marked partitions, nothing is mounted from
-#     the disk, the layout keeps /usr/local on tmpfs, and the reason is recorded.
+#     the disk, the layout keeps /usr/local on tmpfs, and the reason is recorded;
+#   - every boot runs with nothing on PATH but the tools the script's `# initramfs-tools:`
+#     line names, which gateway-image-check proves the image's initrd carries: the Kairos
+#     initramfs has no `head`, and a script that called it refused at every boot on a real
+#     gateway (2026-12-19) while this test passed on a full host.
 # Needs root (losetup, dm-crypt) and cryptsetup, sfdisk and mkfs.ext4: run it on the build
 # host with `sudo make gateway-ephemeral-test`. The Kairos boot itself (immucore reading
 # the layout) is not exercised here; docs/guides/testing.md says how it was seen.
@@ -23,6 +29,15 @@ for t in cryptsetup sfdisk mkfs.ext4 losetup blkid; do
 done
 
 work=$(mktemp -d)
+# The initramfs' tools, and nothing else: sh is bash there, as here.
+tools=$(sed -n 's/^# initramfs-tools: //p' "$here/ephemeral-persistent")
+[ -n "$tools" ] || { echo "FAIL: ephemeral-persistent names no initramfs-tools" >&2; exit 1; }
+mkdir -p "$work/bin"
+for t in $tools; do
+  if [ "$t" = sh ]; then p=$(command -v bash); else p=$(command -v "$t"); fi
+  [ -n "$p" ] || { echo "FAIL: $t not found on this host" >&2; exit 1; }
+  ln -s "$p" "$work/bin/$t"
+done
 loops=()
 map=ephemeral-test-$$
 cleanup() {
@@ -52,8 +67,8 @@ ENV
 }
 boot() { # <candidates>: one run of the script, as at one boot
   layout
-  EPHEMERAL_LAYOUT="$work/layout.env" EPHEMERAL_STATE_DIR="$work/state" EPHEMERAL_MAP="$map" \
-    EPHEMERAL_CANDIDATES="$1" sh "$here/ephemeral-persistent"
+  env -i PATH="$work/bin" EPHEMERAL_LAYOUT="$work/layout.env" EPHEMERAL_STATE_DIR="$work/state" \
+    EPHEMERAL_MAP="$map" EPHEMERAL_CANDIDATES="$1" "$work/bin/sh" "$here/ephemeral-persistent"
 }
 sums() { sha256sum "${1}p1" "${1}p2" | cut -d' ' -f1 | tr '\n' ' '; }
 
@@ -62,10 +77,10 @@ before=$(sums "$l")
 
 # Boot 1: the install's COS_PERSISTENT is found, marked and replaced.
 boot "${l}p1 ${l}p2 ${l}p3" || fail "boot 1 refused: $(cat "$work/state/ephemeral-persistent" 2>/dev/null)"
-grep -qx 'VOLUMES="LABEL=COS_EPHEMERAL:/usr/local"' "$work/layout.env" || fail "boot 1 left VOLUMES as: $(grep VOLUMES "$work/layout.env")"
+grep -qx 'VOLUMES="LABEL=COS_PERSISTENT:/usr/local"' "$work/layout.env" || fail "boot 1 left VOLUMES as: $(grep VOLUMES "$work/layout.env")"
 grep -q '^PERSISTENT_STATE_PATHS=' "$work/layout.env" || fail "boot 1 dropped the state paths"
 [ "$(cut -d' ' -f1 "$work/state/ephemeral-persistent")" = encrypted ] || fail "boot 1 recorded $(cat "$work/state/ephemeral-persistent")"
-[ "$(blkid -o value -s LABEL "/dev/mapper/$map")" = COS_EPHEMERAL ] || fail "no COS_EPHEMERAL filesystem on the mapping"
+[ "$(blkid -o value -s LABEL "/dev/mapper/$map")" = COS_PERSISTENT ] || fail "no COS_PERSISTENT filesystem on the mapping"
 [ "$(cryptsetup status "$map" | awk '/cipher:/ {print $2}')" = aes-xts-plain64 ] || fail "the mapping's cipher is not aes-xts-plain64"
 [ "$(cryptsetup status "$map" | awk '/keysize:/ {print $2}')" = 512 ] || fail "the mapping's key is not 512 bits (AES-256-XTS)"
 [ -z "$(blkid -p -o value -s LABEL "${l}p3" 2>/dev/null)" ] || fail "the raw partition still carries a filesystem label"
@@ -74,7 +89,7 @@ secret="mediatore-ephemeral-canary-$RANDOM$RANDOM"
 for _ in $(seq 64); do echo "$secret"; done > "$work/mnt/canary"; sync
 umount "$work/mnt"; cryptsetup close "$map"
 grep -qa "$secret" "${l}p3" && fail "boot 1's data is readable on the raw partition"
-echo "boot 1: COS_PERSISTENT marked and replaced by COS_EPHEMERAL on AES-256-XTS under a boot key; nothing it wrote is on the disk in the clear"
+echo "boot 1: COS_PERSISTENT marked and replaced by a new COS_PERSISTENT on AES-256-XTS under a boot key; nothing it wrote is on the disk in the clear"
 
 # Boot 2: found by its mark, a new key, an empty filesystem.
 boot "${l}p1 ${l}p2 ${l}p3" || fail "boot 2 refused: $(cat "$work/state/ephemeral-persistent")"
