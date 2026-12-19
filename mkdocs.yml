@@ -76,6 +76,10 @@ theme:
 extra_css:
   - stylesheets/theme.css
 
+# Zoom and pan on every Mermaid diagram (Material renders them in a closed shadow root).
+extra_javascript:
+  - javascripts/diagram-zoom.js
+
 plugins:
   - search:
       lang: en

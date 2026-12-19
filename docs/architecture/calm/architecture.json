@@ -71,7 +71,7 @@
       "unique-id": "service-openbao",
       "node-type": "service",
       "name": "OpenBao (transit, PKI)",
-      "description": "Encryption as a service for the refresh envelopes (ADR-0015): the transit engine holds the derived sealing key, encrypts and decrypts on request with the binding UID as context, authorises every call by a token it issued to the broker's ServiceAccount (Kubernetes auth, audience openbao) and rotates the key in place. Since ADR-0016 the same engine may hold the RSA key that signs the broker's client assertion for Entra (transit sign, PSS), so the credential that lets mediatore act as itself at Entra never enters the process. Since ADR-0031 its PKI engine is also the SPIRE server's upstream authority: a ten-year root on a dedicated mount signs the server's intermediate CA every ca_ttl (root/sign-intermediate, the one path the server's role may call), so the trust bundle every pool VM and gateway starts from is that root and outlives the server's CA. Reached over TLS the broker and the server verify against a configured CA. In kind: make kind-openbao."
+      "description": "Encryption as a service for the refresh envelopes (ADR-0015): the transit engine holds the derived sealing key, encrypts and decrypts on request with the binding UID as context, authorises every call by a token it issued to the broker's ServiceAccount (Kubernetes auth, audience openbao) and rotates the key in place. Since ADR-0016 the same engine may hold the RSA key that signs the broker's client assertion for Entra (transit sign, PSS), so the credential that lets mediatore act as itself at Entra never enters the process. Since ADR-0031 its PKI engine is also the SPIRE server's upstream authority: a ten-year root on a dedicated mount signs the server's intermediate CA every ca_ttl (root/sign-intermediate, the one path the server's role may call), so the trust bundle every pool VM and gateway starts from is that root and outlives the server's CA. Since ADR-0104 a third mount, x509pop, holds the node CA that signs every x509pop node certificate (EC P-256, path length zero): its node role takes the leaf's one URI SAN from the login's ServiceAccount name, and the x509pop-provider login role admits banlieue's provider ServiceAccounts alone with a token good for one signing. That is the one call into OpenBao that comes from outside the cluster: each host's banlieue provider dials it from the host, so a deployment makes OpenBao reachable from the hosts and from nothing else (an address only the hosts are admitted to), with its certificate naming that address and its CA in each host's system trust store (banlieue's client has no CA setting). Every Kubernetes-auth login, the broker's, the SPIRE server's and each provider's, is reviewed with the API server (rel-openbao-kube-tokenreview). Reached over TLS the broker and the server verify against a configured CA. In kind: make kind-openbao."
     },
     {
       "unique-id": "data-asset-sts-signing-key",
@@ -267,6 +267,15 @@
       "node-type": "data-asset",
       "name": "x509pop node CA bundle (OpenBao's node CA, ADR-0104)",
       "description": "ADR-0104 (amending ADR-0049), the kustomize component deploy/spire-x509pop: ConfigMap spire-x509pop-node-ca, joined into one file by an init container and read when the SPIRE server starts. It holds the CA of the one OpenBao PKI mount that signs every x509pop node certificate on a provider's request, and nothing per host (two CAs during a rotation); no host holds a CA. Controls: (1) every CA in it must be a CA with a path length of zero and an EC P-256 or P-384 key, so no CA in the bundle can make another that issues leaves under any provider's name outside OpenBao's role; the check is the command mediatore x509pop-bundle check <file>... (mediatore-spire check_node_ca_bundle), run by the operator before the ConfigMap is applied and by the kind tier on the server's real ConfigMap and on a loose CA it must refuse; it is enforced on no server (threat model R-73); (2) the server's agent_path_template is /x509pop/{{ index .URISanSelectors \"provider\" }}/{{ .Subject.CommonName }}, giving spiffe://<td>/spire/agent/x509pop/<provider ServiceAccount>/<machine UID>, stable across renewal and declarable before the guest boots; the provider segment comes from the leaf's one x509pop://<td>/provider/<name> URI SAN, which OpenBao's role sets from the provider's Kubernetes-auth login, and a leaf without it renders an empty segment the server refuses; (3) revoking a host is an OpenBao or cluster operation (its entity disabled or its ServiceAccount deleted) followed by mediatore revoke provider and the SPIRE evictions it prints; never a change to this bundle.",
+      "metadata": {
+        "status": "implemented"
+      }
+    },
+    {
+      "unique-id": "data-asset-x509pop-node-ca-key",
+      "node-type": "data-asset",
+      "name": "x509pop node CA key (inside OpenBao, ADR-0104)",
+      "description": "The private key of the node CA on OpenBao's x509pop PKI mount, generated there (root/generate/internal) and never exported: no host, no provider and no mediatore process holds it, which is what lets revoking a host be an OpenBao or cluster operation rather than a CA rotation. Its certificate is the whole of data-asset-x509pop-node-ca-bundle. The mount signs only through its node role (leaves: ClientAuth, 24 hours, the SAN from the login, no_store), so the key's reach is bounded by that role and the x509pop-provider policy, not by who can reach OpenBao. Rotation adds the next CA beside it in the bundle and switches the mount's default issuer; the agent IDs carry the provider's name, not the CA's, and do not change.",
       "metadata": {
         "status": "implemented"
       }
@@ -1245,6 +1254,21 @@
       }
     },
     {
+      "unique-id": "rel-openbao-sealing-key",
+      "description": "ADR-0015, the work shape of ADR-0012 decision 3: OpenBao's transit engine holds the derived sealing key and uses it only for the broker's encrypt and decrypt calls (the binding UID as the derivation context); the key never leaves OpenBao. In the homelab shape the key is a Secret the broker reads instead and this relationship does not exist.",
+      "relationship-type": {
+        "interacts": {
+          "actor": "service-openbao",
+          "nodes": [
+            "data-asset-sealing-key"
+          ]
+        }
+      },
+      "metadata": {
+        "status": "implemented"
+      }
+    },
+    {
       "unique-id": "rel-mediatore-openbao-audience-kv",
       "description": "A platform audience's credential (ADR-0055 decision 5, built; read and logged under shadow, served under bundles): a KV v2 read, GET /v1/<mount>/data/<path>, with the same Kubernetes-auth login as transit, configured under policy.audience_definitions.openbao. The mount, path and key come from the signed platform definition; a team audience never names an OpenBao path (notaio L023, refused again by the broker). Read every credential_refresh_secs; a failed read keeps the last good value for two periods, then none. The OpenBao policy grants read on the platform's audience paths and nothing else.",
       "relationship-type": {
@@ -1806,7 +1830,7 @@
     },
     {
       "unique-id": "rel-banlieue-openbao-x509pop-sign",
-      "description": "ADR-0104 decision 3 (banlieue's half in a banlieue ADR): for each guest CSR, the host's banlieue provider requests a ten-minute token of audience openbao for its own ServiceAccount (TokenRequest), logs in to OpenBao's Kubernetes auth (role bound to banlieue-system/banlieue-provider-*, audience openbao; OpenBao reviews the token with the API server), and posts the CSR to the x509pop mount's sign/node with exactly csr, common_name (the machine's UID), uri_sans (x509pop://<td>/provider/<its own ServiceAccount>), exclude_cn_from_sans and ttl. The role fills the only allowed URI SAN from the login's service_account_name, so a provider can obtain a leaf under its own name and no other; the policy requires the SAN; the token is good for one signing; no_store keeps leaves off the mount. The provider checks the answer (its key, CN and SAN) before relaying it. Proven against the kind OpenBao with the tier standing in for the provider (make kind-e2e-x509pop); the provider's code is banlieue's.",
+      "description": "ADR-0104 decision 3 (banlieue's half in a banlieue ADR): for each guest CSR, the host's banlieue provider requests a ten-minute token of audience openbao for its own ServiceAccount (TokenRequest), logs in to OpenBao's Kubernetes auth (role bound to banlieue-system/banlieue-provider-*, audience openbao; OpenBao reviews the token with the API server), and posts the CSR to the x509pop mount's sign/node with exactly csr, common_name (the machine's UID), uri_sans (x509pop://<td>/provider/<its own ServiceAccount>), exclude_cn_from_sans and ttl. The role fills the only allowed URI SAN from the login's service_account_name, so a provider can obtain a leaf under its own name and no other; the policy requires the SAN; the token is good for one signing; no_store keeps leaves off the mount. The provider checks the answer (its key, CN and SAN) before relaying it. The provider runs on the host, so this is a call from outside the cluster: OpenBao is reached at an address admitted for the hosts alone, over TLS verified against the system trust store. Proven against the kind OpenBao with the tier standing in for the provider (make kind-e2e-x509pop), and the OpenBao half (the templated SAN from the alias metadata, the audience pin, the sign reply, the refusals) against a real OpenBao on 2026-12-19; the provider's code is banlieue's (banlieue ADR-0193, released in v0.7.7).",
       "relationship-type": {
         "connects": {
           "source": {
@@ -1819,13 +1843,76 @@
       },
       "protocol": "HTTPS",
       "metadata": {
-        "status": "planned",
+        "status": "implemented",
         "key-exchange": "hybrid-first, classical fallback (banlieue's client on aws-lc-rs; OpenBao chooses)",
         "signature": "OpenBao's certificate, classical; the node leaf EC P-256 under OpenBao's node CA (S-5)",
         "pqc-register": [
           "K-2",
           "S-5"
         ]
+      }
+    },
+    {
+      "unique-id": "rel-banlieue-kube-api-openbao-token",
+      "description": "ADR-0104 decision 3, banlieue's half: before each signing the host's provider asks the API server for a new token for its own ServiceAccount (TokenRequest on serviceaccounts/token, audience openbao, ten minutes), held in memory and sent to OpenBao alone. It never sends its API credential to OpenBao, and a token of the API server's audience is refused by OpenBao's login role. No new permission: a ServiceAccount may request tokens for itself.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "system-banlieue"
+          },
+          "destination": {
+            "node": "service-kubernetes-api"
+          }
+        }
+      },
+      "protocol": "HTTPS",
+      "metadata": {
+        "status": "implemented",
+        "key-exchange": "banlieue's own TLS stack, not observed",
+        "signature": "the API server's certificate, classical",
+        "pqc-register": [
+          "K-4",
+          "S-9"
+        ]
+      }
+    },
+    {
+      "unique-id": "rel-openbao-kube-tokenreview",
+      "description": "Every Kubernetes-auth login at OpenBao (the broker's for transit and audiences, ADR-0015; the SPIRE server's for its upstream authority, ADR-0031; each banlieue provider's for x509pop signing, ADR-0104) is checked by OpenBao with a TokenReview against the API server, which confirms the ServiceAccount, its namespace and the token's audience. A deleted ServiceAccount or a revoked token therefore cannot log in again, which is the first of ADR-0104's two revocation steps. OpenBao uses its own ServiceAccount as the reviewer (system:auth-delegator).",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "service-openbao"
+          },
+          "destination": {
+            "node": "service-kubernetes-api"
+          }
+        }
+      },
+      "protocol": "HTTPS",
+      "metadata": {
+        "status": "implemented",
+        "key-exchange": "OpenBao's own TLS stack, not observed",
+        "signature": "the API server's certificate, classical",
+        "pqc-register": [
+          "K-4",
+          "S-9"
+        ]
+      }
+    },
+    {
+      "unique-id": "rel-openbao-x509pop-node-ca-key",
+      "description": "ADR-0104: OpenBao's x509pop mount holds the node CA key and signs with it only through the node role, for a login the x509pop-provider role admitted.",
+      "relationship-type": {
+        "interacts": {
+          "actor": "service-openbao",
+          "nodes": [
+            "data-asset-x509pop-node-ca-key"
+          ]
+        }
+      },
+      "metadata": {
+        "status": "implemented"
       }
     },
     {
@@ -1995,6 +2082,75 @@
           "sequence-number": 6,
           "relationship-unique-id": "rel-guest-agent-guestready",
           "description": "The guest announces GuestReady on the hypervisor's channel; only now does the pool count the member (ADR-0019)."
+        }
+      ]
+    },
+    {
+      "unique-id": "flow-node-bootstrap-x509pop",
+      "name": "Node bootstrap without a vTPM: a node certificate OpenBao signs, then the node SVID (ADR-0049, ADR-0104)",
+      "description": "How a guest of a listed x509pop pool gets its node SVID with no vTPM and no CA on its host: the provider has OpenBao sign a certificate under its own name, and the agent ID is declared before the guest boots.",
+      "transitions": [
+        {
+          "sequence-number": 1,
+          "relationship-unique-id": "rel-watcher-entries-x509pop",
+          "description": "Once the machine is placed, the watcher computes spiffe://<td>/spire/agent/x509pop/<provider ServiceAccount>/<machine UID> from the Provider's class and name (banlieue's naming) and the machine's attestationSubject, and declares the node entry under it."
+        },
+        {
+          "sequence-number": 2,
+          "relationship-unique-id": "rel-node-cert-host-signer",
+          "description": "At boot the guest makes a key and sends a CSR over vsock port 1025 to its host's provider."
+        },
+        {
+          "sequence-number": 3,
+          "relationship-unique-id": "rel-banlieue-kube-api-openbao-token",
+          "description": "The provider requests a ten-minute token of audience openbao for its own ServiceAccount."
+        },
+        {
+          "sequence-number": 4,
+          "relationship-unique-id": "rel-banlieue-openbao-x509pop-sign",
+          "description": "From the host, it logs in to OpenBao with that token and posts the CSR to x509pop/sign/node."
+        },
+        {
+          "sequence-number": 5,
+          "relationship-unique-id": "rel-openbao-kube-tokenreview",
+          "description": "OpenBao reviews the token with the API server (ServiceAccount, namespace, audience) before it issues a one-use token."
+        },
+        {
+          "sequence-number": 6,
+          "relationship-unique-id": "rel-openbao-x509pop-node-ca-key",
+          "description": "The node role signs a 24-hour leaf whose one URI SAN names the provider from the login, with the machine's UID as CN; the provider checks it and relays it to the guest."
+        },
+        {
+          "sequence-number": 7,
+          "relationship-unique-id": "rel-spire-agent-server-x509pop",
+          "description": "The agent proves possession of the key; the server verifies the leaf against the node CA bundle and renders the agent ID from the SAN and the CN."
+        },
+        {
+          "sequence-number": 8,
+          "relationship-unique-id": "rel-spire-server-x509pop-node-ca-bundle",
+          "description": "The bundle holds OpenBao's node CA alone, so a leaf no OpenBao role signed is refused."
+        }
+      ]
+    },
+    {
+      "unique-id": "flow-gateway-bootstrap-x509pop",
+      "name": "A gateway without a vTPM attests with x509pop and keeps no identity on disk (ADR-0105)",
+      "description": "How an egress gateway gets its SVIDs with no vTPM: the same signing as a pool guest, entries applied by the operator before first boot, and a persistent partition formatted every boot under a key held only in the kernel.",
+      "transitions": [
+        {
+          "sequence-number": 1,
+          "relationship-unique-id": "rel-gateway-node-cert-host-signer",
+          "description": "After the initramfs has opened the persistent partition under a per-boot key (or failed closed to tmpfs), the gateway makes a key and sends its CSR over vsock to its host's provider; the agent does not start without that disk step's record."
+        },
+        {
+          "sequence-number": 2,
+          "relationship-unique-id": "rel-banlieue-openbao-x509pop-sign",
+          "description": "The provider has OpenBao sign it, exactly as for a pool guest (flow-node-bootstrap-x509pop steps 3 to 6)."
+        },
+        {
+          "sequence-number": 3,
+          "relationship-unique-id": "rel-gateway-spire-server-x509pop",
+          "description": "The gateway's agent attests under x509pop/<provider ServiceAccount>/<VM UID>, the parent of the three entries mediatore gateway-entries printed and the operator applied before the first boot, and serves the listeners' and the authorizer's SVIDs."
         }
       ]
     },
