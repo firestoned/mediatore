@@ -16,7 +16,12 @@
 #   2. opens it, past its first MiB (the mark, the rest zeroed), as plain dm-crypt
 #      (AES-256-XTS, a 512-bit key read from the kernel's random source), the key kept only
 #      in the kernel;
-#   3. makes a new ext4 filesystem labelled COS_EPHEMERAL on the mapping;
+#   3. makes a new ext4 filesystem on the mapping labelled COS_PERSISTENT, the label Kairos
+#      gives its persistent partition: immucore mounts a VOLUMES source read-write only when
+#      it names COS_PERSISTENT, and every other one read-only (immucore v0.12.0,
+#      pkg/state/steps_shared.go); a COS_EPHEMERAL label left /usr/local read-only on a
+#      gateway (2026-12-19). The raw partition carries no label once its first MiB is zeroed,
+#      so the label names the mapping alone, and only while it is open;
 #   4. points the layout's VOLUMES at that label, so /usr/local and every persistent state
 #      path Kairos binds under it live on the mapping, unreadable once the VM stops.
 #
@@ -25,16 +30,18 @@
 # for recovery), and the reason is left in /run/mediatore-gateway/ephemeral-persistent,
 # which the running gateway logs. Nothing is ever written to the disk in the clear.
 #
-# Uses only what the Kairos initramfs carries: sh, blkid, lsblk, dd, cryptsetup, mkfs.ext4.
-# Every path is a variable so that image/gateway/ephemeral-persistent-test.sh can run it on
-# loop devices.
+# Uses only what the Kairos initramfs carries, the tools named on the next line and the
+# shell's builtins: image/gateway/ephemeral-persistent-test.sh runs it with nothing else on
+# PATH, and gateway-image-check proves the image's initrd carries each. Not `head`, which
+# the initramfs lacks. Every path is a variable so that the test can run it on loop devices.
+# initramfs-tools: sh blkid lsblk dd tr sed mkdir cryptsetup mkfs.ext4 modprobe
 
 set -u
 
 LAYOUT=${EPHEMERAL_LAYOUT:-/run/cos/cos-layout.env}
 STATE_DIR=${EPHEMERAL_STATE_DIR:-/run/mediatore-gateway}
 MAP=${EPHEMERAL_MAP:-cos_ephemeral}
-LABEL=${EPHEMERAL_LABEL:-COS_EPHEMERAL}
+LABEL=${EPHEMERAL_LABEL:-COS_PERSISTENT}
 # The partitions it may consider: every block device lsblk lists, or the ones given (tests).
 CANDIDATES=${EPHEMERAL_CANDIDATES:-}
 RANDOM_SOURCE=${EPHEMERAL_RANDOM_SOURCE:-/dev/urandom}
@@ -64,8 +71,8 @@ fail_closed() {
   exit 1
 }
 
-has_mark() { # <device>
-  [ "$(dd if="$1" bs=512 count=1 2>/dev/null | head -c ${#MARK})" = "$MARK" ]
+has_mark() { # <device>: the mark's length from the first byte (NULs dropped: a zeroed sector)
+  [ "$(dd if="$1" bs=${#MARK} count=1 2>/dev/null | tr -d '\000')" = "$MARK" ]
 }
 
 candidates() {

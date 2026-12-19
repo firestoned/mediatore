@@ -109,6 +109,8 @@ stages:
             Wants=mediatore-node-cert-renew.service
             [Service]
             ExecStartPre=/usr/bin/install -d -m 0700 /run/spire/agent
+            ReadWritePaths=
+            ReadWritePaths=/run/spire
     - name: mediatore-guest-env
       files:
         - path: /etc/mediatore-guest/env

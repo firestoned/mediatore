@@ -89,6 +89,11 @@ check "the x509pop agent keeps its SVID key in memory and its data on tmpfs, not
   && for c in /usr/share/mediatore/agent-x509pop.conf.example $d/agent.conf; do test "$(grep -c "^ *KeyManager " $c)" = 1 && grep -q "^ *KeyManager \"memory\" {" $c && grep -qx " *data_dir = \"/run/spire/agent\"" $c && ! grep -v "^ *#" $c | grep -q "/var/lib" || exit 1; done \
   && grep -qx "ExecStartPre=/usr/bin/install -d -m 0700 /run/spire/agent" /usr/share/mediatore/spire-agent-x509pop.conf.example && test -x /usr/bin/install \
   && grep -q "^RuntimeDirectory=spire$" /etc/systemd/system/spire-agent.service && grep -q "^RuntimeDirectoryPreserve=yes" /etc/systemd/system/spire-agent.service && grep -q "^ReadWritePaths=.*/run/spire" /etc/systemd/system/spire-agent.service'
+# systemd refuses to start a unit whose ReadWritePaths= names a path that does not exist
+# (status 226/NAMESPACE): /var/lib/spire is not in the image, and the x509pop layer makes
+# nothing under /var/lib.
+check "x509pop (ADR-0049): with the drop-in, every path the agent may write exists before it starts, or is its own runtime directory" \
+  'd=/usr/share/mediatore/spire-agent-x509pop.conf.example && u=/etc/systemd/system/spire-agent.service && p=$(cat $u $d | sed -n "s/^ReadWritePaths=//p" | { l=; while IFS= read -r v; do if [ -z "$v" ]; then l=; else l="$l $v"; fi; done; echo $l; }) && test -n "$p" && for x in $p; do case $x in -*|/run/spire|/run/spire/*) ;; *) test -e $x || exit 1 ;; esac; done'
 check "the x509pop pool's cloud-config example (ADR-0049): a cloud-config kairos-agent accepts, its agent.conf one spire-agent accepts, naming the x509pop attestor over node-cert's two files and nothing of the TPM plugin, no intermediates_path, its drop-in the image's own, the guest told MEDIATORE_NODE_ATTESTATION=x509pop" \
   "$FILE_OF"'
   f=/usr/share/mediatore/cloud-config-deployment-x509pop.example.yaml && d=$(mktemp -d) && test "$(head -n 1 $f)" = "#cloud-config" && kairos-agent validate $f \

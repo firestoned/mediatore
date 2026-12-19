@@ -40,7 +40,8 @@ stages:
     # the initramfs after the image's layout step (/system/oem/00_rootfs.yaml, which this
     # file sorts after) and before Kairos mounts the partition; the script marks the
     # install's COS_PERSISTENT at the first boot, opens it as AES-256-XTS under 512 random
-    # bits every boot and points the layout at the new COS_EPHEMERAL filesystem. If it
+    # bits every boot and points the layout at the new filesystem on it (labelled
+    # COS_PERSISTENT, which immucore mounts read-write; the raw partition keeps no label). If it
     # refuses, nothing from the disk is mounted and /usr/local is on tmpfs for that boot; the
     # reason is in /run/mediatore-gateway/ephemeral-persistent. Active and passive boots
     # only: never the installer or recovery. The image is mounted at /sysroot here.
@@ -115,8 +116,9 @@ stages:
           # image/gateway/systemd/spire-agent-x509pop.conf, as it is (the image carries it at
           # /usr/share/mediatore-gateway/spire-agent-x509pop.conf): the agent requires the
           # certificate fetch and wants its renewal, keeps no TPM device or group, refuses to
-          # start unless the per-boot key step ran this boot, and makes its data directory on
-          # tmpfs before it starts.
+          # start unless the per-boot key step ran this boot, makes its data directory on tmpfs
+          # before it starts, and may write nowhere but /run/spire (the base unit's
+          # /var/lib/spire does not exist here, and systemd refuses a missing path).
           content: |
             [Unit]
             Description=SPIRE agent (x509pop node attestation) on an egress gateway (ADR-0105)
@@ -128,6 +130,8 @@ stages:
             DeviceAllow=
             ExecStartPre=/bin/sh -c 'grep -Eq "^(encrypted|tmpfs) " /run/mediatore-gateway/ephemeral-persistent'
             ExecStartPre=/usr/bin/install -d -m 0700 /run/spire/agent
+            ReadWritePaths=
+            ReadWritePaths=/run/spire
     - name: mediatore-gateway-env
       files:
         - path: /etc/mediatore-gateway/env

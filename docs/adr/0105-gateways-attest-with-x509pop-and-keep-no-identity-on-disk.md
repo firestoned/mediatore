@@ -3,7 +3,7 @@
 
 # ADR-0105: Gateways attest with `x509pop` and keep no identity on disk
 
-**Status:** Accepted 2026-12-16 · **Date:** 2026-12-16 · **Depends on:** [ADR-0104](0104-openbao-signs-every-x509pop-node-certificate-and-no-host-holds-a-ca.md) · **Amends:** [ADR-0018](0018-tpm-attestation-with-the-spiffe-plugin.md) for gateways only (pool members keep their choice, ADR-0049 (x509pop) decision 9)
+**Status:** Accepted 2026-12-16 · **Date:** 2026-12-16 · **Depends on:** [ADR-0104](0104-openbao-signs-every-x509pop-node-certificate-and-no-host-holds-a-ca.md) · **Amends:** [ADR-0018](0018-tpm-attestation-with-the-spiffe-plugin.md) for gateways only (pool members keep their choice, ADR-0049 (x509pop) decision 9) · **Amended:** 2026-12-19 (decision 4's label; the first booted gateway)
 
 ## Context
 
@@ -62,8 +62,14 @@ like a member, on the same provider, so the same path is open to it.
      partition carrying the mark. None, or two, is a refusal, and a partition that is neither
      is never touched;
    - it opens the partition past that MiB as plain dm-crypt, AES-256-XTS under 512 bits read
-     from the kernel's random source, makes an ext4 `COS_EPHEMERAL` filesystem on it, and
-     points the layout's `VOLUMES` at that label;
+     from the kernel's random source, makes an ext4 filesystem labelled `COS_PERSISTENT` on
+     the mapping, and points the layout's `VOLUMES` at that label;
+
+     *Amended 2026-12-19:* the filesystem was labelled `COS_EPHEMERAL` until the first
+     booted gateway showed immucore mounting it read-only: immucore (v0.12.0,
+     `pkg/state/steps_shared.go`) mounts a `VOLUMES` source read-write only when it names
+     `COS_PERSISTENT`. The raw partition carries no label once its first MiB is zeroed, so
+     the label names the open mapping alone;
    - **fail closed:** on any refusal nothing from the disk is mounted, `/usr/local` and the
      state paths go on tmpfs for that boot (the shape Kairos uses for recovery), and the
      reason is left in `/run/mediatore-gateway/ephemeral-persistent`. Nothing is written to
@@ -127,15 +133,33 @@ register's TPM row narrows to pool members.
   policy admits them (server-side dry run); the same entries under another trust domain's
   parent are refused, and a VM that does not exist gets none.
 - **`make gateway-image-check`**: the built image carries the units, the drop-in, the
-  `x509pop` configuration and the script, and `cryptsetup` and `mkfs.ext4`.
+  `x509pop` configuration and the script, and `cryptsetup` and `mkfs.ext4`; every tool the
+  script's `# initramfs-tools:` line names is in the image's own `/boot/initrd` (the loop
+  test runs the script with nothing else on `PATH`); and with the drop-in, every path the
+  agent may write exists before it starts.
+- **A live gateway (2026-12-19)**, created on a Cloud Hypervisor host with no vTPM from this
+  image and the example cloud-config: its host's provider had OpenBao sign the node
+  certificate, the agent attested under the `x509pop` agent ID `mediatore gateway-entries`
+  had printed before it booted, and the data port opened within the same second. `/usr/local`
+  and the state paths Kairos binds under it were read-write on the mapping; a canary written
+  at one boot was gone at the next, under a new key, with the agent re-attesting under the
+  same ID and no entry changed. With the VM off, the persistent partition showed no
+  filesystem and only the mark in clear. A claim's tunnels through it were decided by the
+  broker for that gateway.
+
+  That run found three faults the tiers above could not, fixed before this amendment: the
+  script read its mark back with `head`, which the Kairos initramfs lacks, so every boot
+  failed closed to tmpfs; the agent's base unit names `/var/lib/spire` in
+  `ReadWritePaths=`, which the image lacks and the `x509pop` layout no longer makes, so
+  systemd refused to start it (226/NAMESPACE; the drop-in now resets the list to
+  `/run/spire`, and the pool's drop-in the same); and the `COS_EPHEMERAL` label above.
 
 ## Not proven
 
-- A Kairos boot running the script: `rootfs.after` reading the deployment's `/oem`
-  configuration, immucore mounting `COS_EPHEMERAL` from the rewritten layout, and the
-  gateway starting from an empty persistent partition each time.
-- A gateway VM created on the Cloud Hypervisor provider with no vTPM, attesting through its
-  host's OpenBao signer.
+- Wiping what the installer wrote: the script zeroes the first MiB only, so the install's
+  `COS_PERSISTENT` ext4 backup superblocks (its label, UUID and geometry, no gateway data)
+  stay on the raw partition, and plain dm-crypt shows which blocks a boot wrote.
+- A Kairos boot on the libvirt provider, and a gateway pool rather than one VM.
 
 ## Questions for the maintainer, answered (2026-12-16)
 

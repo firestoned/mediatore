@@ -1372,8 +1372,9 @@ cloud-config at every boot, the agent's key is in memory, and Envoy and the auth
 no state. So its persistent partition is formatted at every boot under a key made at that
 boot and never stored (ADR-0105 decision 4): the deployment layer's `rootfs.after` step runs
 `/usr/libexec/mediatore-gateway/ephemeral-persistent` in the initramfs, which opens
-`COS_PERSISTENT` as AES-256-XTS under 512 random bits and mounts a fresh `COS_EPHEMERAL`
-filesystem at `/usr/local`. A copy of the disk or a snapshot holds nothing readable, and the
+`COS_PERSISTENT` as AES-256-XTS under 512 random bits and mounts a fresh filesystem on the
+mapping at `/usr/local` (labelled `COS_PERSISTENT`, the label immucore mounts read-write; the
+raw partition keeps only the mark). A copy of the disk or a snapshot holds nothing readable, and the
 journal of a past boot is gone with it: logs that must outlive a boot leave the gateway. The
 script fails closed: if it cannot find exactly one partition to use, or cannot open or format
 it, nothing from the disk is mounted, `/usr/local` is on tmpfs for that boot, and the reason

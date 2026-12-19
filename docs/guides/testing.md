@@ -607,17 +607,21 @@ sudo make gateway-ephemeral-test
 
 | Step | What must happen |
 | --- | --- |
-| boot 1 | `COS_PERSISTENT` marked and replaced: a `COS_EPHEMERAL` filesystem on a plain dm-crypt mapping, `aes-xts-plain64` with a 512-bit key, past the mark; the layout's `VOLUMES` names that label; the raw partition no longer carries a filesystem label; a canary written through the mapping is not on the raw partition |
+| boot 1 | `COS_PERSISTENT` marked and replaced: a new `COS_PERSISTENT` filesystem (the label immucore mounts read-write) on a plain dm-crypt mapping, `aes-xts-plain64` with a 512-bit key, past the mark; the layout's `VOLUMES` names that label; the raw partition no longer carries a filesystem label; a canary written through the mapping is not on the raw partition |
 | boot 2 | the partition found by its mark, under a new key, with an empty filesystem: boot 1's file is gone; the OEM and state partitions byte for byte unchanged |
 | no candidate partition | refused: no `VOLUMES` and no state paths left bound to the disk, `/usr/local` on tmpfs in the layout, `tmpfs <reason>` recorded, no mapping opened |
 | two marked partitions (a cloned disk beside the first) | refused, naming both |
 | a disk whose third partition is neither marked nor `COS_PERSISTENT` | refused; that partition not written |
 
+Every boot runs the script with nothing on `PATH` but the tools its `# initramfs-tools:`
+line names, and `make gateway-image-check` proves the image's `/boot/initrd` carries each:
+the Kairos initramfs is not a full system (it has no `head`), and a script that called one
+it lacks failed closed at every boot of a real gateway while this test passed.
+
 What it does not do: a Kairos boot. That immucore reads the rewritten layout and mounts
-`COS_EPHEMERAL` at `/usr/local`, and that the deployment layer's `rootfs.after` step runs
-from `/oem`, are a booted gateway's to show (ADR-0105, Not proven). `make
-gateway-image-check` checks the built image carries the script, `cryptsetup` and
-`mkfs.ext4`.
+the mapping read-write at `/usr/local` (it mounts a `VOLUMES` source read-write only when
+it names `COS_PERSISTENT`), and that the deployment layer's `rootfs.after` step runs from
+`/oem`, were shown on a booted gateway on 2026-12-19 (ADR-0105, Proven).
 
 ### The VM images: built and checked in CI, booted by the live runs
 
