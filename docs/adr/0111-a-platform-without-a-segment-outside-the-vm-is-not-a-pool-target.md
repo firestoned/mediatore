@@ -173,9 +173,9 @@ they are built: NitroTPM's EK and its activation (the classical TPM path of regi
 - The gateway image is not gated: it runs no guest role. Its host table already drops IPv4 IMDS for every user
   (ADR-0068 decision 4); `fd00:ec2::254` is not named there, and the gateway's Envoys are kept from IPv6 already.
   A gateway on EC2 is part of decision 2's implementing ADR.
-- `image/check.sh` renders the host table inside the built image without pinning the vendor file, so the image
-  check on an EC2 build runner would see the EC2 render; not changed here (the image was not rebuilt for this
-  ADR).
+- `image/check.sh` renders the host table inside the built image with the vendor file pinned to an absent path
+  (`SYS_VENDOR_FILE`), as the host table's tests do: unpinned, the image check on an EC2 build runner rendered the
+  EC2 rules and failed its Azure check, which GitHub's hosted runners on EC2 showed.
 
 ## Alternatives rejected
 

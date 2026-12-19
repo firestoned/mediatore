@@ -213,10 +213,14 @@ impl Harness {
             TrustDomain::new(TRUST_DOMAIN).expect("td"),
             broker_id(),
         );
-        let cfg = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth();
+        let cfg = ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("the provider supports TLS 1.3")
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
         reqwest::Client::builder()
             .tls_backend_preconfigured(cfg)
             .build()
