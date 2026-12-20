@@ -35,8 +35,8 @@ calling binary.
   (`capability_set` in `crates/mediatore-guest/src/confine.rs`). Whether nono's `ReadWrite`
   includes Landlock's execute right is not checked; if it does, a binary written there can be
   executed, and a path alone cannot identify a binary.
-- seccomp (`crates/mediatore-guest/src/seccomp.rs`, ADR-0051) is a static deny filter that
-  returns an errno. It denies neither `ptrace` (left to Yama and ADR-0036's `/proc`) nor
+- seccomp (`crates/mediatore-guest/src/seccomp.rs`, ADR-0051) is a static filter that
+  returns an errno (an allowlist since ADR-0109). It denies neither `ptrace` (left to Yama and ADR-0036's `/proc`) nor
   `process_vm_writev`, `memfd_create` or `execveat`. `kernel.yama.ptrace_scope = 1` lets a
   parent ptrace its children, so a workload that starts `git` can drive it.
 - A shared library is loaded with `mmap`, which Landlock's execute right does not cover:

@@ -3,7 +3,7 @@
 
 # ADR-0051: Socket families and io_uring denied to the workload by a seccomp filter
 
-**Status:** Accepted, implemented 2026-11-19, released in v0.4.0 · **Date:** 2026-11-18 · **Amended:** 2026-12-11 (decision 2: the kernel keyring calls and the x32 entry point)
+**Status:** Accepted, implemented 2026-11-19, released in v0.4.0 · **Date:** 2026-11-18 · **Amended:** 2026-12-11 (decision 2: the kernel keyring calls and the x32 entry point); 2026-12-19 by [ADR-0108](0108-the-workload-cannot-create-a-user-namespace.md) (no namespace from `clone`, `clone3` answered `ENOSYS`) and [ADR-0109](0109-the-jails-seccomp-policy-is-an-allowlist.md) (decision 2's default becomes refusal)
 
 Roadmap 06, the confinement item. Adds a third layer inside the jail of
 [ADR-0020](0020-jail-network-nftables-keyed-by-sandbox-uid.md) (nftables keyed by uid) and
