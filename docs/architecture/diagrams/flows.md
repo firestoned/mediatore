@@ -33,6 +33,11 @@ transitions in sequence order. The flows modelled today, from the
 The happy path from login to a delegated downstream call: login, claim, bind, subject fetch, jail, token.
 
 ```mermaid
+---
+config:
+  flowchart:
+    curve: step
+---
 flowchart TD
     t1["1. User logs in; receives a token with aud = mediatore."]
     t2["2. POST /v1/claims; mediatore validates the token and derives the subject."]
@@ -56,6 +61,11 @@ flowchart TD
 Any of four independent cut-offs stops the sandbox acting as the user; this is the ordered normal release.
 
 ```mermaid
+---
+config:
+  flowchart:
+    curve: step
+---
 flowchart TD
     t1["1. DELETE /v1/claims (or the TTL fires). The record (status.record on the AgentSandbox, ADR-0034) is revoked: /v1/token refuses immediately."]
     t2["2. The ClusterStaticEntry is deleted; the controller manager removes the server entry and the workload's SVID stops within the agent sync interval."]
@@ -72,6 +82,11 @@ flowchart TD
 How a fresh pool member gets the in-guest agent's identity without the broker ever listing agents or holding a SPIRE admin credential (ADR-0006, ADR-0007).
 
 ```mermaid
+---
+config:
+  flowchart:
+    curve: step
+---
 flowchart TD
     t1["1. banlieue publishes the member's vTPM EK certificate on VirtualMachine.status (banlieue ADR-0045) before GuestReady."]
     t2["2. The watcher computes sha256(DER SubjectPublicKeyInfo) of the EK, which is the tpm attestor's agent ID hash, and declares mediatore-node-<ek-hash> parented to that agent."]
@@ -90,6 +105,11 @@ flowchart TD
 How a guest of a listed x509pop pool gets its node SVID with no vTPM and no CA on its host: the provider has OpenBao sign a certificate under its own name, and the agent ID is declared before the guest boots.
 
 ```mermaid
+---
+config:
+  flowchart:
+    curve: step
+---
 flowchart TD
     t1["1. Once the machine is placed, the watcher computes spiffe://<td>/spire/agent/x509pop/<provider ServiceAccount>/<machine UID> from the Provider's class and name (banlieue's naming) and the machine's attestationSubject, and declares the node entry under it."]
     t2["2. At boot the guest makes a key and sends a CSR over vsock port 1025 to its host's provider."]
@@ -110,6 +130,11 @@ flowchart TD
 How an egress gateway gets its SVIDs with no vTPM: the same signing as a pool guest, entries applied by the operator before first boot, and a persistent partition formatted every boot under a key held only in the kernel.
 
 ```mermaid
+---
+config:
+  flowchart:
+    curve: step
+---
 flowchart TD
     t1["1. After the initramfs has opened the persistent partition under a per-boot key (or failed closed to tmpfs), the gateway makes a key and sends its CSR over vsock to its host's provider; the agent does not start without that disk step's record."]
     t2["2. The provider has OpenBao sign it, exactly as for a pool guest (flow-node-bootstrap-x509pop steps 3 to 6)."]
@@ -125,6 +150,11 @@ flowchart TD
 How notaio's reviewed policy reaches the broker and what the broker does with it in shadow, the default: observe and report, never admit, refuse or mint differently (ADR-0026). ADR-0030 and ADR-0040 add the enforcing mode.
 
 ```mermaid
+---
+config:
+  flowchart:
+    curve: step
+---
 flowchart TD
     t1["1. notaio compiles the SandboxPolicy, signs the bundle with its transit key and writes <policy>-bundle in the policy's namespace."]
     t2["2. The broker's reflector sees the ConfigMap and verifies the envelope against policy.trusted_keys at the current time; a bundle that fails is logged with its reason and goes no further."]
@@ -142,6 +172,11 @@ flowchart TD
 From the person's prompt to the first layer, for a registry that is a placed audience: the credential is sealed with OpenBao transit in the broker, placed by the gateway as Basic on each registry request, and the pool VM holds neither it nor any token derived from it.
 
 ```mermaid
+---
+config:
+  flowchart:
+    curve: step
+---
 flowchart TD
     t1["1. The CLI asks for the user name and secret at the echo-off prompt (or reads the saved item, whose age limit is the claim's TTL) and sends them in POST /v1/claims delegations, as ADR-0041."]
     t2["2. The broker seals the credential with the transit key derived from the claim's UID and stores only the ciphertext in the claim's Secret; the claim names an image on a registry that is a placed audience, so the claim must carry a delegation for it."]
@@ -161,6 +196,11 @@ flowchart TD
 From the opt-in on the claim to the owner reading the finished workload's output: capture and redaction in the VM, batches over the node SVID, the Secret ring at the broker, the owner's NDJSON read, the sweep.
 
 ```mermaid
+---
+config:
+  flowchart:
+    curve: step
+---
 flowchart TD
     t1["1. mediatore sandbox create --logs: the claim carries workload.logs: true; a broker with logs.enabled false refuses it 501 before anything is created."]
     t2["2. GET /v1/me returns the workload with logs: true; the guest spawns nsjail with piped stdout and stderr, redacts each line in the VM, writes it through to the console and queues it with a sequence number."]
@@ -180,6 +220,11 @@ flowchart TD
 The default pull in a gateway-era environment: the registry is a role: registry audience the claim's namespace was granted, the pull is decided by the authorizer like any other egress, and no path from the pool VM to a registry skips it.
 
 ```mermaid
+---
+config:
+  flowchart:
+    curve: step
+---
 flowchart TD
     t1["1. The broker resolves the claim's audiences from its namespace's bundles and refuses the claim (400 registry_not_granted) unless a role: registry audience in that set covers the image's registry."]
     t2["2. GET /v1/me hands the guest the registry route for the pull, apart from the workload's routes."]
@@ -198,6 +243,11 @@ flowchart TD
 Under policy.traps enforce: the draw at boot, a request carrying bait refused on the VM before any byte of the bait leaves, containment on the VM, the report, the record and the release. A decoy port is the same from step 4 on, the guest's trap listener in place of the proxy (rel-workload-decoy-listeners). The gateway takes no part.
 
 ```mermaid
+---
+config:
+  flowchart:
+    curve: step
+---
 flowchart TD
     t1["1. GET /v1/me answers with the claim and traps: the mode enforce, what each denied class does and, with tripwires.catalogue set, this claim's slice of the deployment's trap catalogue (ADR-0080; from a file or from notaio's signed SandboxTrapCatalogue), never the whole. The draw is made from the seeds, the generated and the derived entries and the slice."]
     t2["2. The guest draws the claim's traps from the OS CSPRNG, redraws every collision, arms its trap listener and the sandbox uid's redirect of the decoy ports and the metadata address to it, and plants the bait in the jail's environment and the sandbox user's home. A guest that cannot arm starts no jail."]
@@ -219,6 +269,11 @@ flowchart TD
 A process outside the jail holds the claim SVID and asks the broker for what the egress proxy's code never asks. With the class set to trip in the broker's tripwires section: the classification, the refusal unchanged byte for byte, tripped on the record, the release, the VirtualMachineClaim deleted. At report, the default, the flow stops after step 2 with the audit line and the status entry. No bait, no decoy and no list to avoid: the trap is the request no honest build makes. The guest and the proxy take no part, since they may be what was bypassed.
 
 ```mermaid
+---
+config:
+  flowchart:
+    curve: step
+---
 flowchart TD
     t1["1. Under the claim SVID, POST /v1/token names an audience that is in no route of the claim's rendered (or the claim identity calls a node or gateway route, or a path the router does not serve)."]
     t2["2. The broker answers exactly what the route answers today (unknown_audience, 403 or 404), and after the answer is built classifies the refusal: audience_outside_rendered (foreign_route, unknown_route), folded per class and peer into one audit line a minute. Never a path, a query, a header, a body or a token."]

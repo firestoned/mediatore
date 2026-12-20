@@ -279,6 +279,7 @@ nav:
       - "ADR-0090: A dependency we use less than 500 lines of is copied in": adr/0090-a-dependency-we-use-less-than-500-lines-of-is-copied-in.md
       - "ADR-0091: The jail's Landlock layer on the landlock crate, without nono": adr/0091-the-jails-landlock-layer-on-the-landlock-crate-without-nono.md
       - "ADR-0092: A guest waits for its claim on one held request, not by polling": adr/0092-a-guest-waits-for-its-claim-on-one-held-request.md
+      - "ADR-0093: A sandbox may wait for a VM made on its claim, from a pool the operator defined": adr/0093-a-sandbox-may-wait-for-a-vm-made-on-its-claim.md
       - "ADR-0094: The guest says where a claim's setup time went, on the claim's own output": adr/0094-the-guest-says-where-a-claims-setup-time-went-on-the-claims-output.md
       - "ADR-0095: Admission holds what the broker reads back from a sandbox and its entries, and the broker proves it": adr/0095-admission-holds-what-the-broker-reads-back-from-a-sandbox-and-its-entries.md
       - "ADR-0096: The store's Secrets in a namespace of their own": adr/0096-the-stores-secrets-in-a-namespace-of-their-own.md

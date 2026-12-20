@@ -30,6 +30,11 @@ marked today, if any:
 {{/each}}
 
 ```mermaid
+---
+config:
+  flowchart:
+    curve: step
+---
 flowchart LR
 {{#each nodes}}
 {{#unless (eq node-type "ecosystem")}}

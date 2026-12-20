@@ -23,6 +23,11 @@ marked today, if any:
 
 
 ```mermaid
+---
+config:
+  flowchart:
+    curve: step
+---
 flowchart LR
     actor-sandbox-user["Sandbox User"]
     actor-responder["Responder (operator)"]

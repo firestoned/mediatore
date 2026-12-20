@@ -28,9 +28,12 @@ Three rules shape it:
 - **A host holds no CA and no long-lived secret.** It proves who it is with a
   ten-minute ServiceAccount token per login and a one-use OpenBao token per
   signing; OpenBao, not the host, writes the host's name into the leaf.
-- **Where both ends are ours, the key exchange is post-quantum only**
-  (X25519MLKEM768, TLS 1.3). Where the far end is not ours the hybrid is
-  offered first. Every classical path names its row in
+- **Where both ends are ours, TLS 1.3 only and the key exchange is
+  post-quantum only** (X25519MLKEM768). TLS 1.2 has no ML-KEM group, so the
+  version is part of the guarantee: every TLS client built here pins 1.3.
+  Where the far end is not ours the hybrid is offered first, and 1.2 remains
+  only on clients we do not build (the Kubernetes clients) and on two recorded
+  upstream exceptions (K-3, K-5). Every classical path names its row in
   [roadmap 19's register](https://github.com/firestoned/mediatore/blob/main/.github/community/19-post-quantum-cryptography.md)
   (K rows for key exchange, S rows for signatures).
 
@@ -46,6 +49,11 @@ What signs, authorizes or vouches for what. Each box gives the algorithm and
 the lifetime of the reference deployment (`dev/kind`).
 
 ```mermaid
+---
+config:
+  flowchart:
+    curve: step
+---
 flowchart TD
     pki-key-trust-root["<b>Trust domain root</b><br/>EC P-384<br/><i>10 years</i>"]
     pki-key-spire-ca["<b>SPIRE server CA (intermediate)</b><br/>EC P-384<br/><i>24 hours</i>"]
@@ -79,10 +87,17 @@ flowchart TD
 
 ## Components and connections
 
-Every connection labelled with its protocol; the zones are where each
-component runs.
+Every connection labelled with its protocol and TLS version (`TLS 1.2+`
+where the client is not ours and 1.2 is still accepted); dotted lines carry
+no TLS (vsock, a unix socket, a device). The zones are where each component
+runs.
 
 ```mermaid
+---
+config:
+  flowchart:
+    curve: step
+---
 flowchart LR
     pki-person["Person"]
     pki-platform-operator["Platform operator"]
@@ -133,34 +148,34 @@ flowchart LR
     pki-person --> pki-cli
     pki-platform-operator --> pki-openbao
     pki-platform-operator --> pki-spire-server
-    pki-cli -->|HTTPS| pki-identity-provider
-    pki-cli -->|HTTPS| pki-ingress
-    pki-ingress -->|HTTP| pki-broker
-    pki-broker -->|HTTPS| pki-identity-provider
-    pki-broker -->|HTTPS| pki-kube-api
-    pki-broker -->|HTTPS| pki-openbao
-    pki-openbao -->|HTTPS| pki-kube-api
-    pki-spire-server -->|HTTPS| pki-openbao
-    pki-spire-controller -->|HTTPS| pki-kube-api
+    pki-cli -->|HTTPS, TLS 1.3| pki-identity-provider
+    pki-cli -->|HTTPS, TLS 1.3| pki-ingress
+    pki-ingress -->|HTTP, no TLS| pki-broker
+    pki-broker -->|HTTPS, TLS 1.3| pki-identity-provider
+    pki-broker -->|HTTPS, TLS 1.2+| pki-kube-api
+    pki-broker -->|HTTPS, TLS 1.3| pki-openbao
+    pki-openbao -->|HTTPS, TLS 1.2+| pki-kube-api
+    pki-spire-server -->|HTTPS, TLS 1.3| pki-openbao
+    pki-spire-controller -->|HTTPS, TLS 1.2+| pki-kube-api
     pki-spire-controller -.-> pki-spire-server
-    pki-notaio -->|HTTPS| pki-openbao
-    pki-notaio -->|HTTPS| pki-kube-api
-    pki-banlieue-provider -->|HTTPS| pki-kube-api
-    pki-banlieue-provider -->|HTTPS| pki-openbao
+    pki-notaio -->|HTTPS, TLS 1.3| pki-openbao
+    pki-notaio -->|HTTPS, TLS 1.2+| pki-kube-api
+    pki-banlieue-provider -->|HTTPS, TLS 1.2+| pki-kube-api
+    pki-banlieue-provider -->|HTTPS, TLS 1.3| pki-openbao
     pki-guest -.->|vsock 1025| pki-banlieue-provider
     pki-gateway-agent -.->|vsock 1025| pki-banlieue-provider
     pki-sandbox-agent -.->|TPM device| pki-vtpm
     pki-company-crypto -.-> pki-vtpm
-    pki-sandbox-agent -->|mTLS| pki-spire-server
-    pki-gateway-agent -->|mTLS| pki-spire-server
+    pki-sandbox-agent -->|mTLS, TLS 1.3| pki-spire-server
+    pki-gateway-agent -->|mTLS, TLS 1.3| pki-spire-server
     pki-sandbox-agent -.-> pki-guest
     pki-gateway-agent -.-> pki-gateway-envoy
     pki-gateway-agent -.-> pki-gateway-authorizer
-    pki-guest -->|mTLS| pki-broker
-    pki-guest -->|mTLS| pki-gateway-envoy
-    pki-gateway-authorizer -->|mTLS| pki-broker
-    pki-gateway-envoy -->|TLS| pki-upstreams
-    pki-guest -->|TLS| pki-upstreams
+    pki-guest -->|mTLS, TLS 1.3| pki-broker
+    pki-guest -->|mTLS, TLS 1.3| pki-gateway-envoy
+    pki-gateway-authorizer -->|mTLS, TLS 1.3| pki-broker
+    pki-gateway-envoy -->|TLS, TLS 1.3| pki-upstreams
+    pki-guest -->|TLS, TLS 1.3| pki-upstreams
     pki-spire-server -.-> pki-broker
     pki-sigstore -.-> pki-guest
 ```
@@ -187,38 +202,38 @@ flowchart LR
 
 ## Key exchange and signature per connection
 
-| Connection | Protocol | Key exchange | Signature | Credential presented | Register |
-| --- | --- | --- | --- | --- | --- |
-| `pki-rel-cli-idp`: Authorization code flow with PKCE (S256) and a loopback redirect; the person authenticates at the provider, the CLI never sees a password. | HTTPS | Hybrid offered first, classical fallback if the provider has no ML-KEM | Provider's ID token: ES256, ES384 or RS256 | Authorization code, PKCE verifier | K-2 S-2  |
-| `pki-rel-cli-ingress`: The person's bearer on POST /v1/claims, and a delegated session or user:secret when the claim carries one. | HTTPS | Hybrid offered first; the operator's ingress chooses | Ingress certificate (web PKI or private CA, classical) | Identity-provider bearer | K-6 S-9  |
-| `pki-rel-ingress-broker`: From the ingress to the broker pod's user listener. | HTTP | None: plain HTTP on the pod network | None | Identity-provider bearer | K-7  |
-| `pki-rel-broker-idp`: JWKS for verifying the bearer, and the token endpoint for a delegated session's refresh. | HTTPS | Hybrid first, or hybrid-only per issuer (issuers[].key_exchange); Dex pinned to X25519MLKEM768 in kind | JWK key type decides the algorithm; a JWK whose alg disagrees is refused | Refresh token (sealed at rest) | K-2 K-4 S-2  |
-| `pki-rel-broker-kube`: The store (AgentSandbox records, SandboxNode, PolicyFloor, Secrets), the ClusterStaticEntry resources, and notaio's bundle ConfigMaps. | HTTPS | kube-rs offers the hybrid first; the API server's Go stack accepts it (probed in kind), no group logged | Cluster CA, classical | Broker ServiceAccount token | K-2 K-4 S-9  |
-| `pki-rel-broker-openbao`: Transit encrypt and decrypt with the sealing key; KV reads of platform audience credentials. Kubernetes auth, audience openbao. | HTTPS | Hybrid first or hybrid-only (store.sealing.transit.key_exchange); OpenBao pinned to X25519MLKEM768 in kind | OpenBao's listener certificate, classical | OpenBao token, 1 hour | K-2 K-4 S-9  |
-| `pki-rel-openbao-kube`: TokenReview at every Kubernetes-auth login: a deleted ServiceAccount or Provider cannot log in again. | HTTPS | OpenBao's Go stack, hybrid by default; not pinned here | Cluster CA, classical | OpenBao's reviewer token | K-4 S-9  |
-| `pki-rel-spire-openbao`: UpstreamAuthority vault: root/sign-intermediate every ca_ttl (24h). | HTTPS | SPIRE's Go stack; OpenBao pinned to X25519MLKEM768 in kind | OpenBao root, EC P-384 | OpenBao token from a projected ServiceAccount token, 1 hour | K-4 S-4  |
-| `pki-rel-controller-kube`: Watches the ClusterStaticEntry resources the broker writes, under admission policies that pin their shape. | HTTPS | Go stack, hybrid by default | Cluster CA, classical | Controller ServiceAccount token | K-4 S-9  |
-| `pki-rel-controller-spire`: Creates and deletes registration entries over the server's local admin socket. | local | None: a unix socket in the same pod | None | Socket permissions |  |
-| `pki-rel-notaio-openbao`: Transit sign with both bundle keys. | HTTPS | notaio's TLS client, hybrid first | Ed25519 and ML-DSA-65 over each bundle | OpenBao token | K-2  |
-| `pki-rel-notaio-kube`: Writes each signed DSSE bundle into a ConfigMap; the broker verifies both signatures before it uses one (default hybrid). | HTTPS | Hybrid first | Bundle: Ed25519 and ML-DSA-65, both required | notaio ServiceAccount token | K-2 S-7  |
-| `pki-rel-provider-kube`: TokenRequest for the provider's own ServiceAccount (`banlieue-provider-<class>-<Provider>` in banlieue-system), audience openbao, ten minutes, at each login. | HTTPS | banlieue's TLS client, hybrid first | Cluster CA, classical | Provider's API token (never sent to OpenBao) | K-4 S-9  |
-| `pki-rel-provider-openbao`: Kubernetes-auth login (role x509pop-provider), then x509pop/sign/node with exactly csr, common_name, uri_sans, exclude_cn_from_sans and ttl. OpenBao sets the URI SAN from the login, not the request. | HTTPS | banlieue's TLS client, hybrid first; OpenBao pinned in kind | Node leaf signed by the node CA, EC P-256 | Ten-minute ServiceAccount token, then a one-use five-minute OpenBao token | K-4 S-5  |
-| `pki-rel-guest-provider`: mediatore node-cert fetch and renew send a CSR on vsock port 1025 and write the leaf and chain that come back (x509pop pools and gateways). | vsock 1025 | None: vsock between the VM and its own host | CSR self-signature, EC P-256 | None: the host knows which VM is on the other end | S-5  |
-| `pki-rel-gateway-provider`: The gateway's node-cert units fetch its x509pop leaf the same way at each boot. | vsock 1025 | None: vsock | CSR self-signature, EC P-256 | None | S-5  |
-| `pki-rel-agent-vtpm`: The tpm plugin reads the EK certificate and proves possession by credential activation; the server checks the EK chain against spire-tpm-ek-cas. | TPM device | None: a local device | RSA EK, EK certificate from the host's swtpm local CA | Endorsement key | S-6  |
-| `pki-rel-company-vtpm`: The company's hardware root and key service protect each host and the vTPM state and VM files on it. Outside this repository: drawn so the chain under the vTPM has a top. | local | The company's own | The company's own | Host attestation before key release |  |
-| `pki-rel-agent-spire`: Node attestation (tpm or x509pop), then SVID issuance and renewal over the attested channel. Reaches the server through the gateway's control relay (ADR-0027). | mTLS | require_pq_kem: an agent that attested negotiated an ML-KEM group | SPIRE CA chain, EC P-384; node evidence EC P-256 (x509pop) or RSA (tpm) | Node certificate or EK, then the agent SVID | K-4 S-4 S-5 S-6  |
-| `pki-rel-gwagent-spire`: x509pop attestation at every boot, KeyManager memory: nothing to steal from the disk. | mTLS | require_pq_kem | SPIRE CA chain, EC P-384; node leaf EC P-256 | Node certificate, then the agent SVID | K-4 S-4 S-5  |
-| `pki-rel-agent-guest`: Workload API: the claim's SVID (15 minutes at most) to the guest and the proxy. | local | None: a unix socket | SVID, EC from the SPIRE CA | Unix selectors | S-4  |
-| `pki-rel-gwagent-envoy`: SDS: the listeners' SVID (`spiffe://<td>/gateway`) in Envoy's memory. | local | None: a unix socket | SVID | unix:user:envoy | S-4  |
-| `pki-rel-gwagent-authz`: Workload API: the authorizer's own SVID, a client identity. | local | None: a unix socket | SVID | unix:user:mediatore-gateway | S-4  |
-| `pki-rel-guest-broker`: The sandbox API: GET /v1/me, node registration, reports. The broker reads the peer's SPIFFE ID from the verified chain. | mTLS | X25519MLKEM768 the only group, TLS 1.3, AES-256-GCM-SHA384 only | SVIDs both ends, EC from the SPIRE CA; ML-DSA-65 already verified | Claim SVID | S-4  |
-| `pki-rel-guest-gateway`: The egress proxy's forwarder: tunnels, pulls and inject requests to the gateway. | mTLS | X25519MLKEM768 the only group on both sides (K-1 closed) | SVIDs both ends | Claim SVID | S-4  |
-| `pki-rel-authz-broker`: Each tunnel and inject decision, and the decision reports. | mTLS | X25519MLKEM768 the only group | SVIDs both ends | Authorizer SVID | S-4  |
-| `pki-rel-gateway-upstream`: Tunnelled TLS from the proxy end to end, or the inject Envoy's origination with a credential it places. | TLS | Hybrid first, TLS 1.3 floor; one recorded TLS 1.2 upstream | Upstream's certificate, classical | Audience token or operator credential | K-2 K-5 S-9  |
-| `pki-rel-guest-upstream`: The proxy's TLS to an audience endpoint, through the gateway's tunnel; a route may be hybrid-only. | TLS | Hybrid first or hybrid-only per route; TLS 1.2 only by operator opt-in | Upstream's certificate; a caRef pins a private CA (ADR-0084) | Audience token | K-2 K-3 S-9  |
-| `pki-rel-broker-agent`: The broker's SVID (`spiffe://<td>/mediatore`) arrives through the cluster's SPIRE agent and the CSI mount, into process memory. | local | None in the last hop: a unix socket | SVID | ClusterSPIFFEID selectors | S-4  |
-| `pki-rel-sigstore-images`: The guest and gateway images are verified with cosign before an operator deploys them. | local | Not applicable | Cosign keyless, classical | Fulcio certificate, Rekor entry | S-8  |
+| Connection | Protocol | TLS version | Key exchange | Signature | Credential presented | Register |
+| --- | --- | --- | --- | --- | --- | --- |
+| `pki-rel-cli-idp`: Authorization code flow with PKCE (S256) and a loopback redirect; the person authenticates at the provider, the CLI never sees a password. | HTTPS | TLS 1.3 only (mediatore_proto::tls) | Hybrid offered first, classical fallback if the provider has no ML-KEM | Provider's ID token: ES256, ES384 or RS256 | Authorization code, PKCE verifier | K-2 S-2  |
+| `pki-rel-cli-ingress`: The person's bearer on POST /v1/claims, and a delegated session or user:secret when the claim carries one. | HTTPS | TLS 1.3 only on the CLI's side (mediatore_proto::tls); the ingress must offer 1.3 | Hybrid offered first; the operator's ingress chooses | Ingress certificate (web PKI or private CA, classical) | Identity-provider bearer | K-6 S-9  |
+| `pki-rel-ingress-broker`: From the ingress to the broker pod's user listener. | HTTP | None: plain HTTP on the pod network | None: plain HTTP on the pod network | None | Identity-provider bearer | K-7  |
+| `pki-rel-broker-idp`: JWKS for verifying the bearer, and the token endpoint for a delegated session's refresh. | HTTPS | TLS 1.3 only (mediatore_proto::tls); Dex tlsMinVersion 1.3 in kind | Hybrid first, or hybrid-only per issuer (issuers[].key_exchange); Dex pinned to X25519MLKEM768 in kind | JWK key type decides the algorithm; a JWK whose alg disagrees is refused | Refresh token (sealed at rest) | K-2 K-4 S-2  |
+| `pki-rel-broker-kube`: The store (AgentSandbox records, SandboxNode, PolicyFloor, Secrets), the ClusterStaticEntry resources, and notaio's bundle ConfigMaps. | HTTPS | TLS 1.3 or 1.2: kube-rs's own rustls configuration, not pinned here; 1.3 observed in kind | kube-rs offers the hybrid first; the API server's Go stack accepts it (probed in kind), no group logged | Cluster CA, classical | Broker ServiceAccount token | K-2 K-4 S-9  |
+| `pki-rel-broker-openbao`: Transit encrypt and decrypt with the sealing key; KV reads of platform audience credentials. Kubernetes auth, audience openbao. | HTTPS | TLS 1.3 only (mediatore_proto::tls); OpenBao tls_min_version tls13 in kind | Hybrid first or hybrid-only (store.sealing.transit.key_exchange); OpenBao pinned to X25519MLKEM768 in kind | OpenBao's listener certificate, classical | OpenBao token, 1 hour | K-2 K-4 S-9  |
+| `pki-rel-openbao-kube`: TokenReview at every Kubernetes-auth login: a deleted ServiceAccount or Provider cannot log in again. | HTTPS | OpenBao's Go client: 1.3 preferred, 1.2 accepted, not pinned here | OpenBao's Go stack, hybrid by default; not pinned here | Cluster CA, classical | OpenBao's reviewer token | K-4 S-9  |
+| `pki-rel-spire-openbao`: UpstreamAuthority vault: root/sign-intermediate every ca_ttl (24h). | HTTPS | TLS 1.3: OpenBao's floor (tls_min_version tls13 in kind) | SPIRE's Go stack; OpenBao pinned to X25519MLKEM768 in kind | OpenBao root, EC P-384 | OpenBao token from a projected ServiceAccount token, 1 hour | K-4 S-4  |
+| `pki-rel-controller-kube`: Watches the ClusterStaticEntry resources the broker writes, under admission policies that pin their shape. | HTTPS | Go defaults: 1.3 preferred, 1.2 accepted, not pinned here | Go stack, hybrid by default | Cluster CA, classical | Controller ServiceAccount token | K-4 S-9  |
+| `pki-rel-controller-spire`: Creates and deletes registration entries over the server's local admin socket. | local | None: a unix socket | None: a unix socket in the same pod | None | Socket permissions |  |
+| `pki-rel-notaio-openbao`: Transit sign with both bundle keys. | HTTPS | TLS 1.3: OpenBao's floor (tls_min_version tls13 in kind) | notaio's TLS client, hybrid first | Ed25519 and ML-DSA-65 over each bundle | OpenBao token | K-2  |
+| `pki-rel-notaio-kube`: Writes each signed DSSE bundle into a ConfigMap; the broker verifies both signatures before it uses one (default hybrid). | HTTPS | notaio's client to the API server, not pinned here | Hybrid first | Bundle: Ed25519 and ML-DSA-65, both required | notaio ServiceAccount token | K-2 S-7  |
+| `pki-rel-provider-kube`: TokenRequest for the provider's own ServiceAccount (`banlieue-provider-<class>-<Provider>` in banlieue-system), audience openbao, ten minutes, at each login. | HTTPS | banlieue's client to the API server, not pinned here | banlieue's TLS client, hybrid first | Cluster CA, classical | Provider's API token (never sent to OpenBao) | K-4 S-9  |
+| `pki-rel-provider-openbao`: Kubernetes-auth login (role x509pop-provider), then x509pop/sign/node with exactly csr, common_name, uri_sans, exclude_cn_from_sans and ttl. OpenBao sets the URI SAN from the login, not the request. | HTTPS | TLS 1.3: OpenBao's floor (tls_min_version tls13 in kind) | banlieue's TLS client, hybrid first; OpenBao pinned in kind | Node leaf signed by the node CA, EC P-256 | Ten-minute ServiceAccount token, then a one-use five-minute OpenBao token | K-4 S-5  |
+| `pki-rel-guest-provider`: mediatore node-cert fetch and renew send a CSR on vsock port 1025 and write the leaf and chain that come back (x509pop pools and gateways). | vsock 1025 | None: vsock | None: vsock between the VM and its own host | CSR self-signature, EC P-256 | None: the host knows which VM is on the other end | S-5  |
+| `pki-rel-gateway-provider`: The gateway's node-cert units fetch its x509pop leaf the same way at each boot. | vsock 1025 | None: vsock | None: vsock | CSR self-signature, EC P-256 | None | S-5  |
+| `pki-rel-agent-vtpm`: The tpm plugin reads the EK certificate and proves possession by credential activation; the server checks the EK chain against spire-tpm-ek-cas. | TPM device | None: a local device | None: a local device | RSA EK, EK certificate from the host's swtpm local CA | Endorsement key | S-6  |
+| `pki-rel-company-vtpm`: The company's hardware root and key service protect each host and the vTPM state and VM files on it. Outside this repository: drawn so the chain under the vTPM has a top. | local | The company's own | The company's own | The company's own | Host attestation before key release |  |
+| `pki-rel-agent-spire`: Node attestation (tpm or x509pop), then SVID issuance and renewal over the attested channel. Reaches the server through the gateway's control relay (ADR-0027). | mTLS | TLS 1.3: require_pq_kem, and ML-KEM exists only in 1.3 | require_pq_kem: an agent that attested negotiated an ML-KEM group | SPIRE CA chain, EC P-384; node evidence EC P-256 (x509pop) or RSA (tpm) | Node certificate or EK, then the agent SVID | K-4 S-4 S-5 S-6  |
+| `pki-rel-gwagent-spire`: x509pop attestation at every boot, KeyManager memory: nothing to steal from the disk. | mTLS | TLS 1.3: require_pq_kem, and ML-KEM exists only in 1.3 | require_pq_kem | SPIRE CA chain, EC P-384; node leaf EC P-256 | Node certificate, then the agent SVID | K-4 S-4 S-5  |
+| `pki-rel-agent-guest`: Workload API: the claim's SVID (15 minutes at most) to the guest and the proxy. | local | None: a unix socket | None: a unix socket | SVID, EC from the SPIRE CA | Unix selectors | S-4  |
+| `pki-rel-gwagent-envoy`: SDS: the listeners' SVID (`spiffe://<td>/gateway`) in Envoy's memory. | local | None: a unix socket | None: a unix socket | SVID | unix:user:envoy | S-4  |
+| `pki-rel-gwagent-authz`: Workload API: the authorizer's own SVID, a client identity. | local | None: a unix socket | None: a unix socket | SVID | unix:user:mediatore-gateway | S-4  |
+| `pki-rel-guest-broker`: The sandbox API: GET /v1/me, node registration, reports. The broker reads the peer's SPIFFE ID from the verified chain. | mTLS | TLS 1.3 only, TLS13_AES_256_GCM_SHA384 the only suite (mediatore_tls::sandbox_provider) | X25519MLKEM768 the only group; AES-256-GCM-SHA384 the only suite | SVIDs both ends, EC from the SPIRE CA; ML-DSA-65 already verified | Claim SVID | S-4  |
+| `pki-rel-guest-gateway`: The egress proxy's forwarder: tunnels, pulls and inject requests to the gateway. | mTLS | TLS 1.3 only: Envoy's listener minimum and maximum TLSv1_3 | X25519MLKEM768 the only group on both sides (K-1 closed) | SVIDs both ends | Claim SVID | S-4  |
+| `pki-rel-authz-broker`: Each tunnel and inject decision, and the decision reports. | mTLS | TLS 1.3 only (mediatore_tls::sandbox_provider) | X25519MLKEM768 the only group | SVIDs both ends | Authorizer SVID | S-4  |
+| `pki-rel-gateway-upstream`: Tunnelled TLS from the proxy end to end, or the inject Envoy's origination with a credential it places. | TLS | TLS 1.3 floor (inject origination TLSv1_3); TLS 1.2 on one recorded upstream (K-5) | Hybrid first; none on the TLS 1.2 upstream (K-5) | Upstream's certificate, classical | Audience token or operator credential | K-2 K-5 S-9  |
+| `pki-rel-guest-upstream`: The proxy's TLS to an audience endpoint, through the gateway's tunnel; a route may be hybrid-only. | TLS | TLS 1.3 only by default; 1.3 first and 1.2 accepted under MEDIATORE_EGRESS_MIN_TLS=1.2 (K-3) | Hybrid first or hybrid-only per route; none under the TLS 1.2 opt-in (K-3) | Upstream's certificate; a caRef pins a private CA (ADR-0084) | Audience token | K-2 K-3 S-9  |
+| `pki-rel-broker-agent`: The broker's SVID (`spiffe://<td>/mediatore`) arrives through the cluster's SPIRE agent and the CSI mount, into process memory. | local | None in the last hop: a unix socket | None in the last hop: a unix socket | SVID | ClusterSPIFFEID selectors | S-4  |
+| `pki-rel-sigstore-images`: The guest and gateway images are verified with cosign before an operator deploys them. | local | Not applicable: signatures verified offline | Not applicable | Cosign keyless, classical | Fulcio certificate, Rekor entry | S-8  |
 
 ## Flows
 
@@ -235,6 +250,11 @@ flowchart LR
 From the person's login to a fifteen-minute token in the egress proxy. The person's token stops at the broker; the sandbox holds only what the STS minted.
 
 ```mermaid
+---
+config:
+  flowchart:
+    curve: step
+---
 flowchart TD
     t1["1. The CLI logs the person in with PKCE and keeps the session (0600)."]
     t2["2. The CLI sends POST /v1/claims with the bearer (K-6)."]
@@ -256,6 +276,11 @@ flowchart TD
 The trust domain's root lives ten years in OpenBao; the CA that actually signs SVIDs lives a day and is re-signed without an operator.
 
 ```mermaid
+---
+config:
+  flowchart:
+    curve: step
+---
 flowchart TD
     t1["1. The SPIRE server logs in (projected token, audience openbao)."]
     t2["2. OpenBao reviews the login with the API server."]
@@ -274,6 +299,11 @@ flowchart TD
 A new host holds no CA and no long-lived secret: its provider proves who it is with a ten-minute token for each signing, and OpenBao stamps the host's name into the leaf.
 
 ```mermaid
+---
+config:
+  flowchart:
+    curve: step
+---
 flowchart TD
     t1["1. The provider requests a ten-minute token for its own ServiceAccount, audience openbao."]
     t2["2. It logs in to OpenBao (role x509pop-provider)."]
@@ -293,6 +323,11 @@ flowchart TD
 A pool member with a vTPM attests with its endorsement key; the company's own hardware and key service sit under the host and the vTPM state.
 
 ```mermaid
+---
+config:
+  flowchart:
+    curve: step
+---
 flowchart TD
     t1["1. Company Crypto protects the host and the vTPM state on it."]
     t2["2. The tpm plugin presents the EK certificate and activates the credential."]
@@ -309,6 +344,11 @@ flowchart TD
 notaio signs each bundle with a classical and a post-quantum key held in OpenBao; the broker requires both.
 
 ```mermaid
+---
+config:
+  flowchart:
+    curve: step
+---
 flowchart TD
     t1["1. notaio signs with Ed25519 and ML-DSA-65 through transit."]
     t2["2. It writes the DSSE bundle into a ConfigMap."]
@@ -324,6 +364,11 @@ flowchart TD
 Every leg whose two ends are ours is hybrid-only; the classical fallback lives only where the far end is not ours.
 
 ```mermaid
+---
+config:
+  flowchart:
+    curve: step
+---
 flowchart TD
     t1["1. The forwarder opens a tunnel to the gateway (X25519MLKEM768 only)."]
     t2["2. The authorizer asks the broker for the decision on its own SVID."]
