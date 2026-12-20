@@ -1,0 +1,1790 @@
+{
+  "$schema": "https://calm.finos.org/release/1.2/meta/calm.json",
+  "$id": "https://github.com/firestoned/mediatore/blob/main/docs/architecture/calm/pki.calm.json",
+  "metadata": {
+    "owner": "mediatore-maintainers",
+    "last-reviewed": "2026-12-20",
+    "scope": "The PKI and the cryptography of a mediatore deployment end to end: the person's login and the CLI, the broker and its STS, OpenBao's PKI and transit mounts, the Kubernetes API's TLS, the SPIRE server's short-lived CA under a long-lived root, x509pop node certificates signed by OpenBao on a host's short-lived tokens, vTPM attestation under the company's own hardware root (drawn as Company Crypto), the gateway, and each leg's key exchange and signature. Companion model to architecture.json; every algorithm and lifetime here is the reference deployment's (dev/kind), and each classical path names its row in roadmap 19's register.",
+    "pqc-register": ".github/community/19-post-quantum-cryptography.md"
+  },
+  "adrs": [
+    "docs/adr/0003-token-backends.md",
+    "docs/adr/0007-broker-identity-and-spiffe-mtls.md",
+    "docs/adr/0013-dex-session-delegation.md",
+    "docs/adr/0015-transit-sealer.md",
+    "docs/adr/0018-tpm-attestation-with-the-spiffe-plugin.md",
+    "docs/adr/0031-a-trust-anchor-that-outlives-the-servers-ca.md",
+    "docs/adr/0049-a-guest-without-a-vtpm-attests-with-x509pop-and-a-certificate-its-host-signs.md",
+    "docs/adr/0085-notaios-hybrid-bundle-signatures-an-algorithm-per-key-and-a-signature-requirement.md",
+    "docs/adr/0087-post-quantum-cryptography-the-hybrid-where-both-ends-are-ours-ml-dsa-signatures-one-register.md",
+    "docs/adr/0104-openbao-signs-every-x509pop-node-certificate-and-no-host-holds-a-ca.md",
+    "docs/adr/0105-gateways-attest-with-x509pop-and-keep-no-identity-on-disk.md"
+  ],
+  "nodes": [
+    {
+      "unique-id": "pki-person",
+      "node-type": "actor",
+      "name": "Person",
+      "description": "A human who logs in with the mediatore CLI and claims a sandbox. Their identity-provider token reaches the broker and is exchanged there; it never enters a sandbox VM."
+    },
+    {
+      "unique-id": "pki-platform-operator",
+      "node-type": "actor",
+      "name": "Platform operator",
+      "description": "Runs OpenBao and SPIRE: creates the PKI mounts and their roots, rotates a root by the two-root procedure, disables a provider's OpenBao entity and evicts SPIRE agents when a host is revoked (ADR-0031, ADR-0104 decision 5)."
+    },
+    {
+      "unique-id": "pki-workstation",
+      "node-type": "system",
+      "name": "Person's workstation",
+      "description": "The machine the CLI runs on: its session file and the OS credential store.",
+      "metadata": {
+        "zone": "true"
+      }
+    },
+    {
+      "unique-id": "pki-management-cluster",
+      "node-type": "system",
+      "name": "Management cluster",
+      "description": "The Kubernetes cluster that runs the broker, SPIRE, notaio and, in the reference deployment, OpenBao.",
+      "metadata": {
+        "zone": "true"
+      }
+    },
+    {
+      "unique-id": "pki-vm-host",
+      "node-type": "system",
+      "name": "VM host",
+      "description": "A hypervisor host (Cloud Hypervisor or libvirt) running banlieue's provider and the vTPMs of its VMs. Since ADR-0104 a host holds no CA: it holds only short-lived tokens.",
+      "metadata": {
+        "zone": "true"
+      }
+    },
+    {
+      "unique-id": "pki-sandbox-vm",
+      "node-type": "system",
+      "name": "Sandbox VM (pool member)",
+      "description": "A pool VM that runs one claim at a time: the SPIRE agent, the mediatore guest and the egress proxy. Attests with its vTPM (ADR-0018) or, on a host with no vTPM, with x509pop (ADR-0049, ADR-0104).",
+      "metadata": {
+        "zone": "true"
+      }
+    },
+    {
+      "unique-id": "pki-gateway-vm",
+      "node-type": "system",
+      "name": "Egress gateway VM",
+      "description": "The one way out of the sandbox segment: Envoy and the authorizer, each with its own SVID. Attests with x509pop and keeps no identity on disk (ADR-0105).",
+      "metadata": {
+        "zone": "true"
+      }
+    },
+    {
+      "unique-id": "pki-company-crypto",
+      "node-type": "system",
+      "name": "Company Crypto",
+      "description": "The company's own hardware root of trust and key custody: the physical TPMs in its hosts and the key service that releases keys to an attested host, which protect the hosts, VM files and vTPM state. A placeholder: the deployment's own system, not built or configured by this repository.",
+      "metadata": {
+        "status": "external"
+      }
+    },
+    {
+      "unique-id": "pki-cli",
+      "node-type": "service",
+      "name": "mediatore CLI",
+      "description": "Logs the person in by the authorization code flow with PKCE (S256, loopback redirect, RFC 7636 and RFC 8252), keeps the session in ~/.config/mediatore/session.json (0600), and sends the bearer with each claim (ADR-0013, ADR-0035, ADR-0041)."
+    },
+    {
+      "unique-id": "pki-identity-provider",
+      "node-type": "service",
+      "name": "Identity provider",
+      "description": "Dex in the reference deployment, or the enterprise provider (ADR-0013, ADR-0017). Issues the person's tokens, signed ES256, ES384 or RS256 (register row S-2).",
+      "metadata": {
+        "status": "external"
+      }
+    },
+    {
+      "unique-id": "pki-ingress",
+      "node-type": "service",
+      "name": "Ingress",
+      "description": "The operator's ingress in front of the broker's user listener. Terminates TLS; the hop to the pod is plain HTTP on the pod network (register rows K-6 and K-7)."
+    },
+    {
+      "unique-id": "pki-broker",
+      "node-type": "service",
+      "name": "mediatore broker",
+      "description": "Verifies the person's token against the issuer's JWKS, records the claim, declares its SPIRE entries, serves the sandbox API over SPIFFE mutual TLS terminated in process on aws-lc-rs, and mints short-lived audience tokens with its STS (ADR-0003, ADR-0007). Its SVID lives in process memory only."
+    },
+    {
+      "unique-id": "pki-kube-api",
+      "node-type": "service",
+      "name": "Kubernetes API server",
+      "description": "The broker's store (ADR-0034), the source of ClusterStaticEntry resources (ADR-0006), the TokenRequest issuer for audience-bound ServiceAccount tokens and the TokenReview OpenBao asks at every Kubernetes-auth login. Its serving certificate is the cluster CA's, classical (register row S-9).",
+      "metadata": {
+        "status": "external"
+      }
+    },
+    {
+      "unique-id": "pki-openbao",
+      "node-type": "service",
+      "name": "OpenBao",
+      "description": "The deployment's key custody: the spire PKI mount (the trust domain's root, ADR-0031), the x509pop PKI mount (the node CA, ADR-0104), transit keys for the broker's sealing key (ADR-0015) and notaio's signing keys (ADR-0085), and KV for platform audiences. No key leaves it; every signing is in its audit log. Pinned to X25519MLKEM768 in kind (register row K-4).",
+      "metadata": {
+        "status": "external"
+      }
+    },
+    {
+      "unique-id": "pki-spire-server",
+      "node-type": "service",
+      "name": "SPIRE server",
+      "description": "Attests agents (tpm and x509pop node attestors) and signs every SVID with a CA that is a 24-hour intermediate under OpenBao's root (UpstreamAuthority vault, ADR-0031). CA key type ec-p384 (register row S-4); require_pq_kem on its API listener (row K-4).",
+      "metadata": {
+        "status": "external"
+      }
+    },
+    {
+      "unique-id": "pki-spire-controller",
+      "node-type": "service",
+      "name": "SPIRE controller manager",
+      "description": "Turns the ClusterStaticEntry resources the broker writes into registration entries; nothing is issued that mediatore did not declare (ADR-0006).",
+      "metadata": {
+        "status": "external"
+      }
+    },
+    {
+      "unique-id": "pki-notaio",
+      "node-type": "service",
+      "name": "notaio",
+      "description": "Compiles the reviewed policy and audience definitions into DSSE bundles and signs each with Ed25519 and ML-DSA-65 through OpenBao transit (notaio ADR-0030, mediatore ADR-0085).",
+      "metadata": {
+        "status": "external"
+      }
+    },
+    {
+      "unique-id": "pki-banlieue-provider",
+      "node-type": "service",
+      "name": "banlieue provider",
+      "description": "On each VM host. Relays a guest's CSR (vsock port 1025) to OpenBao's x509pop sign endpoint under its own ServiceAccount, and returns the leaf (ADR-0104 decision 3). Holds no CA key; holds a ten-minute ServiceAccount token and a one-use OpenBao token per signing.",
+      "metadata": {
+        "status": "external"
+      }
+    },
+    {
+      "unique-id": "pki-vtpm",
+      "node-type": "service",
+      "name": "vTPM",
+      "description": "swtpm or Cloud Hypervisor's vTPM for each pool VM. Holds an RSA endorsement key whose certificate the host's swtpm local CA signed (register row S-6), and seals the VM's per-VM identity partition (ADR-0023).",
+      "metadata": {
+        "status": "external"
+      }
+    },
+    {
+      "unique-id": "pki-sandbox-agent",
+      "node-type": "service",
+      "name": "SPIRE agent (pool member)",
+      "description": "Attests the VM with the tpm plugin (ADR-0018) or with x509pop and the node certificate mediatore node-cert fetched (ADR-0049), then serves SVIDs over the Workload API. require_pq_kem set (register row K-4).",
+      "metadata": {
+        "status": "external"
+      }
+    },
+    {
+      "unique-id": "pki-guest",
+      "node-type": "service",
+      "name": "mediatore guest and egress proxy",
+      "description": "Fetches the node certificate (x509pop), registers the node, waits for its claim, and runs the egress proxy that holds the claim's audience tokens outside the jail. Every TLS client it builds is on aws-lc-rs with X25519MLKEM768."
+    },
+    {
+      "unique-id": "pki-gateway-agent",
+      "node-type": "service",
+      "name": "SPIRE agent (gateway)",
+      "description": "Attests the gateway with x509pop, KeyManager memory, data directory on tmpfs: a reboot is a fresh attestation under the same agent ID (ADR-0105).",
+      "metadata": {
+        "status": "external"
+      }
+    },
+    {
+      "unique-id": "pki-gateway-envoy",
+      "node-type": "service",
+      "name": "Gateway Envoy",
+      "description": "The tunnel and inject listeners: TLS 1.3, X25519MLKEM768 the only group (row K-1 closed), SVIDs over SDS in memory (ADR-0028)."
+    },
+    {
+      "unique-id": "pki-gateway-authorizer",
+      "node-type": "service",
+      "name": "Gateway authorizer",
+      "description": "Asks the broker for each tunnel and inject decision over mutual TLS on an SVID of its own (ADR-0053, ADR-0103)."
+    },
+    {
+      "unique-id": "pki-upstreams",
+      "node-type": "system",
+      "name": "Upstreams not ours",
+      "description": "Audience endpoints, registries and every other far end the proxy or the gateway reaches. Their certificates are the web PKI's or a private CA's (register row S-9).",
+      "metadata": {
+        "status": "external"
+      }
+    },
+    {
+      "unique-id": "pki-sigstore",
+      "node-type": "service",
+      "name": "Sigstore (release signing)",
+      "description": "Release images are signed keyless with Cosign and carry build provenance; the certificates and the log are classical (register row S-8).",
+      "metadata": {
+        "status": "external"
+      }
+    },
+    {
+      "unique-id": "pki-key-trust-root",
+      "node-type": "data-asset",
+      "name": "Trust domain root",
+      "description": "The root every bundle carries, so a deployment layer stays good for the root's life rather than one server CA's.",
+      "metadata": {
+        "algorithm": "EC P-384",
+        "lifetime": "10 years (87600h)",
+        "holder": "OpenBao spire mount, generated internal, never exported",
+        "rotation": "Renewal is a documented operation years out: a second root beside the first in the bundle, then the old one retired (ADR-0031). The first key to move to ML-DSA-87.",
+        "pqc-register": [
+          "S-4"
+        ],
+        "adrs": [
+          "0031",
+          "0087"
+        ],
+        "algorithm-short": "EC P-384",
+        "lifetime-short": "10 years"
+      }
+    },
+    {
+      "unique-id": "pki-key-spire-ca",
+      "node-type": "data-asset",
+      "name": "SPIRE server CA (intermediate)",
+      "description": "The CA the SPIRE server signs SVIDs with. Short-lived by design: a stolen server key is useful for at most a day, and the mount's lease cap stops even a stolen OpenBao token obtaining a longer one.",
+      "metadata": {
+        "algorithm": "EC P-384 (ca_key_type ec-p384)",
+        "lifetime": "24 hours (ca_ttl); the mount caps any request at 168h",
+        "holder": "SPIRE server",
+        "rotation": "Re-signed by OpenBao's root/sign-intermediate every ca_ttl, automatically; the bundle keeps the old CA until it expires, so agents never see a cliff.",
+        "pqc-register": [
+          "S-4"
+        ],
+        "adrs": [
+          "0031"
+        ],
+        "algorithm-short": "EC P-384",
+        "lifetime-short": "24 hours"
+      }
+    },
+    {
+      "unique-id": "pki-key-svid",
+      "node-type": "data-asset",
+      "name": "X.509 and JWT SVIDs",
+      "description": "Workload identities: the broker's (`spiffe://<td>/mediatore`), a claim's, the gateway listeners' and the authorizer's.",
+      "metadata": {
+        "algorithm": "EC from the SPIRE CA's chain (classical); the verifiers already accept ML-DSA-65",
+        "lifetime": "X.509: 4h by default, claim entries 15m at most (spire.entries.claim_svid_ttl); JWT: 1h",
+        "holder": "Each process's memory, over the Workload API or SDS; never on disk",
+        "rotation": "Renewed by the agent before expiry; a claim's entry is withdrawn when the claim ends.",
+        "pqc-register": [
+          "S-4"
+        ],
+        "adrs": [
+          "0007",
+          "0027",
+          "0103"
+        ],
+        "algorithm-short": "EC, ML-DSA-ready",
+        "lifetime-short": "4h; claims 15m; JWT 1h"
+      }
+    },
+    {
+      "unique-id": "pki-key-node-ca",
+      "node-type": "data-asset",
+      "name": "x509pop node CA",
+      "description": "The one CA that signs every guest's and gateway's node certificate. No host holds a CA.",
+      "metadata": {
+        "algorithm": "EC P-256 (P-384 accepted), path length 0",
+        "lifetime": "10 years (87600h)",
+        "holder": "OpenBao x509pop mount, generated internal, never exported",
+        "rotation": "Rotated in OpenBao; the SPIRE bundle holds the current and next CA of one name during the overlap, checked by mediatore x509pop-bundle check.",
+        "pqc-register": [
+          "S-5"
+        ],
+        "adrs": [
+          "0104"
+        ],
+        "algorithm-short": "EC P-256, pathlen 0",
+        "lifetime-short": "10 years"
+      }
+    },
+    {
+      "unique-id": "pki-key-node-cert",
+      "node-type": "data-asset",
+      "name": "x509pop node certificate",
+      "description": "A VM's proof to the SPIRE server. One URI SAN, `x509pop://<td>/provider/<provider>`, set by OpenBao from the provider's login; CN the VM's UID.",
+      "metadata": {
+        "algorithm": "EC P-256 by default, P-384 when configured",
+        "lifetime": "24 hours (the role's ttl and max_ttl)",
+        "holder": "The VM: key 0600 on tmpfs, new at each boot, never sent; no_store in OpenBao",
+        "rotation": "Renewed at half its life over vsock. No CRL (SPIRE's x509pop reads none): revoking is disabling the provider's entity plus banning and evicting its agents.",
+        "pqc-register": [
+          "S-5"
+        ],
+        "adrs": [
+          "0049",
+          "0104",
+          "0105"
+        ],
+        "algorithm-short": "EC P-256",
+        "lifetime-short": "24 hours"
+      }
+    },
+    {
+      "unique-id": "pki-token-provider-sa",
+      "node-type": "data-asset",
+      "name": "Provider ServiceAccount token",
+      "description": "The short-lived token a host's provider presents to OpenBao. Its audience keeps it useless at the API server.",
+      "metadata": {
+        "algorithm": "JWT signed by the cluster's ServiceAccount issuer",
+        "lifetime": "10 minutes (TokenRequest, audience openbao)",
+        "holder": "The host's banlieue provider, requested at each login",
+        "rotation": "Never stored or reused; a deleted ServiceAccount cannot log in again, at once (TokenReview).",
+        "pqc-register": [],
+        "adrs": [
+          "0104"
+        ],
+        "algorithm-short": "JWT, aud openbao",
+        "lifetime-short": "10 minutes"
+      }
+    },
+    {
+      "unique-id": "pki-token-openbao-provider",
+      "node-type": "data-asset",
+      "name": "Provider OpenBao token",
+      "description": "What the provider's login returns: good for exactly one signing.",
+      "metadata": {
+        "algorithm": "OpenBao token",
+        "lifetime": "5 minutes, one use (token_num_uses 1), no default policy",
+        "holder": "The host's banlieue provider, for one request",
+        "rotation": "Spent by the signing; nothing per host is written into OpenBao.",
+        "pqc-register": [],
+        "adrs": [
+          "0104"
+        ],
+        "algorithm-short": "OpenBao token",
+        "lifetime-short": "5 minutes, one use"
+      }
+    },
+    {
+      "unique-id": "pki-token-spire-openbao",
+      "node-type": "data-asset",
+      "name": "SPIRE server's OpenBao token",
+      "description": "Lets the SPIRE server ask for its intermediate and nothing else (policy spire-upstream: update on root/sign-intermediate).",
+      "metadata": {
+        "algorithm": "OpenBao token from a projected ServiceAccount token (audience openbao)",
+        "lifetime": "1 hour",
+        "holder": "SPIRE server",
+        "rotation": "Logged in again as needed; the login is reviewed by the API server each time.",
+        "pqc-register": [],
+        "adrs": [
+          "0031"
+        ],
+        "algorithm-short": "OpenBao token",
+        "lifetime-short": "1 hour"
+      }
+    },
+    {
+      "unique-id": "pki-key-ek",
+      "node-type": "data-asset",
+      "name": "vTPM endorsement key",
+      "description": "Names a TPM node: the SHA-256 of the EK is the agent ID's last segment.",
+      "metadata": {
+        "algorithm": "RSA (tpm2_createek -G rsa); EK certificate signed by the host's swtpm local CA",
+        "lifetime": "The vTPM's life",
+        "holder": "The vTPM; the local CA keys stay on the hypervisor (0640, tss), only the issuing certificate leaves, into ConfigMap spire-tpm-ek-cas",
+        "rotation": "A new VM is a new EK; a host's local CA is replaced by updating spire-tpm-ek-cas.",
+        "pqc-register": [
+          "S-6"
+        ],
+        "adrs": [
+          "0018"
+        ],
+        "algorithm-short": "RSA",
+        "lifetime-short": "the vTPM's life"
+      }
+    },
+    {
+      "unique-id": "pki-key-sts",
+      "node-type": "data-asset",
+      "name": "STS signing key",
+      "description": "Signs every audience token the broker mints.",
+      "metadata": {
+        "algorithm": "ES256, ES384, EdDSA or PS256, from the key's type (SIGNING_KEY_TYPES)",
+        "lifetime": "Operator-rotated; the previous JWKS is published for at least the longest max_ttl",
+        "holder": "A PEM file on the broker (sts.signing_key_file)",
+        "rotation": "Rotate by moving the old JWKS to previous_jwks_file so tokens minted before the switch verify until they expire. An ML-DSA row waits on a JOSE library.",
+        "pqc-register": [
+          "S-1"
+        ],
+        "adrs": [
+          "0003",
+          "0087"
+        ],
+        "algorithm-short": "ES256 / ES384 / EdDSA / PS256",
+        "lifetime-short": "operator-rotated"
+      }
+    },
+    {
+      "unique-id": "pki-token-sts",
+      "node-type": "data-asset",
+      "name": "Audience access token",
+      "description": "What a sandbox holds for one audience, in the egress proxy's memory, never the workload's.",
+      "metadata": {
+        "algorithm": "JWS from the STS signing key",
+        "lifetime": "max_ttl 900s by default, 3600s ceiling, 300s when the gateway places it",
+        "holder": "The egress proxy's memory, until shortly before expiry",
+        "rotation": "Not refreshed past the claim; expires.",
+        "pqc-register": [
+          "S-1"
+        ],
+        "adrs": [
+          "0003",
+          "0025",
+          "0040"
+        ],
+        "algorithm-short": "JWS",
+        "lifetime-short": "15 min default, 1h ceiling"
+      }
+    },
+    {
+      "unique-id": "pki-token-idp",
+      "node-type": "data-asset",
+      "name": "Identity-provider token and session",
+      "description": "The person's bearer on POST /v1/claims, and the refresh material a claim delegates.",
+      "metadata": {
+        "algorithm": "Verified ES256, ES384 or RS256 by JWK type (VERIFYING_KEY_TYPES)",
+        "lifetime": "The provider's; the CLI session file keeps the refresh token",
+        "holder": "The CLI (session.json, 0600); a delegated session sealed in the store",
+        "rotation": "Logging in again; a subject block cuts a person at once (ADR-0099).",
+        "pqc-register": [
+          "S-2",
+          "K-6"
+        ],
+        "adrs": [
+          "0013",
+          "0035"
+        ],
+        "algorithm-short": "ES256 / ES384 / RS256",
+        "lifetime-short": "the provider's"
+      }
+    },
+    {
+      "unique-id": "pki-key-sealing",
+      "node-type": "data-asset",
+      "name": "Sealing key",
+      "description": "Seals delegated refresh material and a claim's stored output (AES-256-GCM).",
+      "metadata": {
+        "algorithm": "OpenBao transit aes256-gcm96, derived (or a 32-byte local key file, homelab)",
+        "lifetime": "OpenBao's key versions",
+        "holder": "OpenBao transit, never released; the broker holds a 1-hour OpenBao token",
+        "rotation": "Rotated in OpenBao transit; older versions still decrypt.",
+        "pqc-register": [],
+        "adrs": [
+          "0015",
+          "0052"
+        ],
+        "algorithm-short": "AES-256-GCM (transit)",
+        "lifetime-short": "OpenBao key versions"
+      }
+    },
+    {
+      "unique-id": "pki-key-notaio",
+      "node-type": "data-asset",
+      "name": "notaio bundle signing keys",
+      "description": "Sign every policy and audience bundle the broker admits.",
+      "metadata": {
+        "algorithm": "Ed25519 and ML-DSA-65, both required (policy.signatures hybrid, the default)",
+        "lifetime": "Operator-rotated (key ids notaio:vN)",
+        "holder": "OpenBao transit, non-exportable; the broker trusts the public halves (policy.trusted_keys)",
+        "rotation": "A new key id beside the old in trusted_keys, then the old one removed.",
+        "pqc-register": [
+          "S-7"
+        ],
+        "adrs": [
+          "0026",
+          "0085"
+        ],
+        "algorithm-short": "Ed25519 + ML-DSA-65",
+        "lifetime-short": "operator-rotated"
+      }
+    },
+    {
+      "unique-id": "pki-key-disk",
+      "node-type": "data-asset",
+      "name": "VM disk keys",
+      "description": "A pool member's identity partition is sealed to its vTPM; a gateway's persistent partition is dm-crypt under a key made at each boot and kept only in the kernel.",
+      "metadata": {
+        "algorithm": "AES-256-XTS (gateway, 512-bit key from the kernel's random source); vTPM-sealed (pool)",
+        "lifetime": "One boot (gateway); the VM's life (pool member)",
+        "holder": "The VM's kernel (gateway); the vTPM (pool member)",
+        "rotation": "Nothing to rotate: a gateway reboot is a new key and a new filesystem.",
+        "pqc-register": [],
+        "adrs": [
+          "0023",
+          "0105"
+        ],
+        "algorithm-short": "AES-256-XTS / vTPM-sealed",
+        "lifetime-short": "one boot / VM life"
+      }
+    }
+  ],
+  "relationships": [
+    {
+      "unique-id": "pki-rel-workstation",
+      "description": "The CLI runs on the person's own machine.",
+      "relationship-type": {
+        "deployed-in": {
+          "container": "pki-workstation",
+          "nodes": [
+            "pki-cli"
+          ]
+        }
+      },
+      "metadata": {
+        "label": "Person's workstation"
+      }
+    },
+    {
+      "unique-id": "pki-rel-cluster",
+      "description": "The control plane. OpenBao may run outside the cluster; it is drawn here as in the reference deployment.",
+      "relationship-type": {
+        "deployed-in": {
+          "container": "pki-management-cluster",
+          "nodes": [
+            "pki-ingress",
+            "pki-broker",
+            "pki-kube-api",
+            "pki-openbao",
+            "pki-spire-server",
+            "pki-spire-controller",
+            "pki-notaio"
+          ]
+        }
+      },
+      "metadata": {
+        "label": "Management cluster"
+      }
+    },
+    {
+      "unique-id": "pki-rel-host",
+      "description": "What runs on each hypervisor host.",
+      "relationship-type": {
+        "deployed-in": {
+          "container": "pki-vm-host",
+          "nodes": [
+            "pki-banlieue-provider",
+            "pki-vtpm"
+          ]
+        }
+      },
+      "metadata": {
+        "label": "VM host"
+      }
+    },
+    {
+      "unique-id": "pki-rel-sandbox",
+      "description": "What runs in a pool member.",
+      "relationship-type": {
+        "deployed-in": {
+          "container": "pki-sandbox-vm",
+          "nodes": [
+            "pki-sandbox-agent",
+            "pki-guest"
+          ]
+        }
+      },
+      "metadata": {
+        "label": "Sandbox VM (pool member)"
+      }
+    },
+    {
+      "unique-id": "pki-rel-gateway",
+      "description": "What runs in a gateway VM.",
+      "relationship-type": {
+        "deployed-in": {
+          "container": "pki-gateway-vm",
+          "nodes": [
+            "pki-gateway-agent",
+            "pki-gateway-envoy",
+            "pki-gateway-authorizer"
+          ]
+        }
+      },
+      "metadata": {
+        "label": "Egress gateway VM"
+      }
+    },
+    {
+      "unique-id": "pki-rel-person-cli",
+      "description": "The person logs in and claims a sandbox with the CLI.",
+      "relationship-type": {
+        "interacts": {
+          "actor": "pki-person",
+          "nodes": [
+            "pki-cli"
+          ]
+        }
+      }
+    },
+    {
+      "unique-id": "pki-rel-operator-ops",
+      "description": "Creates mounts and roots in OpenBao, disables a revoked provider's entity, and runs spire-server agent evict, which neither the broker nor any command of ours can.",
+      "relationship-type": {
+        "interacts": {
+          "actor": "pki-platform-operator",
+          "nodes": [
+            "pki-openbao",
+            "pki-spire-server"
+          ]
+        }
+      }
+    },
+    {
+      "unique-id": "pki-rel-cli-idp",
+      "description": "Authorization code flow with PKCE (S256) and a loopback redirect; the person authenticates at the provider, the CLI never sees a password.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-cli"
+          },
+          "destination": {
+            "node": "pki-identity-provider"
+          }
+        }
+      },
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "Hybrid offered first, classical fallback if the provider has no ML-KEM",
+        "signature": "Provider's ID token: ES256, ES384 or RS256",
+        "credential": "Authorization code, PKCE verifier",
+        "pqc-register": [
+          "K-2",
+          "S-2"
+        ]
+      }
+    },
+    {
+      "unique-id": "pki-rel-cli-ingress",
+      "description": "The person's bearer on POST /v1/claims, and a delegated session or user:secret when the claim carries one.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-cli"
+          },
+          "destination": {
+            "node": "pki-ingress"
+          }
+        }
+      },
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "Hybrid offered first; the operator's ingress chooses",
+        "signature": "Ingress certificate (web PKI or private CA, classical)",
+        "credential": "Identity-provider bearer",
+        "pqc-register": [
+          "K-6",
+          "S-9"
+        ]
+      }
+    },
+    {
+      "unique-id": "pki-rel-ingress-broker",
+      "description": "From the ingress to the broker pod's user listener.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-ingress"
+          },
+          "destination": {
+            "node": "pki-broker"
+          }
+        }
+      },
+      "protocol": "HTTP",
+      "metadata": {
+        "key-exchange": "None: plain HTTP on the pod network",
+        "signature": "None",
+        "credential": "Identity-provider bearer",
+        "pqc-register": [
+          "K-7"
+        ]
+      }
+    },
+    {
+      "unique-id": "pki-rel-broker-idp",
+      "description": "JWKS for verifying the bearer, and the token endpoint for a delegated session's refresh.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-broker"
+          },
+          "destination": {
+            "node": "pki-identity-provider"
+          }
+        }
+      },
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "Hybrid first, or hybrid-only per issuer (issuers[].key_exchange); Dex pinned to X25519MLKEM768 in kind",
+        "signature": "JWK key type decides the algorithm; a JWK whose alg disagrees is refused",
+        "credential": "Refresh token (sealed at rest)",
+        "pqc-register": [
+          "K-2",
+          "K-4",
+          "S-2"
+        ]
+      }
+    },
+    {
+      "unique-id": "pki-rel-broker-kube",
+      "description": "The store (AgentSandbox records, SandboxNode, PolicyFloor, Secrets), the ClusterStaticEntry resources, and notaio's bundle ConfigMaps.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-broker"
+          },
+          "destination": {
+            "node": "pki-kube-api"
+          }
+        }
+      },
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "kube-rs offers the hybrid first; the API server's Go stack accepts it (probed in kind), no group logged",
+        "signature": "Cluster CA, classical",
+        "credential": "Broker ServiceAccount token",
+        "pqc-register": [
+          "K-2",
+          "K-4",
+          "S-9"
+        ]
+      }
+    },
+    {
+      "unique-id": "pki-rel-broker-openbao",
+      "description": "Transit encrypt and decrypt with the sealing key; KV reads of platform audience credentials. Kubernetes auth, audience openbao.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-broker"
+          },
+          "destination": {
+            "node": "pki-openbao"
+          }
+        }
+      },
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "Hybrid first or hybrid-only (store.sealing.transit.key_exchange); OpenBao pinned to X25519MLKEM768 in kind",
+        "signature": "OpenBao's listener certificate, classical",
+        "credential": "OpenBao token, 1 hour",
+        "pqc-register": [
+          "K-2",
+          "K-4",
+          "S-9"
+        ]
+      }
+    },
+    {
+      "unique-id": "pki-rel-openbao-kube",
+      "description": "TokenReview at every Kubernetes-auth login: a deleted ServiceAccount or Provider cannot log in again.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-openbao"
+          },
+          "destination": {
+            "node": "pki-kube-api"
+          }
+        }
+      },
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "OpenBao's Go stack, hybrid by default; not pinned here",
+        "signature": "Cluster CA, classical",
+        "credential": "OpenBao's reviewer token",
+        "pqc-register": [
+          "K-4",
+          "S-9"
+        ]
+      }
+    },
+    {
+      "unique-id": "pki-rel-spire-openbao",
+      "description": "UpstreamAuthority vault: root/sign-intermediate every ca_ttl (24h).",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-spire-server"
+          },
+          "destination": {
+            "node": "pki-openbao"
+          }
+        }
+      },
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "SPIRE's Go stack; OpenBao pinned to X25519MLKEM768 in kind",
+        "signature": "OpenBao root, EC P-384",
+        "credential": "OpenBao token from a projected ServiceAccount token, 1 hour",
+        "pqc-register": [
+          "K-4",
+          "S-4"
+        ]
+      }
+    },
+    {
+      "unique-id": "pki-rel-controller-kube",
+      "description": "Watches the ClusterStaticEntry resources the broker writes, under admission policies that pin their shape.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-spire-controller"
+          },
+          "destination": {
+            "node": "pki-kube-api"
+          }
+        }
+      },
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "Go stack, hybrid by default",
+        "signature": "Cluster CA, classical",
+        "credential": "Controller ServiceAccount token",
+        "pqc-register": [
+          "K-4",
+          "S-9"
+        ]
+      }
+    },
+    {
+      "unique-id": "pki-rel-controller-spire",
+      "description": "Creates and deletes registration entries over the server's local admin socket.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-spire-controller"
+          },
+          "destination": {
+            "node": "pki-spire-server"
+          }
+        }
+      },
+      "metadata": {
+        "key-exchange": "None: a unix socket in the same pod",
+        "signature": "None",
+        "credential": "Socket permissions",
+        "pqc-register": []
+      }
+    },
+    {
+      "unique-id": "pki-rel-notaio-openbao",
+      "description": "Transit sign with both bundle keys.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-notaio"
+          },
+          "destination": {
+            "node": "pki-openbao"
+          }
+        }
+      },
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "notaio's TLS client, hybrid first",
+        "signature": "Ed25519 and ML-DSA-65 over each bundle",
+        "credential": "OpenBao token",
+        "pqc-register": [
+          "K-2"
+        ]
+      }
+    },
+    {
+      "unique-id": "pki-rel-notaio-kube",
+      "description": "Writes each signed DSSE bundle into a ConfigMap; the broker verifies both signatures before it uses one (default hybrid).",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-notaio"
+          },
+          "destination": {
+            "node": "pki-kube-api"
+          }
+        }
+      },
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "Hybrid first",
+        "signature": "Bundle: Ed25519 and ML-DSA-65, both required",
+        "credential": "notaio ServiceAccount token",
+        "pqc-register": [
+          "K-2",
+          "S-7"
+        ]
+      }
+    },
+    {
+      "unique-id": "pki-rel-provider-kube",
+      "description": "TokenRequest for the provider's own ServiceAccount (`banlieue-provider-<class>-<Provider>` in banlieue-system), audience openbao, ten minutes, at each login.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-banlieue-provider"
+          },
+          "destination": {
+            "node": "pki-kube-api"
+          }
+        }
+      },
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "banlieue's TLS client, hybrid first",
+        "signature": "Cluster CA, classical",
+        "credential": "Provider's API token (never sent to OpenBao)",
+        "pqc-register": [
+          "K-4",
+          "S-9"
+        ]
+      }
+    },
+    {
+      "unique-id": "pki-rel-provider-openbao",
+      "description": "Kubernetes-auth login (role x509pop-provider), then x509pop/sign/node with exactly csr, common_name, uri_sans, exclude_cn_from_sans and ttl. OpenBao sets the URI SAN from the login, not the request.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-banlieue-provider"
+          },
+          "destination": {
+            "node": "pki-openbao"
+          }
+        }
+      },
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "banlieue's TLS client, hybrid first; OpenBao pinned in kind",
+        "signature": "Node leaf signed by the node CA, EC P-256",
+        "credential": "Ten-minute ServiceAccount token, then a one-use five-minute OpenBao token",
+        "pqc-register": [
+          "K-4",
+          "S-5"
+        ]
+      }
+    },
+    {
+      "unique-id": "pki-rel-guest-provider",
+      "description": "mediatore node-cert fetch and renew send a CSR on vsock port 1025 and write the leaf and chain that come back (x509pop pools and gateways).",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-guest"
+          },
+          "destination": {
+            "node": "pki-banlieue-provider"
+          }
+        }
+      },
+      "metadata": {
+        "key-exchange": "None: vsock between the VM and its own host",
+        "signature": "CSR self-signature, EC P-256",
+        "credential": "None: the host knows which VM is on the other end",
+        "transport": "vsock 1025",
+        "pqc-register": [
+          "S-5"
+        ]
+      }
+    },
+    {
+      "unique-id": "pki-rel-gateway-provider",
+      "description": "The gateway's node-cert units fetch its x509pop leaf the same way at each boot.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-gateway-agent"
+          },
+          "destination": {
+            "node": "pki-banlieue-provider"
+          }
+        }
+      },
+      "metadata": {
+        "key-exchange": "None: vsock",
+        "signature": "CSR self-signature, EC P-256",
+        "credential": "None",
+        "transport": "vsock 1025",
+        "pqc-register": [
+          "S-5"
+        ]
+      }
+    },
+    {
+      "unique-id": "pki-rel-agent-vtpm",
+      "description": "The tpm plugin reads the EK certificate and proves possession by credential activation; the server checks the EK chain against spire-tpm-ek-cas.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-sandbox-agent"
+          },
+          "destination": {
+            "node": "pki-vtpm"
+          }
+        }
+      },
+      "metadata": {
+        "key-exchange": "None: a local device",
+        "signature": "RSA EK, EK certificate from the host's swtpm local CA",
+        "credential": "Endorsement key",
+        "transport": "TPM device",
+        "pqc-register": [
+          "S-6"
+        ]
+      }
+    },
+    {
+      "unique-id": "pki-rel-company-vtpm",
+      "description": "The company's hardware root and key service protect each host and the vTPM state and VM files on it. Outside this repository: drawn so the chain under the vTPM has a top.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-company-crypto"
+          },
+          "destination": {
+            "node": "pki-vtpm"
+          }
+        }
+      },
+      "metadata": {
+        "key-exchange": "The company's own",
+        "signature": "The company's own",
+        "credential": "Host attestation before key release",
+        "pqc-register": []
+      }
+    },
+    {
+      "unique-id": "pki-rel-agent-spire",
+      "description": "Node attestation (tpm or x509pop), then SVID issuance and renewal over the attested channel. Reaches the server through the gateway's control relay (ADR-0027).",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-sandbox-agent"
+          },
+          "destination": {
+            "node": "pki-spire-server"
+          }
+        }
+      },
+      "protocol": "mTLS",
+      "metadata": {
+        "key-exchange": "require_pq_kem: an agent that attested negotiated an ML-KEM group",
+        "signature": "SPIRE CA chain, EC P-384; node evidence EC P-256 (x509pop) or RSA (tpm)",
+        "credential": "Node certificate or EK, then the agent SVID",
+        "pqc-register": [
+          "K-4",
+          "S-4",
+          "S-5",
+          "S-6"
+        ]
+      }
+    },
+    {
+      "unique-id": "pki-rel-gwagent-spire",
+      "description": "x509pop attestation at every boot, KeyManager memory: nothing to steal from the disk.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-gateway-agent"
+          },
+          "destination": {
+            "node": "pki-spire-server"
+          }
+        }
+      },
+      "protocol": "mTLS",
+      "metadata": {
+        "key-exchange": "require_pq_kem",
+        "signature": "SPIRE CA chain, EC P-384; node leaf EC P-256",
+        "credential": "Node certificate, then the agent SVID",
+        "pqc-register": [
+          "K-4",
+          "S-4",
+          "S-5"
+        ]
+      }
+    },
+    {
+      "unique-id": "pki-rel-agent-guest",
+      "description": "Workload API: the claim's SVID (15 minutes at most) to the guest and the proxy.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-sandbox-agent"
+          },
+          "destination": {
+            "node": "pki-guest"
+          }
+        }
+      },
+      "metadata": {
+        "key-exchange": "None: a unix socket",
+        "signature": "SVID, EC from the SPIRE CA",
+        "credential": "Unix selectors",
+        "pqc-register": [
+          "S-4"
+        ]
+      }
+    },
+    {
+      "unique-id": "pki-rel-gwagent-envoy",
+      "description": "SDS: the listeners' SVID (`spiffe://<td>/gateway`) in Envoy's memory.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-gateway-agent"
+          },
+          "destination": {
+            "node": "pki-gateway-envoy"
+          }
+        }
+      },
+      "metadata": {
+        "key-exchange": "None: a unix socket",
+        "signature": "SVID",
+        "credential": "unix:user:envoy",
+        "pqc-register": [
+          "S-4"
+        ]
+      }
+    },
+    {
+      "unique-id": "pki-rel-gwagent-authz",
+      "description": "Workload API: the authorizer's own SVID, a client identity.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-gateway-agent"
+          },
+          "destination": {
+            "node": "pki-gateway-authorizer"
+          }
+        }
+      },
+      "metadata": {
+        "key-exchange": "None: a unix socket",
+        "signature": "SVID",
+        "credential": "unix:user:mediatore-gateway",
+        "pqc-register": [
+          "S-4"
+        ]
+      }
+    },
+    {
+      "unique-id": "pki-rel-guest-broker",
+      "description": "The sandbox API: GET /v1/me, node registration, reports. The broker reads the peer's SPIFFE ID from the verified chain.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-guest"
+          },
+          "destination": {
+            "node": "pki-broker"
+          }
+        }
+      },
+      "protocol": "mTLS",
+      "metadata": {
+        "key-exchange": "X25519MLKEM768 the only group, TLS 1.3, AES-256-GCM-SHA384 only",
+        "signature": "SVIDs both ends, EC from the SPIRE CA; ML-DSA-65 already verified",
+        "credential": "Claim SVID",
+        "pqc-register": [
+          "S-4"
+        ]
+      }
+    },
+    {
+      "unique-id": "pki-rel-guest-gateway",
+      "description": "The egress proxy's forwarder: tunnels, pulls and inject requests to the gateway.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-guest"
+          },
+          "destination": {
+            "node": "pki-gateway-envoy"
+          }
+        }
+      },
+      "protocol": "mTLS",
+      "metadata": {
+        "key-exchange": "X25519MLKEM768 the only group on both sides (K-1 closed)",
+        "signature": "SVIDs both ends",
+        "credential": "Claim SVID",
+        "pqc-register": [
+          "S-4"
+        ]
+      }
+    },
+    {
+      "unique-id": "pki-rel-authz-broker",
+      "description": "Each tunnel and inject decision, and the decision reports.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-gateway-authorizer"
+          },
+          "destination": {
+            "node": "pki-broker"
+          }
+        }
+      },
+      "protocol": "mTLS",
+      "metadata": {
+        "key-exchange": "X25519MLKEM768 the only group",
+        "signature": "SVIDs both ends",
+        "credential": "Authorizer SVID",
+        "pqc-register": [
+          "S-4"
+        ]
+      }
+    },
+    {
+      "unique-id": "pki-rel-gateway-upstream",
+      "description": "Tunnelled TLS from the proxy end to end, or the inject Envoy's origination with a credential it places.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-gateway-envoy"
+          },
+          "destination": {
+            "node": "pki-upstreams"
+          }
+        }
+      },
+      "protocol": "TLS",
+      "metadata": {
+        "key-exchange": "Hybrid first, TLS 1.3 floor; one recorded TLS 1.2 upstream",
+        "signature": "Upstream's certificate, classical",
+        "credential": "Audience token or operator credential",
+        "pqc-register": [
+          "K-2",
+          "K-5",
+          "S-9"
+        ]
+      }
+    },
+    {
+      "unique-id": "pki-rel-guest-upstream",
+      "description": "The proxy's TLS to an audience endpoint, through the gateway's tunnel; a route may be hybrid-only.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-guest"
+          },
+          "destination": {
+            "node": "pki-upstreams"
+          }
+        }
+      },
+      "protocol": "TLS",
+      "metadata": {
+        "key-exchange": "Hybrid first or hybrid-only per route; TLS 1.2 only by operator opt-in",
+        "signature": "Upstream's certificate; a caRef pins a private CA (ADR-0084)",
+        "credential": "Audience token",
+        "pqc-register": [
+          "K-2",
+          "K-3",
+          "S-9"
+        ]
+      }
+    },
+    {
+      "unique-id": "pki-rel-broker-agent",
+      "description": "The broker's SVID (`spiffe://<td>/mediatore`) arrives through the cluster's SPIRE agent and the CSI mount, into process memory.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-spire-server"
+          },
+          "destination": {
+            "node": "pki-broker"
+          }
+        }
+      },
+      "metadata": {
+        "key-exchange": "None in the last hop: a unix socket",
+        "signature": "SVID",
+        "credential": "ClusterSPIFFEID selectors",
+        "pqc-register": [
+          "S-4"
+        ]
+      }
+    },
+    {
+      "unique-id": "pki-rel-sigstore-images",
+      "description": "The guest and gateway images are verified with cosign before an operator deploys them.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-sigstore"
+          },
+          "destination": {
+            "node": "pki-guest"
+          }
+        }
+      },
+      "metadata": {
+        "key-exchange": "Not applicable",
+        "signature": "Cosign keyless, classical",
+        "credential": "Fulcio certificate, Rekor entry",
+        "pqc-register": [
+          "S-8"
+        ]
+      }
+    },
+    {
+      "unique-id": "pki-sig-root-ca",
+      "description": "root/sign-intermediate: a 24-hour CA for the SPIRE server, capped at 168h by the mount.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-key-trust-root"
+          },
+          "destination": {
+            "node": "pki-key-spire-ca"
+          }
+        }
+      },
+      "metadata": {
+        "kind": "signs",
+        "verb": "signs"
+      }
+    },
+    {
+      "unique-id": "pki-sig-ca-svid",
+      "description": "Every X.509 and JWT SVID.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-key-spire-ca"
+          },
+          "destination": {
+            "node": "pki-key-svid"
+          }
+        }
+      },
+      "metadata": {
+        "kind": "signs",
+        "verb": "signs"
+      }
+    },
+    {
+      "unique-id": "pki-sig-nodeca-leaf",
+      "description": "x509pop/sign/node: a 24-hour leaf, URI SAN from the provider's login.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-key-node-ca"
+          },
+          "destination": {
+            "node": "pki-key-node-cert"
+          }
+        }
+      },
+      "metadata": {
+        "kind": "signs",
+        "verb": "signs"
+      }
+    },
+    {
+      "unique-id": "pki-sig-satoken-baotoken",
+      "description": "A Kubernetes-auth login, reviewed by the API server, gives a one-use token.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-token-provider-sa"
+          },
+          "destination": {
+            "node": "pki-token-openbao-provider"
+          }
+        }
+      },
+      "metadata": {
+        "kind": "signs",
+        "verb": "logs in for"
+      }
+    },
+    {
+      "unique-id": "pki-sig-baotoken-leaf",
+      "description": "The one-use token authorizes exactly one signing.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-token-openbao-provider"
+          },
+          "destination": {
+            "node": "pki-key-node-cert"
+          }
+        }
+      },
+      "metadata": {
+        "kind": "signs",
+        "verb": "authorizes one"
+      }
+    },
+    {
+      "unique-id": "pki-sig-spiretoken-ca",
+      "description": "The SPIRE server's token authorizes sign-intermediate only.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-token-spire-openbao"
+          },
+          "destination": {
+            "node": "pki-key-spire-ca"
+          }
+        }
+      },
+      "metadata": {
+        "kind": "signs",
+        "verb": "authorizes"
+      }
+    },
+    {
+      "unique-id": "pki-sig-nodecert-svid",
+      "description": "An x509pop-attested agent receives SVIDs for the entries parented to it.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-key-node-cert"
+          },
+          "destination": {
+            "node": "pki-key-svid"
+          }
+        }
+      },
+      "metadata": {
+        "kind": "signs",
+        "verb": "attests for"
+      }
+    },
+    {
+      "unique-id": "pki-sig-ek-svid",
+      "description": "A tpm-attested agent receives SVIDs for the entries parented to it.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-key-ek"
+          },
+          "destination": {
+            "node": "pki-key-svid"
+          }
+        }
+      },
+      "metadata": {
+        "kind": "signs",
+        "verb": "attests for"
+      }
+    },
+    {
+      "unique-id": "pki-sig-idp-sts",
+      "description": "A verified person's token, and the claim it made, is what the STS mints against.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-token-idp"
+          },
+          "destination": {
+            "node": "pki-token-sts"
+          }
+        }
+      },
+      "metadata": {
+        "kind": "signs",
+        "verb": "exchanged for"
+      }
+    },
+    {
+      "unique-id": "pki-sig-sts-token",
+      "description": "Every audience token.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-key-sts"
+          },
+          "destination": {
+            "node": "pki-token-sts"
+          }
+        }
+      },
+      "metadata": {
+        "kind": "signs",
+        "verb": "signs"
+      }
+    },
+    {
+      "unique-id": "pki-sig-sealing-session",
+      "description": "A delegated session's refresh material is sealed at rest with the transit key.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-key-sealing"
+          },
+          "destination": {
+            "node": "pki-token-idp"
+          }
+        }
+      },
+      "metadata": {
+        "kind": "signs",
+        "verb": "seals at rest"
+      }
+    },
+    {
+      "unique-id": "pki-sig-notaio-sts",
+      "description": "Under bundles, the audiences the STS mints for come from notaio's signed SandboxAudience bundles (ADR-0055), verified with both keys.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-key-notaio"
+          },
+          "destination": {
+            "node": "pki-token-sts"
+          }
+        }
+      },
+      "metadata": {
+        "kind": "signs",
+        "verb": "signs the audiences of"
+      }
+    },
+    {
+      "unique-id": "pki-sig-ek-disk",
+      "description": "The vTPM that holds the endorsement key also seals the pool member's identity partition (ADR-0023); a gateway's disk key is per boot and has no parent.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-key-ek"
+          },
+          "destination": {
+            "node": "pki-key-disk"
+          }
+        }
+      },
+      "metadata": {
+        "kind": "signs",
+        "verb": "same vTPM seals"
+      }
+    }
+  ],
+  "flows": [
+    {
+      "unique-id": "pki-flow-login-to-token",
+      "name": "Login to an audience token in the sandbox",
+      "description": "From the person's login to a fifteen-minute token in the egress proxy. The person's token stops at the broker; the sandbox holds only what the STS minted.",
+      "transitions": [
+        {
+          "sequence-number": 1,
+          "relationship-unique-id": "pki-rel-cli-idp",
+          "description": "The CLI logs the person in with PKCE and keeps the session (0600)."
+        },
+        {
+          "sequence-number": 2,
+          "relationship-unique-id": "pki-rel-cli-ingress",
+          "description": "The CLI sends POST /v1/claims with the bearer (K-6)."
+        },
+        {
+          "sequence-number": 3,
+          "relationship-unique-id": "pki-rel-ingress-broker",
+          "description": "The ingress forwards it to the broker pod (K-7)."
+        },
+        {
+          "sequence-number": 4,
+          "relationship-unique-id": "pki-rel-broker-idp",
+          "description": "The broker verifies the token against the issuer's JWKS."
+        },
+        {
+          "sequence-number": 5,
+          "relationship-unique-id": "pki-rel-broker-kube",
+          "description": "The broker records the claim and writes its ClusterStaticEntry."
+        },
+        {
+          "sequence-number": 6,
+          "relationship-unique-id": "pki-rel-controller-spire",
+          "description": "The controller manager registers the claim's entry."
+        },
+        {
+          "sequence-number": 7,
+          "relationship-unique-id": "pki-rel-agent-guest",
+          "description": "The VM's agent issues the claim SVID (15 minutes at most)."
+        },
+        {
+          "sequence-number": 8,
+          "relationship-unique-id": "pki-rel-guest-broker",
+          "description": "The guest calls GET /v1/me over hybrid-only mutual TLS."
+        },
+        {
+          "sequence-number": 9,
+          "relationship-unique-id": "pki-rel-guest-upstream",
+          "description": "The proxy uses the minted token, at most max_ttl, toward its audience."
+        }
+      ]
+    },
+    {
+      "unique-id": "pki-flow-short-ca",
+      "name": "Short-lived X.509 CA lifecycle",
+      "description": "The trust domain's root lives ten years in OpenBao; the CA that actually signs SVIDs lives a day and is re-signed without an operator.",
+      "transitions": [
+        {
+          "sequence-number": 1,
+          "relationship-unique-id": "pki-rel-spire-openbao",
+          "description": "The SPIRE server logs in (projected token, audience openbao)."
+        },
+        {
+          "sequence-number": 2,
+          "relationship-unique-id": "pki-rel-openbao-kube",
+          "description": "OpenBao reviews the login with the API server."
+        },
+        {
+          "sequence-number": 3,
+          "relationship-unique-id": "pki-rel-spire-openbao",
+          "description": "root/sign-intermediate returns a 24-hour CA (168h cap)."
+        },
+        {
+          "sequence-number": 4,
+          "relationship-unique-id": "pki-rel-agent-spire",
+          "description": "Agents receive the new bundle over the attested channel; the old CA stays until it expires."
+        },
+        {
+          "sequence-number": 5,
+          "relationship-unique-id": "pki-rel-guest-broker",
+          "description": "SVIDs under the new CA verify against the same root everywhere."
+        },
+        {
+          "sequence-number": 6,
+          "relationship-unique-id": "pki-rel-operator-ops",
+          "description": "Years out, the operator adds a second root beside the first and retires the old one (ADR-0031)."
+        }
+      ]
+    },
+    {
+      "unique-id": "pki-flow-host-install",
+      "name": "Host install with short-lived tokens and an x509pop node certificate",
+      "description": "A new host holds no CA and no long-lived secret: its provider proves who it is with a ten-minute token for each signing, and OpenBao stamps the host's name into the leaf.",
+      "transitions": [
+        {
+          "sequence-number": 1,
+          "relationship-unique-id": "pki-rel-provider-kube",
+          "description": "The provider requests a ten-minute token for its own ServiceAccount, audience openbao."
+        },
+        {
+          "sequence-number": 2,
+          "relationship-unique-id": "pki-rel-provider-openbao",
+          "description": "It logs in to OpenBao (role x509pop-provider)."
+        },
+        {
+          "sequence-number": 3,
+          "relationship-unique-id": "pki-rel-openbao-kube",
+          "description": "OpenBao reviews the token; it returns a one-use, five-minute OpenBao token."
+        },
+        {
+          "sequence-number": 4,
+          "relationship-unique-id": "pki-rel-guest-provider",
+          "description": "A booting VM sends its CSR on vsock 1025."
+        },
+        {
+          "sequence-number": 5,
+          "relationship-unique-id": "pki-rel-provider-openbao",
+          "description": "The provider spends the token on x509pop/sign/node; OpenBao sets the provider SAN, keeps no copy."
+        },
+        {
+          "sequence-number": 6,
+          "relationship-unique-id": "pki-rel-agent-spire",
+          "description": "The agent attests as spiffe://TD/spire/agent/x509pop/PROVIDER/VM-UID."
+        },
+        {
+          "sequence-number": 7,
+          "relationship-unique-id": "pki-rel-operator-ops",
+          "description": "To revoke the host: disable its OpenBao entity, then ban and evict its agents."
+        }
+      ]
+    },
+    {
+      "unique-id": "pki-flow-vtpm",
+      "name": "vTPM attestation under Company Crypto",
+      "description": "A pool member with a vTPM attests with its endorsement key; the company's own hardware and key service sit under the host and the vTPM state.",
+      "transitions": [
+        {
+          "sequence-number": 1,
+          "relationship-unique-id": "pki-rel-company-vtpm",
+          "description": "Company Crypto protects the host and the vTPM state on it."
+        },
+        {
+          "sequence-number": 2,
+          "relationship-unique-id": "pki-rel-agent-vtpm",
+          "description": "The tpm plugin presents the EK certificate and activates the credential."
+        },
+        {
+          "sequence-number": 3,
+          "relationship-unique-id": "pki-rel-agent-spire",
+          "description": "The server checks the EK chain against spire-tpm-ek-cas and attests the node as spire/agent/tpm/EK-HASH."
+        },
+        {
+          "sequence-number": 4,
+          "relationship-unique-id": "pki-rel-agent-guest",
+          "description": "The agent issues the claim SVID once mediatore has declared its entry."
+        }
+      ]
+    },
+    {
+      "unique-id": "pki-flow-signed-bundles",
+      "name": "Signed policy and audience bundles",
+      "description": "notaio signs each bundle with a classical and a post-quantum key held in OpenBao; the broker requires both.",
+      "transitions": [
+        {
+          "sequence-number": 1,
+          "relationship-unique-id": "pki-rel-notaio-openbao",
+          "description": "notaio signs with Ed25519 and ML-DSA-65 through transit."
+        },
+        {
+          "sequence-number": 2,
+          "relationship-unique-id": "pki-rel-notaio-kube",
+          "description": "It writes the DSSE bundle into a ConfigMap."
+        },
+        {
+          "sequence-number": 3,
+          "relationship-unique-id": "pki-rel-broker-kube",
+          "description": "The broker reads it and verifies both signatures and the version floor."
+        }
+      ]
+    },
+    {
+      "unique-id": "pki-flow-egress",
+      "name": "The sandbox's way out",
+      "description": "Every leg whose two ends are ours is hybrid-only; the classical fallback lives only where the far end is not ours.",
+      "transitions": [
+        {
+          "sequence-number": 1,
+          "relationship-unique-id": "pki-rel-guest-gateway",
+          "description": "The forwarder opens a tunnel to the gateway (X25519MLKEM768 only)."
+        },
+        {
+          "sequence-number": 2,
+          "relationship-unique-id": "pki-rel-authz-broker",
+          "description": "The authorizer asks the broker for the decision on its own SVID."
+        },
+        {
+          "sequence-number": 3,
+          "relationship-unique-id": "pki-rel-gateway-upstream",
+          "description": "The gateway reaches the upstream, hybrid first."
+        }
+      ]
+    }
+  ]
+}
