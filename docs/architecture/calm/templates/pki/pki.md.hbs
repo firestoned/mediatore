@@ -28,9 +28,12 @@ Three rules shape it:
 - **A host holds no CA and no long-lived secret.** It proves who it is with a
   ten-minute ServiceAccount token per login and a one-use OpenBao token per
   signing; OpenBao, not the host, writes the host's name into the leaf.
-- **Where both ends are ours, the key exchange is post-quantum only**
-  (X25519MLKEM768, TLS 1.3). Where the far end is not ours the hybrid is
-  offered first. Every classical path names its row in
+- **Where both ends are ours, TLS 1.3 only and the key exchange is
+  post-quantum only** (X25519MLKEM768). TLS 1.2 has no ML-KEM group, so the
+  version is part of the guarantee: every TLS client built here pins 1.3.
+  Where the far end is not ours the hybrid is offered first, and 1.2 remains
+  only on clients we do not build (the Kubernetes clients) and on two recorded
+  upstream exceptions (K-3, K-5). Every classical path names its row in
   [roadmap 19's register](https://github.com/firestoned/mediatore/blob/main/.github/community/19-post-quantum-cryptography.md)
   (K rows for key exchange, S rows for signatures).
 
@@ -46,6 +49,11 @@ What signs, authorizes or vouches for what. Each box gives the algorithm and
 the lifetime of the reference deployment (`dev/kind`).
 
 ```mermaid
+---
+config:
+  flowchart:
+    curve: step
+---
 flowchart TD
 {{#each nodes}}
 {{#if (eq node-type "data-asset")}}
@@ -63,10 +71,17 @@ flowchart TD
 
 ## Components and connections
 
-Every connection labelled with its protocol; the zones are where each
-component runs.
+Every connection labelled with its protocol and TLS version (`TLS 1.2+`
+where the client is not ours and 1.2 is still accepted); dotted lines carry
+no TLS (vsock, a unix socket, a device). The zones are where each component
+runs.
 
 ```mermaid
+---
+config:
+  flowchart:
+    curve: step
+---
 flowchart LR
 {{#each nodes}}
 {{#unless (eq node-type "data-asset")}}
@@ -86,7 +101,7 @@ flowchart LR
 {{#with relationship-type.connects}}
 {{#unless (eq ../metadata.kind "signs")}}
 {{#if ../protocol}}
-    {{source.node}} -->|{{../protocol}}| {{destination.node}}
+    {{source.node}} -->|{{../protocol}}, {{{../metadata.tls-short}}}| {{destination.node}}
 {{else}}
 {{#if ../metadata.transport}}
     {{source.node}} -.->|{{{../metadata.transport}}}| {{destination.node}}
@@ -116,11 +131,11 @@ flowchart LR
 
 ## Key exchange and signature per connection
 
-| Connection | Protocol | Key exchange | Signature | Credential presented | Register |
-| --- | --- | --- | --- | --- | --- |
+| Connection | Protocol | TLS version | Key exchange | Signature | Credential presented | Register |
+| --- | --- | --- | --- | --- | --- | --- |
 {{#each relationships}}
 {{#if metadata.key-exchange}}
-| `{{unique-id}}`: {{{description}}} | {{#if protocol}}{{protocol}}{{else}}{{#if metadata.transport}}{{{metadata.transport}}}{{else}}local{{/if}}{{/if}} | {{{metadata.key-exchange}}} | {{{metadata.signature}}} | {{{metadata.credential}}} | {{#each metadata.pqc-register}}{{this}} {{/each}} |
+| `{{unique-id}}`: {{{description}}} | {{#if protocol}}{{protocol}}{{else}}{{#if metadata.transport}}{{{metadata.transport}}}{{else}}local{{/if}}{{/if}} | {{{metadata.tls}}} | {{{metadata.key-exchange}}} | {{{metadata.signature}}} | {{{metadata.credential}}} | {{#each metadata.pqc-register}}{{this}} {{/each}} |
 {{/if}}
 {{/each}}
 
@@ -137,6 +152,11 @@ flowchart LR
 {{{description}}}
 
 ```mermaid
+---
+config:
+  flowchart:
+    curve: step
+---
 flowchart TD
 {{#each transitions}}
     t{{sequence-number}}["{{sequence-number}}. {{{description}}}"]

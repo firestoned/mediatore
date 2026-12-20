@@ -26,6 +26,11 @@ transitions in sequence order. The flows modelled today, from the
 {{{description}}}
 
 ```mermaid
+---
+config:
+  flowchart:
+    curve: step
+---
 flowchart TD
 {{#each transitions}}
     t{{sequence-number}}["{{sequence-number}}. {{{description}}}"]

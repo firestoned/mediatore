@@ -667,7 +667,9 @@
         "pqc-register": [
           "K-2",
           "S-2"
-        ]
+        ],
+        "tls": "TLS 1.3 only (mediatore_proto::tls)",
+        "tls-short": "TLS 1.3"
       }
     },
     {
@@ -691,7 +693,9 @@
         "pqc-register": [
           "K-6",
           "S-9"
-        ]
+        ],
+        "tls": "TLS 1.3 only on the CLI's side (mediatore_proto::tls); the ingress must offer 1.3",
+        "tls-short": "TLS 1.3"
       }
     },
     {
@@ -714,7 +718,9 @@
         "credential": "Identity-provider bearer",
         "pqc-register": [
           "K-7"
-        ]
+        ],
+        "tls": "None: plain HTTP on the pod network",
+        "tls-short": "no TLS"
       }
     },
     {
@@ -739,7 +745,9 @@
           "K-2",
           "K-4",
           "S-2"
-        ]
+        ],
+        "tls": "TLS 1.3 only (mediatore_proto::tls); Dex tlsMinVersion 1.3 in kind",
+        "tls-short": "TLS 1.3"
       }
     },
     {
@@ -764,7 +772,9 @@
           "K-2",
           "K-4",
           "S-9"
-        ]
+        ],
+        "tls": "TLS 1.3 or 1.2: kube-rs's own rustls configuration, not pinned here; 1.3 observed in kind",
+        "tls-short": "TLS 1.2+"
       }
     },
     {
@@ -789,7 +799,9 @@
           "K-2",
           "K-4",
           "S-9"
-        ]
+        ],
+        "tls": "TLS 1.3 only (mediatore_proto::tls); OpenBao tls_min_version tls13 in kind",
+        "tls-short": "TLS 1.3"
       }
     },
     {
@@ -813,7 +825,9 @@
         "pqc-register": [
           "K-4",
           "S-9"
-        ]
+        ],
+        "tls": "OpenBao's Go client: 1.3 preferred, 1.2 accepted, not pinned here",
+        "tls-short": "TLS 1.2+"
       }
     },
     {
@@ -837,7 +851,9 @@
         "pqc-register": [
           "K-4",
           "S-4"
-        ]
+        ],
+        "tls": "TLS 1.3: OpenBao's floor (tls_min_version tls13 in kind)",
+        "tls-short": "TLS 1.3"
       }
     },
     {
@@ -861,7 +877,9 @@
         "pqc-register": [
           "K-4",
           "S-9"
-        ]
+        ],
+        "tls": "Go defaults: 1.3 preferred, 1.2 accepted, not pinned here",
+        "tls-short": "TLS 1.2+"
       }
     },
     {
@@ -881,7 +899,9 @@
         "key-exchange": "None: a unix socket in the same pod",
         "signature": "None",
         "credential": "Socket permissions",
-        "pqc-register": []
+        "pqc-register": [],
+        "tls": "None: a unix socket",
+        "tls-short": "no TLS"
       }
     },
     {
@@ -904,7 +924,9 @@
         "credential": "OpenBao token",
         "pqc-register": [
           "K-2"
-        ]
+        ],
+        "tls": "TLS 1.3: OpenBao's floor (tls_min_version tls13 in kind)",
+        "tls-short": "TLS 1.3"
       }
     },
     {
@@ -928,7 +950,9 @@
         "pqc-register": [
           "K-2",
           "S-7"
-        ]
+        ],
+        "tls": "notaio's client to the API server, not pinned here",
+        "tls-short": "TLS 1.2+"
       }
     },
     {
@@ -952,7 +976,9 @@
         "pqc-register": [
           "K-4",
           "S-9"
-        ]
+        ],
+        "tls": "banlieue's client to the API server, not pinned here",
+        "tls-short": "TLS 1.2+"
       }
     },
     {
@@ -976,7 +1002,9 @@
         "pqc-register": [
           "K-4",
           "S-5"
-        ]
+        ],
+        "tls": "TLS 1.3: OpenBao's floor (tls_min_version tls13 in kind)",
+        "tls-short": "TLS 1.3"
       }
     },
     {
@@ -999,7 +1027,9 @@
         "transport": "vsock 1025",
         "pqc-register": [
           "S-5"
-        ]
+        ],
+        "tls": "None: vsock",
+        "tls-short": "no TLS"
       }
     },
     {
@@ -1022,7 +1052,9 @@
         "transport": "vsock 1025",
         "pqc-register": [
           "S-5"
-        ]
+        ],
+        "tls": "None: vsock",
+        "tls-short": "no TLS"
       }
     },
     {
@@ -1045,7 +1077,9 @@
         "transport": "TPM device",
         "pqc-register": [
           "S-6"
-        ]
+        ],
+        "tls": "None: a local device",
+        "tls-short": "no TLS"
       }
     },
     {
@@ -1065,7 +1099,9 @@
         "key-exchange": "The company's own",
         "signature": "The company's own",
         "credential": "Host attestation before key release",
-        "pqc-register": []
+        "pqc-register": [],
+        "tls": "The company's own",
+        "tls-short": "company's"
       }
     },
     {
@@ -1091,7 +1127,9 @@
           "S-4",
           "S-5",
           "S-6"
-        ]
+        ],
+        "tls": "TLS 1.3: require_pq_kem, and ML-KEM exists only in 1.3",
+        "tls-short": "TLS 1.3"
       }
     },
     {
@@ -1116,7 +1154,9 @@
           "K-4",
           "S-4",
           "S-5"
-        ]
+        ],
+        "tls": "TLS 1.3: require_pq_kem, and ML-KEM exists only in 1.3",
+        "tls-short": "TLS 1.3"
       }
     },
     {
@@ -1138,7 +1178,9 @@
         "credential": "Unix selectors",
         "pqc-register": [
           "S-4"
-        ]
+        ],
+        "tls": "None: a unix socket",
+        "tls-short": "no TLS"
       }
     },
     {
@@ -1160,7 +1202,9 @@
         "credential": "unix:user:envoy",
         "pqc-register": [
           "S-4"
-        ]
+        ],
+        "tls": "None: a unix socket",
+        "tls-short": "no TLS"
       }
     },
     {
@@ -1182,7 +1226,9 @@
         "credential": "unix:user:mediatore-gateway",
         "pqc-register": [
           "S-4"
-        ]
+        ],
+        "tls": "None: a unix socket",
+        "tls-short": "no TLS"
       }
     },
     {
@@ -1200,12 +1246,14 @@
       },
       "protocol": "mTLS",
       "metadata": {
-        "key-exchange": "X25519MLKEM768 the only group, TLS 1.3, AES-256-GCM-SHA384 only",
+        "key-exchange": "X25519MLKEM768 the only group; AES-256-GCM-SHA384 the only suite",
         "signature": "SVIDs both ends, EC from the SPIRE CA; ML-DSA-65 already verified",
         "credential": "Claim SVID",
         "pqc-register": [
           "S-4"
-        ]
+        ],
+        "tls": "TLS 1.3 only, TLS13_AES_256_GCM_SHA384 the only suite (mediatore_tls::sandbox_provider)",
+        "tls-short": "TLS 1.3"
       }
     },
     {
@@ -1228,7 +1276,9 @@
         "credential": "Claim SVID",
         "pqc-register": [
           "S-4"
-        ]
+        ],
+        "tls": "TLS 1.3 only: Envoy's listener minimum and maximum TLSv1_3",
+        "tls-short": "TLS 1.3"
       }
     },
     {
@@ -1251,7 +1301,9 @@
         "credential": "Authorizer SVID",
         "pqc-register": [
           "S-4"
-        ]
+        ],
+        "tls": "TLS 1.3 only (mediatore_tls::sandbox_provider)",
+        "tls-short": "TLS 1.3"
       }
     },
     {
@@ -1269,14 +1321,16 @@
       },
       "protocol": "TLS",
       "metadata": {
-        "key-exchange": "Hybrid first, TLS 1.3 floor; one recorded TLS 1.2 upstream",
+        "key-exchange": "Hybrid first; none on the TLS 1.2 upstream (K-5)",
         "signature": "Upstream's certificate, classical",
         "credential": "Audience token or operator credential",
         "pqc-register": [
           "K-2",
           "K-5",
           "S-9"
-        ]
+        ],
+        "tls": "TLS 1.3 floor (inject origination TLSv1_3); TLS 1.2 on one recorded upstream (K-5)",
+        "tls-short": "TLS 1.3"
       }
     },
     {
@@ -1294,14 +1348,16 @@
       },
       "protocol": "TLS",
       "metadata": {
-        "key-exchange": "Hybrid first or hybrid-only per route; TLS 1.2 only by operator opt-in",
+        "key-exchange": "Hybrid first or hybrid-only per route; none under the TLS 1.2 opt-in (K-3)",
         "signature": "Upstream's certificate; a caRef pins a private CA (ADR-0084)",
         "credential": "Audience token",
         "pqc-register": [
           "K-2",
           "K-3",
           "S-9"
-        ]
+        ],
+        "tls": "TLS 1.3 only by default; 1.3 first and 1.2 accepted under MEDIATORE_EGRESS_MIN_TLS=1.2 (K-3)",
+        "tls-short": "TLS 1.3"
       }
     },
     {
@@ -1323,7 +1379,9 @@
         "credential": "ClusterSPIFFEID selectors",
         "pqc-register": [
           "S-4"
-        ]
+        ],
+        "tls": "None in the last hop: a unix socket",
+        "tls-short": "no TLS"
       }
     },
     {
@@ -1345,7 +1403,9 @@
         "credential": "Fulcio certificate, Rekor entry",
         "pqc-register": [
           "S-8"
-        ]
+        ],
+        "tls": "Not applicable: signatures verified offline",
+        "tls-short": "n/a"
       }
     },
     {
