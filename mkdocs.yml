@@ -294,6 +294,8 @@ nav:
       - "ADR-0105: Gateways attest with x509pop and keep no identity on disk": adr/0105-gateways-attest-with-x509pop-and-keep-no-identity-on-disk.md
       - "ADR-0106: The jail's Landlock set comes from the claim's signed confinement": adr/0106-the-jails-landlock-set-comes-from-the-claims-signed-confinement.md
       - "ADR-0107: A GitHub audience on per-claim App installation tokens, attributed by a hash join": adr/0107-a-github-audience-on-per-claim-app-installation-tokens-attributed-by-a-hash-join.md
+      - "ADR-0108: The workload cannot create a user namespace": adr/0108-the-workload-cannot-create-a-user-namespace.md
+      - "ADR-0109: The jail's seccomp policy is an allowlist": adr/0109-the-jails-seccomp-policy-is-an-allowlist.md
       - "ADR-0110: The egress proxy runs as a user of its own, and the claim entry selects it": adr/0110-the-egress-proxy-runs-as-a-user-of-its-own-and-the-claim-entry-selects-it.md
       - "ADR-0111: A platform without a segment outside the VM is not a sandbox pool target": adr/0111-a-platform-without-a-segment-outside-the-vm-is-not-a-pool-target.md
   - Security:

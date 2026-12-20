@@ -108,8 +108,8 @@ check "no other listener the base shipped (snmpd, lldpd, rpcbind)" \
   '! command -v snmpd && ! command -v lldpd && ! command -v rpcbind'
 check "Yama's ptrace scope raised in the image's sysctl (ADR-0025, roadmap 06)" \
   'grep -qx "kernel.yama.ptrace_scope = 1" /etc/sysctl.d/99-mediatore.conf'
-check "the kernel hardening in the image's sysctl: no MPTCP, no io_uring, kernel addresses and the kernel log restricted, no unprivileged bpf, the BPF JIT hardened" \
-  'for k in "net.mptcp.enabled = 0" "kernel.io_uring_disabled = 2" "kernel.kptr_restrict = 2" "kernel.dmesg_restrict = 1" "kernel.unprivileged_bpf_disabled = 1" "net.core.bpf_jit_harden = 2"; do grep -qx "$k" /etc/sysctl.d/99-mediatore.conf || exit 1; done'
+check "the kernel hardening in the image's sysctl: no MPTCP, no io_uring, kernel addresses and the kernel log restricted, no unprivileged bpf, the BPF JIT hardened, no user namespaces (ADR-0108)" \
+  'for k in "net.mptcp.enabled = 0" "kernel.io_uring_disabled = 2" "kernel.kptr_restrict = 2" "kernel.dmesg_restrict = 1" "kernel.unprivileged_bpf_disabled = 1" "net.core.bpf_jit_harden = 2" "user.max_user_namespaces = 0"; do grep -qx "$k" /etc/sysctl.d/99-mediatore.conf || exit 1; done'
 check "the host table loads before the network, and host-quiet after it (ADR-0063 decision 8)" \
   'u=/etc/systemd/system/mediatore-host-nft.service && grep -qx "DefaultDependencies=no" $u && grep -q "^Before=network-pre.target" $u && grep -qx "Wants=network-pre.target" $u && grep -qx "ExecStartPost=/usr/libexec/mediatore/host-quiet" $u && test -x /usr/libexec/mediatore/host-quiet && /usr/libexec/mediatore/host-quiet --list | grep -qx systemd-resolved.service'
 check "no console logs anyone in and no OEM stage sets a password, live or installed: the base's autologin and live-mode password stages replaced (image/base/oem)" \

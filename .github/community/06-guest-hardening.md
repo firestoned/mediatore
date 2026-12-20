@@ -228,6 +228,20 @@ with ADR-0024 and ADR-0051 amended the same day.
       `validate_unix_user` (ADR-0101 decision 4, threat model R-122); every pool member replaced with
       a v0.6.0 image first
 
+## ADR-0108 and ADR-0109: no user namespace, a syscall allowlist (2026-12-19)
+
+[ADR-0108](../../docs/adr/0108-the-workload-cannot-create-a-user-namespace.md) and
+[ADR-0109](../../docs/adr/0109-the-jails-seccomp-policy-is-an-allowlist.md), accepted and built
+2026-12-19, both amending ADR-0051.
+
+- [x] `clone` with a namespace flag refused, `clone3` answered `ENOSYS`, `unshare` and `setns` still refused
+- [x] The jail's seccomp default is `EPERM` for a call off the allowlist, `ENOSYS` above its highest number
+- [x] `user.max_user_namespaces = 0` in the image's sysctl, asserted by `image/check.sh`
+- [x] Live tests: the namespace calls refused as root, threads and children still start, a shell, git,
+      Node, Python and curl under the whole policy (`jail_exec_live.rs`, `make jail-live-test`)
+- [x] Threat model pass (2026-12-19): TB-12 rows; R-42 narrowed
+- [ ] A pool VM booted from an image with the sysctl runs a claim to the end; then R-42 is deleted
+
 ## ADR-0110: the egress proxy runs as a user of its own (2026-12-19)
 
 [ADR-0110](../../docs/adr/0110-the-egress-proxy-runs-as-a-user-of-its-own-and-the-claim-entry-selects-it.md),

@@ -14,7 +14,8 @@
 #   crates/mediatore-guest supervise::           the teardown order against a real kernel
 #
 # Run in CI (the E2E workflow) and by hand on the build host. Needs Linux with Landlock
-# (6.7 or later), sudo, cargo, python3, nft, useradd, ip, unshare and nc on PATH, and nsjail:
+# (6.12 or later), sudo, cargo, python3, nft, useradd, ip, unshare, nc, git, node and curl on
+# PATH, and nsjail:
 # NSJAIL names one, otherwise it is built here from the commit image/Dockerfile pins
 # (NSJAIL_COMMIT), the same source the sandbox image carries, which needs git, make, a C++
 # compiler, bison, flex, autoconf, libtool, pkg-config, protobuf and libnl-route-3.
@@ -64,7 +65,8 @@ jail_bin=$(binaries -p mediatore --test jail_exec_live)
 guest_bin=$(binaries -p mediatore-guest --lib)
 [ -n "$jail_bin" ] && [ -n "$guest_bin" ] || fail "cargo built no test executable"
 
-path="$(dirname "$nsjail"):/usr/sbin:/usr/bin:/sbin:/bin"
+# /usr/local/bin for node, which CI runners install there (the workloads test, ADR-0109).
+path="$(dirname "$nsjail"):/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 failed=()
 

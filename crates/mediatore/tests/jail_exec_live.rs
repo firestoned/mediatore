@@ -15,7 +15,12 @@
 //! socket and `io_uring_setup` fail `EPERM`, a non-blocking inet stream socket and `AF_UNIX`
 //! work, and a forked child inherits the filter. Since its amendment of 2026-11-19 an inet
 //! stream socket opened as MPTCP (protocol 262) fails `EPERM` too, and one that names
-//! `IPPROTO_TCP` works. Needs `python3` on the host.
+//! `IPPROTO_TCP` works. Since ADR-0108 neither `unshare` nor `clone` makes a user namespace
+//! and `clone3` fails `ENOSYS`, while threads and child processes still start; since ADR-0109
+//! a call off the allowlist fails `EPERM` and one above its highest number `ENOSYS`. Needs
+//! `python3` on the host. The second test runs what a workload runs (a shell pipeline,
+//! `git`, `node`, `python3` with threads, `curl` to a local server) under the same policy, and
+//! needs each of them on `PATH`.
 //!
 //! # The tripwire tests (ADR-0069)
 //!
@@ -49,10 +54,128 @@ fn jail_exec_confines_what_it_was_told_and_refuses_otherwise() {
     linux::run();
 }
 
+#[test]
+#[ignore = "needs a Linux kernel with Landlock (6.12+ for the scopes) and git, node, python3 and curl: run on the build host"]
+fn ordinary_workloads_run_under_the_seccomp_allowlist() {
+    #[cfg(not(target_os = "linux"))]
+    panic!(
+        "this test proves the seccomp allowlist and needs Linux; it must not pass anywhere else"
+    );
+    #[cfg(target_os = "linux")]
+    linux::workloads();
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
     use std::process::Command;
+
+    /// Each a workload's ordinary day under the whole policy (ADR-0109): `sh -c` with `$W` the
+    /// writable directory and `$PORT` the one connect port, and what it must print.
+    const WORKLOADS: &[(&str, &str, &str)] = &[
+        (
+            "a shell pipeline of dynamically linked binaries",
+            r#"set -e; echo hello | tr a-z A-Z | grep -x HELLO; ls / >/dev/null; sort /etc/passwd | head -n 1 >/dev/null; mkdir "$W/d"; cp /etc/hostname "$W/d/h"; test -s "$W/d/h"; find "$W" -type f | wc -l"#,
+            "HELLO\n1\n",
+        ),
+        (
+            "git init, add, commit and log",
+            r#"set -e; cd "$W"; git init -q r; cd r; echo a > f; git add f; git -c user.name=t -c user.email=t@example.com commit -qm first; git log --format=%s"#,
+            "first\n",
+        ),
+        (
+            "node with a worker thread, a child process, the file system and crypto",
+            r#"node -e '
+const { Worker } = require("worker_threads");
+const cp = require("child_process"), fs = require("fs"), crypto = require("crypto");
+const w = new Worker("require(\"worker_threads\").parentPort.postMessage(6 * 7)", { eval: true });
+w.on("message", (n) => {
+  fs.writeFileSync(process.env.W + "/n", String(n));
+  const out = cp.execFileSync("/bin/sh", ["-c", "cat \"$W/n\""]).toString();
+  if (crypto.randomBytes(16).length !== 16) process.exit(3);
+  console.log(out);
+  w.terminate();
+});'"#,
+            "42\n",
+        ),
+        (
+            "python with a thread pool, TLS, sqlite and a child",
+            r#"python3 -I -c '
+import concurrent.futures, hashlib, sqlite3, ssl, subprocess
+with concurrent.futures.ThreadPoolExecutor(4) as ex:
+    n = sum(ex.map(lambda i: len(hashlib.sha256(bytes(i)).digest()), range(8)))
+ssl.create_default_context()
+db = sqlite3.connect(":memory:"); db.execute("create table t (x)"); db.execute("insert into t values (1)")
+print(n, db.execute("select x from t").fetchone()[0], subprocess.check_output(["true"]) == b"")'"#,
+            "256 1 True\n",
+        ),
+        (
+            "curl to a server on the connect port",
+            r#"curl -sS --max-time 10 "http://127.0.0.1:$PORT/""#,
+            "ok",
+        ),
+    ];
+
+    /// A one-request-at-a-time HTTP server answering `ok`, for curl; it lives as long as the
+    /// test process.
+    fn serve_ok(listener: TcpListener) {
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+    }
+
+    pub fn workloads() {
+        let bin = env!("CARGO_BIN_EXE_mediatore");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        serve_ok(listener);
+        let mut failed = Vec::new();
+        for (what, script, want) in WORKLOADS {
+            // A writable directory of each workload's own, which is also its home.
+            let dir = mediatore_testkit::tempfile::tempdir().unwrap();
+            let w = dir.path();
+            let out = Command::new(bin)
+                .args(["jail-exec", "--writable"])
+                .arg(w)
+                // As the guest passes it (`WRITABLE_FILES_IN_JAIL`): shells and git open it.
+                .args(["--writable-file", "/dev/null"])
+                .args([
+                    "--connect-port",
+                    &port.to_string(),
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    script,
+                ])
+                .env("W", w)
+                .env("HOME", w)
+                .env("PORT", port.to_string())
+                .output()
+                .expect("spawn mediatore jail-exec");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if !out.status.success() || stdout != *want {
+                failed.push(format!(
+                    "{what}: {}, stdout {stdout:?} (want {want:?}), stderr {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "workloads that failed under the seccomp allowlist (125 means confinement refused; \
+             a missing tool fails too, it never skips):\n{}",
+            failed.join("\n")
+        );
+    }
 
     const PROBE: &str = r#"
 import ctypes, errno, os, socket, sys
@@ -137,6 +260,44 @@ if pid == 0:
 _, st = os.waitpid(pid, 0)
 if st != 0:
     print("step 26: a forked child escaped the filter", file=sys.stderr); sys.exit(26)
+# ADR-0108, x86_64 numbers: unshare 272, clone 56, clone3 435. No user namespace by either
+# call, and clone3 sent back to libc with ENOSYS. The probe runs as root, so a refusal here
+# is the filter's and never a missing capability.
+CLONE_NEWUSER = 0x10000000
+refused(call(272, CLONE_NEWUSER), errno.EPERM, 35)
+def clone_newuser():
+    r = libc.syscall(56, CLONE_NEWUSER | 17, 0, 0, 0, 0)
+    if r == 0:
+        os._exit(0)
+    if r == -1:
+        raise OSError(ctypes.get_errno(), "clone")
+    os.waitpid(r, 0)
+refused(clone_newuser, errno.EPERM, 36)
+refused(call(435, 0, 0), errno.ENOSYS, 37)
+# ADR-0109: mseal (462) is above the highest number the policy names, so ENOSYS (the
+# allowlist alone would answer EPERM); chroot (161), syslog (103) and personality (135)
+# with ADDR_NO_RANDOMIZE are off the allowlist or its arguments, EPERM, where root would
+# otherwise succeed; reading the personality (0xffffffff) works.
+refused(call(462, 0, 0, 0), errno.ENOSYS, 38)
+refused(call(161, b"/"), errno.EPERM, 39)
+refused(call(103, 10, None, 0), errno.EPERM, 40)
+refused(call(135, 0x0040000), errno.EPERM, 41)
+if libc.syscall(135, 0xffffffff) == -1:
+    print(f"step 42: reading the personality failed: {ctypes.get_errno()}", file=sys.stderr); sys.exit(42)
+# Threads (glibc tries clone3, gets ENOSYS, uses clone) and a child through subprocess
+# (vfork or posix_spawn) still work.
+import subprocess, threading
+out = []
+ts = [threading.Thread(target=lambda i=i: out.append(sum(range(i * 1000)))) for i in range(4)]
+for t in ts:
+    t.start()
+for t in ts:
+    t.join()
+if len(out) != 4:
+    print(f"step 43: threads: {out}", file=sys.stderr); sys.exit(43)
+r = subprocess.run(["/bin/sh", "-c", "echo ok | tr o O"], capture_output=True)
+if r.returncode != 0 or r.stdout != b"Ok\n":
+    print(f"step 44: a child process: {r}", file=sys.stderr); sys.exit(44)
 sys.exit(0)
 "#;
 
@@ -190,7 +351,9 @@ sys.exit(0)
              12 connect allowed, 13 connect denied, 14 bind, 15 read, 16 to 18 families, 19 to 21 non-stream \
              inet sockets, 22 io_uring, 23 to 25 allowed sockets, 26 child inheritance, 27 and 28 an \
              MPTCP socket, 29 an explicit TCP one, 30 to 32 the kernel keyring, 33 an x32 call, 34 an \
-             abstract socket outside the jail); 125 means confinement refused"
+             abstract socket outside the jail, 35 and 36 a user namespace, 37 clone3, 38 the ENOSYS \
+             bound, 39 to 41 calls off the allowlist, 42 reading the personality, 43 threads, 44 a \
+             child process); 125 means confinement refused"
         );
 
         let refused = Command::new(bin)
