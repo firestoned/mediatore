@@ -105,13 +105,17 @@ impl TlsUpstream {
         leaf.not_after = now + Duration::hours(1);
         let leaf_cert = leaf.signed_by(&key, &issuer).expect("leaf cert");
 
-        let mut config = rustls::ServerConfig::builder_with_protocol_versions(versions)
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![leaf_cert.der().clone()],
-                PrivateKeyDer::Pkcs8(key.serialize_der().into()),
-            )
-            .expect("server config");
+        let mut config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(versions)
+        .expect("the provider supports the versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf_cert.der().clone()],
+            PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+        )
+        .expect("server config");
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
 
@@ -151,11 +155,19 @@ impl TlsUpstream {
     }
 
     /// A TLS 1.3 client configuration trusting this server's CA and nothing else.
+    ///
+    /// # Panics
+    ///
+    /// If `aws-lc-rs` does not support TLS 1.3, which it always does.
     #[must_use]
     pub fn client_config(&self) -> rustls::ClientConfig {
-        rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .with_root_certificates(self.roots.clone())
-            .with_no_client_auth()
+        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("the provider supports TLS 1.3")
+        .with_root_certificates(self.roots.clone())
+        .with_no_client_auth()
     }
 
     /// The server as an `egress` endpoint: `127.0.0.1:<port>`.

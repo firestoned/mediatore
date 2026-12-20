@@ -385,10 +385,12 @@ async fn serve(listen: &str, tls: Option<(PathBuf, PathBuf)>) -> anyhow::Result<
                 .map_err(|e| anyhow::anyhow!("{}: {e}", cert.display()))?;
             let key = PrivateKeyDer::from_pem_file(&key)
                 .map_err(|e| anyhow::anyhow!("{}: {e}", key.display()))?;
-            let mut config =
-                rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-                    .with_no_client_auth()
-                    .with_single_cert(chain, key)?;
+            let mut config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_no_client_auth()
+            .with_single_cert(chain, key)?;
             config.alpn_protocols = vec![b"http/1.1".to_vec()];
             Some(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
         }

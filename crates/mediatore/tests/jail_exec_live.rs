@@ -1700,6 +1700,8 @@ while True:
             .arg("--render")
             .args(["gateways", "registries", "env", "agent.conf"].map(|f| dir.join(f)))
             .env("CHASSIS_ASSET_TAG_FILE", dir.join("asset-tag"))
+            // Not EC2 either (ADR-0111), whatever host the suite runs on.
+            .env("SYS_VENDOR_FILE", dir.join("absent-sys-vendor"))
             .output()
             .expect("image/host-table");
             assert!(

@@ -59,6 +59,30 @@ row K-4). The in-cluster server and agents get the same setting from `deploy/spi
 ([SPIRE negotiates ML-KEM only](#spire-negotiates-ml-kem-only-deployspire-pq), step 6): SPIRE
 1.15.3 or later for the agents, 1.15.4 or later for the server's listener to enforce it.
 
+### Where the cluster's datastore and control plane run
+
+Keep the Kubernetes datastore (etcd, or kine and its SQL database) and the control plane off every host that runs
+sandbox VMs. A sandbox is hostile by assumption, and a VMM escape plus a privilege escalation on its host is root
+there. On a host that also holds the datastore, that root reads every Secret in the cluster: the broker's signing,
+sealing and trap keys, the sealed sessions and, with the local sealer, the key that opens them, the audience
+credentials and every banlieue provider credential, and with write access it is cluster-admin. One host's
+compromise is then everyone's, not one host's guests. banlieue allows the datastore on a VM host (its ADR-0085,
+rated Critical in its threat model as A-17); mediatore cannot see or prevent it (threat model R-134). If a VM host
+must hold it for now, configure API-server encryption at rest and seal sessions with OpenBao transit, so the keys
+are not in the datastore beside what they protect.
+
+### Which platforms a pool may run on
+
+A pool member's network bound against its own root is the segment outside the VM (more details
+[here](../adr/0010-no-inbound-to-sandboxes.md), decision 4): banlieue's isolated sandbox bridge on Cloud
+Hypervisor, the VLAN and firewall on vSphere, the host's bridge rules on libvirt. EC2, Lambda microVMs and the
+Nitro Enclave parent model have no such segment, so they are not pool targets until an ADR of their own
+specifies and checks one (more details [here](../adr/0111-a-platform-without-a-segment-outside-the-vm-is-not-a-pool-target.md)).
+The guest refuses to start on EC2 (its log names ADR-0111 and the member never registers), and on a Lambda
+microVM neither attestor works. Cloud Hypervisor, vSphere and libvirt pools are unchanged; the gateway image
+runs no guest role and is not gated. Azure has the same shape as EC2 (a subnet and a network security group) and
+is not refused today; treat it as unsupported for sandboxes until it is decided.
+
 None of those are this repository's to install. What follows is.
 
 ## 1. Copy the example overlay and put your values in
