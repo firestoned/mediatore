@@ -63,8 +63,7 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 # ProtectSystem=strict does not by itself keep /run read-only here: on systemd 257 /run stays
 # writable once a unit also sets ProtectKernelTunables= (seen on the build host, 2026-11-27),
 # and this unit sets it. The line below names the runtime directory read-only; elsewhere in
-# /run file ownership and modes bound this user. (The inject Envoy Requires= the authorizer, whose health check
-# has by then answered on that socket.)
+# /run file ownership and modes bound this user. The inject Envoy's unit does the same.
 ReadOnlyPaths=/run/mediatore-gateway -/run/spire/sockets
 # The resolver: /run/systemd/resolve, where /etc/resolv.conf points on Kairos, is the image's
 # directory here, whose resolv.conf names the stub on 127.0.0.53 alone. The directory, not the
