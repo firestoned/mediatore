@@ -9,10 +9,16 @@
 #     a plain dm-crypt mapping past the mark; the layout's VOLUMES names that label, which
 #     immucore mounts read-write (it mounts every other VOLUMES source read-only: immucore
 #     v0.12.0, pkg/state/steps_shared.go, seen on a gateway 2026-12-19);
+#   - nothing of the install's filesystem survives boot 1 on the raw partition: its label was in
+#     the primary superblock and in each backup (the fixture is checked to have backups), and
+#     after boot 1 it is nowhere; every 4 KiB block past the mark has been written (ciphertext),
+#     so a copy of the disk does not show which blocks a boot used (a live gateway's raw
+#     partition still held the backups at 128 and 384 MiB, 2026-12-19);
 #   - what boot 1 wrote is not on the raw partition (a known string is searched for), and
 #     boot 2, under its own key, finds the partition by its mark and gets an empty filesystem;
 #   - the OEM and state partitions are never touched (their checksums do not move);
-#   - fail closed: with no candidate, or with two marked partitions, nothing is mounted from
+#   - fail closed: with no candidate, with two marked partitions, or after a first boot that
+#     stopped between clearing the install's head and writing the mark, nothing is mounted from
 #     the disk, the layout keeps /usr/local on tmpfs, and the reason is recorded;
 #   - every boot runs with nothing on PATH but the tools the script's `# initramfs-tools:`
 #     line names, which gateway-image-check proves the image's initrd carries: the Kairos
@@ -24,7 +30,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 [ "$(id -u)" = 0 ] || { echo "FAIL: needs root (losetup, dm-crypt): sudo $0" >&2; exit 1; }
-for t in cryptsetup sfdisk mkfs.ext4 losetup blkid; do
+for t in cryptsetup sfdisk mkfs.ext4 losetup blkid od; do
   command -v "$t" >/dev/null || { echo "FAIL: $t not found" >&2; exit 1; }
 done
 
@@ -71,9 +77,14 @@ boot() { # <candidates>: one run of the script, as at one boot
     EPHEMERAL_MAP="$map" EPHEMERAL_CANDIDATES="$1" "$work/bin/sh" "$here/ephemeral-persistent"
 }
 sums() { sha256sum "${1}p1" "${1}p2" | cut -d' ' -f1 | tr '\n' ' '; }
+labels() { grep -ao COS_PERSISTENT "$1" | wc -l; } # <device>: the label's occurrences in the clear
+zero_blocks() { # <device>: the all-zero 4 KiB blocks past the mark's MiB
+  dd if="$1" bs=1M skip=1 2>/dev/null | od -An -v -tx1 -w4096 | grep -cvE '[1-9a-f]' || true
+}
 
 l=$(disk "$work/a.img")
 before=$(sums "$l")
+[ "$(labels "${l}p3")" -ge 2 ] || fail "the fixture's COS_PERSISTENT has no backup superblock: the test would prove nothing"
 
 # Boot 1: the install's COS_PERSISTENT is found, marked and replaced.
 boot "${l}p1 ${l}p2 ${l}p3" || fail "boot 1 refused: $(cat "$work/state/ephemeral-persistent" 2>/dev/null)"
@@ -89,7 +100,9 @@ secret="mediatore-ephemeral-canary-$RANDOM$RANDOM"
 for _ in $(seq 64); do echo "$secret"; done > "$work/mnt/canary"; sync
 umount "$work/mnt"; cryptsetup close "$map"
 grep -qa "$secret" "${l}p3" && fail "boot 1's data is readable on the raw partition"
-echo "boot 1: COS_PERSISTENT marked and replaced by a new COS_PERSISTENT on AES-256-XTS under a boot key; nothing it wrote is on the disk in the clear"
+[ "$(labels "${l}p3")" = 0 ] || fail "the install's filesystem survives on the raw partition ($(labels "${l}p3") COS_PERSISTENT labels: its backup superblocks)"
+z=$(zero_blocks "${l}p3"); [ "$z" = 0 ] || fail "$z blocks past the mark were never written: a copy shows which blocks a boot used"
+echo "boot 1: COS_PERSISTENT marked and replaced by a new COS_PERSISTENT on AES-256-XTS under a boot key; nothing it wrote is on the disk in the clear, nothing of the install's filesystem is left, every block past the mark is ciphertext"
 
 # Boot 2: found by its mark, a new key, an empty filesystem.
 boot "${l}p1 ${l}p2 ${l}p3" || fail "boot 2 refused: $(cat "$work/state/ephemeral-persistent")"
@@ -121,5 +134,14 @@ csum=$(sha256sum "${c}p3" | cut -d' ' -f1)
 if boot "${c}p1 ${c}p2 ${c}p3"; then fail "a boot formatted a partition that was neither marked nor COS_PERSISTENT"; fi
 [ "$(sha256sum "${c}p3" | cut -d' ' -f1)" = "$csum" ] || fail "an unmarked, unlabelled partition was written"
 echo "refused, no COS_PERSISTENT and no mark: the other partitions untouched"
+
+# A first boot that stopped before its mark (power lost during the fill): the head is cleared,
+# no mark is written. The next boot refuses it and writes nothing, never takes it as done.
+d=$(disk "$work/d.img"); dd if=/dev/zero of="${d}p3" bs=512 count=2048 conv=notrunc 2>/dev/null
+dsum=$(sha256sum "${d}p3" | cut -d' ' -f1)
+if boot "${d}p1 ${d}p2 ${d}p3"; then fail "a boot took a partition whose first boot stopped before the mark"; fi
+grep -q 'no COS_PERSISTENT filesystem and no marked partition' "$work/state/ephemeral-persistent" || fail "an unfinished first boot recorded as: $(cat "$work/state/ephemeral-persistent")"
+[ "$(sha256sum "${d}p3" | cut -d' ' -f1)" = "$dsum" ] || fail "a boot wrote to a partition whose first boot stopped before the mark"
+echo "refused, a first boot stopped before its mark: nothing written"
 
 echo "PASS: ephemeral-persistent (ADR-0105 decision 4)"

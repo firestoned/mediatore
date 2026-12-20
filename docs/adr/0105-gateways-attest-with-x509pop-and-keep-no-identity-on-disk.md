@@ -3,7 +3,7 @@
 
 # ADR-0105: Gateways attest with `x509pop` and keep no identity on disk
 
-**Status:** Accepted 2026-12-16 · **Date:** 2026-12-16 · **Depends on:** [ADR-0104](0104-openbao-signs-every-x509pop-node-certificate-and-no-host-holds-a-ca.md) · **Amends:** [ADR-0018](0018-tpm-attestation-with-the-spiffe-plugin.md) for gateways only (pool members keep their choice, ADR-0049 (x509pop) decision 9) · **Amended:** 2026-12-19 (decision 4's label; the first booted gateway)
+**Status:** Accepted 2026-12-16 · **Date:** 2026-12-16 · **Depends on:** [ADR-0104](0104-openbao-signs-every-x509pop-node-certificate-and-no-host-holds-a-ca.md) · **Amends:** [ADR-0018](0018-tpm-attestation-with-the-spiffe-plugin.md) for gateways only (pool members keep their choice, ADR-0049 (x509pop) decision 9) · **Amended:** 2026-12-19 (decision 4's label; the first booted gateway), 2026-12-20 (decision 4: the first boot writes the whole partition)
 
 ## Context
 
@@ -61,6 +61,17 @@ like a member, on the same provider, so the same path is open to it.
      zeroes its first MiB and writes a fixed mark there; every later boot finds the one
      partition carrying the mark. None, or two, is a refusal, and a partition that is neither
      is never touched;
+
+     *Amended 2026-12-20:* before the mark, the first boot writes zeros through the whole
+     dm-crypt mapping (below), so every block past the first MiB is ciphertext. The first
+     booted gateway's raw partition still held the install's ext4 backup superblocks (its
+     label, UUID and geometry) past the zeroed MiB, and a thin disk showed which blocks a
+     boot had written; both are gone after the first boot. The mark is written last, so a
+     first boot that stops during the write leaves a partition with neither label nor mark,
+     which later boots refuse rather than take as done. The cost is one write of the
+     partition, at the first boot only: on a 12 GiB gateway disk Kairos grows the partition
+     to 5.8 GiB, which took about 25 s, and the host then holds the partition fully
+     allocated rather than thin;
    - it opens the partition past that MiB as plain dm-crypt, AES-256-XTS under 512 bits read
      from the kernel's random source, makes an ext4 filesystem labelled `COS_PERSISTENT` on
      the mapping, and points the layout's `VOLUMES` at that label;
@@ -124,10 +135,11 @@ register's TPM row narrows to pool members.
 
 - **`make gateway-ephemeral-test`** (root, on loop devices): a GPT disk as a Kairos install
   leaves it and three boots. The first marks `COS_PERSISTENT` and replaces it; what it wrote
-  is not on the raw partition. The second finds the partition by its mark and gets an empty
-  filesystem under a new key. The OEM and state partitions do not change. Refused, with
-  `/usr/local` on tmpfs: no candidate, two marked partitions, a partition neither marked
-  nor labelled.
+  is not on the raw partition, nor is the install's label (its backup superblocks), and no
+  block past the mark is left unwritten. The second finds the partition by its mark and gets
+  an empty filesystem under a new key. The OEM and state partitions do not change. Refused,
+  with `/usr/local` on tmpfs: no candidate, two marked partitions, a partition neither marked
+  nor labelled, a first boot that stopped before its mark.
 - **`make kind-e2e-x509pop`**: `mediatore gateway-entries` prints three entries for a placed
   VM, parented to the agent ID that VM's agent really attested as, and the gateway entry
   policy admits them (server-side dry run); the same entries under another trust domain's
@@ -154,11 +166,18 @@ register's TPM row narrows to pool members.
   systemd refused to start it (226/NAMESPACE; the drop-in now resets the list to
   `/run/spire`, and the pool's drop-in the same); and the `COS_EPHEMERAL` label above.
 
+- **The first boot's fill on a booted gateway (2026-12-20):** a scratch VM of the gateway
+  class on a Cloud Hypervisor host, from an image built with the change. Its first boot
+  marked the partition after writing it and mounted `/usr/local` read-write on the mapping;
+  with the VM stopped, the raw partition (5.8 GiB) carried the mark, no filesystem, no
+  `COS_PERSISTENT` label anywhere, no ext4 magic where the install's backup superblocks had
+  been, and not one all-zero 4 KiB block past the mark (of 1,517,312). Its second boot found
+  the partition by its mark, did not write it again, and got a new filesystem.
+
 ## Not proven
 
-- Wiping what the installer wrote: the script zeroes the first MiB only, so the install's
-  `COS_PERSISTENT` ext4 backup superblocks (its label, UUID and geometry, no gateway data)
-  stay on the raw partition, and plain dm-crypt shows which blocks a boot wrote.
+- Which blocks a later boot rewrote, between two copies of the disk taken at different
+  times: the first boot hides the pattern from one copy only.
 - A Kairos boot on the libvirt provider, and a gateway pool rather than one VM.
 
 ## Questions for the maintainer, answered (2026-12-16)

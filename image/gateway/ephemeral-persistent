@@ -15,7 +15,13 @@
 #      never touches a partition that is neither;
 #   2. opens it, past its first MiB (the mark, the rest zeroed), as plain dm-crypt
 #      (AES-256-XTS, a 512-bit key read from the kernel's random source), the key kept only
-#      in the kernel;
+#      in the kernel. On the first boot only, it writes zeros through the whole mapping before
+#      the mark: every block past the first MiB becomes ciphertext, so nothing of the install's
+#      filesystem survives (its backup superblocks, further in than the zeroed MiB, carried its
+#      label, UUID and geometry: seen on a gateway's raw partition, 2026-12-19), and a copy of
+#      the disk does not show which blocks a later boot wrote. The mark comes last: a first
+#      boot that stops before it leaves a partition with neither label nor mark, which every
+#      later boot refuses (step 1), never a half-filled one taken as done;
 #   3. makes a new ext4 filesystem on the mapping labelled COS_PERSISTENT, the label Kairos
 #      gives its persistent partition: immucore mounts a VOLUMES source read-write only when
 #      it names COS_PERSISTENT, and every other one read-only (immucore v0.12.0,
@@ -34,7 +40,7 @@
 # shell's builtins: image/gateway/ephemeral-persistent-test.sh runs it with nothing else on
 # PATH, and gateway-image-check proves the image's initrd carries each. Not `head`, which
 # the initramfs lacks. Every path is a variable so that the test can run it on loop devices.
-# initramfs-tools: sh blkid lsblk dd tr sed mkdir cryptsetup mkfs.ext4 modprobe
+# initramfs-tools: sh blkid lsblk dd tr sed mkdir cryptsetup mkfs.ext4 modprobe blockdev
 
 set -u
 
@@ -85,6 +91,8 @@ candidates() {
   fi
 }
 
+# Prints "<device> marked" for a partition carrying the mark, "<device> new" for the install's
+# COS_PERSISTENT on the first boot (nothing written yet: the caller replaces it).
 find_partition() {
   marked=""
   labelled=""
@@ -100,27 +108,52 @@ find_partition() {
   if [ $# -gt 1 ]; then fail_closed "two partitions carry the mark:$marked"; fi
   if [ $# -eq 1 ]; then
     if [ -n "$labelled" ]; then fail_closed "a marked partition ($1) and a COS_PERSISTENT one ($labelled) both present"; fi
-    echo "$1"
+    echo "$1 marked"
     return
   fi
   set -- $labelled
   if [ $# -gt 1 ]; then fail_closed "two COS_PERSISTENT filesystems:$labelled"; fi
   if [ $# -eq 0 ]; then fail_closed "no COS_PERSISTENT filesystem and no marked partition"; fi
-  # The first boot after install: mark it. Its filesystem is lost from here on, by design.
-  # The whole first MiB is zeroed first: the old superblock (at 1 KiB) would otherwise stay
-  # outside the mapping, and the partition would still read as COS_PERSISTENT to blkid and
-  # to Kairos' own "Grow persistent" step.
-  if ! dd if=/dev/zero of="$1" bs=512 count="$OFFSET_SECTORS" conv=notrunc 2>/dev/null \
-    || ! printf '%s' "$MARK" | dd of="$1" bs=512 count=1 conv=sync,notrunc 2>/dev/null || ! has_mark "$1"; then
-    fail_closed "could not mark $1"
+  echo "$1 new"
+}
+
+# The first boot after install: the install's filesystem is lost from here on, by design.
+# The whole first MiB is zeroed first: the old primary superblock (at 1 KiB) would otherwise
+# stay outside the mapping, and the partition would still read as COS_PERSISTENT to blkid and
+# to Kairos' own "Grow persistent" step.
+clear_head() { # <device>
+  dd if=/dev/zero of="$1" bs=512 count="$OFFSET_SECTORS" conv=notrunc 2>/dev/null \
+    || fail_closed "could not clear the first MiB of $1"
+}
+
+# Zeros through the open mapping, to its last sector: ciphertext over every block past the
+# first MiB, the install's backup superblocks with them.
+fill_mapping() {
+  size=$(blockdev --getsize64 "/dev/mapper/$MAP" 2>/dev/null) && [ -n "$size" ] || return 1
+  mib=$((size / 1048576))
+  rest=$(((size % 1048576) / 512))
+  dd if=/dev/zero of="/dev/mapper/$MAP" bs=1M count="$mib" conv=notrunc 2>/dev/null || return 1
+  if [ "$rest" -gt 0 ]; then
+    dd if=/dev/zero of="/dev/mapper/$MAP" bs=512 seek=$((mib * 2048)) count="$rest" conv=notrunc 2>/dev/null || return 1
   fi
-  say "marked $1 (the COS_PERSISTENT filesystem of the install, replaced at every boot from now on)"
-  echo "$1"
+  blockdev --flushbufs "/dev/mapper/$MAP" 2>/dev/null || return 1
+}
+
+write_mark() { # <device>
+  printf '%s' "$MARK" | dd of="$1" bs=512 count=1 conv=sync,notrunc 2>/dev/null && has_mark "$1"
+}
+
+close_and_fail() { # <reason>
+  cryptsetup close "$MAP" 2>/dev/null || true
+  fail_closed "$*"
 }
 
 [ -f "$LAYOUT" ] || fail_closed "no layout at $LAYOUT"
-dev=$(find_partition) || exit 1
+found=$(find_partition) || exit 1
+dev=${found% *}
+kind=${found##* }
 [ -n "$dev" ] || fail_closed "no partition"
+if [ "$kind" = new ]; then clear_head "$dev"; fi
 
 if [ -e "/dev/mapper/$MAP" ]; then fail_closed "/dev/mapper/$MAP already exists"; fi
 modprobe dm_crypt 2>/dev/null || true
@@ -129,9 +162,13 @@ if ! cryptsetup open --type plain --cipher aes-xts-plain64 --key-size 512 \
     "$dev" "$MAP" 2>/dev/null; then
   fail_closed "cryptsetup could not open $dev"
 fi
+if [ "$kind" = new ]; then
+  fill_mapping || close_and_fail "could not write through the mapping of $dev"
+  write_mark "$dev" || close_and_fail "could not mark $dev"
+  say "marked $dev (the COS_PERSISTENT filesystem of the install, replaced at every boot from now on; every block past the mark is ciphertext)"
+fi
 if ! mkfs.ext4 -q -F -L "$LABEL" "/dev/mapper/$MAP" >/dev/null 2>&1; then
-  cryptsetup close "$MAP" 2>/dev/null || true
-  fail_closed "mkfs.ext4 failed on /dev/mapper/$MAP"
+  close_and_fail "mkfs.ext4 failed on /dev/mapper/$MAP"
 fi
 
 sed -i '/^VOLUMES=/d' "$LAYOUT"
