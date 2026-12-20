@@ -598,7 +598,7 @@ decision 4) runs in a gateway's initramfs, so nothing in CI boots it. `make
 gateway-ephemeral-test` (`image/gateway/ephemeral-persistent-test.sh`) runs it on loop
 devices instead: a GPT disk laid out as a Kairos install leaves it (an OEM, a state and a
 persistent partition, each with its filesystem label), and the script run as boots. It needs
-root (loop devices, dm-crypt), `cryptsetup`, `sfdisk` and `mkfs.ext4`, so it runs by hand on
+root (loop devices, dm-crypt), `cryptsetup`, `sfdisk`, `mkfs.ext4` and `od`, so it runs by hand on
 the build host and fails loudly without them:
 
 ```sh
@@ -607,11 +607,13 @@ sudo make gateway-ephemeral-test
 
 | Step | What must happen |
 | --- | --- |
-| boot 1 | `COS_PERSISTENT` marked and replaced: a new `COS_PERSISTENT` filesystem (the label immucore mounts read-write) on a plain dm-crypt mapping, `aes-xts-plain64` with a 512-bit key, past the mark; the layout's `VOLUMES` names that label; the raw partition no longer carries a filesystem label; a canary written through the mapping is not on the raw partition |
+| before boot 1 | the fixture's `COS_PERSISTENT` has backup superblocks (its label appears more than once on the raw partition), or the next row would prove nothing |
+| boot 1 | `COS_PERSISTENT` marked and replaced: a new `COS_PERSISTENT` filesystem (the label immucore mounts read-write) on a plain dm-crypt mapping, `aes-xts-plain64` with a 512-bit key, past the mark; the layout's `VOLUMES` names that label; the raw partition no longer carries a filesystem label, nor the install's label anywhere (its backup superblocks overwritten); no all-zero 4 KiB block past the mark (every block written through the mapping); a canary written through the mapping is not on the raw partition |
 | boot 2 | the partition found by its mark, under a new key, with an empty filesystem: boot 1's file is gone; the OEM and state partitions byte for byte unchanged |
 | no candidate partition | refused: no `VOLUMES` and no state paths left bound to the disk, `/usr/local` on tmpfs in the layout, `tmpfs <reason>` recorded, no mapping opened |
 | two marked partitions (a cloned disk beside the first) | refused, naming both |
 | a disk whose third partition is neither marked nor `COS_PERSISTENT` | refused; that partition not written |
+| a first boot that stopped before its mark (the head cleared, no mark) | refused; that partition not written |
 
 Every boot runs the script with nothing on `PATH` but the tools its `# initramfs-tools:`
 line names, and `make gateway-image-check` proves the image's `/boot/initrd` carries each:
@@ -621,7 +623,8 @@ it lacks failed closed at every boot of a real gateway while this test passed.
 What it does not do: a Kairos boot. That immucore reads the rewritten layout and mounts
 the mapping read-write at `/usr/local` (it mounts a `VOLUMES` source read-write only when
 it names `COS_PERSISTENT`), and that the deployment layer's `rootfs.after` step runs from
-`/oem`, were shown on a booted gateway on 2026-12-19 (ADR-0105, Proven).
+`/oem`, were shown on a booted gateway on 2026-12-19, and the first boot's write of the
+whole partition on a scratch gateway VM on 2026-12-20 (ADR-0105, Proven).
 
 ### The VM images: built and checked in CI, booted by the live runs
 
