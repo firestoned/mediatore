@@ -99,7 +99,7 @@ libc         = "0.2"
 # `prctl(PR_SET_DUMPABLE, 0)` in the egress proxy (ADR-0110 decision 5), a safe wrapper over the
 # one call the workspace's `forbid(unsafe_code)` keeps us from making; already in the graph
 # through `nono` (same version), with the `process` feature it compiles `sys::prctl` under.
-nix          = { version = "0.31", default-features = false, features = ["process"] }
+nix          = { version = "0.32", default-features = false, features = ["process"] }
 arc-swap     = "1"
 # Envoy's external authorization over gRPC (ADR-0028 decision 4): the gateway's authorizer
 # serves Envoy's own Check call, Envoy's protos from envoy-types, tonic as the spiffe crate
@@ -116,7 +116,7 @@ futures      = "0.3"
 serde          = { version = "1", features = ["derive"] }
 serde_json     = "1"
 # safe-Rust YAML; serde_yaml_ng pulled the unmaintained unsafe-libyaml (RUSTSEC-2024-0449)
-serde-saphyr   = "2.2"
+serde-saphyr   = "3.0"
 
 # identity + crypto
 # aws_lc_rs backend: jsonwebtoken 10+ requires exactly one crypto provider, and
