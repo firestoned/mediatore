@@ -11,9 +11,14 @@ Description=Envoy, the egress gateway's inject listener (ADR-0040)
 # (the claim's mutual TLS, like the data plane and unlike the relay), and the authorizer, whose
 # INJECT socket it asks on every request (the authorizer answers it, and only it, with a
 # credential: ADR-0040 decision 6).
-Requires=mediatore-gateway-nft.service mediatore-gateway-network.service spire-agent.service mediatore-gateway.service
+# The authorizer is wanted, not required, as in the data plane's unit: its first start step
+# fails until the agent has attested and Restart= brings it up seconds later, and a start
+# queued meanwhile on a unit requiring it fails as a dependency and is never retried (one boot
+# in three of a live gateway, 2026-12-19). Without the authorizer this Envoy refuses every
+# request (ext_authz failure_mode_allow: false, envoy/inject.yaml.in).
+Requires=mediatore-gateway-nft.service mediatore-gateway-network.service spire-agent.service
 After=mediatore-gateway-nft.service mediatore-gateway-network.service spire-agent.service network-online.target mediatore-gateway.service
-Wants=network-online.target
+Wants=network-online.target mediatore-gateway.service
 # Names (the fixed upstream's) are resolved by systemd-resolved's stub alone, as in the data
 # plane's unit and for its reasons (image/gateway/resolve/resolv.conf).
 Wants=systemd-resolved.service
@@ -52,8 +57,11 @@ LockPersonality=yes
 SystemCallArchitectures=native
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 # The agent's socket (its SVID) and the runtime directory, which holds its bootstrap and the
-# authorizer's sockets; a connect to a socket needs no write access to the mount.
-ReadOnlyPaths=/run/mediatore-gateway /run/spire/sockets
+# authorizer's sockets; a connect to a socket needs no write access to the mount. "-" on the
+# agent's socket directory, as on the data plane's unit and for its reason: this unit only
+# Wants= the authorizer, so it may start after an authorizer whose start failed, before the
+# directory exists, and a missing one is then simply not made read-only.
+ReadOnlyPaths=/run/mediatore-gateway -/run/spire/sockets
 # The resolver, as in the data plane's unit: the image's directory over /run/systemd/resolve.
 BindReadOnlyPaths=/usr/share/mediatore-gateway/resolve:/run/systemd/resolve
 
