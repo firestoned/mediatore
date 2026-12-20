@@ -774,6 +774,51 @@ while True:
         loaded.ruleset.decoy_ports.iter().copied().collect()
     }
 
+    /// The whole numbers in what the script of `the_jail_cannot_read_its_connect_ports_or_list_the_listeners`
+    /// reported reading: the text after the label of each `cmdline <path>:`, `net-tcp:` and `ss:` line. Not the
+    /// labels (a `/proc/<pid>` path), the `proc:` PID list, nor the lines nono and jail-exec log around the run
+    /// (timestamps, and `connect_ports=<count>`, which may equal a seed port such as 23).
+    fn numbers_read(lines: &[String]) -> BTreeSet<&str> {
+        lines
+            .iter()
+            .filter(|l| {
+                l.starts_with("cmdline ") || l.starts_with("net-tcp:") || l.starts_with("ss:")
+            })
+            .filter_map(|l| l.split_once(": ").map(|(_, read)| read))
+            .flat_map(|read| read.split(|c: char| !c.is_ascii_digit()))
+            .filter(|n| !n.is_empty())
+            .collect()
+    }
+
+    /// The lines of a run that failed in CI (2026-12-20) with no port leaked: the draw had seed port 23 (telnet)
+    /// and the confinement line counted 23 ports. The old substring match found 23, and 25 in the timestamp.
+    #[test]
+    fn numbers_read_skips_the_count_the_timestamps_and_the_pids() {
+        let lines: Vec<String> = [
+            "2026-12-20T09:12:25.722610Z  INFO mediatore_guest::confine: confinement applied; exec landlock_abi=\"V8\" connect_ports=23 ports",
+            "cmdline /proc/1/cmdline: /usr/bin/bash -c for f in /proc/[0-9]*/cmdline",
+            "cmdline /proc/22/cmdline: /usr/bin/sleep 8443",
+            "proc: 1 10 11 12 22 23 25 self thread-self ",
+            "net-tcp: cat: /proc/net/tcp: No such file or directory",
+            "ss: Cannot open netlink socket: Address family not supported by protocol State Recv-Q Send-Q Local Address:Port Peer Address:Port ",
+            "done",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        assert!(lines.join("\n").contains("23") && lines.join("\n").contains("25"));
+        let read = numbers_read(&lines);
+        for absent in ["23", "25", "22", "2026", "722610", "12"] {
+            assert!(
+                !read.contains(absent),
+                "{absent} is not something the jail read"
+            );
+        }
+        assert!(
+            read.contains("8443"),
+            "a number in a command line the jail read is kept"
+        );
+    }
+
     fn port_list(ports: &[u16]) -> String {
         ports
             .iter()
@@ -1252,9 +1297,12 @@ while True:
             !output.contains("nsjail"),
             "nsjail's command line is readable in the jail"
         );
+        // What the jail read, as whole numbers: a port in a substring of a timestamp, of the PID list or of the
+        // confinement line's count is not a port the jail learned.
+        let read = numbers_read(&lines);
         for port in &ports {
             assert!(
-                !output.contains(&port.to_string()),
+                !read.contains(port.to_string().as_str()),
                 "a decoy port is named in what the jail can read"
             );
         }
@@ -1272,13 +1320,9 @@ while True:
         );
         // Nor a chaff port (ADR-0077), as a whole number anywhere in it.
         let chaff = chaff_ports(&loaded);
-        let numbers: BTreeSet<&str> = output
-            .split(|c: char| !c.is_ascii_digit())
-            .filter(|n| !n.is_empty())
-            .collect();
         for port in &chaff {
             assert!(
-                !numbers.contains(port.to_string().as_str()),
+                !read.contains(port.to_string().as_str()),
                 "a chaff port is named in what the jail can read"
             );
         }
