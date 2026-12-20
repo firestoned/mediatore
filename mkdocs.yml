@@ -167,6 +167,7 @@ nav:
   - Architecture:
       - System: architecture/diagrams/system.md
       - Flows: architecture/diagrams/flows.md
+      - PKI and cryptography: architecture/diagrams/pki.md
   - API:
       - User API (OpenAPI): api/index.md
   - Design:

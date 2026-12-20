@@ -96,6 +96,8 @@ CALM_CLI_VERSION  ?= 1.37.0
 CALM_ARCH          := docs/architecture/calm/architecture.json
 CALM_TEMPLATES     := docs/architecture/calm/templates/mermaid
 CALM_DIAGRAMS_OUT  := docs/architecture/diagrams
+CALM_PKI           := docs/architecture/calm/pki.calm.json
+CALM_PKI_TEMPLATES := docs/architecture/calm/templates/pki
 
 all: check
 
@@ -852,15 +854,22 @@ calm-validate: ## Validate the CALM architecture against the meta-schema
 	npx --yes @finos/calm-cli@$(CALM_CLI_VERSION) validate \
 	  -a $(CALM_ARCH) \
 	  -f pretty
+	npx --yes @finos/calm-cli@$(CALM_CLI_VERSION) validate \
+	  -a $(CALM_PKI) \
+	  -f pretty
 
 calm-diagrams: ## Render CALM Mermaid diagrams into $(CALM_DIAGRAMS_OUT)
 	@command -v npx >/dev/null 2>&1 || { echo "Error: npx not found. Install Node.js"; exit 1; }
 	@mkdir -p $(CALM_DIAGRAMS_OUT)
 	@# Remove only the files the CLI is about to (re)produce, never the whole dir.
-	@rm -f $(CALM_DIAGRAMS_OUT)/system.md $(CALM_DIAGRAMS_OUT)/flows.md $(CALM_DIAGRAMS_OUT)/*.hbs
+	@rm -f $(CALM_DIAGRAMS_OUT)/system.md $(CALM_DIAGRAMS_OUT)/flows.md $(CALM_DIAGRAMS_OUT)/pki.md $(CALM_DIAGRAMS_OUT)/*.hbs
 	npx --yes @finos/calm-cli@$(CALM_CLI_VERSION) template \
 	  -a $(CALM_ARCH) \
 	  -d $(CALM_TEMPLATES) \
+	  -o $(CALM_DIAGRAMS_OUT)
+	npx --yes @finos/calm-cli@$(CALM_CLI_VERSION) template \
+	  -a $(CALM_PKI) \
+	  -d $(CALM_PKI_TEMPLATES) \
 	  -o $(CALM_DIAGRAMS_OUT)
 	@for f in $(CALM_DIAGRAMS_OUT)/*.hbs; do \
 	  [ -e "$$f" ] || continue; \
