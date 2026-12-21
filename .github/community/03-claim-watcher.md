@@ -5,7 +5,8 @@
 
 **Status: done.** The watcher itself was done on 2026-11-07; ADR-0049's `x509pop`
 node entries and registration were built on 2026-11-27 (the last section), and their last
-item, a booted guest on a real host, was proven on 2026-12-20. Replace the dev binder with the real thing: watch
+item, a booted guest on a real host, was proven on 2026-12-20. ADR-0104 (2026-12-16, the
+section after it) moves the node CA to OpenBao and supersedes ADR-0050. Replace the dev binder with the real thing: watch
 `VirtualMachineClaim`, bind on Bound, release on Releasing/Failed/deletion.
 Decisions: [ADR-0011](../../docs/adr/0011-claim-watcher.md) (2026-10-13).
 
@@ -65,7 +66,8 @@ which are ADR-0050's decision 6 taken into ADR-0049, were built on 2026-11-27.
       and never a TPM one; with anything missing or refused it gets none, its claim is
       failed with the reason, and it never falls back to its EK
       (`crates/mediatore-claims/src/watch.rs`, one test per cause)
-- [x] The host CA (decision 10): read inline from the machine's `Provider`, in its own
+- [x] *(Superseded 2026-12-16 by ADR-0104, below: OpenBao is the only node CA and the
+      Provider carries none.)* The host CA (decision 10): read inline from the machine's `Provider`, in its own
       namespace or in `watcher.provider_namespace` when that namespace holds none, from one
       listing of every namespace per pass (two Providers asserting different CAs under one
       name are refused both); a `configMapRef` or `secretRef` is refused; the ClusterRole
@@ -122,3 +124,30 @@ which are ADR-0050's decision 6 taken into ADR-0049, were built on 2026-11-27.
       listing both, every member registered under its `x509pop` node entry, and four
       claims bound on all three hosts, each serving its egress through that host's gateway.
       Firecracker was not booted
+
+## ADR-0104: OpenBao signs every `x509pop` node certificate (2026-12-16)
+
+No host holds a CA: each host's banlieue provider logs in to OpenBao (Kubernetes auth, a
+one-use token of audience `openbao`) and has it sign each guest's CSR; the leaf names the
+provider in one URI SAN, and the agent ID is `x509pop/<provider ServiceAccount>/<VM UID>`
+([ADR-0104](../../docs/adr/0104-openbao-signs-every-x509pop-node-certificate-and-no-host-holds-a-ca.md),
+banlieue ADR-0193, released in banlieue v0.7.7).
+
+- [x] The watcher computes the provider identity with `banlieue_api::naming`
+      (`provider_identity`, `crates/mediatore-claims/src/watch.rs`); the node entry's agent ID
+      from it (`x509pop_agent_id`, `crates/mediatore-spire/src/x509pop.rs`)
+- [x] The guest reads its provider from the leaf's SAN (`provider_of`, `crates/mediatore-proto/src/x509pop.rs`)
+- [x] The server's bundle is OpenBao's node CA alone (`deploy/spire-x509pop/node-ca.yaml`),
+      checked by `mediatore x509pop-bundle check`
+- [x] `mediatore revoke provider <identity> [--yes]` bans a provider's nodes and prints the
+      SPIRE evictions (`crates/mediatore/src/revoke.rs`)
+- [x] `make kind-e2e-x509pop` against a real OpenBao: its refusals (a ServiceAccount
+      outside banlieue's namespace or not a provider's, a token of another audience, another
+      provider's name, no SAN, a second signing on one login), SPIRE's refusals, the attestation: PASS 2026-12-16;
+      `make kind-e2e-tpm` PASS the same day
+- [x] Threat model pass (2026-12-16): A-50, TB-21, R-131; R-77 retired; roadmap 19 S-5
+- [x] A Provider on a real host signing through OpenBao: proven 2026-12-20 with the item
+      above (twelve pool members and three gateways attested on three Cloud Hypervisor hosts,
+      ADR-0104's live results)
+- [ ] A whole pool renewing on the certificate lifetime, and an OpenBao outage seen from a
+      running guest (ADR-0104's open live items)
