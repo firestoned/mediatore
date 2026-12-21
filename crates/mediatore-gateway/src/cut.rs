@@ -530,8 +530,9 @@ mod tests {
                 dir.display()
             )
         };
-        std::fs::write(&path, body).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Written by a child, never held open for writing here: a test that forks meanwhile
+        // would otherwise make the exec fail with `ETXTBSY` ("Text file busy").
+        mediatore_testkit::exec::write_executable(&path, body.as_bytes(), 0o755);
         path
     }
 
