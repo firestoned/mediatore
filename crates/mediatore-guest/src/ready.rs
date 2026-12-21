@@ -90,18 +90,38 @@ pub fn provider_of(sys_vendor: &str) -> Option<mediatore_proto::Provider> {
     }
 }
 
-/// The platform the firmware vendor names when it is one with no network segment outside the
-/// VM (ADR-0111 decision 5): `Amazon EC2`, the vendor banlieue's EC2 guest layer keys on
-/// (banlieue ADR-0175). There, once guest root flushes the tables, only the security group and
-/// the VPC's routes bound it, and mediatore cannot see either. Any other vendor, a known one or
-/// not, is `None`: this names the platforms known to lack a segment, it does not prove one.
+/// Where the kernel exposes the firmware's chassis asset tag.
+pub const DMI_CHASSIS_ASSET_TAG: &str = "/sys/class/dmi/id/chassis_asset_tag";
+
+/// The asset tag Azure sets on every VM's chassis, the word ADR-0068 reads Azure from (the host table keys on the
+/// same value): the system vendor, `Microsoft Corporation`, is also every Hyper-V host's, Azure's or not.
+pub const AZURE_ASSET_TAG: &str = "7783-7084-3265-9085-8269-3286-77";
+
+/// The firmware's chassis asset tag, empty when the kernel exposes none.
 #[must_use]
-pub fn platform_without_segment(sys_vendor: &str) -> Option<&'static str> {
-    sys_vendor
+pub fn chassis_asset_tag() -> String {
+    std::fs::read_to_string(DMI_CHASSIS_ASSET_TAG).unwrap_or_default()
+}
+
+/// The platform the firmware names when it is one with no network segment outside the VM that mediatore has
+/// checked (ADR-0111 decision 5, ADR-0112): `Amazon EC2` from the system vendor, the word banlieue's EC2 guest layer
+/// keys on (banlieue ADR-0175), and `Azure` from the chassis asset tag, the word ADR-0068 reads. There, once guest
+/// root flushes the tables, only the security group or network security group and the virtual network's routes
+/// bound it, and mediatore sees neither. Any other firmware, a known one or not, is `None`: this names the
+/// platforms known to lack a checked segment, it does not prove one.
+#[must_use]
+pub fn platform_without_segment(sys_vendor: &str, chassis_asset_tag: &str) -> Option<&'static str> {
+    if sys_vendor
         .trim()
         .to_ascii_lowercase()
         .starts_with("amazon ec2")
-        .then_some("Amazon EC2")
+    {
+        Some("Amazon EC2")
+    } else if chassis_asset_tag.trim() == AZURE_ASSET_TAG {
+        Some("Azure")
+    } else {
+        None
+    }
 }
 
 /// How one channel went.
@@ -282,10 +302,28 @@ mod tests {
     }
 
     #[test]
-    fn ec2_is_named_as_a_platform_with_no_segment_outside_the_vm_and_no_other_vendor_is() {
+    fn ec2_and_azure_are_named_as_platforms_with_no_segment_outside_the_vm_and_no_other_firmware_is()
+     {
         // ADR-0111 decision 5: the firmware's word, as banlieue's EC2 guest layer reads it (banlieue ADR-0175).
         for ec2 in ["Amazon EC2\n", "Amazon EC2", "  amazon ec2  \n"] {
-            assert_eq!(platform_without_segment(ec2), Some("Amazon EC2"), "{ec2:?}");
+            assert_eq!(
+                platform_without_segment(ec2, ""),
+                Some("Amazon EC2"),
+                "{ec2:?}"
+            );
+        }
+        // ADR-0112: Azure from the chassis asset tag, as ADR-0068 and the host table read it, whatever the vendor.
+        for tag in [
+            AZURE_ASSET_TAG,
+            "7783-7084-3265-9085-8269-3286-77\n",
+            " 7783-7084-3265-9085-8269-3286-77 ",
+        ] {
+            assert_eq!(
+                platform_without_segment("Microsoft Corporation\n", tag),
+                Some("Azure"),
+                "{tag:?}"
+            );
+            assert_eq!(platform_without_segment("", tag), Some("Azure"), "{tag:?}");
         }
         for other in [
             "VMware, Inc.\n",
@@ -296,10 +334,23 @@ mod tests {
             "Amazon\n",
             "",
         ] {
-            assert_eq!(platform_without_segment(other), None, "{other:?}");
+            // Hyper-V off Azure says `Microsoft Corporation` too, with a tag of its own or none: not refused.
+            for tag in [
+                "",
+                "None\n",
+                "Default string\n",
+                "7783-7084-3265-9085-8269-3286-78",
+            ] {
+                assert_eq!(
+                    platform_without_segment(other, tag),
+                    None,
+                    "{other:?} {tag:?}"
+                );
+            }
         }
-        // Not a provider either: the audit hint stays none on EC2, never a guess.
+        // Not a provider either: the audit hint stays none on EC2 and Azure, never a guess.
         assert_eq!(provider_of("Amazon EC2\n"), None);
+        assert_eq!(provider_of("Microsoft Corporation\n"), None);
     }
 
     /// A fresh directory under the workspace's `target/`, never the shared system

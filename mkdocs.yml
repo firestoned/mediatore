@@ -298,6 +298,7 @@ nav:
       - "ADR-0109: The jail's seccomp policy is an allowlist": adr/0109-the-jails-seccomp-policy-is-an-allowlist.md
       - "ADR-0110: The egress proxy runs as a user of its own, and the claim entry selects it": adr/0110-the-egress-proxy-runs-as-a-user-of-its-own-and-the-claim-entry-selects-it.md
       - "ADR-0111: A platform without a segment outside the VM is not a sandbox pool target": adr/0111-a-platform-without-a-segment-outside-the-vm-is-not-a-pool-target.md
+      - "ADR-0112: Azure takes the segment gate: the guest refuses it until its segment is checked": adr/0112-azure-takes-the-segment-gate-the-guest-refuses-it-until-its-segment-is-checked.md
   - Security:
       - Threat model: security/threat-model.md
       - NIST AI 800-1 crosswalk: security/nist-ai-800-1.md

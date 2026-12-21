@@ -78,10 +78,11 @@ A pool member's network bound against its own root is the segment outside the VM
 Hypervisor, the VLAN and firewall on vSphere, the host's bridge rules on libvirt. EC2, Lambda microVMs and the
 Nitro Enclave parent model have no such segment, so they are not pool targets until an ADR of their own
 specifies and checks one (more details [here](../adr/0111-a-platform-without-a-segment-outside-the-vm-is-not-a-pool-target.md)).
-The guest refuses to start on EC2 (its log names ADR-0111 and the member never registers), and on a Lambda
-microVM neither attestor works. Cloud Hypervisor, vSphere and libvirt pools are unchanged; the gateway image
-runs no guest role and is not gated. Azure has the same shape as EC2 (a subnet and a network security group) and
-is not refused today; treat it as unsupported for sandboxes until it is decided.
+Azure has the same shape (a subnet, a network security group and a platform resolver the default rules allow) and
+takes the same bar (more details [here](../adr/0112-azure-takes-the-segment-gate-the-guest-refuses-it-until-its-segment-is-checked.md)).
+The guest refuses to start on EC2 and on Azure (its log names ADR-0111 or ADR-0112 and the member never
+registers), and on a Lambda microVM neither attestor works. Cloud Hypervisor, vSphere and libvirt pools are
+unchanged; the gateway image runs no guest role and is not gated.
 
 None of those are this repository's to install. What follows is.
 
