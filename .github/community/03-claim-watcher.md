@@ -3,9 +3,9 @@
 
 # 03: Claim watcher against banlieue
 
-**Status: in progress.** The watcher itself was done on 2026-11-07; ADR-0049's `x509pop`
-node entries and registration were built on 2026-11-27 (the last section) and one item of
-theirs is open: a booted guest on a real host. Replace the dev binder with the real thing: watch
+**Status: done.** The watcher itself was done on 2026-11-07; ADR-0049's `x509pop`
+node entries and registration were built on 2026-11-27 (the last section), and their last
+item, a booted guest on a real host, was proven on 2026-12-20. Replace the dev binder with the real thing: watch
 `VirtualMachineClaim`, bind on Bound, release on Releasing/Failed/deletion.
 Decisions: [ADR-0011](../../docs/adr/0011-claim-watcher.md) (2026-10-13).
 
@@ -114,7 +114,11 @@ which are ADR-0050's decision 6 taken into ADR-0049, were built on 2026-11-27.
       has no vsock
 - [x] Threat model pass (2026-11-27): TB-19 new (the guest to its host's signer), A-34 to
       A-38, R-71 to R-77; TB-2, TB-3, TB-4, TB-6 and TB-9 extended; stamp bumped
-- [ ] A guest booted on a Cloud Hypervisor or Firecracker host from the `x509pop` layer:
+- [x] A guest booted on a Cloud Hypervisor or Firecracker host from the `x509pop` layer:
       the certificate fetched from banlieue's real signer over vsock, the agent attested,
-      the node registered and a claim bound, end to end through the broker. Not proven
-      anywhere yet (the helper against the real signer was proven on its own, #168)
+      the node registered and a claim bound, end to end through the broker. Proven
+      2026-12-20 on Cloud Hypervisor with banlieue's OpenBao signer (ADR-0104): two pools
+      (twelve members over three hosts) on a class with no vTPM, `watcher.x509pop_pools`
+      listing both, every member registered under its `x509pop` node entry, and four
+      claims bound on all three hosts, each serving its egress through that host's gateway.
+      Firecracker was not booted
