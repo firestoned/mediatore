@@ -35,7 +35,8 @@
 # (the_brokers_cluster_role_is_pinned, crates/mediatore-claims/src/sandbox.rs).
 #
 # Two namespaces hold the broker's namespaced grants (ADR-0096 decision 2):
-# - mediatore-system, its home (namespace.yaml): the watcher's Lease and nothing
+# - mediatore-system, its home (namespace.yaml): the watcher's Lease, and one get
+#   on the subject policy's parameter ConfigMap by name (ADR-0113), nothing else
 #   on the core group. The keys mounted there (mediatore-sts, mediatore-sealing,
 #   mediatore-traps-slice, an audience's credential file) are covered by no Role
 #   the broker holds: it reads them as files, never through the API.
@@ -112,6 +113,37 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: mediatore-watcher-lease
+subjects:
+  - kind: ServiceAccount
+    name: mediatore
+    namespace: mediatore-system
+---
+# ADR-0113: with two or more declarative issuers the broker reads issuerPrefixes
+# from the subject admission policy's parameter before it serves, and does not
+# start unless each issuer has a prefix of its own. One get, on that ConfigMap by
+# name: no list, no watch, no other ConfigMap, nothing on Secrets. Its content is
+# issuer URLs and username prefixes, none of it secret. Pinned by a unit test
+# (the_secrets_role_is_namespaced_and_its_rules_are_pinned).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: mediatore-admission-params
+  namespace: mediatore-system
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["mediatore-agentsandbox-subject-policy"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mediatore-admission-params
+  namespace: mediatore-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: mediatore-admission-params
 subjects:
   - kind: ServiceAccount
     name: mediatore

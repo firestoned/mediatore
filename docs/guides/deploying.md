@@ -2014,8 +2014,8 @@ copied() {   # a kubectl JSON list on stdin, the copies for $1 on stdout
 
    ```sh
    kubectl -n $OLD delete deployment/mediatore service/mediatore configmap/mediatore-config \
-     rolebinding/mediatore-sessions rolebinding/mediatore-store rolebinding/mediatore-watcher-lease \
-     role/mediatore-sessions role/mediatore-store role/mediatore-watcher-lease serviceaccount/mediatore \
+     rolebinding/mediatore-sessions rolebinding/mediatore-store rolebinding/mediatore-watcher-lease rolebinding/mediatore-admission-params \
+     role/mediatore-sessions role/mediatore-store role/mediatore-watcher-lease role/mediatore-admission-params serviceaccount/mediatore \
      lease/mediatore-watcher configmap/mediatore-agentsandbox-subject-policy \
      networkpolicy/mediatore --ignore-not-found
    kubectl -n $OLD delete secrets -l mediatore.io/sandbox-uid

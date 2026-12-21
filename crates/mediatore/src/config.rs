@@ -3057,7 +3057,7 @@ impl Config {
 
     /// ADR-0072 decision 6: what an `AgentSandbox` created through the Kubernetes API may name
     /// as its subject's issuer, one line always, and a second where the admission policy's
-    /// `issuerPrefixes` must tell several apart (the broker cannot read it).
+    /// `issuerPrefixes` must tell several apart, which the start then checks (ADR-0113).
     fn log_declarative_issuers(&self) {
         let resolved = self.declarative_issuers();
         match (&self.sandboxes.declarative_issuers, self.issuers.len()) {
@@ -3085,7 +3085,7 @@ impl Config {
             }
         }
         if resolved.len() >= 2 {
-            tracing::warn!(declarative_issuers = %resolved.join(", "), "two or more issuers may be named on the declarative path: the ConfigMap mediatore-agentsandbox-subject-policy must list each of them in issuerPrefixes with a prefix of its own, which this broker does not read (ADR-0072)");
+            tracing::info!(declarative_issuers = %resolved.join(", "), "two or more issuers may be named on the declarative path: the broker reads issuerPrefixes of ConfigMap mediatore-agentsandbox-subject-policy before it serves and does not start unless each has a prefix of its own (ADR-0113)");
         }
     }
 
@@ -8099,10 +8099,17 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
                 && l.contains(ISSUER_B)),
             "{logs}"
         );
+        // ADR-0113 replaces ADR-0072's warn: the start checks the list, so this is info.
         assert!(
-            logs.lines().any(|l| l.contains("WARN")
+            logs.lines().any(|l| l.contains("INFO")
                 && l.contains("issuerPrefixes")
-                && l.contains("prefix of its own")),
+                && l.contains("does not start unless each has a prefix of its own")),
+            "{logs}"
+        );
+        assert!(
+            !logs
+                .lines()
+                .any(|l| l.contains("WARN") && l.contains("issuerPrefixes")),
             "{logs}"
         );
     }
