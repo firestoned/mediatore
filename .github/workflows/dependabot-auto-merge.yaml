@@ -5,9 +5,10 @@
 #   - the e2e gate (reusable e2e.yaml) must pass before anything merges;
 #   - patch / minor -> enable auto-merge (squash);
 #   - major -> leave OPEN and comment for manual review; an approval by the
-#     owner, a member or a collaborator re-triggers this workflow and counts
-#     as the sign-off (anyone with a GitHub account can submit an approving
-#     review on a public repository, so the reviewer's association is checked);
+#     repository owner re-triggers this workflow and counts as the sign-off.
+#     Anyone with a GitHub account can submit an approving review on a public
+#     repository, and a member or collaborator is not the owner, so only an
+#     OWNER association counts (make automerge-owner-check keeps it so);
 #   - any failure leaves the PR untouched. Fail-safe: this workflow can only
 #     ever ENABLE a merge on an explicit green run.
 #
@@ -35,14 +36,13 @@ jobs:
   metadata:
     name: Fetch Dependabot metadata
     # Gate on the PR author (stable for the PR's life), not github.actor.
-    # On review events, only an approval is a merge signal, and only from an
-    # author GitHub associates with this repository.
+    # On review events, only an approval is a merge signal, and only from the
+    # repository owner.
     if: >-
       github.event.pull_request.user.login == 'dependabot[bot]'
       && (github.event_name != 'pull_request_review'
           || (github.event.review.state == 'approved'
-              && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'),
-                          github.event.review.author_association)))
+              && github.event.review.author_association == 'OWNER'))
     runs-on: ubuntu-latest
     permissions:
       pull-requests: read
@@ -57,8 +57,8 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       # The single place that decides "may this merge itself?":
-      # patch/minor yes; an approval by the owner, a member or a collaborator
-      # yes (it IS the manual review a held major was waiting for); everything
+      # patch/minor yes; an approval by the repository owner yes (it IS the
+      # manual review a held major was waiting for); everything
       # else holds. Event fields reach the script through env, never inline.
       - name: Classify
         id: classify
@@ -74,7 +74,7 @@ jobs:
           esac
           if [ "$EVENT" = "pull_request_review" ] && [ "$REVIEW_STATE" = "approved" ]; then
             case "$REVIEW_ASSOCIATION" in
-              OWNER|MEMBER|COLLABORATOR) allow=true ;;
+              OWNER) allow=true ;;
             esac
           fi
           echo "auto-merge=$allow" >> "$GITHUB_OUTPUT"
@@ -117,4 +117,4 @@ jobs:
           UPDATE_TYPE: ${{ needs.metadata.outputs.update-type }}
         run: |
           gh pr comment "$PR_URL" --body \
-            "Held for manual review (update-type: \`$UPDATE_TYPE\`). The e2e gate passed; an approval by the owner, a member or a collaborator will enable auto-merge."
+            "Held for manual review (update-type: \`$UPDATE_TYPE\`). The e2e gate passed; an approval by the repository owner will enable auto-merge."
