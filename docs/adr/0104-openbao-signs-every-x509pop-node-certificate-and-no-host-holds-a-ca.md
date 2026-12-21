@@ -221,10 +221,21 @@ to OpenBao offers X25519MLKEM768 first (OpenBao's listener is not ours: rule 1's
   declared from the Provider's class and name, the guest registered and re-attested, a claim
   bound under the x509pop node.
 
+- **Live, 2026-12-19 and 2026-12-20** (OpenBao 2.7.1, then 2.7.4; SPIRE 1.16.1; banlieue
+  0.7.7 on three Cloud Hypervisor hosts): the provider's login refused outside
+  `banlieue-system`, under another provider's name and with another audience; one signing per
+  login; a request with no SAN or another provider's name refused; the leaf's one URI SAN the
+  provider's own name and its CN the machine UID, not the CSR's. A CSR written to a running
+  VM's signer socket came back signed through OpenBao with no CA on the host. Every pool
+  member of two Cloud Hypervisor pools (twelve guests across the three hosts) and three
+  gateways attested as `x509pop/banlieue-provider-cloud-hypervisor-<host>/<uid>`, the broker
+  declared their node entries from `watcher.x509pop_pools`, and four claims bound to members
+  on all three hosts served their egress through each host's gateway.
+
 ## Not proven
 
-- The provider's half on a real Cloud Hypervisor host (banlieue's ADR), against core's
-  OpenBao.
+- A whole pool renewing its SVIDs on the node certificate's lifetime, and an OpenBao outage
+  seen from a running guest (the consequence above, not observed).
 
 ## Questions for the maintainer, answered (2026-12-16)
 

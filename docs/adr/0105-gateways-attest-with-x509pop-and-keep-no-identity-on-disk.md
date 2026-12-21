@@ -174,6 +174,16 @@ register's TPM row narrows to pool members.
   been, and not one all-zero 4 KiB block past the mark (of 1,517,312). Its second boot found
   the partition by its mark, did not write it again, and got a new filesystem.
 
+- **Three gateways in service (2026-12-20):** one per Cloud Hypervisor host, recreated with
+  no vTPM from the release image of v0.6.2 (before the first boot's fill above), their entries
+  printed by `mediatore gateway-entries` and applied before each booted. Each attested through
+  its host's OpenBao signer and opened its ports; one went through three power cycles and
+  re-attested under the same agent ID each time. Four claims on members spread over the three
+  hosts were each served through the gateway on their member's host: the allowed route
+  answered with and without the injected credential, a path outside the rules got 403, and
+  another host and a pull-only registry got 404. One gateway's first boot did not attest within
+  20 minutes and its next boot did; the cause was not found.
+
 ## Not proven
 
 - Which blocks a later boot rewrote, between two copies of the disk taken at different
