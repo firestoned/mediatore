@@ -336,18 +336,19 @@ fn refuse_bypasses(args: &GuestArgs, with_gateways: bool) -> anyhow::Result<()> 
 /// tiers' node pods, which read their host's vendor, running on an EC2 host.
 fn refuse_platform_without_segment(
     sys_vendor: String,
+    chassis_asset_tag: &str,
     dev_skip_setup: bool,
 ) -> anyhow::Result<String> {
-    if let Some(platform) = ready::platform_without_segment(&sys_vendor) {
+    if let Some(platform) = ready::platform_without_segment(&sys_vendor, chassis_asset_tag) {
         if dev_skip_setup {
             tracing::warn!(
                 platform,
-                "dev: the firmware names a platform with no network segment outside the VM; started only because no jail is set up (ADR-0111)"
+                "dev: the firmware names a platform with no network segment outside the VM; started only because no jail is set up (ADR-0111, ADR-0112)"
             );
             return Ok(sys_vendor);
         }
         anyhow::bail!(
-            "the firmware names {platform}, a platform with no network segment outside the VM: guest root would be bounded by nothing mediatore can see, so this guest does not register there (ADR-0111)"
+            "the firmware names {platform}, a platform with no network segment outside the VM that mediatore has checked: guest root would be bounded by nothing mediatore can see, so this guest does not register there (ADR-0111, ADR-0112)"
         );
     }
     Ok(sys_vendor)
@@ -669,9 +670,13 @@ fn registration(
 /// Run the guest role: register, wait for a claim, set up the user and the jail, supervise
 /// until the deadline, tear down.
 pub async fn run(args: GuestArgs) -> anyhow::Result<()> {
-    // 0. Before anything registers: a platform with no segment outside the VM is refused (ADR-0111), and so is, on a
+    // 0. Before anything registers: a platform with no segment outside the VM is refused (ADR-0111, ADR-0112), and so is, on a
     //    pool with gateways, an env file that still names a way to a registry around the claim's proxy (ADR-0063).
-    let sys_vendor = refuse_platform_without_segment(ready::sys_vendor(), args.dev_skip_setup)?;
+    let sys_vendor = refuse_platform_without_segment(
+        ready::sys_vendor(),
+        &ready::chassis_asset_tag(),
+        args.dev_skip_setup,
+    )?;
     refuse_bypasses(
         &args,
         !net::bootstrap_gateways(&args.gateways_file)?.is_empty(),
@@ -1663,15 +1668,24 @@ mod tests {
     fn a_guest_on_a_platform_with_no_segment_outside_the_vm_refuses_to_start() {
         // ADR-0111 decision 5: on EC2 nothing outside the VM bounds guest root once it flushes the tables, so the
         // guest never registers there, with or without gateways and whatever `--provider` says.
-        let err = super::refuse_platform_without_segment("Amazon EC2\n".into(), false)
+        let err = super::refuse_platform_without_segment("Amazon EC2\n".into(), "", false)
             .unwrap_err()
             .to_string();
         assert!(
             err.contains("Amazon EC2") && err.contains("ADR-0111"),
             "{err}"
         );
-        // The platforms with a segment, a vendor this guest does not know (Azure's, a container's host) and no DMI at
-        // all start as before: the gate names the platforms known to lack one.
+        // ADR-0112: Azure takes the same bar, read from the chassis asset tag as ADR-0068 reads it.
+        let err = super::refuse_platform_without_segment(
+            "Microsoft Corporation\n".into(),
+            "7783-7084-3265-9085-8269-3286-77\n",
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Azure") && err.contains("ADR-0112"), "{err}");
+        // The platforms with a segment, Hyper-V off Azure (the same vendor, no Azure tag), a vendor this guest does
+        // not know and no DMI at all start as before: the gate names the platforms known to lack one.
         for vendor in [
             "VMware, Inc.\n",
             "QEMU\n",
@@ -1680,16 +1694,25 @@ mod tests {
             "",
         ] {
             assert!(
-                super::refuse_platform_without_segment(vendor.into(), false).is_ok(),
+                super::refuse_platform_without_segment(vendor.into(), "", false).is_ok(),
                 "{vendor:?}"
             );
         }
         // A guest told to set nothing up (`--dev-skip-setup`, every kind tier's node pod) builds no jail and runs no
-        // workload, so there is nothing for a segment to bound: it starts on EC2, where the pods read the host's
-        // vendor (GitHub's hosted runners include EC2 hosts), and the vendor still goes to the provider hint.
+        // workload, so there is nothing for a segment to bound: it starts on EC2 and on Azure, where the pods read
+        // the host's firmware (GitHub's hosted runners are on both), and the vendor still goes to the provider hint.
         assert_eq!(
-            super::refuse_platform_without_segment("Amazon EC2\n".into(), true).unwrap(),
+            super::refuse_platform_without_segment("Amazon EC2\n".into(), "", true).unwrap(),
             "Amazon EC2\n"
+        );
+        assert_eq!(
+            super::refuse_platform_without_segment(
+                "Microsoft Corporation\n".into(),
+                "7783-7084-3265-9085-8269-3286-77",
+                true
+            )
+            .unwrap(),
+            "Microsoft Corporation\n"
         );
     }
 

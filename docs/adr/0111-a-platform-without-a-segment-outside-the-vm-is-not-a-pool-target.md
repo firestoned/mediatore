@@ -169,7 +169,9 @@ they are built: NitroTPM's EK and its activation (the classical TPM path of regi
 - Azure has the same shape as EC2 (a subnet, a network security group, a platform resolver at `168.63.129.16`),
   and this ADR does not refuse it: ADR-0068 shipped the Azure host addresses and no Azure pool has booted (R-67).
   Whether Azure takes the same bar before a pool claims there is an open decision for the maintainer, recorded
-  here so it is not mistaken for a supported segment.
+  here so it is not mistaken for a supported segment. Decided 2026-12-20 by
+  [the Azure gate](0112-azure-takes-the-segment-gate-the-guest-refuses-it-until-its-segment-is-checked.md): it does,
+  and the guest refuses Azure beside EC2.
 - The gateway image is not gated: it runs no guest role. Its host table already drops IPv4 IMDS for every user
   (ADR-0068 decision 4); `fd00:ec2::254` is not named there, and the gateway's Envoys are kept from IPv6 already.
   A gateway on EC2 is part of decision 2's implementing ADR.
