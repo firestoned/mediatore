@@ -1419,6 +1419,18 @@ it, nothing from the disk is mounted, `/usr/local` is on tmpfs for that boot, an
 is in `/run/mediatore-gateway/ephemeral-persistent` (`encrypted <device>` on a good boot,
 `tmpfs <reason>` otherwise). Read that file first on a gateway that lost its disk.
 
+The first boot after install costs more than the others. Before it marks the partition, the
+script writes zeros through the whole mapping, so every block past the mark is ciphertext and
+nothing of the installer's filesystem is left (its backup superblocks would otherwise keep its
+label, UUID and geometry). On a 12 GiB gateway disk the partition is 5.8 GiB, which took
+about 25 s, and from then on the host holds it fully allocated, not thin: size the host's
+storage for every gateway's whole disk. Later boots do not write it again. The mark is written
+last, so a first boot that stops during the write (the VM powered off, the host lost) leaves a
+partition with neither label nor mark, which every later boot refuses: that gateway runs with
+`/usr/local` on tmpfs at every boot, recording `tmpfs no COS_PERSISTENT filesystem and no
+marked partition`, until it is replaced (delete and create the VM, then apply its entries
+again, as for a move below).
+
 **Moving a gateway from the TPM attestor.** An existing gateway's agent ID is its EK hash,
 and its disk is sealed to its vTPM; neither carries over, so a gateway is replaced, one at a
 time so the other two carry the traffic:
