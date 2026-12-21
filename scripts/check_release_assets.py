@@ -19,7 +19,8 @@ import yaml
 # operator's and deliberately not in the manifest. Three CRDs since ADR-0034 (AgentSandbox,
 # SandboxNode, PolicyFloor) and a fourth since ADR-0099 (SubjectBlock); the broker's own
 # Namespace and three Roles since ADR-0056 (the watcher Lease, the session Secrets, the store's
-# kinds), the last two in the store's own Namespace since ADR-0096; the one NetworkPolicy,
+# kinds), the last two in the store's own Namespace since ADR-0096, and a fourth in the home
+# Namespace since ADR-0113 (one get on the subject policy's parameter ConfigMap); the one NetworkPolicy,
 # whose placeholder peers admit nothing until an overlay patches them. Five admission
 # policies, each with its binding: the subject, status and two entries policies, and the
 # ClusterSPIFFEID policy since ADR-0075. One PodDisruptionBudget, so a drain takes one
@@ -30,8 +31,8 @@ EXPECTED_KINDS = {
     "ServiceAccount": 1,
     "ClusterRole": 1,
     "ClusterRoleBinding": 1,
-    "Role": 3,
-    "RoleBinding": 3,
+    "Role": 4,
+    "RoleBinding": 4,
     "Deployment": 1,
     "PodDisruptionBudget": 1,
     "Service": 2,

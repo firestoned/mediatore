@@ -233,6 +233,7 @@ async fn serve(path: &std::path::Path, slot: &LayerSlot) -> anyhow::Result<()> {
     }
     let (sandboxes, subject_index) = sandbox_front(&cfg, client.as_ref(), &lease)?;
     prove_front_door(&cfg, client.as_ref()).await?;
+    prove_issuer_prefixes(&cfg, client.as_ref()).await?;
 
     // The reflector needs the store the state is about to own, and the state needs the
     // reflector's cache (ADR-0030): built first.
@@ -1337,6 +1338,28 @@ async fn prove_front_door(cfg: &Config, client: Option<&kube::Client>) -> anyhow
         "sandboxes: the subject and status admission policies are in force (ADR-0095 decision 2)"
     );
     Ok(())
+}
+
+/// ADR-0113: with two or more declarative issuers, the subject policy's `issuerPrefixes`
+/// must give each its own prefix before the broker serves, or a hand-created sandbox would be
+/// checked against one prefix whatever issuer it names. Read from the policy's parameter in
+/// the home namespace; unreadable, empty or ambiguous, the broker does not start. `dev_mode`
+/// has no API server and no declarative path.
+async fn prove_issuer_prefixes(cfg: &Config, client: Option<&kube::Client>) -> anyhow::Result<()> {
+    let Some(client) = client else {
+        return Ok(());
+    };
+    mediatore_claims::sandbox::prove_issuer_prefixes(
+        client,
+        client.default_namespace(),
+        &cfg.declarative_issuers(),
+    )
+    .await
+    .map_err(|e| {
+        anyhow::Error::new(e).context(
+            "the broker does not start: two or more declarative issuers need issuerPrefixes to tell them apart (ADR-0113)",
+        )
+    })
 }
 
 /// Fail closed on the manager's self-check: an admitted forbidden entry, a refusal that is

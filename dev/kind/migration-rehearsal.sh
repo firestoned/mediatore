@@ -243,8 +243,8 @@ say "step 8: verify (the claim bound before both moves issues after them, then a
 MEDIATORE_BROKER_NS=$NEW MEDIATORE_DEX_PHASE=from-second-token MEDIATORE_DEX_STATE=$DEX_STATE \
   ./dev/kind/dex-e2e.sh "$KUBECONFIG_PATH" "$TD" "$EK_PEM" "$EK_HASH_FILE"
 "${K[@]}" -n "$OLD" delete deployment/mediatore service/mediatore service/mediatore-sandbox configmap/mediatore-config \
-  rolebinding/mediatore-sessions rolebinding/mediatore-store rolebinding/mediatore-watcher-lease \
-  role/mediatore-sessions role/mediatore-store role/mediatore-watcher-lease \
+  rolebinding/mediatore-sessions rolebinding/mediatore-store rolebinding/mediatore-watcher-lease rolebinding/mediatore-admission-params \
+  role/mediatore-sessions role/mediatore-store role/mediatore-watcher-lease role/mediatore-admission-params \
   serviceaccount/mediatore lease/mediatore-watcher configmap/mediatore-agentsandbox-subject-policy --ignore-not-found >/dev/null
 "${K[@]}" -n "$OLD" delete secrets -l mediatore.io/sandbox-uid --ignore-not-found >/dev/null
 "${K[@]}" -n "$OLD" delete secrets -l mediatore.io/logs --ignore-not-found >/dev/null

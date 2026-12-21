@@ -96,7 +96,11 @@ what is left, and it is the widest.
    at home (`dev/kind/store-in-home`), checks the start-up warning, moves the store with the
    guide's commands, and has the claim bound before both moves issue after them.
 5. **Pinned.** The Role pin asserts that no Role in the broker's home namespace grants a verb on
-   `secrets`, and that the store's Roles are in the store's namespace. The kind tier checks
+   `secrets`, and that the store's Roles are in the store's namespace. Amended 2026-12-20 by
+   [the issuerPrefixes start check](0113-two-declarative-issuers-the-broker-reads-issuerprefixes-and-refuses-to-start-without-them.md)
+   decision 3: the home namespace also holds one `get` on the ConfigMap
+   `mediatore-agentsandbox-subject-policy` by name, the only core-group rule there, and the pin
+   asserts exactly that. The kind tier checks
    `kubectl auth can-i get secret/mediatore-sealing -n mediatore-system
    --as=system:serviceaccount:mediatore-system:mediatore` answers `no`.
 

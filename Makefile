@@ -4,7 +4,7 @@
 # All CI logic lives here (rules/github-workflows.md): workflows install tools
 # and call these targets, and every target runs identically locally.
 
-.PHONY: all help fmt fmt-check lint test deny audit openapi adr-numbers adr-numbers-test risk-ids attest-verify-check pqc-check pqc-check-test spire-pq-check spire-pq-check-test release-cache-check release-cache-check-test base-pin-check base-pin-check-test release-tag-test set-version-from-tag release-assets-from-tag static-base-verify image-scan jail-live-test workflow-checks check ci-preempt sbom dist dist-e2e dist-chmod image base-image guest-image guest-image-check crds e2e live-admission-test release-assets release-assets-test dist-darwin set-version set-version-test \
+.PHONY: all help fmt fmt-check lint test deny audit openapi adr-numbers adr-numbers-test risk-ids attest-verify-check pqc-check pqc-check-test spire-pq-check spire-pq-check-test release-cache-check release-cache-check-test base-pin-check base-pin-check-test release-tag-test release-on-main release-on-main-test automerge-owner-check automerge-owner-check-test set-version-from-tag release-assets-from-tag static-base-verify image-scan jail-live-test workflow-checks check ci-preempt sbom dist dist-e2e dist-chmod image base-image guest-image guest-image-check crds e2e live-admission-test release-assets release-assets-test dist-darwin set-version set-version-test \
         kind-install kind-create kind-delete kind-down kind-spire kind-deploy kind-up \
         kind-images kind-dex kind-openbao kind-broker kind-banlieue-crds kind-e2e-entries kind-e2e-mtls kind-e2e-watcher kind-e2e-sandbox \
         kind-e2e-dex kind-e2e kind-e2e-ci kind-e2e-logs \
@@ -163,7 +163,7 @@ spire-pq-check: ## Refuse drift in SPIRE's require_pq_kem between deploy/spire-p
 spire-pq-check-test: ## Prove spire-pq-check passes the tree and refuses a source set to false, unset, set twice or missing
 	./scripts/spire-pq-check-test.sh
 
-workflow-checks: release-cache-check release-cache-check-test base-pin-check base-pin-check-test release-tag-test ## The supply-chain checks of the workflows and Dockerfiles, and their self-tests (seconds, no network)
+workflow-checks: release-cache-check release-cache-check-test base-pin-check base-pin-check-test release-tag-test release-on-main-test automerge-owner-check automerge-owner-check-test ## The supply-chain checks of the workflows and Dockerfiles, and their self-tests (seconds, no network)
 
 release-cache-check: ## Refuse a cache restored on the release path: no cargo cache, actions/cache or cache-from in a job that runs on release
 	python3 -I ./scripts/release-cache-check.py
@@ -179,6 +179,18 @@ base-pin-check-test: ## Prove base-pin-check passes the tree and refuses a FROM 
 
 release-tag-test: ## Prove a release tag reaches no shell: release-tag.sh takes vX.Y.Z[-rc.N] alone, set-version refuses any other VERSION before a recipe runs
 	./scripts/release-tag-test.sh
+
+release-on-main: ## Refuse a release whose commit is not on main (RELEASE_SHA from the environment; the release run passes github.sha and fetches main)
+	./scripts/release-on-main.sh $(RELEASE_ON_MAIN_ARGS)
+
+release-on-main-test: ## Prove release-on-main passes a commit on main and refuses one off it, a tag off it, an unknown commit and a malformed RELEASE_SHA or MAIN_REF
+	./scripts/release-on-main-test.sh
+
+automerge-owner-check: ## Refuse a Dependabot auto-merge workflow that takes a held major's approval from anyone but the repository owner
+	./scripts/automerge-owner-check.sh
+
+automerge-owner-check-test: ## Prove automerge-owner-check passes the tree and refuses MEMBER or COLLABORATOR in either approval filter
+	./scripts/automerge-owner-check-test.sh
 
 ci-preempt: ## Cancel the CI runs CI_PREEMPT_EVENT supersedes (push: the runs of the PR that GITHUB_SHA merged; release: main's runs); needs gh and GH_REPO
 	./scripts/ci-preempt.sh $(CI_PREEMPT_EVENT)

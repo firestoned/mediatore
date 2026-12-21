@@ -2923,6 +2923,155 @@ impl KubeSandboxes {
 /// The subject admission policy (`deploy/base/admission/agentsandbox-subject.yaml`).
 pub const SUBJECT_POLICY: &str = "mediatore-agentsandbox-subject";
 
+/// The `ConfigMap` the subject policy's binding takes its parameter from, in the broker's home
+/// namespace (`deploy/base/admission/agentsandbox-subject.yaml`).
+pub const SUBJECT_POLICY_PARAMS: &str = "mediatore-agentsandbox-subject-policy";
+
+/// The key of [`SUBJECT_POLICY_PARAMS`] holding the per-issuer username prefixes.
+pub const ISSUER_PREFIXES_KEY: &str = "issuerPrefixes";
+
+/// Why the broker does not start with two or more declarative issuers (ADR-0113 decision 2).
+/// Each names what to change in [`SUBJECT_POLICY_PARAMS`].
+#[derive(Debug, thiserror::Error)]
+pub enum IssuerPrefixesError {
+    /// The `ConfigMap` could not be read: missing, refused or unanswered.
+    #[error(
+        "the ConfigMap mediatore-agentsandbox-subject-policy could not be read, so issuerPrefixes cannot be checked: {0}"
+    )]
+    Unreadable(String),
+    /// The `ConfigMap` has no `issuerPrefixes` key.
+    #[error(
+        "the ConfigMap mediatore-agentsandbox-subject-policy has no key issuerPrefixes: with two or more declarative issuers, add one `<issuer> <prefix>` line for each"
+    )]
+    Missing,
+    /// `issuerPrefixes` has no line that is not blank.
+    #[error(
+        "issuerPrefixes of ConfigMap mediatore-agentsandbox-subject-policy is empty: with two or more declarative issuers every hand-created sandbox would be checked against one usernamePrefix whatever issuer it names; add one `<issuer> <prefix>` line for each declared issuer"
+    )]
+    Empty,
+    /// A line that is not exactly two words.
+    #[error(
+        "issuerPrefixes of ConfigMap mediatore-agentsandbox-subject-policy, non-blank line {line}, is not exactly `<issuer> <prefix>` (words separated by spaces): {text:?}"
+    )]
+    NotAPair {
+        /// Its position among the non-blank lines, from 1.
+        line: usize,
+        /// The line as written.
+        text: String,
+    },
+    /// An issuer on two lines.
+    #[error(
+        "issuerPrefixes of ConfigMap mediatore-agentsandbox-subject-policy lists the issuer {0} twice"
+    )]
+    IssuerTwice(String),
+    /// A prefix equal to another or the start of another.
+    #[error(
+        "issuerPrefixes of ConfigMap mediatore-agentsandbox-subject-policy cannot tell its issuers apart: the prefix {prefix:?} is the start of {other:?}"
+    )]
+    PrefixOverlap {
+        /// The shorter (or equal) prefix.
+        prefix: String,
+        /// The prefix it starts.
+        other: String,
+    },
+    /// A declared issuer with no line.
+    #[error(
+        "the declarative issuer {0} (sandboxes.declarative_issuers) has no line in issuerPrefixes of ConfigMap mediatore-agentsandbox-subject-policy: add `{0} <prefix>`"
+    )]
+    NotListed(String),
+}
+
+/// ADR-0113 decision 2: whether `issuer_prefixes` (the value of [`ISSUER_PREFIXES_KEY`], or
+/// `None` for a missing key) tells every issuer of `declared` apart, parsed as the subject
+/// policy parses it: a line that is not blank counts, its words are split on spaces with the
+/// empty ones dropped; every line is a pair, no issuer is listed twice, no prefix is the start
+/// of another (or equal to it), and every declared issuer has a line. An issuer listed but
+/// not declared is allowed. Returns the number of lines.
+///
+/// # Errors
+/// [`IssuerPrefixesError`], naming the first problem found.
+pub fn check_issuer_prefixes(
+    declared: &[String],
+    issuer_prefixes: Option<&str>,
+) -> Result<usize, IssuerPrefixesError> {
+    let text = issuer_prefixes.ok_or(IssuerPrefixesError::Missing)?;
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    for (n, line) in text
+        .split('\n')
+        .filter(|l| !l.trim().is_empty())
+        .enumerate()
+    {
+        let words: Vec<&str> = line.trim().split(' ').filter(|w| !w.is_empty()).collect();
+        let [issuer, prefix] = words[..] else {
+            return Err(IssuerPrefixesError::NotAPair {
+                line: n + 1,
+                text: line.to_owned(),
+            });
+        };
+        pairs.push((issuer, prefix));
+    }
+    if pairs.is_empty() {
+        return Err(IssuerPrefixesError::Empty);
+    }
+    for (i, (issuer, prefix)) in pairs.iter().enumerate() {
+        if pairs[..i].iter().any(|(other, _)| other == issuer) {
+            return Err(IssuerPrefixesError::IssuerTwice((*issuer).to_owned()));
+        }
+        if let Some((_, other)) = pairs
+            .iter()
+            .enumerate()
+            .find(|(j, (_, other))| *j != i && other.starts_with(prefix))
+            .map(|(_, pair)| pair)
+        {
+            return Err(IssuerPrefixesError::PrefixOverlap {
+                prefix: (*prefix).to_owned(),
+                other: (*other).to_owned(),
+            });
+        }
+    }
+    if let Some(missing) = declared
+        .iter()
+        .find(|d| !pairs.iter().any(|(issuer, _)| issuer == d))
+    {
+        return Err(IssuerPrefixesError::NotListed(missing.clone()));
+    }
+    Ok(pairs.len())
+}
+
+/// ADR-0113 decisions 1 and 2: with two or more declarative issuers, read
+/// [`SUBJECT_POLICY_PARAMS`] in `namespace` (the broker's home) and check its
+/// [`ISSUER_PREFIXES_KEY`] against them. With fewer, nothing is read.
+///
+/// # Errors
+/// [`IssuerPrefixesError`]: unreadable, or a list that does not tell the issuers apart.
+pub async fn prove_issuer_prefixes(
+    client: &Client,
+    namespace: &str,
+    declared: &[String],
+) -> Result<(), IssuerPrefixesError> {
+    if declared.len() < 2 {
+        return Ok(());
+    }
+    let cm = Api::<k8s_openapi::api::core::v1::ConfigMap>::namespaced(client.clone(), namespace)
+        .get(SUBJECT_POLICY_PARAMS)
+        .await
+        .map_err(|e| IssuerPrefixesError::Unreadable(e.to_string()))?;
+    let lines = check_issuer_prefixes(
+        declared,
+        cm.data
+            .as_ref()
+            .and_then(|d| d.get(ISSUER_PREFIXES_KEY))
+            .map(String::as_str),
+    )?;
+    tracing::info!(
+        declarative_issuers = %declared.join(", "),
+        lines,
+        %namespace,
+        "sandboxes: issuerPrefixes of ConfigMap mediatore-agentsandbox-subject-policy gives each declarative issuer a prefix of its own (ADR-0113)"
+    );
+    Ok(())
+}
+
 /// A fragment of validation 3's message in that policy: the refusal that proves the mark is
 /// guarded. Kept equal to the policy's text by a unit test.
 pub const FRONT_DOOR_POLICY_MESSAGE: &str =
@@ -4471,12 +4620,12 @@ mod tests {
         (of("Role"), of("RoleBinding"))
     }
 
-    /// ADR-0056 decisions 1 and 3, ADR-0096 decisions 2 and 5: everything the broker holds
-    /// that is not in its `ClusterRole` is one of exactly three `Role`s, bound to its own
-    /// `ServiceAccount` in its home: the watcher's Lease in the home namespace, and the
-    /// session Secrets and the store's two kinds (open question 5) in the store's namespace.
-    /// No `Role` in the home namespace holds a verb on the core group, so none reaches the
-    /// keys mounted there. The Secret grant cannot be narrowed by name (a Secret per
+    /// ADR-0056 decisions 1 and 3, ADR-0096 decisions 2 and 5, ADR-0113 decision 3: everything
+    /// the broker holds that is not in its `ClusterRole` is one of exactly four `Role`s, bound to
+    /// its own `ServiceAccount` in its home: the watcher's Lease and the subject policy's
+    /// parameter (one `get`, by name) in the home namespace, and the session Secrets and the
+    /// store's kinds (open question 5) in the store's namespace. No `Role` in the home namespace
+    /// holds a verb on a Secret, so none reaches the keys mounted there. The Secret grant cannot be narrowed by name (a Secret per
     /// sandbox, made at run time), so the store's namespace is its bound; a fourth `Role`, a
     /// wider rule or a `Role` elsewhere is a trust-boundary change (TB-2, TB-9).
     #[test]
@@ -4497,6 +4646,14 @@ mod tests {
                  "verbs": ["create"]},
                 {"apiGroups": ["coordination.k8s.io"], "resources": ["leases"],
                  "resourceNames": ["mediatore-watcher"], "verbs": ["get", "update"]},
+            ]),
+        );
+        pinned.insert(
+            "mediatore-admission-params",
+            // ADR-0113 decision 3: one get, on the subject policy's parameter, by name.
+            json!([
+                {"apiGroups": [""], "resources": ["configmaps"],
+                 "resourceNames": ["mediatore-agentsandbox-subject-policy"], "verbs": ["get"]},
             ]),
         );
         pinned.insert(
@@ -4523,7 +4680,7 @@ mod tests {
             "the base's Roles changed: a trust-boundary change (ADR-0056 decision 3)"
         );
         let namespace_of = |name: &str| {
-            if name == "mediatore-watcher-lease" {
+            if name == "mediatore-watcher-lease" || name == "mediatore-admission-params" {
                 HOME
             } else {
                 STORE
@@ -4534,15 +4691,19 @@ mod tests {
             assert_eq!(role["metadata"]["namespace"], namespace_of(name), "{name}");
             assert_eq!(role["rules"], pinned[name], "{name}");
         }
-        // Decision 5: nothing on the core group (Secrets above all) in the home namespace.
+        // ADR-0096 decision 5, as ADR-0113 decision 3 amends it: nothing on a Secret in the
+        // home namespace, and the one core-group rule there is the named ConfigMap's get.
+        let params_rule = json!({"apiGroups": [""], "resources": ["configmaps"],
+            "resourceNames": ["mediatore-agentsandbox-subject-policy"], "verbs": ["get"]});
         for role in roles.iter().filter(|r| r["metadata"]["namespace"] == HOME) {
             for rule in role["rules"].as_array().unwrap() {
                 let groups = rule["apiGroups"].as_array().unwrap();
                 let resources = rule["resources"].as_array().unwrap();
                 assert!(
-                    !groups.iter().any(|g| g == "" || g == "*")
-                        && !resources.iter().any(|r| r == "secrets" || r == "*"),
-                    "{}: a core-group or Secret verb in the home namespace (ADR-0096)",
+                    !resources.iter().any(|r| r == "secrets" || r == "*")
+                        && !groups.iter().any(|g| g == "*")
+                        && (!groups.iter().any(|g| g == "") || *rule == params_rule),
+                    "{}: a Secret verb, or a core-group rule other than ADR-0113's, in the home namespace (ADR-0096)",
                     role["metadata"]["name"]
                 );
             }
@@ -10540,5 +10701,117 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
         );
         // The grace is the broker's LOGS_AFTER_A_TRIP (held equal by a test in crates/mediatore).
         assert_eq!(crate::watch::HELD_NODE_GRACE, Duration::from_secs(60));
+    }
+
+    // ----- ADR-0113: two declarative issuers need issuerPrefixes, one pair each -------------------
+
+    const DEX: &str = "https://dex.example.com";
+    const ENTRA: &str = "https://login.microsoftonline.com/tenant/v2.0";
+
+    fn declared() -> Vec<String> {
+        vec![DEX.to_owned(), ENTRA.to_owned()]
+    }
+
+    #[test]
+    fn a_sound_list_naming_every_declared_issuer_passes() {
+        let list = format!("{DEX} github:\n{ENTRA} entra:\n");
+        assert_eq!(check_issuer_prefixes(&declared(), Some(&list)).unwrap(), 2);
+    }
+
+    /// The policy's parse: blank lines do not count, surrounding and repeated spaces do not
+    /// split a word, and an issuer listed but not declared is allowed (the reconciler refuses
+    /// a sandbox naming it, ADR-0072 decision 4).
+    #[test]
+    fn blank_lines_spaces_and_an_undeclared_listed_issuer_pass() {
+        let list = format!(
+            "\n   {DEX}   github:  \n\n{ENTRA} entra:\nhttps://other.example.com other:\n  \n"
+        );
+        assert_eq!(check_issuer_prefixes(&declared(), Some(&list)).unwrap(), 3);
+    }
+
+    #[test]
+    fn a_missing_key_is_refused() {
+        assert!(matches!(
+            check_issuer_prefixes(&declared(), None),
+            Err(IssuerPrefixesError::Missing)
+        ));
+    }
+
+    #[test]
+    fn an_empty_list_is_refused() {
+        for list in ["", "\n", "  \n \n"] {
+            assert!(
+                matches!(
+                    check_issuer_prefixes(&declared(), Some(list)),
+                    Err(IssuerPrefixesError::Empty)
+                ),
+                "{list:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_that_is_not_a_pair_is_refused() {
+        for bad in [
+            DEX.to_string(),
+            format!("{DEX} github: extra"),
+            format!("{DEX}\tgithub:"),
+        ] {
+            let list = format!("{bad}\n{ENTRA} entra:\n");
+            match check_issuer_prefixes(&declared(), Some(&list)) {
+                Err(IssuerPrefixesError::NotAPair { line, .. }) => assert_eq!(line, 1, "{bad:?}"),
+                other => panic!("{bad:?}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_issuer_listed_twice_is_refused() {
+        let list = format!("{DEX} github:\n{ENTRA} entra:\n{DEX} ldap:\n");
+        match check_issuer_prefixes(&declared(), Some(&list)) {
+            Err(IssuerPrefixesError::IssuerTwice(issuer)) => assert_eq!(issuer, DEX),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A prefix equal to another or the start of another lets one username read as two
+    /// issuers' (the policy's issuerPrefixesAreSound).
+    #[test]
+    fn a_prefix_equal_to_or_starting_another_is_refused() {
+        for (a, b) in [("github:", "github:"), ("gh", "gh:"), ("gh:", "gh")] {
+            let list = format!("{DEX} {a}\n{ENTRA} {b}\n");
+            assert!(
+                matches!(
+                    check_issuer_prefixes(&declared(), Some(&list)),
+                    Err(IssuerPrefixesError::PrefixOverlap { .. })
+                ),
+                "{a} {b}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_declared_issuer_without_a_line_is_refused() {
+        let list = format!("{DEX} github:\nhttps://other.example.com other:\n");
+        match check_issuer_prefixes(&declared(), Some(&list)) {
+            Err(IssuerPrefixesError::NotListed(issuer)) => assert_eq!(issuer, ENTRA),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The name the broker reads is the `ConfigMap` the subject policy's binding takes its
+    /// parameter from.
+    #[test]
+    fn the_params_configmap_is_the_one_the_subject_binding_reads() {
+        let docs = deploy_docs("base/admission/agentsandbox-subject.yaml");
+        let binding = docs
+            .iter()
+            .find(|d| d["kind"] == "ValidatingAdmissionPolicyBinding")
+            .expect("the binding");
+        assert_eq!(binding["spec"]["paramRef"]["name"], SUBJECT_POLICY_PARAMS);
+        assert!(
+            docs.iter()
+                .any(|d| d["kind"] == "ConfigMap" && d["metadata"]["name"] == SUBJECT_POLICY_PARAMS)
+        );
     }
 }

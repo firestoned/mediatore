@@ -127,6 +127,14 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           verify-mode: release
 
+      # A release is cut only from a commit main already has: every build job waits on this
+      # job, so a tag naming a commit off main builds, signs and attests nothing.
+      - name: Release commit is on main
+        if: github.event_name == 'release'
+        env:
+          RELEASE_SHA: ${{ github.sha }}
+        run: make release-on-main RELEASE_ON_MAIN_ARGS=--fetch
+
   # ───────────────────────────────────────────────────────────────────────────
   # Formatting + clippy.
   # ───────────────────────────────────────────────────────────────────────────

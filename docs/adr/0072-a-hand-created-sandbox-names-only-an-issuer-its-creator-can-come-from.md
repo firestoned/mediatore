@@ -165,6 +165,8 @@ uses it.
    - key written: `info`, the list, or that the path is closed;
    - two or more listed: one more `warn`, that the ConfigMap's `issuerPrefixes` must list each of
      them with a prefix of its own, because the broker does not read it (open question 3).
+     Replaced 2026-12-20 by [the issuerPrefixes start check](0113-two-declarative-issuers-the-broker-reads-issuerprefixes-and-refuses-to-start-without-them.md):
+     an `info` line, and the start fails unless the list gives each issuer its own prefix.
 
    Control: `Config::log_startup` (`crates/mediatore/src/config.rs`).
 
@@ -364,7 +366,9 @@ cites each control. Where the build differs from the text, or says more than it:
    would refuse the broker's own sandboxes for every issuer not declared, which is an outage that
    looks like a policy.
 3. **Should the broker read the ConfigMap and refuse to start when two or more declared issuers
-   are not each in `issuerPrefixes`?** Recommendation: not in this ADR. It needs a `get` on one
+   are not each in `issuerPrefixes`?** Answered 2026-12-20 by
+   [the issuerPrefixes start check](0113-two-declarative-issuers-the-broker-reads-issuerprefixes-and-refuses-to-start-without-them.md):
+   yes, with a `get` on that one ConfigMap; the `warn` below is replaced. Recommendation, as written: not in this ADR. It needs a `get` on one
    named ConfigMap in the broker's Role, and it checks a value that can change after start. The
    `warn` of decision 6 is what is proposed; if the maintainer wants the check, it is one rule in
    `deploy/base/rbac.yaml` and belongs with decision 5's probe.

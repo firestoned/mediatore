@@ -260,6 +260,14 @@ issuer minted the caller's token. Two things bound it (more details [here](../ad
 | Several issuers, the API server authenticates against one of them | `sandboxes.declarative_issuers: [<that url>]` | `usernamePrefix`, or one `issuerPrefixes` pair |
 | Several issuers, the API server authenticates against several | every one of them in `sandboxes.declarative_issuers` | one `issuerPrefixes` pair each, prefixes distinct |
 
+With two or more issuers in `sandboxes.declarative_issuers`, the broker reads `issuerPrefixes`
+from the ConfigMap before it serves and does not start unless every line is one
+`<issuer> <prefix>` pair, no issuer is listed twice, no prefix is the start of another and each
+declared issuer has its own line (more details [here](../adr/0113-two-declarative-issuers-the-broker-reads-issuerprefixes-and-refuses-to-start-without-them.md)).
+The error names the issuer or the line to fix. It reads the ConfigMap through the Role
+`mediatore-admission-params` in `deploy/base/rbac.yaml` (one `get`, on that ConfigMap alone), so
+apply the base from the same release first.
+
 Apply the policy from the same release before the broker: where the list leaves an issuer
 out, the broker proves at start that the policy refuses a forged annotation and does not
 start if it does not.
