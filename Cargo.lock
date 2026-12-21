@@ -2119,9 +2119,9 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "linux-raw-sys"
@@ -2176,7 +2176,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "mediatore"
-version = "0.6.0"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2220,7 +2220,7 @@ dependencies = [
 
 [[package]]
 name = "mediatore-api"
-version = "0.6.0"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2255,7 +2255,7 @@ dependencies = [
 
 [[package]]
 name = "mediatore-claims"
-version = "0.6.0"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2290,7 +2290,7 @@ dependencies = [
 
 [[package]]
 name = "mediatore-client"
-version = "0.6.0"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -2310,7 +2310,7 @@ dependencies = [
 
 [[package]]
 name = "mediatore-entra"
-version = "0.6.0"
+version = "0.6.3"
 dependencies = [
  "base64 0.23.1",
  "jiff",
@@ -2329,7 +2329,7 @@ dependencies = [
 
 [[package]]
 name = "mediatore-gateway"
-version = "0.6.0"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2358,7 +2358,7 @@ dependencies = [
 
 [[package]]
 name = "mediatore-guest"
-version = "0.6.0"
+version = "0.6.3"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -2404,7 +2404,7 @@ dependencies = [
 
 [[package]]
 name = "mediatore-openbao"
-version = "0.6.0"
+version = "0.6.3"
 dependencies = [
  "mediatore-proto",
  "mediatore-testkit",
@@ -2418,7 +2418,7 @@ dependencies = [
 
 [[package]]
 name = "mediatore-policy"
-version = "0.6.0"
+version = "0.6.3"
 dependencies = [
  "base64 0.23.1",
  "jiff",
@@ -2433,7 +2433,7 @@ dependencies = [
 
 [[package]]
 name = "mediatore-proto"
-version = "0.6.0"
+version = "0.6.3"
 dependencies = [
  "base64 0.23.1",
  "jiff",
@@ -2453,7 +2453,7 @@ dependencies = [
 
 [[package]]
 name = "mediatore-spire"
-version = "0.6.0"
+version = "0.6.3"
 dependencies = [
  "async-trait",
  "futures",
@@ -2476,7 +2476,7 @@ dependencies = [
 
 [[package]]
 name = "mediatore-store"
-version = "0.6.0"
+version = "0.6.3"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -2495,7 +2495,7 @@ dependencies = [
 
 [[package]]
 name = "mediatore-sts"
-version = "0.6.0"
+version = "0.6.3"
 dependencies = [
  "jiff",
  "jsonwebtoken",
@@ -2508,7 +2508,7 @@ dependencies = [
 
 [[package]]
 name = "mediatore-telemetry"
-version = "0.6.0"
+version = "0.6.3"
 dependencies = [
  "async-trait",
  "axum",
@@ -2533,7 +2533,7 @@ dependencies = [
 
 [[package]]
 name = "mediatore-testkit"
-version = "0.6.0"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2574,7 +2574,7 @@ dependencies = [
 
 [[package]]
 name = "mediatore-tls"
-version = "0.6.0"
+version = "0.6.3"
 dependencies = [
  "arc-swap",
  "axum",
@@ -4464,9 +4464,9 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.54.2"
+version = "1.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
+checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
 dependencies = [
  "bytes",
  "libc",
@@ -4475,7 +4475,7 @@ dependencies = [
  "signal-hook-registry",
  "socket2",
  "tokio-macros",
- "windows-sys 0.61.2",
+ "windows-link 0.101.0",
 ]
 
 [[package]]
