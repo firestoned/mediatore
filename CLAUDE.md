@@ -23,6 +23,8 @@ Full rules, adapted from banlieue, live in `.claude/rules/`:
 - `rules/no-real-infrastructure.md` — public repo; placeholders only, sweep the diff before finishing.
 - `rules/release-prep.md`: when prepping a release, re-review every VEX statement (`.vex/`) and `deny.toml`
   allowance (advisory ignores, licenses, git sources, skips) and `.cargo/audit.toml`; remove the stale ones.
+  `Cargo.toml`'s version is `MAJOR.MINOR.0`, bumped only when a release changes the minor or major; a patch
+  or rc is stamped from its tag by the release run, never committed (`make version-line-check`).
 - `rules/post-quantum-cryptography.md`: what post-quantum requires of new work (key exchange, symmetric,
   signatures, one provider, a test), and how an exception is recorded in roadmap 19.
 - `rules/small-dependencies.md`: a dependency we use less than 500 lines of is copied in and removed

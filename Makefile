@@ -4,7 +4,7 @@
 # All CI logic lives here (rules/github-workflows.md): workflows install tools
 # and call these targets, and every target runs identically locally.
 
-.PHONY: all help fmt fmt-check lint test deny audit openapi adr-numbers adr-numbers-test risk-ids attest-verify-check pqc-check pqc-check-test spire-pq-check spire-pq-check-test release-cache-check release-cache-check-test base-pin-check base-pin-check-test release-tag-test release-on-main release-on-main-test automerge-owner-check automerge-owner-check-test set-version-from-tag release-assets-from-tag static-base-verify image-scan jail-live-test workflow-checks check ci-preempt sbom dist dist-e2e dist-chmod image base-image guest-image guest-image-check crds e2e live-admission-test release-assets release-assets-test dist-darwin set-version set-version-test \
+.PHONY: all help fmt fmt-check lint test deny audit openapi adr-numbers adr-numbers-test risk-ids attest-verify-check pqc-check pqc-check-test spire-pq-check spire-pq-check-test release-cache-check release-cache-check-test base-pin-check base-pin-check-test release-tag-test version-line-check version-line-check-test release-on-main release-on-main-test automerge-owner-check automerge-owner-check-test set-version-from-tag release-assets-from-tag static-base-verify image-scan jail-live-test workflow-checks check ci-preempt sbom dist dist-e2e dist-chmod image base-image guest-image guest-image-check crds e2e live-admission-test release-assets release-assets-test dist-darwin set-version set-version-test \
         kind-install kind-create kind-delete kind-down kind-spire kind-deploy kind-up \
         kind-images kind-dex kind-openbao kind-broker kind-banlieue-crds kind-e2e-entries kind-e2e-mtls kind-e2e-watcher kind-e2e-sandbox \
         kind-e2e-dex kind-e2e kind-e2e-ci kind-e2e-logs \
@@ -163,7 +163,7 @@ spire-pq-check: ## Refuse drift in SPIRE's require_pq_kem between deploy/spire-p
 spire-pq-check-test: ## Prove spire-pq-check passes the tree and refuses a source set to false, unset, set twice or missing
 	./scripts/spire-pq-check-test.sh
 
-workflow-checks: release-cache-check release-cache-check-test base-pin-check base-pin-check-test release-tag-test release-on-main-test automerge-owner-check automerge-owner-check-test ## The supply-chain checks of the workflows and Dockerfiles, and their self-tests (seconds, no network)
+workflow-checks: release-cache-check release-cache-check-test base-pin-check base-pin-check-test release-tag-test version-line-check version-line-check-test release-on-main-test automerge-owner-check automerge-owner-check-test ## The supply-chain checks of the workflows and Dockerfiles, and their self-tests (seconds, no network)
 
 release-cache-check: ## Refuse a cache restored on the release path: no cargo cache, actions/cache or cache-from in a job that runs on release
 	python3 -I ./scripts/release-cache-check.py
@@ -539,7 +539,8 @@ release-assets-test: ## Prove release-assets pins the three images by digest, ke
 	  echo "release-assets-test: ok"
 
 # The binary reports the release's version (`mediatore --version`, clap's `version` reads
-# CARGO_PKG_VERSION). The workspace version is set from the tag in every job that compiles
+# CARGO_PKG_VERSION). The committed workspace version is the release line, MAJOR.MINOR.0
+# (version-line-check), and the tag's full version is set over it in every job that compiles
 # the binary (the musl and darwin builds; the three images copy the musl build), so the
 # tag, the two binaries and the SBOMs agree; release-assets refuses a binary that reports
 # anything else.
@@ -556,8 +557,15 @@ set-version: ## Set [workspace.package] version in VERSION_FILE to VERSION; fail
 	@# no lock beside it to move.
 	@if [ "$(VERSION_FILE)" = "Cargo.toml" ]; then cargo update --workspace --quiet && echo "Cargo.lock: workspace crates at $(VERSION)"; fi
 
-set-version-from-tag: ## set-version to the version of the release tag in RELEASE_TAG, read from the environment alone (scripts/release-tag.sh: vX.Y.Z or vX.Y.Z-rc.N)
+set-version-from-tag: ## set-version to the version of the release tag in RELEASE_TAG, read from the environment alone (scripts/release-tag.sh: vX.Y.Z or vX.Y.Z-rc.N), after refusing a tag on another line than Cargo.toml's
+	@VERSION_FILE="$(VERSION_FILE)" ./scripts/version-line-check.sh
 	@v=$$(./scripts/release-tag.sh) && VERSION="$$v" $(MAKE) --no-print-directory set-version
+
+version-line-check: ## Refuse a workspace version that is not MAJOR.MINOR.0: patches and rcs are stamped from the tag, never committed (rules/release-prep.md); with RELEASE_TAG, also a tag on another line
+	@VERSION_FILE="$(VERSION_FILE)" ./scripts/version-line-check.sh
+
+version-line-check-test: ## Prove version-line-check passes X.Y.0 and refuses a patch, a pre-release and a tag on another line
+	@./scripts/version-line-check-test.sh
 
 set-version-test: ## Prove set-version changes the workspace version, and only it, and the workspace still resolves
 	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \

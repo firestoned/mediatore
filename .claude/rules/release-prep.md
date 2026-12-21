@@ -51,9 +51,30 @@ A release is not prepped until this review is done. A waiver added during releas
 (a new finding against the release) follows the same bar: an OpenVEX statement or ignore
 entry with a justification that names what would end it.
 
+## The version in Cargo.toml is the release line, never a patch
+
+The tag is the version. On a release, every job that compiles the binary runs
+`make set-version-from-tag`, which sets the tag's full version (`0.6.4`, `0.7.0-rc.2`) over
+the committed one, so the two binaries, the SBOMs, the three images (which copy the musl
+build) and the release assets all carry it; `release-assets` refuses a binary that reports
+anything else. Nothing needs a commit for that.
+
+- `[workspace.package] version` in `Cargo.toml` is `MAJOR.MINOR.0`, the line being released.
+  Never a patch number, never `-rc.N`. `make version-line-check` (in `make check` and CI)
+  refuses anything else.
+- **Prep a release that changes the major or minor version** (`0.6.x` to `0.7.0`, or to
+  `1.0.0`, its rcs included): `make set-version VERSION=0.7.0` and `make openapi`, and commit
+  `Cargo.toml`, `Cargo.lock` and `docs/api/openapi.json` in the prep PR, once for the line.
+- **Prep a patch, or a later rc of the same line**: no version commit at all. The tag and the
+  release do it.
+- On the release run, `set-version-from-tag` refuses a tag on another line than `Cargo.toml`
+  (a `v0.7.0` tag on a tree still at `0.6.0`): the minor bump was missed, and the release
+  stops before it builds.
+
 ## Check before finishing
 
 ```sh
+make version-line-check                                 # MAJOR.MINOR.0; bumped only if the line moves
 ls .vex/ 2>/dev/null                                   # every file reviewed
 rg -n '^ignore' -A10 deny.toml; cat .cargo/audit.toml   # entries match, each justified
 rg -n 'under ADR-0090' crates                          # every copy checked against RustSec

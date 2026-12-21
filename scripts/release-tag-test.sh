@@ -59,6 +59,10 @@ if mk set-version-from-tag RELEASE_TAG=v1.0.0; then fail "RELEASE_TAG was taken 
 [ ! -e "$marker" ] || fail "a refused value ran a command"
 [ "$(cksum <"$tmp/Cargo.toml")" = "$before" ] || fail "a refused value changed the version file"
 
+# A tag on another line than the file's is refused (version-line-check); on its line, stamped.
+if RELEASE_TAG=v9.8.7-rc.6 mk set-version-from-tag; then fail "set-version-from-tag took a tag on another line"; fi
+[ "$(cksum <"$tmp/Cargo.toml")" = "$before" ] || fail "a tag on another line changed the version file"
+mk set-version VERSION=9.8.0 || fail "set-version refused 9.8.0"
 RELEASE_TAG=v9.8.7-rc.6 mk set-version-from-tag || fail "set-version-from-tag refused a good tag"
 grep -q '^version = "9.8.7-rc.6"$' "$tmp/Cargo.toml" || fail "set-version-from-tag did not set the version"
 
