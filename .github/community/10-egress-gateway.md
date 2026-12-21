@@ -177,3 +177,33 @@ Added 2026-12-12 ([ADR-0102](../../docs/adr/0102-a-released-claims-established-t
       (ADR-0103 question 3, threat model R-127)
 - [ ] A cut seen on a booted gateway VM (the kind tier has no cut directory, so the cap is its bound)
 - [ ] A running environment's gateways moved to per-gateway IDs by the four steps in `docs/guides/deploying.md`
+
+## ADR-0105: gateways attest with `x509pop` and keep no identity on disk (2026-12-16)
+
+A gateway has no vTPM: its agent attests with a node certificate OpenBao signs through its
+host's provider (roadmap 03, ADR-0104), keeps its key in memory, and the persistent
+partition is formatted every boot under a key held only in the kernel
+([ADR-0105](../../docs/adr/0105-gateways-attest-with-x509pop-and-keep-no-identity-on-disk.md)).
+
+- [x] The image: the node certificate's units (not enabled), the agent's drop-in, the
+      `x509pop` agent configuration with the `memory` key manager (`image/gateway/`)
+- [x] `mediatore gateway-entries`: a gateway's three entries under its agent ID, printed
+      before first boot (`crates/mediatore/src/gateway_entries.rs`); the example entries
+      re-parented (`deploy/gateway/clusterstaticentries.yaml`)
+- [x] The persistent partition under a per-boot AES-256-XTS key, failing closed to tmpfs
+      (`image/gateway/ephemeral-persistent`); the agent refuses to start without the
+      step's record; the first boot writes the whole partition (amended 2026-12-20)
+- [x] The gateway VMClass without a TPM (`deploy/gateway/vmimage.yaml`)
+- [x] `sudo make gateway-ephemeral-test`, `make gateway-image-check`, the gateway-entries
+      step of `make kind-e2e-x509pop` and `make kind-e2e-gateway`: PASS 2026-12-16
+- [x] Threat model pass (2026-12-16): A-51, A-52, TB-4, TB-19, R-131 revised, R-132 and
+      R-133 new; roadmap 19 S-6
+- [x] Gateways booted from Kairos with the disk step and the agent started: three, one per
+      Cloud Hypervisor host, on the v0.6.2 release image, 2026-12-20 (before the first boot's
+      fill; that fill was observed on a scratch gateway VM, first and second boot)
+- [x] Gateway VMs on Cloud Hypervisor hosts without a vTPM, attested through their hosts'
+      OpenBao signers, serving claims: four claims on three hosts, 2026-12-20
+- [x] A running environment's gateways moved off the TPM attestor: recreated with no vTPM,
+      their entries printed by `mediatore gateway-entries` and applied before each booted, 2026-12-20
+- [ ] One gateway's first boot did not attest within 20 minutes and its next boot did; the
+      cause is not found (ADR-0105's live results)
