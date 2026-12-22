@@ -15,7 +15,8 @@ missing for VMs to attest ([`ROADMAPS.md`](https://github.com/firestoned/mediato
 Every release attaches what the install needs beside the three images (the server, the
 guest and the gateway): the binary for Linux
 (`mediatore-<version>-linux-amd64`, static, every role) and for a Mac
-(`mediatore-<version>-darwin-arm64`, the CLI: `login`, `logout`, `sandbox`, `session`), `mediatore-<version>.yaml`
+(`mediatore-<version>-darwin-arm64`, the CLI: `login`, `logout`, `sandbox`, `session`; also
+`brew install firestoned/tap/mediatore`), `mediatore-<version>.yaml`
 (this `deploy/base` with the server image pinned by digest), the `VMImage`s of step 6 and
 step 7 pinned to the guest and gateway images' digests with the two cloud-config layers
 each names, the SBOMs and
