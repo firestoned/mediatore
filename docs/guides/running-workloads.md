@@ -30,6 +30,16 @@ need interactivity, the workload dials **out** (see
 
 ## Path A: a user, directly
 
+The `mediatore` CLI installs with [Homebrew](https://brew.sh) on a Mac with Apple silicon or on
+Linux x86_64, the two platforms a release has a binary for:
+
+```bash
+brew install firestoned/tap/mediatore
+```
+
+`brew upgrade mediatore` follows the releases. The binaries are also on each release
+([deploying](deploying.md) verifies them).
+
 1. Log in and get a broker-audience token:
 
    ```bash
