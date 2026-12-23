@@ -208,8 +208,11 @@ static_resources:
             # TLS 1.3 at least, the hybrid offered first (roadmap 19, K-3): the upstream is not ours, so the
             # classical groups after it stay for a far end without ML-KEM (register row K-2). An upstream that
             # has no TLS 1.3 is refused in the handshake rather than reached on a group with no ML-KEM.
+            # The ceiling is stated too: Envoy caps a client context at TLS 1.2 when none is, which sits below the floor
+            # and enables no version at all (every handshake fails NO_SUPPORTED_VERSIONS_ENABLED).
             tls_params:
               tls_minimum_protocol_version: TLSv1_3
+              tls_maximum_protocol_version: TLSv1_3
               ecdh_curves: ["X25519MLKEM768", "X25519", "P-256"]
             validation_context:
               trusted_ca: { filename: "@INJECT_CA_FILE@" }

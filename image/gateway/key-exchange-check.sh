@@ -17,10 +17,13 @@
 #   and the hybrid offered first (the classical fallback after it is register row K-2).
 # - Every context states its floor and its groups: a context that leaves either to Envoy's
 #   default is refused, since the default is what this check exists to keep out.
+# - An origination also states its ceiling, TLSv1_3: Envoy caps a client context at TLS 1.2
+#   when none is stated, so a TLS 1.3 floor alone enables no version and every handshake fails
+#   with NO_SUPPORTED_VERSIONS_ENABLED (found on a live gateway, 2026-12-22).
 #
 # Comment lines are ignored. The check proves it bites: a listener with a classical group
-# appended, an origination on a TLS 1.2 floor and a listener with no ecdh_curves are each
-# refused before the real files are read.
+# appended, an origination on a TLS 1.2 floor, a listener with no ecdh_curves and an
+# origination with no ceiling are each refused before the real files are read.
 #
 #   key-exchange-check.sh            (from the repository root)
 set -eu
@@ -37,6 +40,9 @@ check() {
       if (kind == "") return
       if (floor == "") { print label ": the " kind " context at line " start " states no tls_minimum_protocol_version"; bad = 1 }
       else if (floor != "TLSv1_3") { print label ": the " kind " context at line " start " has the floor " floor ", not TLSv1_3"; bad = 1 }
+      if (kind == "origination" && ceil != "TLSv1_3") {
+        print label ": the origination context at line " start " states no tls_maximum_protocol_version: TLSv1_3 (Envoy caps a client context at TLS 1.2 when none is stated, below the floor, so no version is enabled and every handshake fails with NO_SUPPORTED_VERSIONS_ENABLED)"; bad = 1
+      }
       if (curves == "") { print label ": the " kind " context at line " start " states no ecdh_curves"; bad = 1 }
       else if (kind == "listener" && curves != "\"X25519MLKEM768\"") {
         print label ": the listener context at line " start " offers [" curves "]: every client is ours, so X25519MLKEM768 alone"; bad = 1
@@ -52,13 +58,16 @@ check() {
       if ($0 ~ /DownstreamTlsContext/ || $0 ~ /UpstreamTlsContext/) {
         close_ctx()
         kind = ($0 ~ /Downstream/) ? "listener" : "origination"
-        depth = indent($0); start = NR; floor = ""; curves = ""
+        depth = indent($0); start = NR; floor = ""; ceil = ""; curves = ""
         n++
         next
       }
       if (kind == "") next
       if (match($0, /tls_minimum_protocol_version: *[A-Za-z0-9_]+/)) {
         v = substr($0, RSTART, RLENGTH); sub(/.*: */, "", v); floor = v
+      }
+      if (match($0, /tls_maximum_protocol_version: *[A-Za-z0-9_]+/)) {
+        v = substr($0, RSTART, RLENGTH); sub(/.*: */, "", v); ceil = v
       }
       if (match($0, /ecdh_curves: *\[[^]]*\]/)) {
         v = substr($0, RSTART, RLENGTH); sub(/^[^[]*\[/, "", v); sub(/\]$/, "", v); gsub(/ /, "", v); curves = v
@@ -74,7 +83,9 @@ check() {
 sed 's/ecdh_curves: \["X25519MLKEM768"\]/ecdh_curves: ["X25519MLKEM768", "X25519"]/' "$d/gateway.yaml" > "$d/classical.yaml"
 sed '/UpstreamTlsContext/,$ s/tls_minimum_protocol_version: TLSv1_3/tls_minimum_protocol_version: TLSv1_2/' "$d/inject.yaml" > "$d/floor.yaml"
 grep -v 'ecdh_curves:' "$d/gateway.yaml" > "$d/default.yaml"
-for bite in classical floor default; do
+# an origination with a floor and no ceiling: Envoy then caps a client context at TLS 1.2, below the floor
+sed '/UpstreamTlsContext/,$ { /tls_maximum_protocol_version/d; }' "$d/inject.yaml" > "$d/ceiling.yaml"
+for bite in classical floor default ceiling; do
   if cmp -s "$d/$bite.yaml" "$d/gateway.yaml" || cmp -s "$d/$bite.yaml" "$d/inject.yaml"; then
     echo "key-exchange-check: the $bite self-test changed nothing: the templates moved, update this script"; exit 1
   fi
