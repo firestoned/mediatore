@@ -121,6 +121,19 @@ impl SandboxFrontDoor for MemorySandboxes {
         Ok(())
     }
 
+    async fn clear_park_pending(&self, namespace: &str, name: &str) -> Result<(), FrontDoorError> {
+        if let Some(sb) = self
+            .items
+            .lock()
+            .unwrap()
+            .get_mut(&(namespace.to_owned(), name.to_owned()))
+            && let Some(a) = sb.metadata.annotations.as_mut()
+        {
+            a.remove(mediatore_claims::sandbox::PARK_PENDING_ANNOTATION);
+        }
+        Ok(())
+    }
+
     /// Counted as the broker's index counts (`mediatore_claims::subjectindex::counts`), over
     /// what is stored now: the fake has no watch to trail.
     fn live_of(&self, issuer: &str, subject: &str) -> Option<usize> {
