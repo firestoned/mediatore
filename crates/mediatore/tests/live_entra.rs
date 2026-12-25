@@ -58,6 +58,7 @@ async fn the_live_tenant_exchanges_refreshes_for_mediatore_and_refreshes_for_the
         subject_prefix: None,
         subject_qualifier: None,
         single_account_system: false,
+        authorized_parties: None,
     };
     let assertion = ClientAssertion::build(&entra)
         .await

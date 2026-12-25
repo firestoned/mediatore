@@ -5371,6 +5371,7 @@ mod tests {
             subject_prefix: None,
             subject_qualifier: None,
             single_account_system: false,
+            authorized_parties: None,
         }
     }
 
@@ -7940,6 +7941,7 @@ mod tests {
             subject_prefix: None,
             subject_qualifier: None,
             single_account_system: false,
+            authorized_parties: None,
         };
         st.validator = Validator::new(vec![issuer(&b.idp.issuer), issuer(&second.issuer)]);
         st.namespaces = with_issuers(st.namespaces.clone(), SECOND_ISSUER, &second.issuer);
@@ -8018,6 +8020,7 @@ mod tests {
             subject_prefix: None,
             subject_qualifier: None,
             single_account_system: false,
+            authorized_parties: None,
         }]);
         st.namespaces = with_issuers(namespaces, FIXTURE_ISSUER, &idp.issuer);
         st.dev_mode = dev_mode;
@@ -8576,6 +8579,7 @@ mod tests {
                 subject_prefix: None,
                 subject_qualifier: None,
                 single_account_system: false,
+                authorized_parties: None,
             }]);
         }
         let mut body = request(Some("team-a"));
@@ -8839,6 +8843,7 @@ mod tests {
                 subject_prefix: None,
                 subject_qualifier: None,
                 single_account_system: false,
+                authorized_parties: None,
             }]);
         }
         let mut body = request(None);
@@ -9436,6 +9441,7 @@ mod tests {
                     ts: Timestamp::now(),
                     text: format!("line-{seq}"),
                     partial: false,
+                    source: mediatore_proto::LogSource::Workload,
                 })
                 .collect(),
             ..LogBatch::default()
@@ -9506,6 +9512,7 @@ mod tests {
                 ts: Timestamp::now(),
                 text: PRINTED.into(),
                 partial: false,
+                source: mediatore_proto::LogSource::Workload,
             }],
             ..LogBatch::default()
         };
@@ -9613,6 +9620,7 @@ mod tests {
                     ts: Timestamp::now(),
                     text: format!("output line {seq}"),
                     partial: false,
+                    source: mediatore_proto::LogSource::Workload,
                 })
                 .collect(),
             ..LogBatch::default()
@@ -10364,6 +10372,7 @@ mod tests {
                     subject_prefix: Some(prefix.to_owned()),
                     subject_qualifier: None,
                     single_account_system: false,
+                    authorized_parties: None,
                 };
                 st.validator = Validator::new(vec![
                     issuer(&b.idp.issuer, "dex:"),
@@ -11055,6 +11064,7 @@ mod tests {
                 ts: Timestamp::now(),
                 text: text.into(),
                 partial: false,
+                source: mediatore_proto::LogSource::Workload,
             }],
             ..LogBatch::default()
         }

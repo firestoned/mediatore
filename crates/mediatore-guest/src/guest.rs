@@ -1253,12 +1253,7 @@ async fn serve_claim(
     if let Some((capture, shipping)) = shipping {
         let mut within = logs::FLUSH_TIMEOUT;
         if let Some(cause) = &cause {
-            capture
-                .read_stream(
-                    cause.final_line().as_bytes(),
-                    mediatore_proto::LogStream::Stderr,
-                )
-                .await;
+            capture.notice(&cause.final_line());
             within = trip::FINAL_FLUSH;
         }
         let flushed = shipping.flush(within).await;

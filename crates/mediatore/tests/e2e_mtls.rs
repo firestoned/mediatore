@@ -101,6 +101,7 @@ fn state(idp: &FakeIdp, dev_mode: bool) -> Arc<AppState> {
             subject_prefix: None,
             subject_qualifier: None,
             single_account_system: false,
+            authorized_parties: None,
         }]),
         sts: Some(sts),
         audiences: vec![AUDIENCE.into()],

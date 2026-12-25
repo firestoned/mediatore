@@ -598,6 +598,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "source": {
+            "$ref": "#/components/schemas/LogSource",
+            "description": "Who wrote the record: `guest` for a notice of the\nguest's own. `workload`, and absent on the wire, for the workload's output; a record stored\nwithout the field reads as the workload's."
+          },
           "stream": {
             "$ref": "#/components/schemas/LogStream",
             "description": "The stream the line was read from."
@@ -619,6 +623,14 @@
           "text"
         ],
         "type": "object"
+      },
+      "LogSource": {
+        "description": "Who wrote a `LogRecord`: the workload, or the guest\nitself (the image pull's progress, where the setup time went, the line naming the tripwire that\nended the run). Set by the guest, outside the jail; the workload's bytes never choose it, so a\nreader can tell the guest's notices from a workload line that copies their text.",
+        "enum": [
+          "workload",
+          "guest"
+        ],
+        "type": "string"
       },
       "LogStream": {
         "description": "Which of the workload's two output streams a `LogRecord` came from.",

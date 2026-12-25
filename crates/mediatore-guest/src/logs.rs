@@ -37,7 +37,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use jiff::Timestamp;
-use mediatore_proto::{LOG_RETRY_AFTER_SECS, LogBatch, LogRecord, LogStream, MAX_LOG_RECORD_BYTES};
+use mediatore_proto::{
+    LOG_RETRY_AFTER_SECS, LogBatch, LogRecord, LogSource, LogStream, MAX_LOG_RECORD_BYTES,
+};
 use reqwest::Method;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncRead, BufReader};
 use tokio::sync::{Notify, watch};
@@ -427,8 +429,13 @@ impl Capture {
         }
     }
 
-    /// Queue one record under the next `seq`.
+    /// Queue one record of the workload's under the next `seq`.
     fn push_record(&self, stream: LogStream, text: String, partial: bool) {
+        self.push_as(stream, text, partial, LogSource::Workload);
+    }
+
+    /// Queue one record under the next `seq`, written by `source`.
+    fn push_as(&self, stream: LogStream, text: String, partial: bool, source: LogSource) {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.queue.push(LogRecord {
             seq,
@@ -436,16 +443,43 @@ impl Capture {
             ts: Timestamp::now(),
             text,
             partial,
+            source,
         });
+    }
+
+    /// Queue `text` as one stderr record of the guest's own (`source: guest`, ADR-0045 decision 9,
+    /// amended 2026-12-23) after the workload's: the line that names the tripwire which ended the
+    /// run (ADR-0069 decision 7 step 4). Redacted like the workload's lines (a trap's name comes
+    /// from the catalogue, not from the guest's closed set), neutralised, cut to
+    /// [`MAX_LOG_RECORD_BYTES`], and written to the console too.
+    pub fn notice(&self, text: &str) {
+        let Some(redacted) = self.redactor().redact_line(text) else {
+            return;
+        };
+        let safe = neutralise_controls(&redacted);
+        let text = cut_to(&safe, MAX_LOG_RECORD_BYTES);
+        if self.tee_console {
+            tee(LogStream::Stderr, text);
+        }
+        self.push_as(LogStream::Stderr, text.to_owned(), false, LogSource::Guest);
     }
 }
 
-/// The guest's own lines on the claim's output stream before the workload runs (ADR-0076
-/// decision 2): what the image pull did, for an owner who would otherwise see nothing until the
-/// deadline. On stderr, from `seq` 1; the workload's [`Capture`] continues after the last
-/// ([`Capture::continuing_after`]). The guest writes every word of them from its own closed
-/// set, so they are not redacted; they are cut to [`MAX_LOG_RECORD_BYTES`] and neutralised all
-/// the same.
+/// The longest start of `text` of at most `max` bytes that ends on a char boundary.
+fn cut_to(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// The guest's own lines on the claim's output stream before the workload runs (ADR-0076 decision
+/// 2): what the image pull did, for an owner who would otherwise see nothing until the deadline. On
+/// stderr, marked `source: guest` (ADR-0045 decision 9, amended 2026-12-23), from `seq` 1; the
+/// workload's [`Capture`] continues after the last ([`Capture::continuing_after`]). The guest
+/// writes every word of them from its own closed set, so they are not redacted; they are cut to
+/// [`MAX_LOG_RECORD_BYTES`] and neutralised all the same.
 pub struct GuestLines {
     queue: Arc<Queue>,
     seq: u64,
@@ -458,20 +492,18 @@ impl GuestLines {
         Self { queue, seq: 0 }
     }
 
-    /// Queue `text` as one stderr record under the next `seq`.
+    /// Queue `text` as one stderr record of the guest's own (`source: guest`, ADR-0045
+    /// decision 9, amended 2026-12-23) under the next `seq`.
     pub fn say(&mut self, text: &str) {
         let text = neutralise_controls(text);
-        let mut end = text.len().min(MAX_LOG_RECORD_BYTES);
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
         self.seq += 1;
         self.queue.push(LogRecord {
             seq: self.seq,
             stream: LogStream::Stderr,
             ts: Timestamp::now(),
-            text: text[..end].to_owned(),
+            text: cut_to(&text, MAX_LOG_RECORD_BYTES).to_owned(),
             partial: false,
+            source: LogSource::Guest,
         });
     }
 
@@ -895,6 +927,7 @@ mod tests {
                 ts: Timestamp::now(),
                 text: "a line".into(),
                 partial: false,
+                source: mediatore_proto::LogSource::Workload,
             }],
             ..LogBatch::default()
         };
@@ -1071,6 +1104,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_guests_notices_are_marked_and_a_workload_copy_of_one_is_not() {
+        // ADR-0045 decision 9, amended 2026-12-23: the guest says who wrote a record; the
+        // workload's bytes never do.
+        let q = Arc::new(Queue::default());
+        let mut lines = GuestLines::new(q.clone());
+        lines.say("mediatore: setup pull 10 ms");
+        let c = Capture::new(vec![PHANTOM.to_owned()], q.clone())
+            .continuing_after(lines.last_seq())
+            .without_console();
+        let copy = "mediatore: this sandbox was ended by a tripwire (kind port, trap redis)";
+        c.read_stream(format!("{copy}\n").as_bytes(), LogStream::Stderr)
+            .await;
+        c.notice(copy);
+        // A notice is redacted, neutralised and cut like any line.
+        c.notice(&format!("mediatore: {PHANTOM} \u{202e}\u{1b}[2J"));
+        c.notice(&"\u{e9}".repeat(MAX_LOG_RECORD_BYTES));
+        let batch = q.take_batch(usize::MAX);
+        let got: Vec<(u64, LogSource)> = batch.records.iter().map(|r| (r.seq, r.source)).collect();
+        assert_eq!(
+            got,
+            [
+                (1, LogSource::Guest),
+                (2, LogSource::Workload),
+                (3, LogSource::Guest),
+                (4, LogSource::Guest),
+                (5, LogSource::Guest),
+            ]
+        );
+        assert_eq!(batch.records[1].text, batch.records[2].text, "same text");
+        assert!(batch.records.iter().all(|r| r.stream == LogStream::Stderr));
+        let scrubbed = &batch.records[3].text;
+        assert!(!scrubbed.contains(&PHANTOM[..8]), "redacted");
+        assert!(
+            !scrubbed.chars().any(mediatore_proto::output::is_escaped),
+            "neutralised"
+        );
+        assert!(batch.records[4].text.len() <= MAX_LOG_RECORD_BYTES);
+    }
+
+    #[tokio::test]
     async fn a_char_split_by_the_raw_cut_is_read_whole() {
         let c = capture();
         let line = format!("{}\u{20ac}\u{20ac} end\n", "x".repeat(RAW_LINE_CAP - 1));
@@ -1145,6 +1218,7 @@ mod tests {
             ts: Timestamp::UNIX_EPOCH,
             text: text.to_owned(),
             partial: false,
+            source: mediatore_proto::LogSource::Workload,
         }
     }
 
