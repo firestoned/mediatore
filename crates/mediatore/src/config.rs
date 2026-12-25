@@ -1408,11 +1408,10 @@ pub struct StoreSection {
     /// The namespace the store's objects live in (ADR-0096 decision 1): the session,
     /// delegation and output Secrets, the `SandboxNode`s and the `PolicyFloor`s, read and
     /// written there and nowhere else. An RFC 1123 label; `deploy/base` ships
-    /// `mediatore-store` and its Roles. Unset, the store stays in the broker's home
-    /// namespace, as before, and the broker warns at start when that namespace also holds a
-    /// Secret it mounts; the release after v0.6.0 makes the key required. A sandbox namespace, a
-    /// namespace this file names for another purpose, a platform namespace or `default`
-    /// refuses the start.
+    /// `mediatore-store` and its Roles. Required outside `dev_mode` since v0.6.4: unset, the
+    /// start is refused (ADR-0096, decided 2026-12-11). Under `dev_mode` the store is in
+    /// memory and the key may be absent. A sandbox namespace, a namespace this file names for
+    /// another purpose, a platform namespace or `default` refuses the start.
     #[serde(default)]
     pub namespace: Option<String>,
 }
@@ -3089,7 +3088,9 @@ impl Config {
         }
     }
 
-    /// ADR-0096 decision 1: `store.namespace`, when set, is an RFC 1123 label and none of the
+    /// ADR-0096 decision 1: `store.namespace` is required outside `dev_mode` (decided
+    /// 2026-12-11, built in v0.6.4; `dev_mode` keeps its store in memory), and when set is an
+    /// RFC 1123 label and none of the
     /// namespaces another party keeps objects in: a platform namespace or `default`, a
     /// namespace sandboxes are claimed in, or one this file names for another purpose (the
     /// policy and audience bundles' namespaces, the trap catalogue's, the x509pop pools' and
@@ -3098,6 +3099,10 @@ impl Config {
     /// `check_policy`, which fills in `policy.namespaces`.
     fn check_store_namespace(&self) -> anyhow::Result<()> {
         let Some(store) = &self.store.namespace else {
+            anyhow::ensure!(
+                self.dev_mode,
+                "store.namespace is required: the namespace the store's Secrets, SandboxNodes, PolicyFloors and SubjectBlocks live in, apart from the Secrets the broker mounts. Set `store: {{ namespace: mediatore-store }}` (the namespace and its Roles deploy/base ships), or the namespace an overlay renames it to; an install whose store is still in the broker's home moves it first (docs/guides/deploying.md, \"Moving the store to its own namespace\"; ADR-0096)"
+            );
             return Ok(());
         };
         if !mediatore_proto::is_dns_label(store) {
@@ -3532,7 +3537,7 @@ mod tests {
     use super::*;
 
     /// A broker outside `dev_mode`, which is where a `telemetry` section may be.
-    const PROD: &str = "trust_domain: sandbox.test\nissuers: []\naudiences: []\nlisten: { user: 0.0.0.0:8080, sandbox: 0.0.0.0:8443 }\nspire:\n  workload_api_socket: unix:///run/spire/sockets/spire-agent.sock\n  entries:\n    class_name: spire-server-spire\n";
+    const PROD: &str = "trust_domain: sandbox.test\nissuers: []\naudiences: []\nlisten: { user: 0.0.0.0:8080, sandbox: 0.0.0.0:8443 }\nspire:\n  workload_api_socket: unix:///run/spire/sockets/spire-agent.sock\n  entries:\n    class_name: spire-server-spire\nstore: { namespace: mediatore-store }\n";
 
     #[test]
     fn no_telemetry_section_is_off() {
@@ -3947,7 +3952,7 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
     #[test]
     fn production_may_listen_anywhere() {
         Config::parse(
-            "trust_domain: sandbox.test\nissuers: []\naudiences: []\nlisten: { user: 0.0.0.0:8080, sandbox: 0.0.0.0:8443 }\nspire:\n  workload_api_socket: unix:///run/spire/sockets/spire-agent.sock\n  entries:\n    class_name: spire-server-spire\n",
+            "trust_domain: sandbox.test\nissuers: []\naudiences: []\nlisten: { user: 0.0.0.0:8080, sandbox: 0.0.0.0:8443 }\nspire:\n  workload_api_socket: unix:///run/spire/sockets/spire-agent.sock\n  entries:\n    class_name: spire-server-spire\nstore: { namespace: mediatore-store }\n",
         )
         .unwrap();
     }
@@ -3965,6 +3970,7 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
   workload_api_socket: unix:///run/spire/sockets/spire-agent.sock
   entries:
     class_name: spire-server-spire
+store: {{ namespace: mediatore-store }}
 "
         ))
         .unwrap();
@@ -3987,6 +3993,7 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
   entries:
     class_name: spire-server-spire
     claim_svid_ttl: {ttl:?}
+store: {{ namespace: mediatore-store }}
 "
             ))
         };
@@ -4129,14 +4136,17 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
     class_name: spire-server-spire
 ";
 
-    /// A sealer, as `store.sealing` configures one.
-    const SEALED: &str = "store: { sealing: { key_file: /k } }\n";
+    /// The store's namespace, which a config outside `dev_mode` names (ADR-0096).
+    const STORE: &str = "store: { namespace: mediatore-store }\n";
+
+    /// A sealer, as `store.sealing` configures one, beside the store's namespace.
+    const SEALED: &str = "store: { namespace: mediatore-store, sealing: { key_file: /k } }\n";
 
     /// ADR-0052 decision 5: stored output is sealed, so keeping it needs a sealer; there is no
     /// option to keep it in clear. Off, nothing is asked of the operator.
     #[test]
     fn stored_output_needs_a_sealer_and_never_falls_back_to_clear() {
-        let err = Config::parse(&format!("{BASE}{SPIRE}logs: {{ enabled: true }}\n"))
+        let err = Config::parse(&format!("{BASE}{SPIRE}{STORE}logs: {{ enabled: true }}\n"))
             .unwrap_err()
             .to_string();
         assert!(
@@ -4148,11 +4158,11 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
         // A sealer makes it valid, either kind.
         Config::parse(&format!("{BASE}{SPIRE}{SEALED}logs: {{ enabled: true }}\n")).unwrap();
         Config::parse(&format!(
-            "{BASE}{SPIRE}store:\n  sealing:\n    transit: {{ url: https://openbao.home.example:8200, key: mediatore, role: mediatore }}\nlogs: {{ enabled: true }}\n"
+            "{BASE}{SPIRE}store:\n  namespace: mediatore-store\n  sealing:\n    transit: {{ url: https://openbao.home.example:8200, key: mediatore, role: mediatore }}\nlogs: {{ enabled: true }}\n"
         ))
         .unwrap();
         // Off needs nothing; dev_mode keeps its in-memory ring, which is not a store at rest.
-        Config::parse(&format!("{BASE}{SPIRE}logs: {{ enabled: false }}\n")).unwrap();
+        Config::parse(&format!("{BASE}{SPIRE}{STORE}logs: {{ enabled: false }}\n")).unwrap();
         Config::parse(&format!(
             "{BASE}dev_mode: true\nlogs: {{ enabled: true }}\n"
         ))
@@ -4168,23 +4178,30 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
         // ADR-0039: a node is collected only ten minutes after its registration, by default.
         assert_eq!(cfg.store.node_grace_secs, 600);
         let cfg = Config::parse(&format!(
-            "{BASE}{SPIRE}store: {{ node_grace_secs: 1800 }}\n"
+            "{BASE}{SPIRE}store: {{ namespace: mediatore-store, node_grace_secs: 1800 }}\n"
         ))
         .unwrap();
         assert_eq!(cfg.store.node_grace_secs, 1800);
         // Zero would collect a registration before its VM's certificate is published.
-        let err = Config::parse(&format!("{BASE}{SPIRE}store: {{ node_grace_secs: 0 }}\n"))
-            .unwrap_err()
-            .to_string();
+        let err = Config::parse(&format!(
+            "{BASE}{SPIRE}store: {{ namespace: mediatore-store, node_grace_secs: 0 }}\n"
+        ))
+        .unwrap_err()
+        .to_string();
         assert!(
             err.contains("node_grace_secs") && err.contains("ADR-0039"),
             "{err}"
         );
-        let cfg =
-            Config::parse(&format!("{BASE}{SPIRE}store: {{ retention_secs: 120 }}\n")).unwrap();
+        let cfg = Config::parse(&format!(
+            "{BASE}{SPIRE}store: {{ namespace: mediatore-store, retention_secs: 120 }}\n"
+        ))
+        .unwrap();
         assert_eq!(cfg.store.retention_secs, 120);
         // Zero: swept at the next resync, the kind tiers' setting.
-        let cfg = Config::parse(&format!("{BASE}{SPIRE}store: {{ retention_secs: 0 }}\n")).unwrap();
+        let cfg = Config::parse(&format!(
+            "{BASE}{SPIRE}store: {{ namespace: mediatore-store, retention_secs: 0 }}\n"
+        ))
+        .unwrap();
         assert_eq!(cfg.store.retention_secs, 0);
     }
 
@@ -4211,9 +4228,11 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
             (LOG_MAX_BYTES_CEILING + 1, "ceiling"),
             (LOG_SEGMENT_BYTES - 1, "under one segment"),
         ] {
-            let err = Config::parse(&format!("{BASE}{SPIRE}logs: {{ max_bytes: {max} }}\n"))
-                .unwrap_err()
-                .to_string();
+            let err = Config::parse(&format!(
+                "{BASE}{SPIRE}{STORE}logs: {{ max_bytes: {max} }}\n"
+            ))
+            .unwrap_err()
+            .to_string();
             assert!(
                 err.contains("logs.max_bytes") && err.contains(needle),
                 "{max}: {err}"
@@ -4311,12 +4330,42 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
         assert_eq!(cfg.store.namespace.as_deref(), Some("mediatore-store"));
     }
 
-    /// ADR-0096 decision 1: `store.namespace` is optional (absent, the store stays home), an
-    /// RFC 1123 label when set, and never a namespace another party keeps objects in.
+    /// ADR-0096, decided 2026-12-11 and built in v0.6.4: outside `dev_mode` the store is the
+    /// Kubernetes API, and a configuration without `store.namespace` refuses to start, naming
+    /// the key and the namespace `deploy/base` ships. `dev_mode` keeps its store in memory, so
+    /// the key does not apply there and a dev config without it still parses.
+    #[test]
+    fn a_config_outside_dev_mode_without_the_stores_namespace_is_refused() {
+        let spire = "spire:\n  workload_api_socket: unix:///run/spire/sockets/spire-agent.sock\n  entries: { class_name: spire-server-spire }\n";
+        let err = Config::parse(&format!("{BASE}{spire}"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("store.namespace") && err.contains("mediatore-store"),
+            "{err}"
+        );
+        let cfg = Config::parse(&format!(
+            "{BASE}{spire}store: {{ namespace: mediatore-store }}\n"
+        ))
+        .unwrap();
+        assert_eq!(cfg.store.namespace.as_deref(), Some("mediatore-store"));
+        let dev = with("").unwrap();
+        assert!(dev.dev_mode);
+        assert_eq!(
+            dev.store.namespace, None,
+            "dev_mode: the store is in memory"
+        );
+    }
+
+    /// ADR-0096 decision 1: `store.namespace` is an RFC 1123 label and never a namespace
+    /// another party keeps objects in (absent only under `dev_mode`, whose store is in memory).
     #[test]
     fn the_stores_namespace_is_its_own_or_the_start_is_refused() {
         let cfg = with("").unwrap();
-        assert_eq!(cfg.store.namespace, None, "absent: the home namespace");
+        assert_eq!(
+            cfg.store.namespace, None,
+            "absent under dev_mode: in memory"
+        );
         let cfg = with("store: { namespace: mediatore-store }\n").unwrap();
         assert_eq!(cfg.store.namespace.as_deref(), Some("mediatore-store"));
         let err = refused("store: { namespace: Not_A_Label }\n");
@@ -4451,7 +4500,7 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
         let plain =
             "store:\n  sealing:\n    transit: { url: http://127.0.0.1:8200, key: k, role: r }\n";
         assert!(Config::parse(&format!("{BASE}dev_mode: true\n{plain}")).is_ok());
-        let prod = "trust_domain: sandbox.test\nissuers: []\naudiences: []\nlisten: { user: 0.0.0.0:8080, sandbox: 0.0.0.0:8443 }\nspire:\n  workload_api_socket: unix:///run/spire/sockets/spire-agent.sock\n  entries:\n    class_name: spire-server-spire\nstore:\n  sealing:\n    transit: { url: http://openbao.home.example:8200, key: k, role: r }\n";
+        let prod = "trust_domain: sandbox.test\nissuers: []\naudiences: []\nlisten: { user: 0.0.0.0:8080, sandbox: 0.0.0.0:8443 }\nspire:\n  workload_api_socket: unix:///run/spire/sockets/spire-agent.sock\n  entries:\n    class_name: spire-server-spire\nstore:\n  namespace: mediatore-store\n  sealing:\n    transit: { url: http://openbao.home.example:8200, key: k, role: r }\n";
         let err = Config::parse(prod).unwrap_err();
         assert!(err.to_string().contains("must be https"), "{err}");
     }
@@ -4463,7 +4512,7 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
                 "issuers:\n  - url: {url}\n    backend: sts\n    client_id: mediatore\n    allow_any_authenticated: true\n"
             )
         };
-        let prod = "trust_domain: sandbox.test\naudiences: []\nlisten: { user: 0.0.0.0:8080, sandbox: 0.0.0.0:8443 }\nspire:\n  workload_api_socket: unix:///run/spire/sockets/spire-agent.sock\n  entries:\n    class_name: spire-server-spire\n";
+        let prod = "trust_domain: sandbox.test\naudiences: []\nlisten: { user: 0.0.0.0:8080, sandbox: 0.0.0.0:8443 }\nspire:\n  workload_api_socket: unix:///run/spire/sockets/spire-agent.sock\n  entries:\n    class_name: spire-server-spire\nstore: { namespace: mediatore-store }\n";
         let dev = "trust_domain: sandbox.test\naudiences: []\nlisten: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }\ndev_mode: true\n";
         for plain in ["http://idp.example.com", "idp.example.com"] {
             let err = Config::parse(&format!("{prod}{}", issuer(plain))).unwrap_err();
@@ -4572,7 +4621,7 @@ listen: { user: 127.0.0.1:8080, sandbox: 127.0.0.1:8443 }
         assert!(err.to_string().contains("entra-obo backend"), "{err}");
         // transit signs over https outside dev_mode, as the sealer does.
         let prod = format!(
-            "trust_domain: sandbox.test\naudiences: []\nlisten: {{ user: 0.0.0.0:8080, sandbox: 0.0.0.0:8443 }}\nspire:\n  workload_api_socket: unix:///run/spire/sockets/spire-agent.sock\n  entries:\n    class_name: spire-server-spire\nstore:\n  sealing: {{ key_file: /k }}\n{}",
+            "trust_domain: sandbox.test\naudiences: []\nlisten: {{ user: 0.0.0.0:8080, sandbox: 0.0.0.0:8443 }}\nspire:\n  workload_api_socket: unix:///run/spire/sockets/spire-agent.sock\n  entries:\n    class_name: spire-server-spire\nstore:\n  namespace: mediatore-store\n  sealing: {{ key_file: /k }}\n{}",
             entra(
                 "    entra: { certificate_file: /c, transit: { url: http://openbao.home.example:8200, key: entra, role: mediatore } }\n"
             )

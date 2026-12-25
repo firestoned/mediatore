@@ -6,9 +6,8 @@
 //! RBAC decides (the `mediatore-responder` grants in `deploy/responder`). Blocks are written,
 //! listed and lifted through the store abstraction ([`ClaimStore`]) the broker reads them with.
 //!
-//! The flag form the stub took (`--claim <name>`, `--ban-node`) and `--subject <id>` are hidden
-//! aliases of the subcommands until [`OLD_FORM_REMOVED_IN`], each printing a deprecation line on
-//! stderr.
+//! The flag form the stub took (`--claim <name>`, `--ban-node`) and `--subject <id>` were
+//! hidden aliases for v0.6.0 alone; since v0.6.4 the parser refuses them.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -25,17 +24,9 @@ use mediatore_store::{ClaimStore, NodeRecord, StoreError, SubjectBlock};
 const MAX_BLOCK: SignedDuration = SignedDuration::from_hours(90 * 24);
 /// The shortest.
 const MIN_BLOCK: SignedDuration = SignedDuration::from_mins(1);
-/// What `revoke subject` writes without `--for`: seven days, the `7d` default of the flag.
-const DEFAULT_BLOCK: SignedDuration = SignedDuration::from_hours(7 * 24);
-/// The release that removes the old flag form (ADR-0099 decision 4). The subcommands ship in
-/// v0.6.0; the aliases stay for that one release.
-pub const OLD_FORM_REMOVED_IN: &str = "v0.6.1";
 
-/// `mediatore revoke`: a subcommand, or (until [`OLD_FORM_REMOVED_IN`]) one of the old flags.
+/// `mediatore revoke`: one subcommand, the cut.
 #[derive(clap::Args, Debug)]
-// Not `args_conflicts_with_subcommands` (it would refuse the global `--namespace` before a
-// subcommand) and no required group (its usage line would show the hidden flags): `cut`
-// refuses an old flag beside a subcommand, and `revoke` with no cut at all.
 #[command(arg_required_else_help = true)]
 pub struct RevokeArgs {
     /// The store's namespace (`store.namespace`, ADR-0096), where blocks and nodes are kept
@@ -43,98 +34,7 @@ pub struct RevokeArgs {
     pub namespace: String,
     /// What to cut.
     #[command(subcommand)]
-    pub cmd: Option<RevokeCmd>,
-    /// The old flag form, hidden.
-    #[command(flatten)]
-    pub old: OldForm,
-}
-
-/// The flags `mediatore revoke` took before the subcommands, hidden from the help and kept as
-/// aliases until [`OLD_FORM_REMOVED_IN`] (ADR-0099 decision 4).
-#[derive(clap::Args, Debug, Default)]
-pub struct OldForm {
-    /// Deprecated, use `revoke claim <namespace>/<name>`: the sandbox, by `<namespace>/<name>` or by a name only one namespace has
-    #[arg(long, hide = true, value_name = "NAME", conflicts_with = "subject")]
-    pub claim: Option<String>,
-    /// Deprecated, use `revoke node <node key>`: also ban the node the claim is bound to
-    #[arg(long, hide = true, requires = "claim")]
-    pub ban_node: bool,
-    /// Deprecated, use `revoke subject <issuer> <id>`: the subject id
-    #[arg(long, hide = true, value_name = "ID", requires = "issuer")]
-    pub subject: Option<String>,
-    /// Deprecated: the issuer of `--subject`
-    #[arg(long, hide = true, requires = "subject")]
-    pub issuer: Option<String>,
-    /// Deprecated: how long the `--subject` block lasts, as `revoke subject --for`
-    #[arg(long = "for", hide = true, requires = "subject", value_parser = parse_block_duration)]
-    pub old_duration: Option<SignedDuration>,
-    /// Deprecated: what the `--subject` block is for, as `revoke subject --reason`
-    #[arg(long = "reason", hide = true, requires = "subject")]
-    pub old_reason: Option<String>,
-}
-
-/// What one `mediatore revoke` does, once the old flags are mapped onto the subcommands.
-#[derive(Debug)]
-pub enum Cut {
-    /// A subcommand's cut.
-    Now(RevokeCmd),
-    /// `--claim` with a bare name, or with `--ban-node`: what the subcommands do in more than
-    /// one step (look the sandbox up, ban its node, delete it).
-    OldClaim {
-        /// `<namespace>/<name>`, or a name only one namespace has.
-        name: String,
-        /// Also ban the node the claim is bound to.
-        ban_node: bool,
-    },
-}
-
-impl RevokeArgs {
-    /// The cut, and for the old flag form the deprecation line to print on stderr first.
-    ///
-    /// # Errors
-    /// An old flag beside a subcommand, or (never on parsed arguments) neither.
-    pub fn cut(self) -> anyhow::Result<(Cut, Option<String>)> {
-        let old = self.old;
-        if let Some(cmd) = self.cmd {
-            anyhow::ensure!(
-                old.claim.is_none() && old.subject.is_none(),
-                "a subcommand or the deprecated --claim/--subject, not both"
-            );
-            return Ok((Cut::Now(cmd), None));
-        }
-        if let Some(name) = old.claim {
-            let mut line = format!(
-                "warning: `mediatore revoke --claim` is deprecated and is removed in {OLD_FORM_REMOVED_IN}; use `mediatore revoke claim <namespace>/<name>`"
-            );
-            if old.ban_node {
-                line.push_str(" and `mediatore revoke node <node key>`");
-            }
-            let cut = if old.ban_node || split_target(&name).is_err() {
-                Cut::OldClaim {
-                    name,
-                    ban_node: old.ban_node,
-                }
-            } else {
-                Cut::Now(RevokeCmd::Claim { target: name })
-            };
-            return Ok((cut, Some(line)));
-        }
-        let (Some(id), Some(issuer)) = (old.subject, old.issuer) else {
-            anyhow::bail!("name a cut: claim, node, subject, blocks or lift");
-        };
-        let line = format!(
-            "warning: `mediatore revoke --subject` is deprecated and is removed in {OLD_FORM_REMOVED_IN}; use `mediatore revoke subject <issuer> <id>`"
-        );
-        Ok((
-            Cut::Now(RevokeCmd::Subject {
-                issuer,
-                id,
-                duration: old.old_duration.unwrap_or(DEFAULT_BLOCK),
-                reason: old.old_reason,
-            }),
-            Some(line),
-        ))
-    }
+    pub cmd: RevokeCmd,
 }
 
 /// The cuts.
@@ -255,38 +155,6 @@ pub fn render_blocks(blocks: &[SubjectBlock], now: Timestamp) -> String {
     out
 }
 
-/// `(namespace, name)` of the one sandbox named `name`: the old `--claim` took a bare name.
-///
-/// # Errors
-/// No sandbox of that name, or one in more than one namespace (never a guess).
-pub fn locate(sandboxes: &[AgentSandbox], name: &str) -> anyhow::Result<(String, String)> {
-    let found: Vec<String> = sandboxes
-        .iter()
-        .filter(|sb| sb.name_any() == name)
-        .map(|sb| sb.namespace().unwrap_or_default())
-        .collect();
-    match found.as_slice() {
-        [namespace] => Ok((namespace.clone(), name.to_owned())),
-        [] => {
-            anyhow::bail!("no AgentSandbox named {name} in any namespace the kubeconfig can list")
-        }
-        many => anyhow::bail!(
-            "AgentSandbox {name} is in {}: name it as <namespace>/<name>",
-            many.join(", ")
-        ),
-    }
-}
-
-/// The node key of the node whose SPIRE agent ID is `agent_id`: a claim records the agent ID,
-/// a ban names the `SandboxNode`.
-#[must_use]
-pub fn node_key_of<'a>(nodes: &'a [NodeRecord], agent_id: &str) -> Option<&'a str> {
-    nodes
-        .iter()
-        .find(|n| n.node_id == agent_id)
-        .map(|n| n.ek_hash.as_str())
-}
-
 /// The x509pop nodes attested under `provider` (ADR-0104 decision 2): those whose agent ID is
 /// `spiffe://<td>/spire/agent/x509pop/<provider>/<subject>`, in the order given. A provider
 /// name that is not one agent-ID segment is refused, so a prefix can never match more than
@@ -351,19 +219,9 @@ async fn client(namespace: &str) -> anyhow::Result<kube::Client> {
 /// What the Kubernetes API refused (RBAC included), a malformed argument, or a block or node
 /// that does not exist.
 pub async fn run(args: RevokeArgs) -> anyhow::Result<()> {
-    let namespace = args.namespace.clone();
-    let (cut, deprecation) = args.cut()?;
-    if let Some(line) = deprecation {
-        eprintln!("{line}");
-    }
+    let RevokeArgs { namespace, cmd } = args;
     let client = client(&namespace).await?;
     let store: Arc<dyn ClaimStore> = Arc::new(KubeStore::new(client.clone()));
-    let cmd = match cut {
-        Cut::Now(cmd) => cmd,
-        Cut::OldClaim { name, ban_node } => {
-            return old_claim(&client, store.as_ref(), &namespace, &name, ban_node).await;
-        }
-    };
     match cmd {
         RevokeCmd::Claim { target } => {
             let (namespace, name) = split_target(&target)?;
@@ -443,39 +301,6 @@ pub async fn run(args: RevokeArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The old `--claim <name> [--ban-node]`: find the sandbox, ban the node its claim is bound to
-/// when asked, then delete the sandbox. The delete runs even when the ban fails, and the ban's
-/// failure is still the command's.
-async fn old_claim(
-    client: &kube::Client,
-    store: &dyn ClaimStore,
-    broker_namespace: &str,
-    name: &str,
-    ban_node: bool,
-) -> anyhow::Result<()> {
-    let (namespace, name) = if let Ok((namespace, name)) = split_target(name) {
-        (namespace.to_owned(), name.to_owned())
-    } else {
-        let all: Api<AgentSandbox> = Api::all(client.clone());
-        locate(&all.list(&ListParams::default()).await?.items, name)?
-    };
-    let ban = if ban_node {
-        Some(ban_bound_node(client, store, broker_namespace, &namespace, &name).await)
-    } else {
-        None
-    };
-    delete_sandbox(client, &namespace, &name).await?;
-    println!("deleted AgentSandbox {namespace}/{name}: its claim is released by its finalizer");
-    match ban {
-        Some(Ok(node)) => {
-            println!("banned node {node}: it is never bound again");
-            Ok(())
-        }
-        Some(Err(e)) => Err(e),
-        None => Ok(()),
-    }
-}
-
 /// `revoke provider` (ADR-0104 decision 5): list the provider's x509pop nodes, ban them with
 /// `yes`, then print the SPIRE evictions the operator runs.
 ///
@@ -521,38 +346,6 @@ async fn revoke_provider(
         spire_evictions(&nodes).trim_end()
     );
     Ok(())
-}
-
-/// Ban the node the claim of `<namespace>/<name>` is bound to; the node key banned.
-async fn ban_bound_node(
-    client: &kube::Client,
-    store: &dyn ClaimStore,
-    broker_namespace: &str,
-    namespace: &str,
-    name: &str,
-) -> anyhow::Result<String> {
-    let api: Api<AgentSandbox> = Api::namespaced(client.clone(), namespace);
-    let sandbox = api.get(name).await?;
-    let agent_id = sandbox
-        .status
-        .and_then(|s| s.record)
-        .and_then(|r| r.node_id)
-        .ok_or_else(|| {
-            anyhow::anyhow!("AgentSandbox {namespace}/{name} is bound to no node: nothing banned")
-        })?;
-    let nodes = store.list_nodes().await?;
-    let node = node_key_of(&nodes, &agent_id)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "no SandboxNode in {broker_namespace} has agent ID {agent_id}: nothing banned"
-            )
-        })?
-        .to_owned();
-    store
-        .ban_node(&node)
-        .await
-        .map_err(|e| anyhow::anyhow!("ban of node {node}: {e}"))?;
-    Ok(node)
 }
 
 /// Delete one `AgentSandbox`; one already gone is not an error.
@@ -690,89 +483,7 @@ mod tests {
     }
 
     #[test]
-    fn the_old_subject_flag_is_the_subject_cut_with_a_deprecation_line() {
-        let (cut, line) = args(&[
-            "--subject",
-            "octocat",
-            "--issuer",
-            "https://issuer.example.com",
-        ])
-        .cut()
-        .expect("a cut");
-        assert!(matches!(
-            cut,
-            Cut::Now(RevokeCmd::Subject { ref issuer, ref id, duration, reason: None })
-                if issuer == "https://issuer.example.com" && id == "octocat" && duration == DEFAULT_BLOCK
-        ));
-        let line = line.expect("a deprecation line");
-        assert!(
-            line.contains("`mediatore revoke --subject` is deprecated"),
-            "{line}"
-        );
-        assert!(line.contains(OLD_FORM_REMOVED_IN), "{line}");
-        assert!(
-            line.contains("mediatore revoke subject <issuer> <id>"),
-            "{line}"
-        );
-
-        let (cut, _) = args(&[
-            "--subject",
-            "octocat",
-            "--issuer",
-            "https://issuer.example.com",
-            "--for",
-            "1h",
-            "--reason",
-            "incident 42",
-        ])
-        .cut()
-        .expect("a cut");
-        assert!(matches!(
-            cut,
-            Cut::Now(RevokeCmd::Subject { duration, reason: Some(ref r), .. })
-                if duration == SignedDuration::from_hours(1) && r == "incident 42"
-        ));
-    }
-
-    #[test]
-    fn the_old_claim_flag_is_the_claim_cut_with_a_deprecation_line() {
-        let (cut, line) = args(&["--claim", "team-a/sb-1"]).cut().expect("a cut");
-        assert!(
-            matches!(cut, Cut::Now(RevokeCmd::Claim { ref target }) if target == "team-a/sb-1")
-        );
-        let line = line.expect("a deprecation line");
-        assert!(
-            line.contains("`mediatore revoke --claim` is deprecated"),
-            "{line}"
-        );
-        assert!(line.contains(OLD_FORM_REMOVED_IN), "{line}");
-        assert!(
-            line.contains("mediatore revoke claim <namespace>/<name>"),
-            "{line}"
-        );
-        assert!(!line.contains("revoke node"), "{line}");
-
-        // A bare name, as the stub took it, is looked up; `--ban-node` bans the bound node too.
-        let (cut, line) = args(&["--claim", "sb-1", "--ban-node"])
-            .cut()
-            .expect("a cut");
-        assert!(matches!(cut, Cut::OldClaim { ref name, ban_node: true } if name == "sb-1"));
-        assert!(
-            line.expect("a deprecation line")
-                .contains("mediatore revoke node <node key>")
-        );
-        let (cut, _) = args(&["--claim", "sb-1"]).cut().expect("a cut");
-        assert!(matches!(
-            cut,
-            Cut::OldClaim {
-                ban_node: false,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn the_subcommands_print_no_deprecation_line() {
+    fn each_subcommand_is_its_cut() {
         for argv in [
             &["claim", "team-a/sb-1"][..],
             &["node", "ab12"],
@@ -780,57 +491,18 @@ mod tests {
             &["blocks"],
             &["lift", "https://issuer.example.com", "octocat"],
         ] {
-            let (cut, line) = args(argv).cut().expect("a cut");
-            assert!(matches!(cut, Cut::Now(_)), "{argv:?}");
-            assert_eq!(line, None, "{argv:?}");
+            let a = args(argv);
+            assert_eq!(a.namespace, "mediatore-store", "{argv:?}");
         }
-    }
-
-    #[test]
-    fn an_old_flag_beside_a_subcommand_is_refused() {
-        for argv in [
-            &["--claim", "team-a/sb-1", "claim", "team-a/sb-1"][..],
-            &[
-                "--subject",
-                "octocat",
-                "--issuer",
-                "https://issuer.example.com",
-                "blocks",
-            ],
-        ] {
-            assert!(args(argv).cut().is_err(), "{argv:?}");
-        }
-    }
-
-    #[test]
-    fn a_namespace_and_no_cut_is_refused() {
-        let err = args(&["--namespace", "broker"])
-            .cut()
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("name a cut"), "{err}");
-        assert!(
-            !err.contains("--claim") && !err.contains("--subject"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn a_bare_claim_name_is_the_one_sandbox_of_that_name() {
-        let issuer = "https://issuer.example.com";
-        let all = [
-            sandbox("team-a", "sb-1", issuer, "octocat"),
-            sandbox("team-a", "sb-2", issuer, "octocat"),
-            sandbox("team-b", "sb-2", issuer, "hexley"),
-        ];
-        assert_eq!(
-            locate(&all, "sb-1").unwrap(),
-            ("team-a".to_owned(), "sb-1".to_owned())
-        );
-        let none = locate(&all, "sb-9").unwrap_err().to_string();
-        assert!(none.contains("no AgentSandbox named sb-9"), "{none}");
-        let two = locate(&all, "sb-2").unwrap_err().to_string();
-        assert!(two.contains("team-a") && two.contains("team-b"), "{two}");
+        assert!(matches!(
+            args(&["claim", "team-a/sb-1"]).cmd,
+            RevokeCmd::Claim { ref target } if target == "team-a/sb-1"
+        ));
+        assert!(matches!(
+            args(&["subject", "https://issuer.example.com", "octocat"]).cmd,
+            RevokeCmd::Subject { ref issuer, ref id, duration, reason: None }
+                if issuer == "https://issuer.example.com" && id == "octocat" && duration == SignedDuration::from_hours(7 * 24)
+        ));
     }
 
     fn node(ek: &str, agent: &str) -> NodeRecord {
@@ -913,22 +585,6 @@ mod tests {
             Ok(RevokeCmd::Provider { yes: true, .. })
         ));
         assert!(parsed(&["r", "provider"]).is_err());
-    }
-
-    #[test]
-    fn the_bound_node_is_found_by_its_agent_id() {
-        let nodes = [
-            node("aa", "spiffe://sandbox.test/spire/agent/tpm/aa"),
-            node("bb", "spiffe://sandbox.test/spire/agent/tpm/bb"),
-        ];
-        assert_eq!(
-            node_key_of(&nodes, "spiffe://sandbox.test/spire/agent/tpm/bb"),
-            Some("bb")
-        );
-        assert_eq!(
-            node_key_of(&nodes, "spiffe://sandbox.test/spire/agent/tpm/cc"),
-            None
-        );
     }
 
     #[test]

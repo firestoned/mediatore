@@ -23,6 +23,11 @@
 # with the steps docs/guides/deploying.md gives ("Moving the store to its own namespace").
 # The claim bound before both moves issues after them.
 #
+# Since v0.6.4 store.namespace is required and may not be banlieue-system, so the shapes
+# this rehearsal starts from (the store at home in banlieue-system, then in mediatore-system
+# with store.namespace unset) are refused by this build: the moves are made on v0.6.0 to
+# v0.6.3, before the upgrade. Until the rehearsal is reworked or retired it fails at step 1.
+#
 #   migration-rehearsal.sh <admin kubeconfig> <trust domain> <ek pem> <ek hash file> <state dir>
 set -euo pipefail
 cd "$(dirname "$0")/../.."
