@@ -6,7 +6,8 @@
 # broker's home namespace. It puts the base's two store Roles (mediatore-sessions,
 # mediatore-store) and their bindings back in mediatore-system and drops the
 # mediatore-store Namespace, which is the grant v0.6.0 ships for the last time. The
-# broker warns at start while it runs in this shape, and the release after v0.6.0 refuses it.
+# broker warns at start while it runs in this shape. Since v0.6.4 store.namespace is
+# required, so this component serves the move made on v0.6.0 to v0.6.3, before the upgrade.
 #
 # Add it to an overlay as `components: [<path>/deploy/components/store-in-home]`, and
 # remove it when the store moves (docs/guides/deploying.md, "Moving the store to its own

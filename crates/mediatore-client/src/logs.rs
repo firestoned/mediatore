@@ -17,6 +17,12 @@
 //! neutralises control characters before it queues a line) and this terminal, so the reader
 //! escapes them again ([`escape_controls`]) unless `--raw` asks for the stored text as it is.
 //!
+//! The guest writes notices of its own on the same stream (the image pull, the setup time,
+//! the tripwire that ended the run), marked `source: guest` (ADR-0045 decision 9, amended
+//! 2026-12-23). The reader prints them behind [`NOTICE_PREFIX`] and puts [`WORKLOAD_PREFIX`]
+//! in front of a workload line that would read as one, so a workload cannot print a notice of
+//! its own making. `--raw` prints the stored text alone and makes no such mark.
+//!
 //! A follower ([`follow`]) outlives the connection: a broker that restarts or is drained cuts
 //! the stream (`unexpected EOF during chunk size line`, found in the hour-long soak of
 //! 2026-12-04), and the reader connects again with backoff and resumes after the last record
@@ -28,7 +34,7 @@ use std::future::Future;
 use std::io::Write;
 use std::time::{Duration, Instant};
 
-use mediatore_proto::{LogEnd, LogLine, LogRecord, LogStream};
+use mediatore_proto::{LogEnd, LogLine, LogRecord, LogSource, LogStream};
 
 /// What `GET /v1/claims/{name}/logs` takes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -95,6 +101,29 @@ pub fn escape_controls(text: &str) -> Cow<'_, str> {
         };
     }
     Cow::Owned(out)
+}
+
+/// What every notice of the guest's starts with as printed (ADR-0045 decision 9, amended
+/// 2026-12-23): the guest writes its notices so, and the reader puts it in front of one that does
+/// not.
+pub const NOTICE_PREFIX: &str = "mediatore: ";
+
+/// What the reader puts in front of a workload line that would otherwise read as a notice of
+/// the guest's: one starting with [`NOTICE_PREFIX`] (its ASCII letters in any case), or a
+/// `partial` first piece that could be the start of one.
+pub const WORKLOAD_PREFIX: &str = "workload: ";
+
+/// Whether the start of a workload line, `text`, could be read as a guest notice: it starts
+/// with [`NOTICE_PREFIX`] without its space, ignoring ASCII case, or it is a `partial` piece
+/// short enough that its continuation could complete that start.
+fn looks_like_a_notice(text: &str, partial: bool) -> bool {
+    let marker = NOTICE_PREFIX.trim_end().as_bytes();
+    let head = text.as_bytes();
+    if head.len() >= marker.len() {
+        head[..marker.len()].eq_ignore_ascii_case(marker)
+    } else {
+        partial && marker[..head.len()].eq_ignore_ascii_case(head)
+    }
 }
 
 /// An incremental reader of the NDJSON stream: fed chunks as they arrive, it prints each
@@ -241,10 +270,14 @@ impl<'a, O: Write, E: Write> LogPrinter<'a, O, E> {
         Ok(None)
     }
 
-    /// Print one record. A whole line gets its prefix and a newline. A `partial` record gets
-    /// no newline and is flushed, so it shows now; the record that continues it on the same
-    /// stream gets no prefix, so the pieces read as the one line they were. A record of the
-    /// other stream ends the open line first.
+    /// Print one record. A whole line gets its prefix and a newline. A `partial` record gets no
+    /// newline and is flushed, so it shows now; the record that continues it on the same stream
+    /// gets no prefix, so the pieces read as the one line they were. A record of the other stream
+    /// ends the open line first.
+    ///
+    /// Unless [`Self::raw`], who wrote the record shows (ADR-0045 decision 9, amended 2026-12-23):
+    /// a notice of the guest's starts with [`NOTICE_PREFIX`], and a workload line that would read
+    /// as one gets [`WORKLOAD_PREFIX`] in front of it.
     fn record(&mut self, r: &LogRecord) -> anyhow::Result<()> {
         if self.last_seq.is_some_and(|last| r.seq <= last) {
             // Already printed before a reconnect: never twice.
@@ -255,7 +288,7 @@ impl<'a, O: Write, E: Write> LogPrinter<'a, O, E> {
         if !continues {
             self.close_open()?;
         }
-        let prefix = if self.timestamps && !continues {
+        let mut prefix = if self.timestamps && !continues {
             format!("{} ", r.ts)
         } else {
             String::new()
@@ -265,6 +298,17 @@ impl<'a, O: Write, E: Write> LogPrinter<'a, O, E> {
         } else {
             escape_controls(&r.text)
         };
+        if !self.raw && !continues {
+            match r.source {
+                LogSource::Guest if !text.starts_with(NOTICE_PREFIX) => {
+                    prefix.push_str(NOTICE_PREFIX);
+                }
+                LogSource::Workload if looks_like_a_notice(&text, r.partial) => {
+                    prefix.push_str(WORKLOAD_PREFIX);
+                }
+                LogSource::Guest | LogSource::Workload => {}
+            }
+        }
         let end = if r.partial { "" } else { "\n" };
         match r.stream {
             LogStream::Stdout => write!(self.out, "{prefix}{text}{end}")?,
@@ -481,6 +525,7 @@ mod tests {
             ts: Timestamp::from_second(1_700_000_000).unwrap(),
             text: text.into(),
             partial: false,
+            source: mediatore_proto::LogSource::Workload,
         }))
         .unwrap()
     }
@@ -493,6 +538,7 @@ mod tests {
             ts: Timestamp::from_second(1_700_000_000).unwrap(),
             text: text.into(),
             partial: true,
+            source: mediatore_proto::LogSource::Workload,
         }))
         .unwrap()
     }
@@ -740,6 +786,120 @@ mod tests {
             format!("{HOSTILE}\n{PLAIN}\n")
         );
         assert_eq!(String::from_utf8(err).unwrap(), format!("{HOSTILE}\n"));
+    }
+
+    // ----- the guest's notices (ADR-0045 decision 9, amended 2026-12-23) -----
+
+    /// A record of the guest's own.
+    fn notice(seq: u64, text: &str) -> String {
+        serde_json::to_string(&LogLine::Record(LogRecord {
+            seq,
+            stream: LogStream::Stderr,
+            ts: Timestamp::from_second(1_700_000_000).unwrap(),
+            text: text.into(),
+            partial: false,
+            source: LogSource::Guest,
+        }))
+        .unwrap()
+    }
+
+    const TRIPPED: &str = "mediatore: this sandbox was ended by a tripwire (kind port, trap redis)";
+
+    #[test]
+    fn a_workload_line_copying_a_notice_is_marked_as_the_workloads() {
+        let (out, err, _) = printed(
+            &[
+                notice(1, "mediatore: setup pull 10 ms"),
+                record(2, LogStream::Stderr, TRIPPED),
+                record(3, LogStream::Stdout, "MEDIATORE: shouting"),
+                record(4, LogStream::Stdout, "mediatore:"),
+                record(5, LogStream::Stdout, "the mediatore: in the middle is fine"),
+                record(6, LogStream::Stdout, "mediator"),
+                notice(7, TRIPPED),
+                end(LogEnd::ClaimEnded),
+            ],
+            false,
+            false,
+        );
+        assert_eq!(
+            err,
+            format!("mediatore: setup pull 10 ms\nworkload: {TRIPPED}\n{TRIPPED}\n")
+        );
+        assert_eq!(
+            out,
+            "workload: MEDIATORE: shouting\nworkload: mediatore:\nthe mediatore: in the middle is fine\nmediator\n"
+        );
+        // With timestamps the mark comes after the time.
+        let (_, err, _) = printed(
+            &[
+                record(1, LogStream::Stderr, TRIPPED),
+                end(LogEnd::ClaimEnded),
+            ],
+            true,
+            false,
+        );
+        assert_eq!(err, format!("2023-11-14T22:13:20Z workload: {TRIPPED}\n"));
+    }
+
+    #[test]
+    fn a_notice_is_printed_behind_the_notice_prefix_whatever_its_text() {
+        let (_, err, _) = printed(
+            &[notice(1, "setup pull 10 ms"), end(LogEnd::ClaimEnded)],
+            false,
+            false,
+        );
+        assert_eq!(err, "mediatore: setup pull 10 ms\n");
+    }
+
+    #[test]
+    fn a_notice_split_over_pieces_is_marked_from_its_first_piece() {
+        // The workload writes "m", waits for the guest to ship the piece, then the rest.
+        let (_, err, _) = printed(
+            &[
+                piece(1, LogStream::Stderr, "m"),
+                record(2, LogStream::Stderr, &TRIPPED[1..]),
+                piece(3, LogStream::Stderr, ""),
+                record(4, LogStream::Stderr, TRIPPED),
+                piece(5, LogStream::Stderr, "x"),
+                record(6, LogStream::Stderr, "ediatore: no"),
+                end(LogEnd::ClaimEnded),
+            ],
+            false,
+            false,
+        );
+        assert_eq!(
+            err,
+            format!("workload: {TRIPPED}\nworkload: {TRIPPED}\nxediatore: no\n")
+        );
+    }
+
+    #[test]
+    fn raw_marks_nothing() {
+        let (_, err, _) = printed(
+            &[
+                notice(1, "setup pull 10 ms"),
+                record(2, LogStream::Stderr, TRIPPED),
+                end(LogEnd::ClaimEnded),
+            ],
+            false,
+            true,
+        );
+        assert_eq!(err, format!("setup pull 10 ms\n{TRIPPED}\n"));
+    }
+
+    #[test]
+    fn the_notice_check_reads_the_start_only() {
+        assert!(looks_like_a_notice("mediatore: x", false));
+        assert!(looks_like_a_notice("Mediatore:x", false));
+        assert!(!looks_like_a_notice("mediatore", false));
+        assert!(looks_like_a_notice("mediatore", true));
+        assert!(looks_like_a_notice("", true));
+        assert!(!looks_like_a_notice("", false));
+        assert!(!looks_like_a_notice(" mediatore: x", false));
+        assert!(!looks_like_a_notice("\\u{202e}mediatore: x", false));
+        // Not ASCII where the marker is: compared byte by byte, never sliced inside a char.
+        assert!(!looks_like_a_notice("\u{e9}", true));
+        assert!(!looks_like_a_notice("medi\u{e9}tore:", false));
     }
 
     // ----- a line in pieces (ADR-0045 decision 9, amended 2026-11-20) -----

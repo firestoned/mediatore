@@ -5253,6 +5253,7 @@ mod tests {
             ts: Timestamp::from_second(1_700_000_000 + i64::try_from(seq).unwrap()).unwrap(),
             text: text.into(),
             partial: false,
+            source: mediatore_proto::LogSource::Workload,
         }
     }
 

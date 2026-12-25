@@ -27,8 +27,8 @@ The user routes are also described as an OpenAPI document, generated from the co
 | `GET /healthz` | liveness |
 | `GET /.well-known/jwks.json` | the STS's public keys, when the STS backend is configured |
 | `POST /v1/claims` | request a sandbox (below) |
-| `GET /v1/claims/{name}` | the sandbox's status, mirrored from its `AgentSandbox`; only its subject may read it, in a namespace the caller's groups admit (`?namespace=`: a namespace they do not admit answers `404`, the same as no such sandbox) |
-| `DELETE /v1/claims/{name}` | delete the `AgentSandbox` (`?namespace=` as for `GET`); the reconciler's finalizer does the rest |
+| `GET /v1/claims/{name}` | the sandbox's status, mirrored from its `AgentSandbox`; only its subject may read it, in a namespace the caller's groups admit (`?namespace=`: a namespace they do not admit answers `404`, the status of no such sandbox; another subject's sandbox in an admitted namespace answers `403`, told apart on purpose: the broker's names are random and the subject check is the control) |
+| `DELETE /v1/claims/{name}` | delete the `AgentSandbox` (`?namespace=`, `404` and `403` as for `GET`); the reconciler's finalizer does the rest |
 | `GET /v1/claims/{name}/logs` | the workload's output, for a sandbox created with `workload.logs: true` (more details [here](../adr/0045-a-sandbox-workloads-output-streamed-to-its-owner.md)): NDJSON, a header, the records and gaps in sequence (a record marked `partial` is a piece of a line that continues in the next record of its stream), an end line; a follower is sent a batch when it is stored, and reads at least every two seconds; `?follow=`, `?since=`, `?tail=`, `?namespace=` as for `GET`; the same subject and namespace checks; `501` unless the broker's `logs.enabled` |
 
 **Sandbox API** (`sandbox_router`)

@@ -135,12 +135,13 @@ store's Secrets and nothing else.
 | a sandbox namespace | the `AgentSandbox` and its record | the ClusterRole's verbs on `agentsandboxes` |
 
 The broker reads no Secret elsewhere, but for the audience credentials a team grants it by
-name (`deploy/audience-credentials`). With `store.namespace` unset the store stays in the
-home namespace, as before ADR-0096: the overlay then adds
-`deploy/components/store-in-home`, which keeps the two Roles there, and the broker warns at
-start, naming the configuration keys of the Secrets it mounts there. The next release
-requires `store.namespace` and refuses that shape; moving is in
-[the deploying guide](deploying.md#moving-the-store-to-its-own-namespace). A
+name (`deploy/audience-credentials`). Since v0.6.4 `store.namespace` is required outside
+`dev_mode` (whose store is in memory): a config without it refuses the start. On v0.6.0 to
+v0.6.3 an unset key kept the store in the home namespace, as before ADR-0096, with
+`deploy/components/store-in-home` keeping the two Roles there and a warning at start naming
+the configuration keys of the Secrets mounted there; an install in that shape moves on the
+release it runs, before taking v0.6.4
+([the deploying guide](deploying.md#moving-the-store-to-its-own-namespace)). A
 `store.namespace` that is a sandbox namespace, one the configuration names for another
 purpose, a platform namespace or `default` refuses the start. The broker's home namespace
 is the client's default, the ServiceAccount's in a pod, so nothing names it in the

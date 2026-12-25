@@ -879,9 +879,9 @@ fn repeat_weakened(weakened: Vec<config::Weakening>) {
 type StoreAndIndex = (Arc<dyn ClaimStore>, Option<Arc<NodeIndex>>);
 
 /// The claim store: the Kubernetes API with a cluster client (ADR-0034: the `AgentSandbox`
-/// the record, wherever the sandbox lives; the Secrets, `SandboxNode` and `PolicyFloor` in
-/// the broker's own namespace); in memory under `dev_mode`, where there is no cluster and
-/// nothing survives a restart.
+/// the record, wherever the sandbox lives; the Secrets, `SandboxNode`, `PolicyFloor` and
+/// `SubjectBlock` in `store.namespace`, ADR-0096); in memory under `dev_mode`, where there is
+/// no cluster and nothing survives a restart.
 ///
 /// With a cluster, also the node index the store finds a node's sandboxes through (ADR-0100
 /// decision 1), for the caller to run beside the listeners.
@@ -893,12 +893,16 @@ fn store(
     if let Some(client) = client {
         let home = client.default_namespace().to_owned();
         let index = Arc::new(NodeIndex::new());
-        let mut store = KubeStore::new(client.clone()).with_node_index(index.clone());
         // `store.namespace` (ADR-0096): the store's objects in a namespace of their own, so
         // the Secret grant that follows them covers none of the keys mounted at home.
-        if let Some(namespace) = &cfg.store.namespace {
-            store = store.in_namespace(namespace.clone());
-        }
+        // `Config::parse` refuses a config without it outside `dev_mode`; never the home by
+        // default.
+        let namespace = cfg.store.namespace.clone().ok_or_else(|| {
+            anyhow::anyhow!("store.namespace is required with a cluster client (ADR-0096)")
+        })?;
+        let mut store = KubeStore::new(client.clone())
+            .with_node_index(index.clone())
+            .in_namespace(namespace);
         // A workload's stored output is sealed per batch with the same sealer as the sessions
         // (ADR-0052); without one the store refuses to keep any.
         if let Some(sealer) = sealer {
@@ -1685,28 +1689,28 @@ mod tests {
         ));
     }
 
-    /// ADR-0099 decision 4: the responder's cuts, each its own subcommand, in the broker's
+    /// ADR-0099 decision 4: the responder's cuts, each its own subcommand, in the store's
     /// namespace unless told otherwise.
     #[test]
     fn the_revoke_cuts_are_subcommands() {
         assert!(matches!(
             parse(&["mediatore", "revoke", "claim", "sandboxes/sandbox-3f9a1c2e"]),
-            Ok(Cmd::Revoke(revoke::RevokeArgs { cmd: Some(revoke::RevokeCmd::Claim { ref target }), .. }))
+            Ok(Cmd::Revoke(revoke::RevokeArgs { cmd: revoke::RevokeCmd::Claim { ref target }, .. }))
                 if target == "sandboxes/sandbox-3f9a1c2e"
         ));
         assert!(matches!(
             parse(&["mediatore", "revoke", "subject", "https://dex.example.com", "octocat", "--for", "3d"]),
-            Ok(Cmd::Revoke(revoke::RevokeArgs { cmd: Some(revoke::RevokeCmd::Subject { duration, .. }), .. }))
+            Ok(Cmd::Revoke(revoke::RevokeArgs { cmd: revoke::RevokeCmd::Subject { duration, .. }, .. }))
                 if duration == jiff::SignedDuration::from_hours(72)
         ));
         assert!(matches!(
             parse(&["mediatore", "revoke", "blocks", "--namespace", "broker"]),
-            Ok(Cmd::Revoke(revoke::RevokeArgs { cmd: Some(revoke::RevokeCmd::Blocks), ref namespace, .. }))
+            Ok(Cmd::Revoke(revoke::RevokeArgs { cmd: revoke::RevokeCmd::Blocks, ref namespace, .. }))
                 if namespace == "broker"
         ));
         assert!(matches!(
             parse(&["mediatore", "revoke", "lift", "https://dex.example.com", "octocat"]),
-            Ok(Cmd::Revoke(revoke::RevokeArgs { cmd: Some(revoke::RevokeCmd::Lift { .. }), ref namespace, .. }))
+            Ok(Cmd::Revoke(revoke::RevokeArgs { cmd: revoke::RevokeCmd::Lift { .. }, ref namespace, .. }))
                 if namespace == "mediatore-store"
         ));
         assert!(
@@ -1725,56 +1729,23 @@ mod tests {
     }
 
     /// ADR-0099 decision 4: the flag form of the stub (`--claim <name>`, `--ban-node`) and
-    /// `--subject <id>` parse for one more release as hidden aliases of the subcommands;
-    /// `revoke` alone prints the help, which shows none of the old flags (an old flag beside a
-    /// subcommand, or `--namespace` with no cut, is refused by `RevokeArgs::cut`, since
-    /// `--namespace` must still go before a subcommand).
+    /// `--subject <id>` were hidden aliases for v0.6.0 only and are gone: the parser refuses
+    /// each of them, alone or beside a subcommand, and the help names none of them. `revoke`
+    /// alone, or `--namespace` with no cut, is refused too.
     #[test]
-    fn the_old_revoke_flags_are_hidden_aliases() {
-        assert!(matches!(
-            parse(&["mediatore", "revoke", "--claim", "sandbox-3f9a1c2e"]),
-            Ok(Cmd::Revoke(revoke::RevokeArgs { cmd: None, old: revoke::OldForm { ref claim, ban_node: false, .. }, .. }))
-                if claim.as_deref() == Some("sandbox-3f9a1c2e")
-        ));
-        assert!(matches!(
-            parse(&[
-                "mediatore",
-                "revoke",
-                "--claim",
-                "sandboxes/sandbox-3f9a1c2e",
-                "--ban-node"
-            ]),
-            Ok(Cmd::Revoke(revoke::RevokeArgs {
-                cmd: None,
-                old: revoke::OldForm { ban_node: true, .. },
-                ..
-            }))
-        ));
-        assert!(matches!(
-            parse(&[
-                "mediatore", "revoke", "--subject", "octocat", "--issuer", "https://dex.example.com",
-                "--for", "3d", "--reason", "ticket 1234", "--namespace", "broker"
-            ]),
-            Ok(Cmd::Revoke(revoke::RevokeArgs { cmd: None, ref namespace, old: revoke::OldForm { ref subject, old_duration: Some(d), .. } }))
-                if subject.as_deref() == Some("octocat")
-                    && d == jiff::SignedDuration::from_hours(72)
-                    && namespace == "broker"
-        ));
+    fn the_old_revoke_flags_are_refused() {
         for bad in [
             &["mediatore", "revoke"][..],
-            &["mediatore", "revoke", "--ban-node"],
-            &["mediatore", "revoke", "--subject", "octocat"],
-            &["mediatore", "revoke", "--issuer", "https://dex.example.com"],
+            &["mediatore", "revoke", "--namespace", "broker"],
+            &["mediatore", "revoke", "--claim", "sandbox-3f9a1c2e"],
             &[
                 "mediatore",
                 "revoke",
                 "--claim",
-                "a/b",
-                "--subject",
-                "octocat",
-                "--issuer",
-                "https://dex.example.com",
+                "sandboxes/sandbox-3f9a1c2e",
+                "--ban-node",
             ],
+            &["mediatore", "revoke", "--ban-node"],
             &[
                 "mediatore",
                 "revoke",
@@ -1783,25 +1754,30 @@ mod tests {
                 "--issuer",
                 "https://dex.example.com",
                 "--for",
-                "91d",
+                "3d",
+                "--reason",
+                "ticket 1234",
             ],
+            &["mediatore", "revoke", "--issuer", "https://dex.example.com"],
+            &["mediatore", "revoke", "--claim", "a/b", "claim", "a/b"],
+            &["mediatore", "revoke", "claim", "a/b", "--claim", "a/b"],
+            &["mediatore", "revoke", "--subject", "octocat", "blocks"],
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
+        // `--namespace` still goes before the subcommand.
         assert!(matches!(
             parse(&["mediatore", "revoke", "--namespace", "broker", "blocks"]),
-            Ok(Cmd::Revoke(revoke::RevokeArgs {
-                cmd: Some(revoke::RevokeCmd::Blocks),
-                ..
-            }))
+            Ok(Cmd::Revoke(revoke::RevokeArgs { cmd: revoke::RevokeCmd::Blocks, ref namespace }))
+                if namespace == "broker"
         ));
         let help = Cli::command()
             .find_subcommand_mut("revoke")
             .expect("revoke")
             .render_long_help()
             .to_string();
-        for hidden in ["--claim", "--ban-node", "--subject", "--issuer"] {
-            assert!(!help.contains(hidden), "{hidden} is hidden: {help}");
+        for gone in ["--claim", "--ban-node", "--subject", "--issuer"] {
+            assert!(!help.contains(gone), "{gone} is gone: {help}");
         }
     }
 

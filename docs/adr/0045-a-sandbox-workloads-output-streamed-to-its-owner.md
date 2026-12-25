@@ -3,7 +3,7 @@
 
 # ADR-0045: A sandbox workload's output, redacted in the VM and streamed to its owner
 
-**Status:** Accepted and implemented 2026-11-17, released in v0.4.0; decision 6's storage is amended by [ADR-0052](0052-a-sandbox-workloads-stored-output-sealed-per-batch-with-the-transit-key.md) (Accepted 2026-11-19: the segments are sealed per batch with the transit key) and so is R-39's reasoning; the rest stands (proposed the same day; amended at implementation: the capture is a per-sandbox opt-in, `workload.logs`, beside the broker's `logs.enabled`, and decisions 2, 9, 11 and 12 say what was built where it differs from the proposal; amended 2026-11-20 at decisions 1, 2, 3, 4, 6, 8 and 9 so that output reaches its owner as it is written: a leading-edge batcher, a record for a line that has not ended, a follower woken by the ingest; amended 2026-12-04 at decision 9: a broker that shuts down ends every follow stream at once with its end line, `client`; amended 2026-12-11 at decision 4: a bound on every claim's output together, `logs.max_total_bytes`) · **Date:** 2026-11-17
+**Status:** Accepted and implemented 2026-11-17, released in v0.4.0; decision 6's storage is amended by [ADR-0052](0052-a-sandbox-workloads-stored-output-sealed-per-batch-with-the-transit-key.md) (Accepted 2026-11-19: the segments are sealed per batch with the transit key) and so is R-39's reasoning; the rest stands (proposed the same day; amended at implementation: the capture is a per-sandbox opt-in, `workload.logs`, beside the broker's `logs.enabled`, and decisions 2, 9, 11 and 12 say what was built where it differs from the proposal; amended 2026-11-20 at decisions 1, 2, 3, 4, 6, 8 and 9 so that output reaches its owner as it is written: a leading-edge batcher, a record for a line that has not ended, a follower woken by the ingest; amended 2026-12-04 at decision 9: a broker that shuts down ends every follow stream at once with its end line, `client`; amended 2026-12-11 at decision 4: a bound on every claim's output together, `logs.max_total_bytes`; amended 2026-12-23 at decision 9: a record says whether the guest or the workload wrote it, `source`, and the CLI escapes the format characters that reorder or hide text) · **Date:** 2026-11-17
 
 Roadmap 06 (the guest) and roadmap 08 (the `AgentSandbox` CRD). Adds routes to both APIs
 beside `POST /v1/me/exit` ([ADR-0033](0033-a-one-shot-workload-the-restart-policy-and-the-claim-released-when-it-is-done.md))
@@ -351,6 +351,28 @@ leaves the VM.
    so an older CLI reads the line as it always did. The broker then gives what is still open
    five seconds and exits (`DRAIN_TIMEOUT`, `crates/mediatore/src/main.rs`); the base
    Deployment's `terminationGracePeriodSeconds` is 15.*
+   *Amended 2026-12-23: the guest writes lines of its own on the claim's stream (the image
+   pull's attempts, [where the setup time went](0094-the-guest-says-where-a-claims-setup-time-went-on-the-claims-output.md),
+   the line naming the tripwire that ended the run), and they carried nothing a workload's
+   line could not: a workload could print `mediatore: this sandbox was ended by a tripwire`
+   itself. `LogRecord` gains `source: LogSource` (`workload` or `guest`, `LogSource` in
+   `crates/mediatore-proto`), set by the guest outside the jail, `workload` and absent from
+   the wire for the workload's output; a record stored before this amendment reads as the
+   workload's, and an older reader ignores the field. The guest marks its own lines
+   (`GuestLines::say`, `Capture::notice`, `crates/mediatore-guest/src/logs.rs`); the broker
+   stores and serves the field unchanged, so the stored bytes stay what the guest sent. The
+   CLI prints a guest record behind `mediatore: ` (added when its text does not start so),
+   and puts `workload: `, the prefix the guest's console copy already uses, in front of a
+   workload line that starts with `mediatore:` in any ASCII case, or of a `partial` first
+   piece short enough to become one, so a line cannot pass for the guest's by its text or by
+   being shipped a byte at a time. `--raw` prints the stored text alone and marks nothing. A
+   guest older than this amendment sends no field, so its own lines show behind `workload: `
+   until the guest image is rolled. Both escaping passes (the guest's and the CLI's) share
+   one predicate, `mediatore_proto::output::is_escaped`: every control but the tab, the line
+   and paragraph separators (U+2028, U+2029), and the format characters (`Cf`) but the
+   zero-width joiner and non-joiner, so a bidirectional override, isolate or mark, a
+   zero-width space or a tag character is written out as `\u{...}` and cannot reorder or
+   hide what is shown.*
    - **Node API (node SVID, `crates/mediatore-proto`, `crates/mediatore-api`):**
      `POST /v1/me/logs` with `LogBatch { records: Vec<LogRecord>, dropped_stdout: u64,
      dropped_stderr: u64 }` and `LogRecord { seq: u64, stream: LogStream (stdout|stderr),

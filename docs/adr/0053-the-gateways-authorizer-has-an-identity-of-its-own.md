@@ -237,6 +237,13 @@ Constraints that shape the decision:
    *Optional keys are written in the template as `@NAME:-default@`, which `image/gateway/render`
    fills with the default when the env files do not carry the key.*
 
+   *Amended 2026-12-23: since an optional key falls back to its default, a misspelt one would
+   too, without a word. `image/gateway/render` therefore refuses an env file holding a key
+   that `image/gateway/env.keys` does not list (every template placeholder and the
+   authorizer's environment), naming the key; a key an earlier release read is listed as
+   retired, reported and skipped. `image/gateway/render-test.sh` keeps the list equal to what
+   the gateway reads.*
+
    *Amended 2026-11-26 (open question 7, built): the loopback exception is no longer in the
    default table. `image/gateway/env.example` sets
    `AUTHORIZER_ENDPOINT=pipe: { path: /run/mediatore-gateway/check/check.sock }` and

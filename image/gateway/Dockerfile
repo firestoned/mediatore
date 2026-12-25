@@ -116,7 +116,7 @@ RUN chmod 0755 /usr/bin/mediatore /usr/bin/envoy /usr/bin/spire-agent /usr/lib/s
     && echo "${TPM_PLUGIN_AGENT_SHA}  /usr/lib/spire/tpm_attestor_agent" | sha256sum -c - \
     && /usr/bin/envoy --version | grep -q "1.40.2"
 
-COPY image/gateway/render image/gateway/authorizer-start image/gateway/ephemeral-persistent /usr/libexec/mediatore-gateway/
+COPY image/gateway/render image/gateway/env.keys image/gateway/authorizer-start image/gateway/ephemeral-persistent /usr/libexec/mediatore-gateway/
 COPY image/gateway/envoy/gateway.yaml.in image/gateway/envoy/relay.yaml.in image/gateway/envoy/inject.yaml.in /usr/share/mediatore-gateway/envoy/
 COPY image/gateway/nftables.conf.in image/gateway/network.in image/gateway/authorizer.in image/gateway/env.example image/gateway/env.inject.example image/gateway/vm.env.example /usr/share/mediatore-gateway/
 COPY image/gateway/systemd/spire-agent.service \

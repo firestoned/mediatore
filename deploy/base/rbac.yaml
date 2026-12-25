@@ -45,8 +45,9 @@
 #   store.namespace points the broker at.
 # Both are bound to the ServiceAccount in mediatore-system. The broker holds
 # nothing scoped to banlieue's namespace. An install that keeps the store in the
-# home namespace (store.namespace unset) adds deploy/components/store-in-home,
-# which puts these two Roles back there until it moves.
+# home namespace (store.namespace unset, refused since v0.6.4) adds
+# deploy/components/store-in-home, which puts these two Roles back there until it
+# moves, on the release it runs before v0.6.4.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:

@@ -14,6 +14,7 @@ on:
       - main
     paths:
       - 'docs/architecture/**'
+      - 'tools/calm/**'
       - 'Makefile'
       - '.github/workflows/calm.yaml'
   push:
@@ -21,6 +22,7 @@ on:
       - main
     paths:
       - 'docs/architecture/**'
+      - 'tools/calm/**'
       - 'Makefile'
       - '.github/workflows/calm.yaml'
   workflow_call:
@@ -48,10 +50,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # An exact Node.js (tools/calm/.node-version) and no package cache: the CLI and its graph
+      # come from tools/calm/package-lock.json through npm ci (make calm-install).
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "20"
+          node-version-file: tools/calm/.node-version
+          package-manager-cache: false
 
       - name: Validate architecture against the meta-schema
         run: make calm-validate
