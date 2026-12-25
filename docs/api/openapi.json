@@ -1412,7 +1412,7 @@
     },
     "/v1/claims/{name}": {
       "delete": {
-        "description": "Deletes the `AgentSandbox`; its finalizer retracts the registration entry, revokes the record and releases the claim.",
+        "description": "Deletes the `AgentSandbox`; its finalizer retracts the registration entry, revokes the record and releases the claim. The same namespace and subject checks as reading it: `404` for a namespace the caller's groups do not admit, `403` for another subject's sandbox.",
         "operationId": "delete_claim",
         "parameters": [
           {
@@ -1456,7 +1456,7 @@
                 }
               }
             },
-            "description": "The sandbox belongs to another subject."
+            "description": "A sandbox of that name exists in the namespace and belongs to another subject (`forbidden`, detail `claim belongs to another subject`). Told apart from `404` on purpose: the names the broker gives are random and the subject check is the control, so a caller learns that the name exists and nothing about the sandbox."
           },
           "404": {
             "content": {
@@ -1466,7 +1466,7 @@
                 }
               }
             },
-            "description": "No such sandbox, or a namespace the caller's groups do not admit."
+            "description": "No sandbox of that name in the namespace, a name that is not an RFC 1123 label, or a namespace the caller's groups do not admit (`not_found`). The last two are answered before anything is read, with the detail `no such sandbox`; a name missing from an admitted namespace has another detail (`no sandbox named <name>`; under `dev_mode`, the store's error)."
           },
           "501": {
             "content": {
@@ -1490,7 +1490,7 @@
         ]
       },
       "get": {
-        "description": "Only the sandbox's subject may read it, in a namespace their groups admit; a namespace they do not admit answers `404`, the same as no such sandbox.",
+        "description": "Only the sandbox's subject may read it, in a namespace their groups admit. A namespace they do not admit answers `404`, the status of no such sandbox; another subject's sandbox in an admitted namespace answers `403`.",
         "operationId": "get_claim",
         "parameters": [
           {
@@ -1541,7 +1541,7 @@
                 }
               }
             },
-            "description": "The sandbox belongs to another subject."
+            "description": "A sandbox of that name exists in the namespace and belongs to another subject (`forbidden`, detail `claim belongs to another subject`). Told apart from `404` on purpose: the names the broker gives are random and the subject check is the control, so a caller learns that the name exists and nothing about the sandbox."
           },
           "404": {
             "content": {
@@ -1551,7 +1551,7 @@
                 }
               }
             },
-            "description": "No such sandbox, or a namespace the caller's groups do not admit."
+            "description": "No sandbox of that name in the namespace, a name that is not an RFC 1123 label, or a namespace the caller's groups do not admit (`not_found`). The last two are answered before anything is read, with the detail `no such sandbox`; a name missing from an admitted namespace has another detail (`no sandbox named <name>`; under `dev_mode`, the store's error)."
           },
           "503": {
             "content": {
@@ -1577,7 +1577,7 @@
     },
     "/v1/claims/{name}/logs": {
       "get": {
-        "description": "The sandbox's redacted output as NDJSON, for a sandbox created with `workload.logs: true`: a header line, each record or gap on its own line, and a last line `{\"end\": true, \"reason\": ...}`. With `follow` the stream stays open and a batch is sent when it is stored, until the claim ends, its record is swept or the reader goes. Without it the stored output is sent and the stream ends. Only the sandbox's subject reads it, and the broker's `logs.enabled` must be on.",
+        "description": "The sandbox's redacted output as NDJSON, for a sandbox created with `workload.logs: true`: a header line, each record or gap on its own line, and a last line `{\"end\": true, \"reason\": ...}`. With `follow` the stream stays open and a batch is sent when it is stored, until the claim ends, its record is swept or the reader goes. Without it the stored output is sent and the stream ends. Only the sandbox's subject reads it, with the same namespace and subject checks as reading its status, and the broker's `logs.enabled` must be on (checked first: `501` before the token is read).",
         "operationId": "read_logs",
         "parameters": [
           {
@@ -1658,7 +1658,7 @@
                 }
               }
             },
-            "description": "The sandbox belongs to another subject."
+            "description": "A sandbox of that name exists in the namespace and belongs to another subject (`forbidden`, detail `claim belongs to another subject`). Told apart from `404` on purpose: the names the broker gives are random and the subject check is the control, so a caller learns that the name exists and nothing about the sandbox."
           },
           "404": {
             "content": {
@@ -1668,7 +1668,7 @@
                 }
               }
             },
-            "description": "No such sandbox, or a namespace the caller's groups do not admit."
+            "description": "No sandbox of that name in the namespace, a name that is not an RFC 1123 label, or a namespace the caller's groups do not admit (`not_found`). The last two are answered before anything is read, with the detail `no such sandbox`; a name missing from an admitted namespace has another detail (`no sandbox named <name>`; under `dev_mode`, the store's error)."
           },
           "429": {
             "content": {
