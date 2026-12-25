@@ -271,7 +271,7 @@ jobs:
           targets: x86_64-unknown-linux-musl
 
       - name: Install musl tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+        run: make ci-apt-install APT_PACKAGES=musl-tools
 
       # Never on release: a release compiles cold from Cargo.lock, from no cache another ref
       # wrote (make release-cache-check).
