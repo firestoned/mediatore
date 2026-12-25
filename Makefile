@@ -4,11 +4,11 @@
 # All CI logic lives here (rules/github-workflows.md): workflows install tools
 # and call these targets, and every target runs identically locally.
 
-.PHONY: all help fmt fmt-check lint test deny audit openapi adr-numbers adr-numbers-test risk-ids attest-verify-check pqc-check pqc-check-test spire-pq-check spire-pq-check-test release-cache-check release-cache-check-test base-pin-check base-pin-check-test release-tag-test version-line-check version-line-check-test release-on-main release-on-main-test automerge-owner-check automerge-owner-check-test set-version-from-tag release-assets-from-tag static-base-verify image-scan jail-live-test workflow-checks check ci-preempt sbom dist dist-e2e dist-chmod image base-image guest-image guest-image-check crds e2e live-admission-test release-assets release-assets-test dist-darwin set-version set-version-test \
+.PHONY: all help fmt fmt-check lint test deny audit openapi adr-numbers adr-numbers-test risk-ids attest-verify-check pqc-check pqc-check-test spire-pq-check spire-pq-check-test release-cache-check release-cache-check-test base-pin-check base-pin-check-test release-tag-test version-line-check version-line-check-test release-on-main release-on-main-test automerge-owner-check automerge-owner-check-test tool-pin-check tool-pin-check-test set-version-from-tag release-assets-from-tag static-base-verify image-scan jail-live-test workflow-checks check ci-preempt sbom dist dist-e2e dist-chmod image base-image guest-image guest-image-check crds e2e live-admission-test release-assets release-assets-test dist-darwin set-version set-version-test \
         kind-install kind-create kind-delete kind-down kind-spire kind-deploy kind-up \
         kind-images kind-dex kind-openbao kind-broker kind-banlieue-crds kind-e2e-entries kind-e2e-mtls kind-e2e-watcher kind-e2e-sandbox \
         kind-e2e-dex kind-e2e kind-e2e-ci kind-e2e-logs \
-        kind-spire-render kind-vtpm kind-e2e-tpm kind-e2e-x509pop kind-rehearse-migration calm-validate calm-diagrams docs docs-serve docs-clean clean manifests dist-tpm-plugin
+        kind-spire-render kind-vtpm kind-e2e-tpm kind-e2e-x509pop kind-rehearse-migration calm-install calm-validate calm-diagrams docs docs-serve docs-clean clean manifests dist-tpm-plugin
 
 # VERSION is substituted into the text of the set-version and release-assets recipes, so it
 # may hold only digits, letters, '.' and '-'. Checked here on its unexpanded text, before any
@@ -91,8 +91,16 @@ NOTAIO_MANIFEST_SHA256 := cc2add389b2fee13bbd1eb58ebf742a4404dc33dd48b1d3e214692
 # built with its own lockfile, in the job that uploads the release binary.
 CARGO_CYCLONEDX_VERSION ?= 0.5.9
 
+# cargo-audit, what `make audit` installs when the host has none: an exact version with its own
+# lockfile, the one CI's security-scan composite is given (cargo-audit-version in build.yaml).
+CARGO_AUDIT_VERSION ?= 0.22.0
+
 # CALM (FINOS Common Architecture Language Model) configuration
-CALM_CLI_VERSION  ?= 1.37.0
+# The CLI and its whole npm graph are pinned by tools/calm/package-lock.json (exact versions and
+# integrity hashes) and installed with npm ci, never resolved at run time by npx. Bump it with
+# `npm install --package-lock-only --ignore-scripts --save-exact @finos/calm-cli@<version>` in tools/calm.
+CALM_TOOLS         := tools/calm
+CALM               := $(CALM_TOOLS)/node_modules/.bin/calm
 CALM_ARCH          := docs/architecture/calm/architecture.json
 CALM_TEMPLATES     := docs/architecture/calm/templates/mermaid
 CALM_DIAGRAMS_OUT  := docs/architecture/diagrams
@@ -126,7 +134,7 @@ deny: ## License / advisory / source checks
 	cargo deny check
 
 audit: ## cargo-audit advisory scan (CI uses the security-scan composite action)
-	@command -v cargo-audit >/dev/null 2>&1 || cargo install cargo-audit --locked
+	@command -v cargo-audit >/dev/null 2>&1 || cargo install cargo-audit --locked --version $(CARGO_AUDIT_VERSION)
 	cargo audit
 
 openapi: ## Regenerate docs/api/openapi.json from the code (the test fails when the file is stale)
@@ -163,7 +171,7 @@ spire-pq-check: ## Refuse drift in SPIRE's require_pq_kem between deploy/spire-p
 spire-pq-check-test: ## Prove spire-pq-check passes the tree and refuses a source set to false, unset, set twice or missing
 	./scripts/spire-pq-check-test.sh
 
-workflow-checks: release-cache-check release-cache-check-test base-pin-check base-pin-check-test release-tag-test version-line-check version-line-check-test release-on-main-test automerge-owner-check automerge-owner-check-test ## The supply-chain checks of the workflows and Dockerfiles, and their self-tests (seconds, no network)
+workflow-checks: release-cache-check release-cache-check-test base-pin-check base-pin-check-test release-tag-test version-line-check version-line-check-test release-on-main-test automerge-owner-check automerge-owner-check-test tool-pin-check tool-pin-check-test ## The supply-chain checks of the workflows and Dockerfiles, and their self-tests (seconds, no network)
 
 release-cache-check: ## Refuse a cache restored on the release path: no cargo cache, actions/cache or cache-from in a job that runs on release
 	python3 -I ./scripts/release-cache-check.py
@@ -185,6 +193,12 @@ release-on-main: ## Refuse a release whose commit is not on main (RELEASE_SHA fr
 
 release-on-main-test: ## Prove release-on-main passes a commit on main and refuses one off it, a tag off it, an unknown commit and a malformed RELEASE_SHA or MAIN_REF
 	./scripts/release-on-main-test.sh
+
+tool-pin-check: ## Refuse a tool installed at a version chosen when it runs, in the Makefile and the workflows (the forms: scripts/tool-pin-check.sh)
+	./scripts/tool-pin-check.sh
+
+tool-pin-check-test: ## Prove tool-pin-check passes the tree, refuses each floating install form and passes the pinned ones
+	./scripts/tool-pin-check-test.sh
 
 automerge-owner-check: ## Refuse a Dependabot auto-merge workflow that takes a held major's approval from anyone but the repository owner
 	./scripts/automerge-owner-check.sh
@@ -871,25 +885,32 @@ kind-e2e-logs: ## What a failing live suite needs: entries, policy, broker and c
 
 # ----- CALM (architecture-as-code, FINOS) --------------------------------------
 
-calm-validate: ## Validate the CALM architecture against the meta-schema
-	@command -v npx >/dev/null 2>&1 || { echo "Error: npx not found. Install Node.js"; exit 1; }
-	npx --yes @finos/calm-cli@$(CALM_CLI_VERSION) validate \
+# npm ci installs exactly the lockfile (it fails when package.json and the lockfile disagree),
+# checks every tarball against its integrity hash, and runs no install script. It writes
+# node_modules/.package-lock.json, so a lockfile change reinstalls.
+$(CALM_TOOLS)/node_modules/.package-lock.json: $(CALM_TOOLS)/package.json $(CALM_TOOLS)/package-lock.json
+	@command -v npm >/dev/null 2>&1 || { echo "Error: npm not found. Install Node.js"; exit 1; }
+	npm ci --prefix $(CALM_TOOLS) --ignore-scripts --no-audit --no-fund
+
+calm-install: $(CALM_TOOLS)/node_modules/.package-lock.json ## Install the CALM CLI from tools/calm/package-lock.json
+
+calm-validate: calm-install ## Validate the CALM architecture against the meta-schema
+	$(CALM) validate \
 	  -a $(CALM_ARCH) \
 	  -f pretty
-	npx --yes @finos/calm-cli@$(CALM_CLI_VERSION) validate \
+	$(CALM) validate \
 	  -a $(CALM_PKI) \
 	  -f pretty
 
-calm-diagrams: ## Render CALM Mermaid diagrams into $(CALM_DIAGRAMS_OUT)
-	@command -v npx >/dev/null 2>&1 || { echo "Error: npx not found. Install Node.js"; exit 1; }
+calm-diagrams: calm-install ## Render CALM Mermaid diagrams into $(CALM_DIAGRAMS_OUT)
 	@mkdir -p $(CALM_DIAGRAMS_OUT)
 	@# Remove only the files the CLI is about to (re)produce, never the whole dir.
 	@rm -f $(CALM_DIAGRAMS_OUT)/system.md $(CALM_DIAGRAMS_OUT)/flows.md $(CALM_DIAGRAMS_OUT)/pki.md $(CALM_DIAGRAMS_OUT)/*.hbs
-	npx --yes @finos/calm-cli@$(CALM_CLI_VERSION) template \
+	$(CALM) template \
 	  -a $(CALM_ARCH) \
 	  -d $(CALM_TEMPLATES) \
 	  -o $(CALM_DIAGRAMS_OUT)
-	npx --yes @finos/calm-cli@$(CALM_CLI_VERSION) template \
+	$(CALM) template \
 	  -a $(CALM_PKI) \
 	  -d $(CALM_PKI_TEMPLATES) \
 	  -o $(CALM_DIAGRAMS_OUT)

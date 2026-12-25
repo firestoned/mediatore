@@ -65,3 +65,14 @@ updates:
     groups:
       docker:
         patterns: ["*"]
+
+  # The CALM CLI's npm graph (tools/calm/package-lock.json, installed by make calm-install).
+  - package-ecosystem: "npm"
+    directory: "/tools/calm"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    groups:
+      calm:
+        patterns: ["*"]
