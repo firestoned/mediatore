@@ -32,8 +32,8 @@ check "the SPIRE agent in the rootfs" \
 check "the TPM attestor plugin at the path agent.conf names, with the checksum it pins" \
   "echo '$PLUGIN_SHA  /usr/lib/spire/tpm_attestor_agent' | sha256sum -c - >/dev/null"
 check "nftables, for the host table (ADR-0027 decision 5)" 'nft --version >/dev/null'
-check "the render script, the authorizer's start script and the six templates" \
-  'test -x /usr/libexec/mediatore-gateway/render && test -x /usr/libexec/mediatore-gateway/authorizer-start && for t in envoy/gateway.yaml.in envoy/relay.yaml.in envoy/inject.yaml.in nftables.conf.in network.in authorizer.in; do test -f /usr/share/mediatore-gateway/$t || exit 1; done'
+check "the render script with the keys it admits, the authorizer's start script and the six templates" \
+  'test -x /usr/libexec/mediatore-gateway/render && test -f /usr/libexec/mediatore-gateway/env.keys && test -x /usr/libexec/mediatore-gateway/authorizer-start && for t in envoy/gateway.yaml.in envoy/relay.yaml.in envoy/inject.yaml.in nftables.conf.in network.in authorizer.in; do test -f /usr/share/mediatore-gateway/$t || exit 1; done'
 check "the examples render every template, so the documented env is complete" \
   'cd /usr/share/mediatore-gateway && for t in envoy/gateway.yaml.in envoy/relay.yaml.in envoy/inject.yaml.in nftables.conf.in network.in authorizer.in; do /usr/libexec/mediatore-gateway/render $t - env.example vm.env.example >/dev/null || exit 1; done'
 check "the rendered data plane, relay and inject Envoy are bootstraps Envoy accepts" \

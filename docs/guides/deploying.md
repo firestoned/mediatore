@@ -1328,7 +1328,11 @@ files, the deployment's `/etc/mediatore-gateway/env` (`image/gateway/env.example
 trust domain, the sandbox NIC's name and prefix, the ports, the SPIRE server's and the
 broker's addresses on the egress side, the broker's URL for the authorizer) and the VM's
 `vm.env` (`image/gateway/vm.env.example`: its sandbox address). Addresses, not names,
-throughout: the gateway is what resolves names for everyone else.
+throughout: the gateway is what resolves names for everyone else. A key the gateway does not
+read stops the unit with its name (`image/gateway/env.keys` lists the ones it does), so a
+misspelt optional key never renders its default; a key an earlier release read
+(`AUTHORIZER_ADDRESS`, `AUTHORIZER_PORT`, `REGISTRY_ADDRESS`, `REGISTRY_PORT`,
+`RELAY_REGISTRY_PORT`) is reported in the unit's log and skipped: remove it.
 
 **The layers and the objects** are `deploy/gateway/`, with placeholders: the `VMImage`
 (two cloud-config Secrets: `image/gateway/cloud-config.yaml` and your copy of

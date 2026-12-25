@@ -332,7 +332,7 @@ attest-verify-check: ## Every documented `gh attestation verify` names the Build
 gateway-ephemeral-test: ## Run image/gateway/ephemeral-persistent on loop devices as three boots and its refusals (ADR-0105 decision 4); needs root, cryptsetup and sfdisk: run with sudo on the build host
 	@./image/gateway/ephemeral-persistent-test.sh
 
-gateway-render-check: attest-verify-check ## Fail when dev/kind/gateway/envoy.yaml drifted from the image's template, an example env leaves a placeholder unfilled, or the host table's drop counters (ADR-0070) changed a verdict
+gateway-render-check: attest-verify-check ## Fail when dev/kind/gateway/envoy.yaml drifted from the image's template, an example env leaves a placeholder unfilled, an env file holds a key the gateway does not read, or the host table's drop counters (ADR-0070) changed a verdict
 	@./image/gateway/render image/gateway/envoy/gateway.yaml.in - dev/kind/gateway/envoy.env | diff -u dev/kind/gateway/envoy.yaml - \
 	  || { echo "dev/kind/gateway/envoy.yaml drifted from image/gateway/envoy/gateway.yaml.in: run make kind-gateway-envoy"; exit 1; }
 	@for t in envoy/gateway.yaml.in envoy/relay.yaml.in envoy/inject.yaml.in nftables.conf.in network.in authorizer.in; do \
@@ -437,6 +437,8 @@ gateway-render-check: attest-verify-check ## Fail when dev/kind/gateway/envoy.ya
 	@# ADR-0070 decision 4: the named counters on the table's dropping rules and the reader's unit. Without the counters the table is
 	@# byte for byte the one before them: no verdict changed, nothing new accepted.
 	@./image/gateway/table-test.sh
+	@# The keys an env file may hold (image/gateway/env.keys): an unknown or misspelt key is refused by name.
+	@./image/gateway/render-test.sh
 	@# ADR-0087, roadmap 19 K-1: every listener whose clients are all ours offers X25519MLKEM768 alone.
 	@./image/gateway/key-exchange-check.sh
 

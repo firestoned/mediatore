@@ -17,10 +17,17 @@
 # whose env file predates the key still loads its table, with the default the template
 # states; a plain placeholder stays required.
 #
+# Every key an env file holds must be one the gateway reads, listed in env.keys beside this
+# script: an unknown key, a misspelt optional one most of all, is refused with its name, since
+# it would otherwise render the template's default without a word. A key env.keys marks
+# retired is reported on stderr and skipped. Without env.keys nothing is rendered.
+#
 #   render <template> <out|-> <env-file>...
 set -eu
 [ $# -ge 3 ] || { echo "usage: render <template> <out|-> <env-file>..." >&2; exit 2; }
 tmpl=$1; out=$2; shift 2
+keys="$(dirname "$0")/env.keys"
+[ -f "$keys" ] || { echo "render: $keys: no such file (the keys an env file may hold)" >&2; exit 1; }
 expr=''
 for env in "$@"; do
   [ -f "$env" ] || { echo "render: $env: no such file" >&2; exit 1; }
@@ -29,6 +36,11 @@ for env in "$@"; do
     key=${line%%=*}; value=${line#*=}
     case $key in *[!A-Z0-9_]*|'') echo "render: $env: not KEY=value: $line" >&2; exit 1 ;; esac
     case $value in *'|'*) echo "render: $env: $key holds a '|'" >&2; exit 1 ;; esac
+    if grep -qx "$key retired" "$keys"; then
+      echo "render: $env: $key is no longer read by the gateway (retired); remove it" >&2
+      continue
+    fi
+    grep -qx "$key" "$keys" || { echo "render: $env: unknown key $key (not in $keys)" >&2; exit 1; }
     expr="$expr
 s|@$key@|$value|g
 s|@$key:-[^@]*@|$value|g"

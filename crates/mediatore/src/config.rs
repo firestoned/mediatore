@@ -19,6 +19,8 @@ use mediatore_sts::{SubjectPrefixError, SubjectPrefixes};
 use mediatore_telemetry::{PostureControl, PostureMode};
 use serde::Deserialize;
 
+mod strict;
+
 /// What an audience is for (ADR-0063 decision 2).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -83,7 +85,7 @@ pub struct AudienceConfig {
     /// decision 4): `{ method, path }` rules in nono's `endpoint_rules` shape, `method` an
     /// HTTP method or `*`, `path` a glob (`*` one segment, `**` zero or more). Empty admits
     /// every method and path; once any rule exists, a request outside them is refused.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict::rules")]
     pub rules: Vec<EndpointRule>,
     /// A PEM file of CA certificates the egress proxy trusts for this audience's endpoints
     /// instead of the Mozilla roots (ADR-0025 amended): an upstream on a private PKI. Read
@@ -103,7 +105,7 @@ pub struct AudienceConfig {
     /// `via: secret`: headers the proxy adds beside the credential on every credentialed
     /// request (Anthropic's `anthropic-beta: oauth-2025-04-20` for an OAuth token). Public
     /// material, carried to the proxy with the token.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict::headers")]
     pub secret_extra_headers: Vec<HeaderPair>,
     /// `via: delegated` (ADR-0035): the request header the proxy sets for the caller's
     /// delegated credential, lowercase; `authorization` (the default) sends a bearer.
@@ -111,7 +113,7 @@ pub struct AudienceConfig {
     pub header: String,
     /// `via: delegated`: headers the proxy adds beside the delegated credential (Anthropic's
     /// `anthropic-beta: oauth-2025-04-20` for a session token). Public material.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict::headers")]
     pub extra_headers: Vec<HeaderPair>,
     /// `via: delegated`: how the broker renews the delegated bearer from its refresh token
     /// (ADR-0035 decision 5). Absent, the claim cannot outlast the bearer.
@@ -170,7 +172,7 @@ pub struct AudienceConfig {
 pub struct NamespaceRules {
     /// What the workload may ask of the audience from this namespace. Must be non-empty: an
     /// empty list means every method and path (ADR-0053 decision 3).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict::rules")]
     pub rules: Vec<EndpointRule>,
 }
 
