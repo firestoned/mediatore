@@ -193,10 +193,21 @@ impl Broker {
     /// the broker of the material's trust domain. No check of the identity here: this is the
     /// seam the end-to-end suite uses to show what the broker does with a wrong one.
     /// [`Self::connect`], the only caller outside tests, has made that check.
+    ///
+    /// # Errors
+    /// The URL is not `https://` (the TLS configuration applies to nothing else, so a plain
+    /// URL would carry the asks with no client certificate and no check of the broker), or
+    /// no material to read the trust domain from.
     pub fn with_material(
         mediatore_url: &str,
         source: Arc<dyn MaterialSource>,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            mediatore_url
+                .get(..8)
+                .is_some_and(|s| s.eq_ignore_ascii_case("https://")),
+            "MEDIATORE_URL {mediatore_url} is not https://: the broker is reached over mTLS alone"
+        );
         let own = source.current()?;
         let server = SpiffeId::new(format!("spiffe://{}/mediatore", own.trust_domain()))?;
         Ok(Self {
@@ -242,7 +253,9 @@ impl Broker {
     }
 
     fn client(&self) -> Result<reqwest::Client, AskError> {
-        let builder = reqwest::Client::builder().timeout(ASK_TIMEOUT);
+        // No proxy from the environment: the broker is reached directly, as the guest's
+        // client does (`mediatore-guest`'s `client.rs`).
+        let builder = reqwest::Client::builder().no_proxy().timeout(ASK_TIMEOUT);
         let builder = match &self.transport {
             Transport::Mtls { source, server } => {
                 // Built per ask from the current material, so a rotated SVID is used next.
@@ -372,6 +385,30 @@ mod tests {
     const SECRET: &str = "sk-ant-oat01-NEVER-LOG-THIS";
     /// The authorizer's own identity in the tests' trust domain.
     const AUTHORIZER: &str = "spiffe://sandbox.test/gateway/authorizer";
+
+    #[test]
+    fn a_broker_url_that_is_not_https_is_refused_before_any_ask() {
+        let ca = mediatore_testkit::TestCa::new("sandbox.test");
+        let material = || mediatore_testkit::MemoryMaterial::new(ca.svid(AUTHORIZER));
+        for url in [
+            "http://198.51.100.1:3130",
+            "HTTP://198.51.100.1",
+            "198.51.100.1:3130",
+            "",
+            "ftp://198.51.100.1",
+        ] {
+            let Err(err) = Broker::with_material(url, material()) else {
+                panic!("{url}: a plain broker URL was accepted");
+            };
+            assert!(err.to_string().contains("not https://"), "{url}: {err}");
+        }
+        for url in [
+            "https://198.51.100.1:3130",
+            "HTTPS://mediatore.home.example/",
+        ] {
+            assert!(Broker::with_material(url, material()).is_ok(), "{url}");
+        }
+    }
 
     #[test]
     fn the_authorizer_asks_as_its_gateways_identity_or_the_shared_one_and_does_not_start_on_the_listeners()

@@ -46,6 +46,9 @@ printf '%s' "$port" | grep -Eq '^[1-9][0-9]{0,4}$' || die "SPIRE_BUNDLE_PORT is 
 printf '%s' "$gw" | grep -Eq '^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$' \
   || die "SPIRE_BUNDLE_GATEWAY $gw is not an IPv4 address (the segment has no resolver)"
 [ -z "$ca" ] || [ -f "$ca" ] || die "SPIRE_BUNDLE_CA $ca: no such file"
+# ADR-0037 decision 4: without a CA file the first contact anchors on the image's whole system
+# store. Said on every boot, so the journal shows which anchor the bundle came under.
+[ -n "$ca" ] || echo "spire-bundle-fetch: SPIRE_BUNDLE_CA is not set: the bundle endpoint's certificate is checked against the system trust store (ADR-0037 decision 4); set it to pin the endpoint's own CA" >&2
 
 dir=$(dirname "$out")
 [ -d "$dir" ] || install -d -m 0755 "$dir"
