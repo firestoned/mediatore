@@ -221,8 +221,46 @@ one to another workload is the operator's misuse, not a thing the broker can tel
 | The person's session used by a workload that is not Claude Code | R | not distinguishable by the broker; the policy's rules bound the calls to the Messages API; the terms are the operator's to honour, recorded as an accepted risk |
 | A delegation that outlives the claim's deadline, left sealed | I | `expires_at` bounds the token's use; the envelope is emptied at release and deleted at the sweep; without `refresh` the claim cannot outlast the token (decision 5) |
 
+### Amended 2026-12-23: the sandbox is created marked, and no record is written until the mark is cleared
+
+*Found live on 2026-12-23: 2 of 7 delegated claims were refused `delegation_required` although the CLI had sent the credential.*
+
+The front door creates the `AgentSandbox` first and parks the session and each delegation after, because the seal takes the
+sandbox's UID (ADR-0013 decision 2). The reconciler's first pass over a new sandbox writes the claim's record once, taking
+whatever is parked at that instant (`record_of`, `take_session`, `take_delegations`), and a record never takes a delegation parked
+after it. A pass that ran between the create and the park wrote `delegated=false delegations=0`; `refuse_without_delegation` then
+released the claim as `delegation_missing`, with a status that blamed a credential "parked for over an hour, or never sent".
+
+1. **The front door marks what it has still to park.** A sandbox created with a session or a delegation to park carries the
+   annotation `mediatore.io/park-pending` from its creation. One with nothing to park carries none, so no claim waits for a park that
+   will not happen. The annotation is not guarded by the subject admission policy (only `mediatore.io/front-door`, the finalizer and
+   the broker's own labels are), and the broker's role already patches `agentsandboxes`.
+2. **The mark is cleared last.** After the session and every delegation are stored, the front door removes the annotation with one
+   merge patch. A clearing write that fails is a park that did not finish: the sandbox is withdrawn and the caller is told now, as
+   for a park that fails.
+3. **No record while the mark is on.** `record_of` writes nothing for a sandbox carrying the mark within `PARK_PENDING_GRACE` (60 s)
+   of its creation; the pass is held and looked at again at the reconciler's requeue. A record that already exists is untouched.
+4. **A mark that outlives the grace is a park that will not finish.** The front door died between the create and the clear, or the
+   clearing write was lost after the caller was answered. The sandbox is refused `Failed` with
+   `park_incomplete: the broker did not finish storing this request's session and delegated credentials ...`, no record is written, the
+   parked session is dropped and the claim is deleted before it binds a member, never recreated (the shape of the unresolved-policy
+   refusal). A mark on a sandbox with no creation time is read as overdue.
+
+**Why this and not a wait inside the reconciler (a grace on a missing delegation).** A grace that requeues on "fewer delegations than
+the spec names" must guess whether a delegation is late or was never sent, and a slow seal past the guess reproduces the failure. The
+mark is the front door's own statement of what is outstanding, made before the sandbox is visible to anyone, so the reconciler
+never decides on a guess. Both fail closed (a claim is refused, never run without its credential); this one fails closed only when
+the front door really did not finish.
+
+**Post-quantum posture (`rules/post-quantum-cryptography.md`).** No new TLS configuration, key, token, signature or dependency; the
+sealing is unchanged.
+
 ## Consequences
 
+- 2026-12-23 amendment: `crates/mediatore-claims` (`PARK_PENDING_ANNOTATION`, `PARK_PENDING_GRACE`, `park_state`, `Recorded::ParkPending`
+  and `ParkIncomplete`, `refuse_park`, `SandboxFrontDoor::clear_park_pending`), `crates/mediatore-api` (`create_sandbox` marks, parks,
+  clears), `crates/mediatore-testkit` (the in-memory front door clears the mark). No new RBAC (the broker's role already patches
+  `agentsandboxes`), no new admission rule, no change to the sealing or to the wire.
 - `crates/mediatore-proto`: `ClaimRequest.delegations: Vec<Delegation>`
   (`audience`, `token: Option<Secret>`, `refresh_token: Option<Secret>`,
   `expires_at: Option<Timestamp>` (jiff's), `pending: bool`), `ClaimResponse.sandbox_uid`,

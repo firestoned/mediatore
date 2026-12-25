@@ -31,7 +31,8 @@ use base64::Engine as _;
 use jiff::{SignedDuration, Timestamp};
 use mediatore_claims::sandbox::{
     AgentSandbox, AgentSandboxSpec, FRONT_DOOR_ANNOTATION, FRONT_DOOR_API, FrontDoorError,
-    SandboxFrontDoor, SandboxSubject, SandboxWorkload, claim_selection_of, label_selector_of,
+    PARK_PENDING_ANNOTATION, SandboxFrontDoor, SandboxSubject, SandboxWorkload, claim_selection_of,
+    label_selector_of,
 };
 use mediatore_claims::{Reconciler, Release};
 use mediatore_entra::{IdpError, Validated, Validator};
@@ -2061,10 +2062,17 @@ async fn create_sandbox(
     // ADR-0072 decision 3: the broker's mark, which the subject admission policy admits from
     // the broker's username alone and makes immutable. The reconciler reads it through
     // `created_through_the_api`: this sandbox's issuer is the one that validated the token.
-    sandbox.metadata.annotations = Some(BTreeMap::from([(
-        FRONT_DOOR_ANNOTATION.to_owned(),
-        FRONT_DOOR_API.to_owned(),
-    )]));
+    let mut annotations =
+        BTreeMap::from([(FRONT_DOOR_ANNOTATION.to_owned(), FRONT_DOOR_API.to_owned())]);
+    // ADR-0035, amended 2026-12-23: the session and delegations can only be parked once the
+    // sandbox exists (the seal takes its UID), and the reconciler writes a record once, with
+    // whatever is parked by then. So a sandbox with something to park is created marked, and
+    // the mark is cleared only after everything is parked; until then no record is written.
+    let parks = sealer.is_some() && (session.is_some() || !delegations.is_empty());
+    if parks {
+        annotations.insert(PARK_PENDING_ANNOTATION.to_owned(), "true".to_owned());
+    }
+    sandbox.metadata.annotations = Some(annotations);
     let created = front.create(sandbox).await?;
     // The policy the sandbox is under, so an audit reads which policy a member named.
     let policy = req.policy_ref.as_deref().unwrap_or("-");
@@ -2081,6 +2089,15 @@ async fn create_sandbox(
             park_delegations(st, sealer, &created, validated, delegations).await
         }
         (r, _) => r,
+    };
+    // The mark comes off last, and only when everything above is stored: a clearing write that
+    // fails is a park that did not finish, handled as one (the sandbox is withdrawn below).
+    let parked = match parked {
+        Ok(()) if parks => front
+            .clear_park_pending(namespace, name)
+            .await
+            .map_err(anyhow::Error::from),
+        r => r,
     };
     if let Err(e) = parked {
         tracing::warn!(sandbox = %name, error = %e, "session not parked; sandbox withdrawn");
@@ -7949,6 +7966,9 @@ mod tests {
         async fn delete(&self, ns: &str, name: &str) -> Result<(), FrontDoorError> {
             self.inner.delete(ns, name).await
         }
+        async fn clear_park_pending(&self, ns: &str, name: &str) -> Result<(), FrontDoorError> {
+            self.inner.clear_park_pending(ns, name).await
+        }
         fn refuse_new_claims(&self) -> Option<String> {
             self.stale.lock().unwrap().clone()
         }
@@ -8519,6 +8539,9 @@ mod tests {
         async fn delete(&self, _: &str, _: &str) -> Result<(), FrontDoorError> {
             Ok(())
         }
+        async fn clear_park_pending(&self, _: &str, _: &str) -> Result<(), FrontDoorError> {
+            Ok(())
+        }
         fn live_of(&self, _: &str, _: &str) -> Option<usize> {
             Some(0)
         }
@@ -8577,6 +8600,162 @@ mod tests {
             "no session or delegation Secret is left behind"
         );
         assert_eq!(b.front.all().len(), 0);
+    }
+
+    // ----- the park-pending mark (ADR-0035, amended 2026-12-23) ---------------------------------------------------------
+
+    fn has_park_mark(sb: &AgentSandbox) -> bool {
+        sb.metadata
+            .annotations
+            .as_ref()
+            .is_some_and(|a| a.contains_key(mediatore_claims::sandbox::PARK_PENDING_ANNOTATION))
+    }
+
+    /// A front door that records whether each create carried the park-pending mark, and can fail
+    /// the clearing of it.
+    struct Marking {
+        inner: Arc<MemorySandboxes>,
+        marked_at_create: std::sync::Mutex<Vec<bool>>,
+        fail_clear: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl SandboxFrontDoor for Marking {
+        async fn create(&self, sandbox: AgentSandbox) -> Result<AgentSandbox, FrontDoorError> {
+            self.marked_at_create
+                .lock()
+                .unwrap()
+                .push(has_park_mark(&sandbox));
+            self.inner.create(sandbox).await
+        }
+        async fn get(&self, ns: &str, name: &str) -> Result<Option<AgentSandbox>, FrontDoorError> {
+            self.inner.get(ns, name).await
+        }
+        async fn delete(&self, ns: &str, name: &str) -> Result<(), FrontDoorError> {
+            self.inner.delete(ns, name).await
+        }
+        async fn clear_park_pending(&self, ns: &str, name: &str) -> Result<(), FrontDoorError> {
+            if self.fail_clear.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(FrontDoorError::Api("the clearing write was lost".into()));
+            }
+            self.inner.clear_park_pending(ns, name).await
+        }
+        fn live_of(&self, issuer: &str, subject: &str) -> Option<usize> {
+            self.inner.live_of(issuer, subject)
+        }
+    }
+
+    /// `b` with the sealer and a session issuer, and a [`Marking`] front door over its sandboxes.
+    fn with_marking(b: &mut Broker, session: bool) -> Arc<Marking> {
+        let marking = Arc::new(Marking {
+            inner: b.front.clone(),
+            marked_at_create: std::sync::Mutex::new(Vec::new()),
+            fail_clear: std::sync::atomic::AtomicBool::new(false),
+        });
+        let st = Arc::get_mut(&mut b.st).expect("the state is not shared yet");
+        st.sandboxes = Some(marking.clone());
+        st.sealer = Some(Arc::new(mediatore_store::seal::LocalKeySealer::new(
+            [3; 32],
+        )));
+        st.validator = Validator::new(vec![IssuerConfig {
+            key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
+            url: b.idp.issuer.clone(),
+            backend: Backend::Sts,
+            client_id: "mediatore".into(),
+            subject_claim: "preferred_username".into(),
+            required_group: None,
+            required_groups: None,
+            allow_any_authenticated: true,
+            session: session.then(|| mediatore_entra::SessionConfig {
+                client_id: "mediatore".into(),
+                client_secret_file: None,
+            }),
+            ca_file: None,
+            entra: None,
+            groups_claim: None,
+            subject_prefix: None,
+            subject_qualifier: None,
+            single_account_system: false,
+        }]);
+        marking
+    }
+
+    /// Found live (2026-12-23): the sandbox exists before its session and delegations are parked
+    /// (the seal needs its UID), and the reconciler wrote the record in between. The front door
+    /// creates the sandbox marked, and clears the mark only after everything is parked.
+    #[tokio::test]
+    async fn a_create_that_parks_marks_the_sandbox_and_clears_the_mark_once_parked() {
+        let mut b = broker(tenant_map(), false).await;
+        let marking = with_marking(&mut b, true);
+        let mut body = request(Some("team-a"));
+        body["refresh_token"] = serde_json::json!("refresh-material-placeholder");
+        let (status, _, text) = b
+            .user(
+                "POST",
+                "/v1/claims",
+                &b.token("alice", &[TEAM_A]),
+                &[],
+                body,
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{text}");
+        assert_eq!(
+            *marking.marked_at_create.lock().unwrap(),
+            vec![true],
+            "the sandbox was created with the park-pending mark"
+        );
+        let all = b.front.all();
+        assert_eq!(all.len(), 1);
+        assert!(
+            !has_park_mark(&all[0]),
+            "the mark is cleared once the session is parked"
+        );
+    }
+
+    /// A clearing write that fails leaves a marked sandbox that would be refused after its grace:
+    /// the create withdraws it and tells the caller now (fail closed), as it does a park that fails.
+    #[tokio::test]
+    async fn a_create_whose_mark_cannot_be_cleared_withdraws_the_sandbox() {
+        let mut b = broker(tenant_map(), false).await;
+        let marking = with_marking(&mut b, true);
+        marking
+            .fail_clear
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut body = request(Some("team-a"));
+        body["refresh_token"] = serde_json::json!("refresh-material-placeholder");
+        let (status, resp, text) = b
+            .user(
+                "POST",
+                "/v1/claims",
+                &b.token("alice", &[TEAM_A]),
+                &[],
+                body,
+            )
+            .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{text}");
+        assert_eq!(code(&resp), "internal");
+        assert!(!text.contains("refresh-material-placeholder"), "{text}");
+        assert_eq!(b.front.all().len(), 0, "the sandbox is withdrawn");
+    }
+
+    /// Nothing to park, nothing to wait for: a create with no session and no delegation carries
+    /// no mark, so the reconciler is never held for a park that will not happen.
+    #[tokio::test]
+    async fn a_create_with_nothing_to_park_carries_no_mark() {
+        let mut b = broker(tenant_map(), false).await;
+        let marking = with_marking(&mut b, false);
+        // No refresh_token in the body: no session to park, and no delegation.
+        let (status, _, text) = b
+            .user(
+                "POST",
+                "/v1/claims",
+                &b.token("alice", &[TEAM_A]),
+                &[],
+                request(Some("team-a")),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{text}");
+        assert_eq!(*marking.marked_at_create.lock().unwrap(), vec![false]);
     }
 
     // ----- a claim's lifetime has a broker-wide ceiling (ADR-0008 decision 9, amended 2026-11-26) ---------------------

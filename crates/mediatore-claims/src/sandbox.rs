@@ -26,7 +26,7 @@ use banlieue_api::common::{
 };
 use jiff::Timestamp;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
-use kube::api::{DeleteParams, ObjectMeta, PostParams};
+use kube::api::{DeleteParams, ObjectMeta, Patch, PatchParams, PostParams};
 use kube::runtime::controller::Action;
 use kube::{Api, Client, CustomResource, CustomResourceExt, Resource, ResourceExt};
 use mediatore_policy::BundlePayload;
@@ -77,6 +77,49 @@ pub fn created_through_the_api(sb: &AgentSandbox) -> bool {
         .get(FRONT_DOOR_ANNOTATION)
         .map(String::as_str)
         == Some(FRONT_DOOR_API)
+}
+
+/// The annotation the front door sets when it creates a sandbox whose session or delegations it
+/// has still to park, and clears once they are parked (ADR-0035, amended 2026-12-23). The
+/// sandbox must exist to have the UID the parked Secrets are sealed with, so the two cannot
+/// happen in one step; until the mark is gone the reconciler writes no record, because a record
+/// is written once and never takes a delegation parked after it.
+pub const PARK_PENDING_ANNOTATION: &str = "mediatore.io/park-pending";
+
+/// How long a sandbox may carry [`PARK_PENDING_ANNOTATION`], counted from its creation, before
+/// the reconciler reads the mark as a park that will not finish (the front door crashed, or
+/// its clearing write was lost) and refuses the sandbox.
+pub const PARK_PENDING_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Where a sandbox stands against [`PARK_PENDING_ANNOTATION`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParkState {
+    /// No mark: whatever was to be parked is, or nothing was.
+    Settled,
+    /// Marked and within [`PARK_PENDING_GRACE`] of its creation: the front door is parking.
+    Pending,
+    /// Marked and past it: the park did not finish.
+    Overdue,
+}
+
+/// The sandbox's [`ParkState`] at `now`. A mark on a sandbox with no creation time is read as
+/// overdue: fail closed rather than wait on a clock that cannot be read.
+#[must_use]
+pub fn park_state(sb: &AgentSandbox, now: jiff::Timestamp) -> ParkState {
+    if !sb.annotations().contains_key(PARK_PENDING_ANNOTATION) {
+        return ParkState::Settled;
+    }
+    let Some(created) = sb.metadata.creation_timestamp.as_ref().map(|t| t.0) else {
+        return ParkState::Overdue;
+    };
+    let waited = now.duration_since(created);
+    if waited
+        < jiff::SignedDuration::try_from(PARK_PENDING_GRACE).unwrap_or(jiff::SignedDuration::MAX)
+    {
+        ParkState::Pending
+    } else {
+        ParkState::Overdue
+    }
 }
 
 /// Why a sandbox created by hand is refused for its issuer (ADR-0072 decision 4).
@@ -1299,6 +1342,13 @@ enum Recorded {
     /// Under `enforce`, the policy named does not resolve any more: no record, and the
     /// claim goes (ADR-0054 decision 4).
     PolicyNotResolved,
+    /// The front door marked the sandbox [`PARK_PENDING_ANNOTATION`] and is still within its
+    /// grace: it has yet to park the session and delegations, and a record written now would
+    /// never take them. Nothing is written; the pass is held and looked at again.
+    ParkPending,
+    /// The mark outlived [`PARK_PENDING_GRACE`]: the park did not finish. No record, and the
+    /// claim goes (the shape of [`Recorded::PolicyNotResolved`]).
+    ParkIncomplete,
 }
 
 impl Watcher {
@@ -1542,8 +1592,11 @@ impl Watcher {
         };
         let record = match self.record_of(sb, uid).await? {
             Recorded::Record(record) => *record,
-            Recorded::SourcesNotRead => return self.hold_until_read(sb, &current).await,
+            Recorded::SourcesNotRead | Recorded::ParkPending => {
+                return self.hold_until_read(sb, &current).await;
+            }
             Recorded::PolicyNotResolved => return self.refuse_policy(sb, &current).await,
+            Recorded::ParkIncomplete => return self.refuse_park(sb, &current).await,
         };
         if record.tripped.is_some() {
             // Boxed: the hold's decision (ADR-0079) would otherwise grow every pass's future.
@@ -1996,8 +2049,6 @@ impl Watcher {
         sb: &AgentSandbox,
         current: &AgentSandboxStatus,
     ) -> Result<Action, WatchError> {
-        let name = sb.name_any();
-        let namespace = sb.namespace().unwrap_or_default();
         let policy = sb
             .spec
             .policy_ref
@@ -2007,9 +2058,38 @@ impl Watcher {
             "{POLICY_NOT_RESOLVED}: {}",
             not_resolved(policy, &crate::kubestore::namespace_of(sb))
         );
+        self.refuse_without_record(sb, current, reason).await
+    }
+
+    /// Refuse a sandbox whose front door marked it [`PARK_PENDING_ANNOTATION`] and did not
+    /// clear it within [`PARK_PENDING_GRACE`] (ADR-0035, amended 2026-12-23): the session and
+    /// delegations it was to park are not known to be there, so no record is written and the
+    /// claim is deleted before it binds a member. The caller retries.
+    async fn refuse_park(
+        &self,
+        sb: &AgentSandbox,
+        current: &AgentSandboxStatus,
+    ) -> Result<Action, WatchError> {
+        let reason = format!(
+            "park_incomplete: the broker did not finish storing this request's session and delegated credentials within {} s of creating it; nothing was run, create the claim again",
+            PARK_PENDING_GRACE.as_secs()
+        );
+        self.refuse_without_record(sb, current, reason).await
+    }
+
+    /// The refusal both of the above end in: `Failed` with `reason`, no record, the parked
+    /// session dropped, and a claim an earlier pass created deleted, never recreated.
+    async fn refuse_without_record(
+        &self,
+        sb: &AgentSandbox,
+        current: &AgentSandboxStatus,
+        reason: String,
+    ) -> Result<Action, WatchError> {
+        let name = sb.name_any();
+        let namespace = sb.namespace().unwrap_or_default();
         // Said once: the status patch below raises the event of the next pass.
         if current.phase != SandboxPhase::Failed || current.reason.as_ref() != Some(&reason) {
-            tracing::warn!(sandbox = %name, %namespace, policy, %reason, "sandbox refused; no record written");
+            tracing::warn!(sandbox = %name, %namespace, %reason, "sandbox refused; no record written");
         }
         self.drop_session(sb).await?;
         // The claim stays named once it was seen, so that a later pass meets "claim gone"
@@ -2021,7 +2101,7 @@ impl Watcher {
             // One held by banlieue's finalizer is already going: deleted once.
             if claim.metadata.deletion_timestamp.is_none() {
                 self.claims.delete_claim(&namespace, &name).await?;
-                tracing::info!(sandbox = %name, %namespace, "claim of a sandbox whose policy does not resolve deleted");
+                tracing::info!(sandbox = %name, %namespace, "claim of a refused sandbox that has no record deleted");
             }
             if claim_ref.is_none() {
                 claim_ref = Some(LocalObjectReference {
@@ -2152,6 +2232,14 @@ impl Watcher {
         match self.reconciler.store.get_claim(uid).await {
             Ok(r) => Ok(Recorded::Record(Box::new(r))),
             Err(StoreError::NotFound(_)) => {
+                // ADR-0035 (amended 2026-12-23): a record takes the session and delegations
+                // parked when it is written and never again, so none is written while the
+                // front door is still parking them.
+                match park_state(sb, jiff::Timestamp::now()) {
+                    ParkState::Settled => {}
+                    ParkState::Pending => return Ok(Recorded::ParkPending),
+                    ParkState::Overdue => return Ok(Recorded::ParkIncomplete),
+                }
                 let resolution = self.bundle_of(sb);
                 if self.cfg.egress_mode == EgressMode::Enforce {
                     match &resolution {
@@ -2799,6 +2887,9 @@ pub trait SandboxFrontDoor: Send + Sync + 'static {
     ) -> Result<Option<AgentSandbox>, FrontDoorError>;
     /// Delete; the finalizer does the rest. One already gone is success.
     async fn delete(&self, namespace: &str, name: &str) -> Result<(), FrontDoorError>;
+    /// Remove [`PARK_PENDING_ANNOTATION`] once the session and delegations are parked, so the
+    /// reconciler may write the record. One already gone, or a sandbox already gone, is success.
+    async fn clear_park_pending(&self, namespace: &str, name: &str) -> Result<(), FrontDoorError>;
     /// Why a new claim is refused now, if it is (ADR-0099 decision 3): the watcher's Lease has
     /// gone unrenewed past the configured threshold, so nothing would bind it. `None` by
     /// default and for a front door that watches no Lease.
@@ -3343,6 +3434,22 @@ impl SandboxFrontDoor for KubeSandboxes {
         }
     }
 
+    async fn clear_park_pending(&self, namespace: &str, name: &str) -> Result<(), FrontDoorError> {
+        // A merge patch with null removes the key and leaves every other annotation alone.
+        let patch = serde_json::json!({
+            "metadata": { "annotations": { PARK_PENDING_ANNOTATION: null } }
+        });
+        match self
+            .api(namespace)
+            .patch(name, &PatchParams::default(), &Patch::Merge(&patch))
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(kube::Error::Api(e)) if e.code == 404 => Ok(()),
+            Err(e) => Err(front_door_error(e)),
+        }
+    }
+
     fn refuse_new_claims(&self) -> Option<String> {
         let (observed, after) = self.stale_lease.as_ref()?;
         stale_lease_refusal(observed, *after, jiff::Timestamp::now())
@@ -3745,6 +3852,111 @@ mod tests {
             Vec::<(String, String)>::new(),
             "the claim is banlieue's to destroy at its deadline"
         );
+    }
+
+    /// A sandbox the front door has marked [`PARK_PENDING_ANNOTATION`], created `age_secs` ago.
+    fn marked_sandbox(age_secs: i64) -> AgentSandbox {
+        let mut sb = sandbox(false, false);
+        sb.metadata.annotations = Some(std::collections::BTreeMap::from([(
+            PARK_PENDING_ANNOTATION.to_owned(),
+            "true".to_owned(),
+        )]));
+        sb.metadata.creation_timestamp = Some(Time(
+            k8s_openapi::jiff::Timestamp::now() - jiff::SignedDuration::from_secs(age_secs),
+        ));
+        sb
+    }
+
+    /// Found live (2026-12-23, 2 of 7 delegated claims): the front door creates the sandbox and
+    /// only then parks its session and delegations, and a pass in between wrote the record
+    /// with `delegated=false delegations=0`. A record is written once, so the claim was
+    /// refused `delegation_required` although the caller had sent the credential. While the
+    /// mark is on the sandbox the reconciler writes no record and refuses nothing.
+    #[tokio::test]
+    async fn a_sandbox_marked_park_pending_gets_no_record_until_the_mark_is_cleared() {
+        let r = rig(WatcherConfig {
+            delegated_audiences: ["api.example".to_owned()].into_iter().collect(),
+            ..cfg()
+        });
+        let sb = marked_sandbox(2);
+        // The front door has created the sandbox and has parked nothing yet.
+        let held = settle(&r, &sb).await;
+        let claim = r.claims.claim("sandboxes", "sb-1").expect("claim created");
+        let uid = claim_uid_of(&claim).unwrap();
+        assert!(
+            matches!(r.store.get_claim(uid).await, Err(StoreError::NotFound(_))),
+            "no record is written while the park is pending"
+        );
+        assert_ne!(
+            held.status.as_ref().map(|s| s.phase),
+            Some(SandboxPhase::Failed),
+            "{:?}",
+            held.status
+        );
+        assert_eq!(r.claims.deleted(), Vec::<(String, String)>::new());
+
+        // The delegation is parked, then the mark cleared: the record takes it.
+        r.store
+            .put_session(mediatore_store::SessionRecord {
+                audience: Some("api.example".into()),
+                ..parked_session()
+            })
+            .await
+            .unwrap();
+        let mut cleared = held.clone();
+        cleared
+            .metadata
+            .annotations
+            .as_mut()
+            .unwrap()
+            .remove(PARK_PENDING_ANNOTATION);
+        let after = settle(&r, &cleared).await;
+        assert_ne!(
+            after.status.as_ref().map(|s| s.phase),
+            Some(SandboxPhase::Failed),
+            "{:?}",
+            after.status
+        );
+        let rec = r.store.get_claim(uid).await.unwrap();
+        assert!(rec.delegations.contains_key("api.example"));
+    }
+
+    /// The mark is a bound, not a promise: a front door that died between creating and
+    /// clearing leaves a mark that is read as a park that will not finish. The sandbox is
+    /// refused with a reason that says so, no record is written, and the claim is deleted
+    /// before it binds a member (fail closed).
+    #[tokio::test]
+    async fn a_park_pending_mark_past_its_grace_refuses_the_sandbox() {
+        let r = rig(WatcherConfig {
+            delegated_audiences: ["api.example".to_owned()].into_iter().collect(),
+            ..cfg()
+        });
+        let cur = settle(&r, &marked_sandbox(120)).await;
+        let st = cur.status.expect("status");
+        assert_eq!(st.phase, SandboxPhase::Failed);
+        assert!(
+            st.reason
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("park_incomplete"),
+            "{:?}",
+            st.reason
+        );
+        assert!(
+            r.claims.claim("sandboxes", "sb-1").is_none(),
+            "the claim is deleted before a member is consumed"
+        );
+    }
+
+    #[test]
+    fn park_state_reads_the_mark_against_the_sandboxs_age() {
+        let now = jiff::Timestamp::now();
+        assert_eq!(park_state(&sandbox(false, false), now), ParkState::Settled);
+        assert_eq!(park_state(&marked_sandbox(2), now), ParkState::Pending);
+        assert_eq!(park_state(&marked_sandbox(120), now), ParkState::Overdue);
+        let mut no_clock = marked_sandbox(2);
+        no_clock.metadata.creation_timestamp = None;
+        assert_eq!(park_state(&no_clock, now), ParkState::Overdue);
     }
 
     /// A claim that ran to its deadline says so (the soak, 2026-12-04): `deadline_reached`
