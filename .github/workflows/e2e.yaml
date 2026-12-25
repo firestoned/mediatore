@@ -123,7 +123,7 @@ jobs:
 
       # nft and nc for the tests; the rest builds nsjail.
       - name: Install the tests' tools and nsjail's build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nftables netcat-openbsd autoconf bison flex g++ libnl-route-3-dev libprotobuf-dev libtool make pkg-config protobuf-compiler
+        run: make ci-apt-install APT_PACKAGES="nftables netcat-openbsd autoconf bison flex g++ libnl-route-3-dev libprotobuf-dev libtool make pkg-config protobuf-compiler"
 
       - name: Run the jail's live tests as root
         run: make jail-live-test
@@ -147,7 +147,7 @@ jobs:
           targets: x86_64-unknown-linux-musl
 
       - name: Install musl tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+        run: make ci-apt-install APT_PACKAGES=musl-tools
 
       - name: Cache cargo dependencies
         uses: firestoned/github-actions/rust/cache-cargo@f52366c4f57f0110012035ac1bcd0bee4075b3e9 # v1.4.0
