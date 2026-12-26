@@ -88,7 +88,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Check license headers
-        uses: firestoned/github-actions/security/license-check@f52366c4f57f0110012035ac1bcd0bee4075b3e9 # v1.4.0
+        uses: firestoned/github-actions/security/license-check@a85380cadeed1b645728d93e539ad15f4e1f7b47 # v1.4.1
         with:
           copyright-holder: "Erick Bourgeois, mediatore"
           license-id: "Apache-2.0"
@@ -107,7 +107,7 @@ jobs:
 
       - name: Verify commits (PR)
         if: github.event_name == 'pull_request'
-        uses: firestoned/github-actions/security/verify-signed-commits@f52366c4f57f0110012035ac1bcd0bee4075b3e9 # v1.4.0
+        uses: firestoned/github-actions/security/verify-signed-commits@a85380cadeed1b645728d93e539ad15f4e1f7b47 # v1.4.1
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           base-ref: origin/${{ github.base_ref }}
@@ -115,14 +115,14 @@ jobs:
 
       - name: Verify commits (push to main)
         if: github.event_name == 'push'
-        uses: firestoned/github-actions/security/verify-signed-commits@f52366c4f57f0110012035ac1bcd0bee4075b3e9 # v1.4.0
+        uses: firestoned/github-actions/security/verify-signed-commits@a85380cadeed1b645728d93e539ad15f4e1f7b47 # v1.4.1
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           verify-mode: push
 
       - name: Verify commits (release)
         if: github.event_name == 'release'
-        uses: firestoned/github-actions/security/verify-signed-commits@f52366c4f57f0110012035ac1bcd0bee4075b3e9 # v1.4.0
+        uses: firestoned/github-actions/security/verify-signed-commits@a85380cadeed1b645728d93e539ad15f4e1f7b47 # v1.4.1
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           verify-mode: release
@@ -182,7 +182,7 @@ jobs:
       # Never on release: no job of a release run restores a cache (make release-cache-check).
       - name: Cache cargo dependencies
         if: github.event_name != 'release'
-        uses: firestoned/github-actions/rust/cache-cargo@f52366c4f57f0110012035ac1bcd0bee4075b3e9 # v1.4.0
+        uses: firestoned/github-actions/rust/cache-cargo@a85380cadeed1b645728d93e539ad15f4e1f7b47 # v1.4.1
 
       - name: Run clippy
         run: make lint
@@ -204,7 +204,7 @@ jobs:
       # Never on release: no job of a release run restores a cache (make release-cache-check).
       - name: Cache cargo dependencies
         if: github.event_name != 'release'
-        uses: firestoned/github-actions/rust/cache-cargo@f52366c4f57f0110012035ac1bcd0bee4075b3e9 # v1.4.0
+        uses: firestoned/github-actions/rust/cache-cargo@a85380cadeed1b645728d93e539ad15f4e1f7b47 # v1.4.1
 
       - name: Run tests
         run: make test
@@ -224,7 +224,7 @@ jobs:
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (moving ref — re-pin quarterly)
 
       - name: Run security scan
-        uses: firestoned/github-actions/rust/security-scan@f52366c4f57f0110012035ac1bcd0bee4075b3e9 # v1.4.0
+        uses: firestoned/github-actions/rust/security-scan@a85380cadeed1b645728d93e539ad15f4e1f7b47 # v1.4.1
         with:
           cargo-audit-version: "0.22.0"
 
@@ -277,7 +277,7 @@ jobs:
       # wrote (make release-cache-check).
       - name: Cache cargo dependencies
         if: github.event_name != 'release'
-        uses: firestoned/github-actions/rust/cache-cargo@f52366c4f57f0110012035ac1bcd0bee4075b3e9 # v1.4.0
+        uses: firestoned/github-actions/rust/cache-cargo@a85380cadeed1b645728d93e539ad15f4e1f7b47 # v1.4.1
 
       - name: Build the binary
         run: make dist
@@ -337,7 +337,7 @@ jobs:
       # Never on release, as in dist.
       - name: Cache cargo dependencies
         if: github.event_name != 'release'
-        uses: firestoned/github-actions/rust/cache-cargo@f52366c4f57f0110012035ac1bcd0bee4075b3e9 # v1.4.0
+        uses: firestoned/github-actions/rust/cache-cargo@a85380cadeed1b645728d93e539ad15f4e1f7b47 # v1.4.1
 
       - name: Build the binary
         run: make dist-darwin
@@ -457,7 +457,7 @@ jobs:
         run: make static-base-verify
 
       - name: Set up Docker (login + buildx)
-        uses: firestoned/github-actions/docker/setup-docker@f52366c4f57f0110012035ac1bcd0bee4075b3e9 # v1.4.0
+        uses: firestoned/github-actions/docker/setup-docker@a85380cadeed1b645728d93e539ad15f4e1f7b47 # v1.4.1
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -544,7 +544,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Docker (login + buildx)
-        uses: firestoned/github-actions/docker/setup-docker@f52366c4f57f0110012035ac1bcd0bee4075b3e9 # v1.4.0
+        uses: firestoned/github-actions/docker/setup-docker@a85380cadeed1b645728d93e539ad15f4e1f7b47 # v1.4.1
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -649,7 +649,7 @@ jobs:
         run: make dist-chmod
 
       - name: Set up Docker (login + buildx)
-        uses: firestoned/github-actions/docker/setup-docker@f52366c4f57f0110012035ac1bcd0bee4075b3e9 # v1.4.0
+        uses: firestoned/github-actions/docker/setup-docker@a85380cadeed1b645728d93e539ad15f4e1f7b47 # v1.4.1
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -791,7 +791,7 @@ jobs:
         run: make dist-chmod
 
       - name: Set up Docker (login + buildx)
-        uses: firestoned/github-actions/docker/setup-docker@f52366c4f57f0110012035ac1bcd0bee4075b3e9 # v1.4.0
+        uses: firestoned/github-actions/docker/setup-docker@a85380cadeed1b645728d93e539ad15f4e1f7b47 # v1.4.1
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -955,6 +955,6 @@ jobs:
           subject-path: release/*
 
       - name: Upload release assets
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           files: release/*
