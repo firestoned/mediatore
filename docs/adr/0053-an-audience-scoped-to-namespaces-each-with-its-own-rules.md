@@ -110,6 +110,36 @@ What already exists and this ADR uses (verified in the source):
    admits everything (the reading [the gateway-placed credential](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md) already refuses for a placed audience). A grant that wants every
    path says so: `{method: "*", path: "/**"}`, and needs a ceiling that covers it or none.
 
+   *Amended 2026-12-11 (decided, not yet implemented): rules are an allowlist, and no rules means deny.* The readings above, "an empty `rules`
+   has always meant every path" and "under the proxy no rules means every method and path", are withdrawn. An audience, or a namespace's grant,
+   with no `rules` (absent or empty) admits **no** method and path: nothing is reachable until a rule opts it in, on the proxy and at the gateway
+   alike. A grant that wants every path still says so, `{method: "*", path: "/**"}`, and that is the only spelling of it. The reason is the
+   failure direction: today a forgotten or emptied `rules` widens an audience to every path of its host, and a team policy that narrows to its own
+   orgs then reads `P004` against a broker audience that allows every org (found 2026-12-11 on an internal git host audience); under an allowlist the same mistake
+   admits nothing and is seen at once. The broker's `mediatore.yaml` should hold at most a ceiling, and the grants belong in the signed
+   `SandboxAudience` bundles ([ADR-0055](0055-audiences-from-signed-sandboxaudience-bundles.md)); until `audience_definitions.mode` leaves `shadow`,
+   the per-namespace `namespaces:` grants above are the interim home. What changes in code: the proxy's and the gateway's matchers treat an empty
+   rule set as deny, the start-time refusal of a gateway-placed audience with no `rules` ([ADR-0040](0040-the-gateway-places-an-audiences-credential-the-pool-never-holds-it.md)
+   decision 1) becomes a warning that the audience admits nothing, and the empty-grant start error above goes with it. The conformance vectors
+   gain the empty case.
+
+   *Amended 2026-12-13 (decided, not yet implemented): zero access by default, for every audience, granted by security and never by the team.* The
+   allowlist above applies to the whole platform, not to one audience: a sandbox in a namespace reaches **nothing** (no registry, no git host, no
+   API) until a grant says so. Git hosts and registries are examples, not special cases. Two kinds of grant exist, and both are
+   `SandboxAudience` objects signed through notaio:
+   - **Platform defaults:** a short, reviewed list of "sane" defaults that every namespace gets without asking, for example read-only pulls from
+     the OSS Docker mirror. They live in the platform namespace (`notaio-system`) and are signed by AI Security (whether Cloud Security co-signs
+     them is open).
+   - **Namespace grants:** anything beyond the defaults is a `SandboxAudience` that AI Security creates **in the team's own namespace** as the team
+     is onboarded, one more entry on a list that grows with onboarding. The team may `get`, `list` and `watch` it, and may **not** `create`,
+     `update`, `patch` or `delete` it; the RBAC for a team namespace carries the read verbs only, so the team sees exactly what it was given and
+     cannot widen it. A team policy (`SandboxPolicy`) may narrow a grant, never create one: a policy that names an audience the namespace was
+     not granted must read as non-conformant (the conformance check for it is part of the work, not verified to exist today).
+   The broker's `mediatore.yaml` therefore carries no per-team rules, only the audience's host and credential shape. Moving the grants out needs
+   `audience_definitions.mode: bundles`, which needs the notaio controller to read SandboxAudience objects (its platform-namespace setting is unset
+   on the live cluster, found 2026-12-13). The `role` blocker in the broker's `mediatore.yaml` comment is out of date: notaio v0.9.1 carries
+   `role` on the definition and ADR-0063 was amended 2026-11-28 so bundles mode reads `role: registry`.
+
 4. **The check runs where the audience is named, and at every use after.**
    - **At the claim:** `create_claim` and the reconciler's `refusal` (the declarative path) resolve
      each requested audience against the claim's namespace. An audience that is scoped and does not

@@ -3,7 +3,7 @@
   "$id": "https://github.com/firestoned/mediatore/blob/main/docs/architecture/calm/pki.calm.json",
   "metadata": {
     "owner": "mediatore-maintainers",
-    "last-reviewed": "2026-12-20",
+    "last-reviewed": "2026-12-21",
     "scope": "The PKI and the cryptography of a mediatore deployment end to end: the person's login and the CLI, the broker and its STS, OpenBao's PKI and transit mounts, the Kubernetes API's TLS, the SPIRE server's short-lived CA under a long-lived root, x509pop node certificates signed by OpenBao on a host's short-lived tokens, vTPM attestation under the company's own hardware root (drawn as Company Crypto), the gateway, and each leg's key exchange and signature. Companion model to architecture.json; every algorithm and lifetime here is the reference deployment's (dev/kind), and each classical path names its row in roadmap 19's register.",
     "pqc-register": ".github/community/19-post-quantum-cryptography.md"
   },
@@ -18,7 +18,8 @@
     "docs/adr/0085-notaios-hybrid-bundle-signatures-an-algorithm-per-key-and-a-signature-requirement.md",
     "docs/adr/0087-post-quantum-cryptography-the-hybrid-where-both-ends-are-ours-ml-dsa-signatures-one-register.md",
     "docs/adr/0104-openbao-signs-every-x509pop-node-certificate-and-no-host-holds-a-ca.md",
-    "docs/adr/0105-gateways-attest-with-x509pop-and-keep-no-identity-on-disk.md"
+    "docs/adr/0105-gateways-attest-with-x509pop-and-keep-no-identity-on-disk.md",
+    "docs/adr/0114-operators-reach-the-pki-as-named-people-with-a-second-factor-an-audit-record-and-a-register-of-the-non-human-ids.md"
   ],
   "nodes": [
     {
@@ -31,7 +32,7 @@
       "unique-id": "pki-platform-operator",
       "node-type": "actor",
       "name": "Platform operator",
-      "description": "Runs OpenBao and SPIRE: creates the PKI mounts and their roots, rotates a root by the two-root procedure, disables a provider's OpenBao entity and evicts SPIRE agents when a host is revoked (ADR-0031, ADR-0104 decision 5)."
+      "description": "A set of named people, each with a privileged ID of their own, who run OpenBao and SPIRE: they create the PKI mounts and their roots, rotate a root by the two-root procedure, disable a provider's OpenBao entity and evict SPIRE agents when a host is revoked (ADR-0031, ADR-0104 decision 5). They reach both through the operator login (ADR-0114); mediatore holds no operator credential."
     },
     {
       "unique-id": "pki-workstation",
@@ -249,7 +250,10 @@
           "0087"
         ],
         "algorithm-short": "EC P-384",
-        "lifetime-short": "10 years"
+        "lifetime-short": "10 years",
+        "owner": "Platform operator",
+        "max-lifetime": "10 years, two-root procedure",
+        "review": "each release and each rotation"
       }
     },
     {
@@ -311,7 +315,10 @@
           "0104"
         ],
         "algorithm-short": "EC P-256, pathlen 0",
-        "lifetime-short": "10 years"
+        "lifetime-short": "10 years",
+        "owner": "Platform operator",
+        "max-lifetime": "10 years, rotated in OpenBao",
+        "review": "each release and each rotation"
       }
     },
     {
@@ -351,7 +358,10 @@
           "0104"
         ],
         "algorithm-short": "JWT, aud openbao",
-        "lifetime-short": "10 minutes"
+        "lifetime-short": "10 minutes",
+        "owner": "Provider's platform team",
+        "max-lifetime": "10 minutes",
+        "review": "with the provider's roles"
       }
     },
     {
@@ -369,7 +379,10 @@
           "0104"
         ],
         "algorithm-short": "OpenBao token",
-        "lifetime-short": "5 minutes, one use"
+        "lifetime-short": "5 minutes, one use",
+        "owner": "Provider's platform team",
+        "max-lifetime": "5 minutes, one use",
+        "review": "with the provider's roles"
       }
     },
     {
@@ -387,7 +400,10 @@
           "0031"
         ],
         "algorithm-short": "OpenBao token",
-        "lifetime-short": "1 hour"
+        "lifetime-short": "1 hour",
+        "owner": "Platform operator",
+        "max-lifetime": "1 hour",
+        "review": "with the SPIRE server's role"
       }
     },
     {
@@ -428,7 +444,10 @@
           "0087"
         ],
         "algorithm-short": "ES256 / ES384 / EdDSA / PS256",
-        "lifetime-short": "operator-rotated"
+        "lifetime-short": "operator-rotated",
+        "owner": "mediatore maintainers",
+        "max-lifetime": "operator-rotated",
+        "review": "each release"
       }
     },
     {
@@ -450,7 +469,10 @@
           "0040"
         ],
         "algorithm-short": "JWS",
-        "lifetime-short": "15 min default, 1h ceiling"
+        "lifetime-short": "15 min default, 1h ceiling",
+        "owner": "mediatore maintainers",
+        "max-lifetime": "15 minutes",
+        "review": "with the policy bundles"
       }
     },
     {
@@ -491,7 +513,10 @@
           "0052"
         ],
         "algorithm-short": "AES-256-GCM (transit)",
-        "lifetime-short": "OpenBao key versions"
+        "lifetime-short": "OpenBao key versions",
+        "owner": "Platform operator",
+        "max-lifetime": "OpenBao key versions",
+        "review": "each release"
       }
     },
     {
@@ -512,7 +537,10 @@
           "0085"
         ],
         "algorithm-short": "Ed25519 + ML-DSA-65",
-        "lifetime-short": "operator-rotated"
+        "lifetime-short": "operator-rotated",
+        "owner": "notaio operator",
+        "max-lifetime": "operator-rotated",
+        "review": "each release"
       }
     },
     {
@@ -532,6 +560,70 @@
         ],
         "algorithm-short": "AES-256-XTS / vTPM-sealed",
         "lifetime-short": "one boot / VM life"
+      }
+    },
+    {
+      "unique-id": "pki-operator-auth",
+      "node-type": "service",
+      "name": "Operator login and second factor",
+      "description": "How a named operator authenticates to OpenBao and to the SPIRE server: the deployment's identity provider with a second factor, through an OpenBao auth method that issues a token of a working day at most. A privileged ID separate from the person's everyday one; never a shared login, never a password alone. The deployment's, not built or configured by this repository (ADR-0114 decision 1).",
+      "metadata": {
+        "status": "external",
+        "ownership": "deployment-owned"
+      }
+    },
+    {
+      "unique-id": "pki-audit-sink",
+      "node-type": "service",
+      "name": "Audit sink",
+      "description": "Where OpenBao's audit devices write: a log service the deployment retains and protects from the operators it records, so the record outlives the node that wrote it. Every login, signing, policy and mount change appears under the person's identity, and a signing outside an expected window raises an alert. The deployment's (ADR-0114 decision 3).",
+      "metadata": {
+        "status": "external",
+        "ownership": "deployment-owned"
+      }
+    },
+    {
+      "unique-id": "pki-key-recovery",
+      "node-type": "data-asset",
+      "name": "Recovery keys and the regenerated root token",
+      "description": "What can sign for the whole trust domain without an account: the recovery key shares and the root token they can regenerate. No single holder; the root token is revoked once an operator login works.",
+      "metadata": {
+        "algorithm": "Shamir shares (or recovery keys under an auto-unseal seal)",
+        "lifetime": "Shares until re-keyed; a regenerated root token for the recovery task only",
+        "holder": "Named custodians, a threshold of them; paper copies under dual custody; never a tool's state directory",
+        "rotation": "Re-key when a custodian leaves; revoke the root token after use.",
+        "pqc-register": [],
+        "adrs": [
+          "0114"
+        ],
+        "algorithm-short": "Shamir shares",
+        "lifetime-short": "until re-keyed",
+        "owner": "Security and platform custodians",
+        "max-lifetime": "until re-keyed",
+        "review": "each custody change",
+        "ownership": "deployment-owned"
+      }
+    },
+    {
+      "unique-id": "pki-token-operator",
+      "node-type": "data-asset",
+      "name": "Operator's OpenBao token",
+      "description": "What an operator's login returns: bound to a named person and their group mapping, renewable up to a ceiling, ended by removing the person's identity or group.",
+      "metadata": {
+        "algorithm": "OpenBao token",
+        "lifetime": "TTL hours, maximum a working day (ADR-0114 decision 5)",
+        "holder": "The operator's client, in memory",
+        "rotation": "Expires; a removed identity or group mapping ends it at the next login.",
+        "pqc-register": [],
+        "adrs": [
+          "0114"
+        ],
+        "algorithm-short": "OpenBao token",
+        "lifetime-short": "hours, 24h at most",
+        "owner": "The named operator",
+        "max-lifetime": "24 hours",
+        "review": "operator group reviewed each six months",
+        "ownership": "deployment-owned"
       }
     }
   ],
@@ -1641,6 +1733,125 @@
         "kind": "signs",
         "verb": "same vTPM seals"
       }
+    },
+    {
+      "unique-id": "pki-rel-operator-auth",
+      "description": "The operator logs in with a privileged ID and a second factor at the deployment's identity provider; OpenBao issues a token of a working day at most. No shared login and no password-only path.",
+      "relationship-type": {
+        "interacts": {
+          "actor": "pki-platform-operator",
+          "nodes": [
+            "pki-operator-auth"
+          ]
+        }
+      }
+    },
+    {
+      "unique-id": "pki-rel-operatorauth-openbao",
+      "description": "The operator's login to OpenBao through an auth method backed by the second factor. The token is bound to the named person and to the group the deployment maps to a policy.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-operator-auth"
+          },
+          "destination": {
+            "node": "pki-openbao"
+          }
+        }
+      },
+      "protocol": "HTTPS",
+      "metadata": {
+        "key-exchange": "The operator's client, hybrid first; OpenBao pinned in kind",
+        "signature": "OpenBao's serving certificate, the operator's CA",
+        "credential": "Privileged ID with a second factor, then the operator token",
+        "pqc-register": [
+          "K-4"
+        ],
+        "tls": "TLS 1.3: OpenBao's floor (tls_min_version tls13 in kind)",
+        "tls-short": "TLS 1.3"
+      }
+    },
+    {
+      "unique-id": "pki-rel-operatorauth-spire",
+      "description": "The operator's access to the SPIRE server (spire-server agent evict and the local admin socket) is a login to its host under the same privileged ID, not a shared account. The deployment's.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-operator-auth"
+          },
+          "destination": {
+            "node": "pki-spire-server"
+          }
+        }
+      },
+      "metadata": {
+        "transport": "the deployment's remote shell, a second factor on the privileged ID"
+      }
+    },
+    {
+      "unique-id": "pki-rel-openbao-audit",
+      "description": "OpenBao's audit devices: every login, signing, policy and mount change under the caller's identity, to a sink that outlives the node. An alert on a signing outside an expected window.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-openbao"
+          },
+          "destination": {
+            "node": "pki-audit-sink"
+          }
+        }
+      },
+      "metadata": {
+        "transport": "the deployment's log transport (register row owed once chosen, ADR-0114)"
+      }
+    },
+    {
+      "unique-id": "pki-rel-operator-recovery",
+      "description": "A threshold of named custodians holds the recovery keys; the root token is regenerated only by them and revoked after the task.",
+      "relationship-type": {
+        "interacts": {
+          "actor": "pki-platform-operator",
+          "nodes": [
+            "pki-key-recovery"
+          ]
+        }
+      }
+    },
+    {
+      "unique-id": "pki-sig-operatorauth-token",
+      "description": "A privileged login with a second factor gives the operator token.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-operator-auth"
+          },
+          "destination": {
+            "node": "pki-token-operator"
+          }
+        }
+      },
+      "metadata": {
+        "kind": "signs",
+        "verb": "logs in for"
+      }
+    },
+    {
+      "unique-id": "pki-sig-recovery-root",
+      "description": "The recovery keys, by threshold, regenerate a root token: the one credential that bypasses the operator login.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "pki-key-recovery"
+          },
+          "destination": {
+            "node": "pki-token-operator"
+          }
+        }
+      },
+      "metadata": {
+        "kind": "signs",
+        "verb": "regenerates"
+      }
     }
   ],
   "flows": [
@@ -1843,6 +2054,33 @@
           "sequence-number": 3,
           "relationship-unique-id": "pki-rel-gateway-upstream",
           "description": "The gateway reaches the upstream, hybrid first."
+        }
+      ]
+    },
+    {
+      "unique-id": "pki-flow-operator-access",
+      "name": "An operator acts on the PKI",
+      "description": "From the operator's login to the audit record of what they did. Nothing here is enforced by this repository: it is the baseline a deployment is reviewed against (ADR-0114).",
+      "transitions": [
+        {
+          "sequence-number": 1,
+          "relationship-unique-id": "pki-rel-operator-auth",
+          "description": "The operator logs in with a privileged ID and a second factor."
+        },
+        {
+          "sequence-number": 2,
+          "relationship-unique-id": "pki-rel-operatorauth-openbao",
+          "description": "OpenBao issues a token bound to the named person, a working day at most."
+        },
+        {
+          "sequence-number": 3,
+          "relationship-unique-id": "pki-rel-operator-ops",
+          "description": "The operator creates a mount, rotates a root, disables a provider's entity or evicts agents."
+        },
+        {
+          "sequence-number": 4,
+          "relationship-unique-id": "pki-rel-openbao-audit",
+          "description": "Each call is recorded under the person's identity in a sink that outlives the node."
         }
       ]
     }

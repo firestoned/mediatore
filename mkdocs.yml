@@ -300,6 +300,7 @@ nav:
       - "ADR-0111: A platform without a segment outside the VM is not a sandbox pool target": adr/0111-a-platform-without-a-segment-outside-the-vm-is-not-a-pool-target.md
       - "ADR-0112: Azure takes the segment gate: the guest refuses it until its segment is checked": adr/0112-azure-takes-the-segment-gate-the-guest-refuses-it-until-its-segment-is-checked.md
       - "ADR-0113: Two declarative issuers: the broker reads issuerPrefixes and refuses to start without them": adr/0113-two-declarative-issuers-the-broker-reads-issuerprefixes-and-refuses-to-start-without-them.md
+      - "ADR-0114: Operators reach the PKI as named people with a second factor, an audit record and a register of the non-human IDs": adr/0114-operators-reach-the-pki-as-named-people-with-a-second-factor-an-audit-record-and-a-register-of-the-non-human-ids.md
   - Security:
       - Threat model: security/threat-model.md
       - NIST AI 800-1 crosswalk: security/nist-ai-800-1.md
