@@ -174,7 +174,9 @@ resources, and nothing runs in it. The broker's `Role` on Secrets cannot be narr
 (the store makes one Secret per sandbox), so that namespace is its bound, and the keys in
 `mediatore-system` are outside every Role the broker holds. The example overlays' configs
 point the broker at it with `store.namespace: mediatore-store`; the release manifest ships no
-config, so a config of your own sets it too.
+config, so a config of your own sets it too. Since v0.6.4 the key is required: a broker whose
+config does not set it refuses to start, and the error names the key and `mediatore-store`.
+Only `dev_mode`, whose store is in memory, runs without it.
 
 - **Overlays set the namespace with a transformer, not `namespace:`.** A kustomize
   `namespace:` moves every object, which would fold the store's Roles into the broker's
@@ -193,11 +195,12 @@ config, so a config of your own sets it too.
       unsetOnly: true
   ```
 
-- **An install whose store has not moved yet** (`store.namespace` unset) adds the component
-  `deploy/components/store-in-home` to its overlay: it keeps the two store Roles in
-  `mediatore-system` and drops the `mediatore-store` Namespace. The broker warns at every
-  start in that shape, and the release after v0.6.0 refuses it: move with
-  [the procedure below](#moving-the-store-to-its-own-namespace).
+- **An install whose store has not moved yet** (`store.namespace` unset) does not start on
+  v0.6.4 or later. Move it first, on the release it runs (v0.6.0 to v0.6.3), with
+  [the procedure below](#moving-the-store-to-its-own-namespace), then upgrade. For the time of
+  the move the component `deploy/components/store-in-home` keeps the two store Roles in
+  `mediatore-system` and drops the `mediatore-store` Namespace; the broker warns at every
+  start in that shape.
 
 - **Pools, claims and sandboxes live somewhere else**: banlieue's namespace, `sandboxes`, a
   team's. The broker reaches them through its `ClusterRole`, which holds no verb on Secrets
@@ -1325,7 +1328,11 @@ files, the deployment's `/etc/mediatore-gateway/env` (`image/gateway/env.example
 trust domain, the sandbox NIC's name and prefix, the ports, the SPIRE server's and the
 broker's addresses on the egress side, the broker's URL for the authorizer) and the VM's
 `vm.env` (`image/gateway/vm.env.example`: its sandbox address). Addresses, not names,
-throughout: the gateway is what resolves names for everyone else.
+throughout: the gateway is what resolves names for everyone else. A key the gateway does not
+read stops the unit with its name (`image/gateway/env.keys` lists the ones it does), so a
+misspelt optional key never renders its default; a key an earlier release read
+(`AUTHORIZER_ADDRESS`, `AUTHORIZER_PORT`, `REGISTRY_ADDRESS`, `REGISTRY_PORT`,
+`RELAY_REGISTRY_PORT`) is reported in the unit's log and skipped: remove it.
 
 **The layers and the objects** are `deploy/gateway/`, with placeholders: the `VMImage`
 (two cloud-config Secrets: `image/gateway/cloud-config.yaml` and your copy of
@@ -2028,10 +2035,12 @@ copied() {   # a kubectl JSON list on stdin, the copies for $1 on stdout
    Leave banlieue's own objects alone: its controller, its Secrets and ConfigMaps (the claim
    subject policy among them), the pools and the gateways' objects stay where they are.
 
-   This procedure lands the store in `mediatore-system` with the broker: keep
-   `store.namespace` unset and `deploy/components/store-in-home` in the overlay for it, then
-   move the store with the next section, or copy straight to `mediatore-store` in steps 5
-   and 6 and set `store.namespace` in step 7.
+   This procedure is made on the release the broker runs before v0.6.4: from v0.6.4
+   `store.namespace` is required and may not be `banlieue-system`, so a broker still in
+   banlieue's namespace does not start on it. Either copy straight to `mediatore-store` in
+   steps 5 and 6 and set `store.namespace` in step 7, or land the store in `mediatore-system`
+   with the broker (`store.namespace` unset and `deploy/components/store-in-home` in the
+   overlay) and move it with the next section, before taking v0.6.4.
 
 ## Moving the store to its own namespace
 
@@ -2039,8 +2048,9 @@ Before [ADR-0096](../adr/0096-the-stores-secrets-in-a-namespace-of-their-own.md)
 kept its Secrets, `SandboxNode`s and `PolicyFloor`s in the broker's home, `mediatore-system`,
 beside the keys the broker mounts, and the `mediatore-sessions` Role, which cannot be bounded
 by name, reached all of them. The base now ships `mediatore-store` and puts the store's two
-Roles there. A broker whose `store.namespace` is unset keeps its store at home and logs at
-start:
+Roles there. From v0.6.4 `store.namespace` is required and a broker without it does not
+start, so this move is made on the release the broker runs before it (v0.6.0 to v0.6.3).
+There, a broker whose `store.namespace` is unset keeps its store at home and logs at start:
 
 ```text
 WARN ... the store's Secrets share the broker's home with the Secrets it mounts ... The next release refuses to start in this shape (ADR-0096) namespace=mediatore-system keys=["sts.signing_key_file", ...]
@@ -2111,8 +2121,9 @@ namespace, so a copy opens in the new one. The commands use the `copied` filter 
    The keys (`mediatore-sts`, `mediatore-sealing`, `mediatore-traps-slice`, credential
    Secrets) stay in `mediatore-system`, mounted, and no Role the broker holds reaches them.
 
-**Rolling back** before step 5: scale to zero, put `store.namespace` back to unset and the
-component back in the overlay, apply, and start; the originals are still at home. A claim
+**Rolling back** before step 5 (on the release the move is made on, which still accepts an
+unset key): scale to zero, put `store.namespace` back to unset and the component back in the
+overlay, apply, and start; the originals are still at home. A claim
 that rotated its session after step 4 has its newer envelope only in `mediatore-store`, so
 copy the Secrets back the same way first.
 

@@ -695,6 +695,29 @@ pub enum LogStream {
     Stderr,
 }
 
+/// Who wrote a [`LogRecord`] (ADR-0045 decision 9, amended 2026-12-23): the workload, or the guest
+/// itself (the image pull's progress, where the setup time went, the line naming the tripwire that
+/// ended the run). Set by the guest, outside the jail; the workload's bytes never choose it, so a
+/// reader can tell the guest's notices from a workload line that copies their text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum LogSource {
+    /// The workload's own output. The default, and absent on the wire.
+    #[default]
+    Workload,
+    /// A notice the guest wrote on the claim's output stream.
+    Guest,
+}
+
+impl LogSource {
+    /// The default, left off the wire.
+    #[must_use]
+    pub const fn is_workload(&self) -> bool {
+        matches!(self, Self::Workload)
+    }
+}
+
 /// One line of the workload's output, or one piece of a line (`partial`), already redacted in
 /// the VM (ADR-0045 decisions 1 and 2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -717,6 +740,11 @@ pub struct LogRecord {
     /// reads as a whole line.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub partial: bool,
+    /// Who wrote the record (ADR-0045 decision 9, amended 2026-12-23): `guest` for a notice of the
+    /// guest's own. `workload`, and absent on the wire, for the workload's output; a record stored
+    /// without the field reads as the workload's.
+    #[serde(default, skip_serializing_if = "LogSource::is_workload")]
+    pub source: LogSource,
 }
 
 /// The guest's `POST /v1/me/logs` body (ADR-0045 decision 9): output the claim's node ships to
@@ -2371,7 +2399,35 @@ mod tests {
             ts: Timestamp::UNIX_EPOCH,
             text: text.to_owned(),
             partial: false,
+            source: LogSource::Workload,
         }
+    }
+
+    /// ADR-0045 decision 9, amended 2026-12-23: a guest notice says so on the wire; a workload
+    /// line, and a record written before the field, carries nothing and reads as the workload's.
+    #[test]
+    fn a_records_source_round_trips_and_is_absent_for_the_workload() {
+        let line = log_record(1, "mediatore: setup pull 10 ms");
+        let value = serde_json::to_value(&line).unwrap();
+        assert!(value.get("source").is_none(), "{value}");
+        let notice = LogRecord {
+            source: LogSource::Guest,
+            ..line.clone()
+        };
+        let value = serde_json::to_value(&notice).unwrap();
+        assert_eq!(value["source"], "guest");
+        for record in [line, notice] {
+            let text = serde_json::to_string(&record).unwrap();
+            let entry: LogEntry = serde_json::from_str(&text).unwrap();
+            assert_eq!(entry, LogEntry::Record(record.clone()));
+            let read: LogLine = serde_json::from_str(&text).unwrap();
+            assert_eq!(read, LogLine::Record(record));
+        }
+        let old = r#"{"seq":7,"stream":"stderr","ts":"2026-11-17T00:00:00Z","text":"x"}"#;
+        let record: LogRecord = serde_json::from_str(old).unwrap();
+        assert_eq!(record.source, LogSource::Workload);
+        let unknown = r#"{"seq":7,"stream":"stderr","ts":"2026-11-17T00:00:00Z","text":"x","source":"kernel"}"#;
+        assert!(serde_json::from_str::<LogRecord>(unknown).is_err());
     }
 
     /// ADR-0045 decision 9, amended 2026-11-20: the mark of a line that continues.

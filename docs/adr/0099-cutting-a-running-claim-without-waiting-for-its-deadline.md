@@ -154,6 +154,12 @@ hardening changes that need no decision (listed below). What was left needed one
    written as v0.5.11 and v0.5.12 until the release was named v0.6.0).
    An old flag beside a subcommand is refused.
 
+   *Implemented in v0.6.4* (v0.6.1 to v0.6.3 shipped with the aliases still in): the hidden
+   flags, `OLD_FORM_REMOVED_IN` and the bare-name lookup are removed, and the subcommand is
+   required. Each old flag is now a usage error from the parser, before any kubeconfig is
+   read. Tests: `the_old_revoke_flags_are_refused` (`crates/mediatore/src/main.rs`) and
+   `each_old_flag_is_a_usage_error` (`crates/mediatore/tests/revoke_cli.rs`).
+
 ### Deferred
 
 Two items of the proposal are not decided here and stay as they are: a reflector over

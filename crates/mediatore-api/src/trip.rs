@@ -2370,6 +2370,7 @@ pub(crate) mod tests {
                 ts: Timestamp::now(),
                 text: "the-last-line".into(),
                 partial: false,
+                source: mediatore_proto::LogSource::Workload,
             }],
             ..LogBatch::default()
         })

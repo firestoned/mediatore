@@ -19,3 +19,6 @@
 __pycache__/
 *.pyc
 .claude/worktrees/
+
+# The CALM CLI, installed from tools/calm/package-lock.json (make calm-install)
+/tools/calm/node_modules/

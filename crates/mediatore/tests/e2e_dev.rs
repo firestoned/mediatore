@@ -384,6 +384,7 @@ impl Harness {
                 subject_prefix: None,
                 subject_qualifier: qualifier.map(ToOwned::to_owned),
                 single_account_system: qualifier.is_none(),
+                authorized_parties: None,
             }]),
             sts: Some(sts),
             audiences: if file {
@@ -649,6 +650,7 @@ fn record(seq: u64, stream: LogStream, text: &str) -> LogRecord {
         ts: jiff::Timestamp::now(),
         text: text.into(),
         partial: false,
+        source: mediatore_proto::LogSource::Workload,
     }
 }
 
@@ -5203,6 +5205,7 @@ async fn an_issuer_set_hybrid_only_refuses_a_classical_only_identity_provider() 
         subject_prefix: None,
         subject_qualifier: None,
         single_account_system: false,
+        authorized_parties: None,
         key_exchange,
     };
     let bearer = bearer_from(&url);

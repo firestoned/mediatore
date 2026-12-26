@@ -1057,6 +1057,7 @@ fn log_record(seq: u64, stream: LogStream, text: &str) -> LogRecord {
         ts: at(i64::try_from(seq).unwrap()),
         text: text.into(),
         partial: false,
+        source: mediatore_proto::LogSource::Workload,
     }
 }
 

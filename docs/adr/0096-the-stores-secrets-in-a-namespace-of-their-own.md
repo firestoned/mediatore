@@ -38,8 +38,9 @@ what is left, and it is the widest.
    RFC 1123 label. The store's Secrets (sessions, delegations, output segments), its
    `SandboxNode`s and its `PolicyFloor`s are read and written there, and nowhere else. Absent,
    it is the broker's home namespace, as today, so an existing install does not move until its
-   operator moves it. Equal to a sandbox namespace, a namespace of the platform's (notaio's,
-   SPIRE's, banlieue's) or `default`, it is refused at start.
+   operator moves it (until v0.6.4, which requires the key: decided item 2). Equal to a
+   sandbox namespace, a namespace of the platform's (notaio's, SPIRE's, banlieue's) or
+   `default`, it is refused at start.
 
    *Built.* `StoreSection::namespace` and `Config::check_store_namespace`
    (`crates/mediatore/src/config.rs`), test
@@ -163,9 +164,21 @@ are what they were.
    home namespace, so an existing install keeps working until its operator migrates, as
    ADR-0056 decision 7 did. **The release after v0.6.0 makes `store.namespace` required**: a
    configuration without it refuses to start.
+
+   *Implemented in v0.6.4* (v0.6.1 to v0.6.3 shipped with the key still optional):
+   `Config::check_store_namespace` refuses a configuration outside `dev_mode` that does not
+   set it, naming the key and `mediatore-store`, and the broker never falls back to its home
+   namespace. `dev_mode` keeps its store in memory, so the key may be absent there. Test:
+   `a_config_outside_dev_mode_without_the_stores_namespace_is_refused`
+   (`crates/mediatore/src/config.rs`). An install whose store is still at home moves it on the
+   release it runs before taking v0.6.4.
 3. **This release (v0.6.0) warns** at start when the store's namespace is the home namespace and that
    namespace holds a Secret the broker mounts (decision 6). **The release after v0.6.0 refuses** to
    start in that shape, and `deploy/components/store-in-home` is removed with it.
+
+   *Not yet built* (v0.6.4 still warns): the refusal needs the migration rehearsal
+   (`dev/kind/migration-rehearsal.sh`) reworked first, since it runs a broker with its store
+   at home through `deploy/components/store-in-home`.
 
 ## Follow-on work
 
@@ -175,5 +188,5 @@ are what they were.
       the Role pin of decision 5, the warning, the kind `can-i` check.
 - [x] Docs: the deploying guide's migration section, the store guide's table.
 - [ ] Threat-model full pass (TB-2, TB-9).
-- [ ] The release after v0.6.0: `store.namespace` required, the warning of decision 6 a refusal,
-      `deploy/components/store-in-home` removed.
+- [x] `store.namespace` required outside `dev_mode` (v0.6.4).
+- [ ] The warning of decision 6 a refusal, `deploy/components/store-in-home` removed.

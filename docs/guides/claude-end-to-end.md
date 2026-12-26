@@ -277,7 +277,7 @@ audiences:
       - { method: POST, path: "/v1/messages/count_tokens" }
 sts: { issuer: https://mediatore.<tailnet>, kid: homelab-1, signing_key_file: /etc/mediatore-sts/sts.pem }
 sandboxes: { namespace: banlieue-system }    # where POST /v1/claims creates them; the pool lives there
-store: { sealing: { key_file: /etc/mediatore-sealing/key } }
+store: { namespace: mediatore-store, sealing: { key_file: /etc/mediatore-sealing/key } }   # namespace required since v0.6.4 (ADR-0096)
 policy: { trusted_keys: [...], namespaces: [sandboxes], egress: enforce, sources: { banlieue-system: { namespaces: [sandboxes] } } }    # section C
 gateways: ["198.51.100.1:8443", "198.51.100.2:8443", "198.51.100.3:8443"]  # section F
 # The mirror is an audience the claim names, reached through the gateways; with

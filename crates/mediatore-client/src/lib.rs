@@ -188,8 +188,8 @@ pub struct Redirect {
     pub host: String,
     /// Fixed ports, tried in order; empty means one the OS chooses.
     pub ports: Vec<u16>,
-    /// What follows the port in the redirect URI, `/callback` or empty. The listener
-    /// answers any path.
+    /// What follows the port in the redirect URI, `/callback` or empty. The listener takes
+    /// the callback at exactly this path (`/` when empty) and answers any other `400`.
     pub path: String,
 }
 
@@ -400,17 +400,32 @@ enum Callback {
     NotOurs,
 }
 
-/// Accept `GET /callback?code=...&state=...` on `listener` until one carries `state`, answer
-/// it, and return its code. A connection with another `state`, or none, is answered `400` and
-/// the listener keeps waiting: whoever else can reach a loopback port on this machine cannot
-/// end the login by connecting first.
-async fn accept_callback(listener: tokio::net::TcpListener, state: &str) -> anyhow::Result<String> {
+/// The path a callback must arrive at for a redirect URI ending in `path`: `path` itself, or
+/// `/` when it is empty (an origin-form request target is never empty).
+fn callback_path(path: &str) -> &str {
+    if path.is_empty() { "/" } else { path }
+}
+
+/// Accept `GET <path>?code=...&state=...` on `listener` until one carries `state` at exactly
+/// `path` ([`callback_path`]), answer it, and return its code. A connection with another
+/// method, another path, another `state` or none is answered `400` and the listener keeps
+/// waiting: whoever else can reach a loopback port on this machine cannot end the login by
+/// connecting first.
+async fn accept_callback(
+    listener: tokio::net::TcpListener,
+    state: &str,
+    path: &str,
+) -> anyhow::Result<String> {
+    let path = callback_path(path);
     loop {
         let (mut stream, _) = listener.accept().await?;
-        let heard = tokio::time::timeout(CALLBACK_READ_TIMEOUT, read_callback(&mut stream, state))
-            .await
-            .unwrap_or(Ok(Callback::NotOurs))
-            .unwrap_or(Callback::NotOurs);
+        let heard = tokio::time::timeout(
+            CALLBACK_READ_TIMEOUT,
+            read_callback(&mut stream, state, path),
+        )
+        .await
+        .unwrap_or(Ok(Callback::NotOurs))
+        .unwrap_or(Callback::NotOurs);
         let (status, body) = match &heard {
             Callback::Ours(Some(_)) => ("200 OK", LOGGED_IN_PAGE),
             Callback::Ours(None) => ("400 Bad Request", "<p>No code in the callback.</p>"),
@@ -434,10 +449,12 @@ async fn accept_callback(listener: tokio::net::TcpListener, state: &str) -> anyh
     }
 }
 
-/// Read one request's head from `stream` and say whether it is this login's callback.
+/// Read one request's head from `stream` and say whether it is this login's callback: a `GET`
+/// of `path`, carrying `expected` as its `state`.
 async fn read_callback(
     stream: &mut tokio::net::TcpStream,
     expected: &str,
+    path: &str,
 ) -> anyhow::Result<Callback> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
@@ -453,8 +470,13 @@ async fn read_callback(
     }
     let head = String::from_utf8_lossy(&buf);
     let line = head.lines().next().unwrap_or_default();
-    let target = line.split_whitespace().nth(1).unwrap_or_default();
-    let query = target.split_once('?').map_or("", |(_, q)| q);
+    let mut words = line.split_whitespace();
+    let method = words.next().unwrap_or_default();
+    let target = words.next().unwrap_or_default();
+    let (at, query) = target.split_once('?').unwrap_or((target, ""));
+    if method != "GET" || at != path {
+        return Ok(Callback::NotOurs);
+    }
     let mut code = None;
     let mut state = None;
     for pair in query.split('&') {
@@ -557,7 +579,8 @@ async fn login_within(
         }
     }
     let expected = state.clone();
-    let callback = tokio::spawn(async move { accept_callback(listener, &expected).await });
+    let path = opts.redirect.path.clone();
+    let callback = tokio::spawn(async move { accept_callback(listener, &expected, &path).await });
     open_url(&url);
     let code = match tokio::time::timeout(wait, callback).await {
         Ok(joined) => joined??,
@@ -871,7 +894,8 @@ mod tests {
     async fn callback_reply(request_line: &str) -> (anyhow::Result<String>, String) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { accept_callback(listener, "s1").await });
+        let server =
+            tokio::spawn(async move { accept_callback(listener, "s1", "/callback").await });
         let exchange = async {
             let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
             stream
@@ -903,10 +927,16 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            let server = tokio::spawn(async move { accept_callback(listener, "s1").await });
+            let server =
+                tokio::spawn(async move { accept_callback(listener, "s1", "/callback").await });
             for line in [
                 "GET /callback?code=stolen&state=other HTTP/1.1",
                 "GET /callback?code=stolen HTTP/1.1",
+                // This login's state, but not at the redirect URI's path or not a GET.
+                "GET /other?code=stolen&state=s1 HTTP/1.1",
+                "GET /callback/x?code=stolen&state=s1 HTTP/1.1",
+                "GET /?code=stolen&state=s1 HTTP/1.1",
+                "POST /callback?code=stolen&state=s1 HTTP/1.1",
             ] {
                 let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
                 stream
@@ -937,6 +967,12 @@ mod tests {
         })
         .await
         .expect("the exchange finished in time");
+    }
+
+    #[test]
+    fn an_empty_redirect_path_takes_the_callback_at_the_root() {
+        assert_eq!(callback_path(""), "/");
+        assert_eq!(callback_path("/callback"), "/callback");
     }
 
     #[test]

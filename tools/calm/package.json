@@ -1,0 +1,9 @@
+{
+  "name": "mediatore-calm-tools",
+  "private": true,
+  "description": "The FINOS CALM CLI that make calm-validate and make calm-diagrams run, installed with npm ci from package-lock.json.",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "@finos/calm-cli": "1.37.0"
+  }
+}

@@ -15,7 +15,11 @@ mode 0600): the ID token and, when the issuer granted `offline_access`, a refres
 not mediatore: `--issuer`, `--client-id`, `--scope`, `--auth-param` (for a connector or a login hint the issuer wants),
 `--ca-file` for an issuer on a private PKI, `--redirect-port`, `--redirect-host`, `--redirect-path`,
 `--client-secret-file` (for an issuer whose token endpoint wants a secret even from a public client), `--no-browser`
-and `--session` (a session file other than the default).
+and `--session` (a session file other than the default). The issuer, and the endpoints its discovery document names,
+are `https`, or plain `http` to this machine only. The loopback listener binds `127.0.0.1` and takes the callback only
+as a `GET` of exactly the redirect path (`/` when `--redirect-path` is empty) carrying this login's `state`; any
+other request is answered `400` and the login keeps waiting for its own, so another local process cannot end it by
+connecting first.
 
 `mediatore session` says who is logged in, until when, and whether a delegation is left (for example `id token valid,
 delegation available`).

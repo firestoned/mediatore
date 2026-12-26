@@ -43,7 +43,7 @@ A session Secret holds `key_id`, `nonce` and `ciphertext` (the sealed envelope) 
 and, when set, `expires_at`. It is labelled `mediatore.io/session` as `parked` (the API wrote it and no record has taken
 it yet) or `claimed` (the record has taken it), with the sandbox's UID and, for a delegation, the audience as further
 labels. A `claimed` Secret is owned by the sandbox only when the two share a namespace, since an owner reference cannot
-cross one: the session Secrets live in the store's namespace (`store.namespace`, ADR-0096; the broker's own when unset),
+cross one: the session Secrets live in the store's namespace (`store.namespace`, ADR-0096; required outside `dev_mode` since v0.6.4),
 where no sandbox lives, so the retention sweep is what removes them.
 
 ## The workload output ring (more details [here](../adr/0045-a-sandbox-workloads-output-streamed-to-its-owner.md))

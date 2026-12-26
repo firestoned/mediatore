@@ -84,6 +84,7 @@ impl Harness {
             subject_prefix: which.prefix(GOOGLE_PREFIX),
             subject_qualifier: None,
             single_account_system: false,
+            authorized_parties: None,
         };
         let auth0_issuer = IssuerConfig {
             key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
@@ -104,6 +105,7 @@ impl Harness {
             subject_prefix: which.prefix(AUTH0_PREFIX),
             subject_qualifier: None,
             single_account_system: false,
+            authorized_parties: None,
         };
         let issuers = match which {
             Issuers::Both => vec![google_issuer, auth0_issuer],
@@ -464,6 +466,7 @@ async fn claim_through_gate(gate: IssuerGate, groups: &[&str]) -> (u16, String) 
         subject_prefix: None,
         subject_qualifier: None,
         single_account_system: false,
+        authorized_parties: None,
     }]);
     let state = Arc::new(AppState {
         key_exchanges: std::collections::BTreeMap::new(),
@@ -665,6 +668,7 @@ impl TwoDirectories {
             subject_prefix: Some(prefix.to_owned()),
             subject_qualifier: None,
             single_account_system: false,
+            authorized_parties: None,
         };
         let issuers = vec![
             issuer(&first.issuer, DEX_PREFIX),

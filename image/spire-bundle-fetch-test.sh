@@ -61,9 +61,12 @@ ls "$d" | grep -q 'bundle.json.tmp' && { echo "✗ a temporary file was left"; e
 echo "✓ one pinned https request to the gateway's bundle leg under the endpoint's own hostname, TLS 1.3 with X25519MLKEM768 offered first, written 0644"
 
 # 2. without SPIRE_BUNDLE_CA the system trust store is used (no --cacert)
-STUB_BODY=$good run SPIRE_BUNDLE_HOST=spire.home.example SPIRE_BUNDLE_PORT=3131 SPIRE_BUNDLE_GATEWAY=198.51.100.1 >/dev/null
+STUB_BODY=$good run SPIRE_BUNDLE_HOST=spire.home.example SPIRE_BUNDLE_PORT=3131 SPIRE_BUNDLE_GATEWAY=198.51.100.1 >/dev/null 2>"$d/err"
 grep -q -- '--cacert' "$d/args" && { echo "✗ --cacert given with no SPIRE_BUNDLE_CA"; exit 1; } || true
-echo "✓ no SPIRE_BUNDLE_CA: the system trust store"
+grep -q 'SPIRE_BUNDLE_CA is not set: .*system trust store' "$d/err" || { echo "✗ no SPIRE_BUNDLE_CA and nothing in the log says which anchor"; exit 1; }
+echo "✓ no SPIRE_BUNDLE_CA: the system trust store, said in the log"
+STUB_BODY=$good run SPIRE_BUNDLE_HOST=spire.home.example SPIRE_BUNDLE_PORT=3131 SPIRE_BUNDLE_GATEWAY=198.51.100.1 SPIRE_BUNDLE_CA="$d/ca.pem" >/dev/null 2>"$d/err"
+grep -q 'SPIRE_BUNDLE_CA is not set' "$d/err" && { echo "✗ the system-store notice with a CA given"; exit 1; } || true
 
 # 3. not configured: a no-op, nothing run, nothing written
 rm -f "$SPIRE_BUNDLE_OUT" "$d/args"
