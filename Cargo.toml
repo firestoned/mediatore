@@ -92,7 +92,7 @@ hyper-util   = { version = "0.1", features = ["server-auto", "server-graceful", 
 # library crate, pinned exactly (it decides what the workload may touch; bump by hand). The
 # keyring feature is off: no secret store in the guest. nono-proxy and nono-cli are not used
 # (they pull ring).
-nono         = { version = "=0.83.0", default-features = false }
+nono         = { version = "=0.84.0", default-features = false }
 # The jail's third layer (ADR-0051): a seccomp-bpf denylist compiled and loaded in `jail-exec`.
 seccompiler  = { version = "0.5", default-features = false }
 libc         = "0.2"
