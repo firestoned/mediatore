@@ -70,6 +70,8 @@ flowchart TD
     pki-key-sealing["<b>Sealing key</b><br/>AES-256-GCM (transit)<br/><i>OpenBao key versions</i>"]
     pki-key-notaio["<b>notaio bundle signing keys</b><br/>Ed25519 + ML-DSA-65<br/><i>operator-rotated</i>"]
     pki-key-disk["<b>VM disk keys</b><br/>AES-256-XTS / vTPM-sealed<br/><i>one boot / VM life</i>"]
+    pki-key-recovery["<b>Recovery keys and the regenerated root token</b><br/>Shamir shares<br/><i>until re-keyed</i>"]
+    pki-token-operator["<b>Operator's OpenBao token</b><br/>OpenBao token<br/><i>hours, 24h at most</i>"]
     pki-key-trust-root -->|signs| pki-key-spire-ca
     pki-key-spire-ca -->|signs| pki-key-svid
     pki-key-node-ca -->|signs| pki-key-node-cert
@@ -83,6 +85,8 @@ flowchart TD
     pki-key-sealing -->|seals at rest| pki-token-idp
     pki-key-notaio -->|signs the audiences of| pki-token-sts
     pki-key-ek -->|same vTPM seals| pki-key-disk
+    pki-operator-auth -->|logs in for| pki-token-operator
+    pki-key-recovery -->|regenerates| pki-token-operator
 ```
 
 ## Components and connections
@@ -120,6 +124,8 @@ flowchart LR
     pki-gateway-authorizer["Gateway authorizer"]
     pki-upstreams["Upstreams not ours<br/><i>external</i>"]
     pki-sigstore["Sigstore (release signing)<br/><i>external</i>"]
+    pki-operator-auth["Operator login and second factor<br/><i>external</i>"]
+    pki-audit-sink["Audit sink<br/><i>external</i>"]
     subgraph sg_pki-workstation ["Person's workstation"]
         pki-cli
     end
@@ -178,6 +184,11 @@ flowchart LR
     pki-guest -->|TLS, TLS 1.3| pki-upstreams
     pki-spire-server -.-> pki-broker
     pki-sigstore -.-> pki-guest
+    pki-platform-operator --> pki-operator-auth
+    pki-operator-auth -->|HTTPS, TLS 1.3| pki-openbao
+    pki-operator-auth -.->|the deployment's remote shell, a second factor on the privileged ID| pki-spire-server
+    pki-openbao -.->|the deployment's log transport (register row owed once chosen, ADR-0114)| pki-audit-sink
+    pki-platform-operator --> pki-key-recovery
 ```
 
 ## Key material
@@ -199,6 +210,8 @@ flowchart LR
 | **Sealing key**: Seals delegated refresh material and a claim's stored output (AES-256-GCM). | OpenBao transit aes256-gcm96, derived (or a 32-byte local key file, homelab) | OpenBao's key versions | OpenBao transit, never released; the broker holds a 1-hour OpenBao token | Rotated in OpenBao transit; older versions still decrypt. |  | ADR-0015 ADR-0052  |
 | **notaio bundle signing keys**: Sign every policy and audience bundle the broker admits. | Ed25519 and ML-DSA-65, both required (policy.signatures hybrid, the default) | Operator-rotated (key ids notaio:vN) | OpenBao transit, non-exportable; the broker trusts the public halves (policy.trusted_keys) | A new key id beside the old in trusted_keys, then the old one removed. | S-7  | ADR-0026 ADR-0085  |
 | **VM disk keys**: A pool member's identity partition is sealed to its vTPM; a gateway's persistent partition is dm-crypt under a key made at each boot and kept only in the kernel. | AES-256-XTS (gateway, 512-bit key from the kernel's random source); vTPM-sealed (pool) | One boot (gateway); the VM's life (pool member) | The VM's kernel (gateway); the vTPM (pool member) | Nothing to rotate: a gateway reboot is a new key and a new filesystem. |  | ADR-0023 ADR-0105  |
+| **Recovery keys and the regenerated root token**: What can sign for the whole trust domain without an account: the recovery key shares and the root token they can regenerate. No single holder; the root token is revoked once an operator login works. | Shamir shares (or recovery keys under an auto-unseal seal) | Shares until re-keyed; a regenerated root token for the recovery task only | Named custodians, a threshold of them; paper copies under dual custody; never a tool's state directory | Re-key when a custodian leaves; revoke the root token after use. |  | ADR-0114  |
+| **Operator's OpenBao token**: What an operator's login returns: bound to a named person and their group mapping, renewable up to a ceiling, ended by removing the person's identity or group. | OpenBao token | TTL hours, maximum a working day (ADR-0114 decision 5) | The operator's client, in memory | Expires; a removed identity or group mapping ends it at the next login. |  | ADR-0114  |
 
 ## Key exchange and signature per connection
 
@@ -234,6 +247,7 @@ flowchart LR
 | `pki-rel-guest-upstream`: The proxy's TLS to an audience endpoint, through the gateway's tunnel; a route may be hybrid-only. | TLS | TLS 1.3 only by default; 1.3 first and 1.2 accepted under MEDIATORE_EGRESS_MIN_TLS=1.2 (K-3) | Hybrid first or hybrid-only per route; none under the TLS 1.2 opt-in (K-3) | Upstream's certificate; a caRef pins a private CA (ADR-0084) | Audience token | K-2 K-3 S-9  |
 | `pki-rel-broker-agent`: The broker's SVID (`spiffe://<td>/mediatore`) arrives through the cluster's SPIRE agent and the CSI mount, into process memory. | local | None in the last hop: a unix socket | None in the last hop: a unix socket | SVID | ClusterSPIFFEID selectors | S-4  |
 | `pki-rel-sigstore-images`: The guest and gateway images are verified with cosign before an operator deploys them. | local | Not applicable: signatures verified offline | Not applicable | Cosign keyless, classical | Fulcio certificate, Rekor entry | S-8  |
+| `pki-rel-operatorauth-openbao`: The operator's login to OpenBao through an auth method backed by the second factor. The token is bound to the named person and to the group the deployment maps to a policy. | HTTPS | TLS 1.3: OpenBao's floor (tls_min_version tls13 in kind) | The operator's client, hybrid first; OpenBao pinned in kind | OpenBao's serving certificate, the operator's CA | Privileged ID with a second factor, then the operator token | K-4  |
 
 ## Flows
 
@@ -243,6 +257,7 @@ flowchart LR
 - **vTPM attestation under Company Crypto** (`pki-flow-vtpm`)
 - **Signed policy and audience bundles** (`pki-flow-signed-bundles`)
 - **The sandbox's way out** (`pki-flow-egress`)
+- **An operator acts on the PKI** (`pki-flow-operator-access`)
 
 
 ### Login to an audience token in the sandbox
@@ -377,4 +392,25 @@ flowchart TD
 ```
 
 <sub>Source: flow `pki-flow-egress` in `pki.calm.json`.</sub>
+
+
+### An operator acts on the PKI
+
+From the operator's login to the audit record of what they did. Nothing here is enforced by this repository: it is the baseline a deployment is reviewed against (ADR-0114).
+
+```mermaid
+---
+config:
+  flowchart:
+    curve: step
+---
+flowchart TD
+    t1["1. The operator logs in with a privileged ID and a second factor."]
+    t2["2. OpenBao issues a token bound to the named person, a working day at most."]
+    t3["3. The operator creates a mount, rotates a root, disables a provider's entity or evicts agents."]
+    t4["4. Each call is recorded under the person's identity in a sink that outlives the node."]
+    t1 --> t2 --> t3 --> t4
+```
+
+<sub>Source: flow `pki-flow-operator-access` in `pki.calm.json`.</sub>
 
