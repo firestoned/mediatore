@@ -64,6 +64,10 @@ Anthropic flow, under any placement, needs an egress allowance first (open quest
    only when the request's authority equals an entry of that audience's own `egress` and a rule
    matches (decision 4). Each of these is a configuration test.
 
+   *Amended 2026-12-11 (decided, not yet implemented; see [ADR-0053](0053-an-audience-scoped-to-namespaces-each-with-its-own-rules.md) decision 3):* rules are
+   an allowlist, so "no `rules`" no longer means every method and path under `proxy`; it means none. The start-time refusal of a gateway-placed
+   audience with no `rules` becomes a warning that the audience admits nothing.
+
 2. **The broker gives the credential to the gateway and to nobody else, and audits each issue.** A
    new route, `POST /v1/gateway/claims/{uid}/credential` with `GatewayCredentialRequest { audience }`,
    accepts only the peer `spiffe://<td>/gateway`, through the guard `GET /v1/gateway/claims/{uid}`
