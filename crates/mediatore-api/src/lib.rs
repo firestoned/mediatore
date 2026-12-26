@@ -8680,6 +8680,7 @@ mod tests {
             subject_prefix: None,
             subject_qualifier: None,
             single_account_system: false,
+            authorized_parties: None,
         }]);
         marking
     }
