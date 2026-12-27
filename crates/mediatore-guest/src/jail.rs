@@ -94,9 +94,12 @@ pub const DEFAULT_RLIMIT_AS_MIB: u64 = 8192;
 pub const JAIL_BINARY: &str = mediatore_proto::AGENT_BINARY_PATH;
 
 /// What the workload may write inside the jail, and nothing else (ADR-0024 decision 2):
-/// its work dir, its `/tmp` (a directory on the claim's tmpfs, ADR-0079 amended 2026-12-04)
-/// and its home.
-pub const WRITABLE_IN_JAIL: [&str; 3] = ["/work", "/tmp", "/home/sandbox"];
+/// its work dir, its `/tmp` (a directory on the claim's tmpfs, ADR-0079 amended 2026-12-04),
+/// its home and, since ADR-0058, its `/dev/shm` (another directory on the claim's tmpfs).
+pub const WRITABLE_IN_JAIL: [&str; 4] = ["/work", "/tmp", JAIL_HOME, JAIL_SHM];
+/// Where the jail's POSIX shared memory and named semaphores live (ADR-0058): glibc's
+/// `shm_open` and `sem_open` open files here, and Python's `multiprocessing` needs them.
+pub const JAIL_SHM: &str = "/dev/shm";
 /// The only device nodes the jail has, bind-mounted from the VM: a sink, zeros and the
 /// kernel's random source. The image's root has no device nodes (ADR-0021), and tools expect
 /// these three: `git` fails with `could not open '/dev/null'` without the first. Nothing
@@ -127,6 +130,10 @@ pub struct JailSpec {
     /// bound at [`JAIL_HOME`] in every mode: empty under `off`
     /// (`sandboxfs::plant_home` with no file), the bait files in it when armed.
     pub home: PathBuf,
+    /// The claim's `shm/` ([`crate::sandboxfs::Layout::shm`]), bound at [`JAIL_SHM`]
+    /// (ADR-0058): on the claim's tmpfs like `/tmp`, never a tmpfs of nsjail's and never the
+    /// VM's own `/dev/shm`.
+    pub shm: PathBuf,
     /// The one mediatore binary on the host (the pinned path, not `current_exe`), mounted
     /// read-only at [`JAIL_BINARY`] so `nsjail` can exec its `jail-exec` role (ADR-0014
     /// decision 4, ADR-0024).
@@ -184,6 +191,10 @@ impl JailSpec {
         a.extend([
             "--bindmount".into(),
             format!("{}:{JAIL_HOME}", self.home.display()),
+            // POSIX shared memory (ADR-0058): the claim's `shm/`, so `sem_open` and `shm_open`
+            // work, a held VM keeps the segments, and nothing of the VM's is reachable.
+            "--bindmount".into(),
+            format!("{}:{JAIL_SHM}", self.shm.display()),
         ]);
         // Read-only mounts: the flag covers files, directories and symlinks, not device nodes,
         // so `/dev/null` still opens for writing, and the one read-write mount stays `/work`.
@@ -324,6 +335,7 @@ mod tests {
             work: "/mnt/sandbox/work".into(),
             tmp: "/mnt/sandbox/tmp".into(),
             home: "/mnt/sandbox/home".into(),
+            shm: "/mnt/sandbox/shm".into(),
             agent_binary: "/usr/bin/mediatore".into(),
             argv: vec!["/bin/sh".into(), "-c".into(), "id".into()],
             rlimit_as_mib: 8192,
@@ -531,7 +543,8 @@ mod tests {
             [
                 "/mnt/sandbox/work:/work",
                 "/mnt/sandbox/tmp:/tmp",
-                "/mnt/sandbox/home:/home/sandbox"
+                "/mnt/sandbox/home:/home/sandbox",
+                "/mnt/sandbox/shm:/dev/shm"
             ],
             "the guest-prepared home, beside the work dir and never inside it"
         );
@@ -617,6 +630,39 @@ mod tests {
                 "Landlock still grants /tmp"
             );
         }
+    }
+
+    #[test]
+    fn the_jails_dev_shm_is_its_directory_on_the_claims_tmpfs_and_writable_through_landlock() {
+        // ADR-0058: glibc keeps POSIX shared memory and named semaphores under /dev/shm, so
+        // without it `sem_open` fails and a Python `multiprocessing.Pool` cannot be built. It is
+        // the claim's `shm/`, bound like /tmp: never a tmpfs of nsjail's (a second size, gone
+        // with the jail, so a held VM keeps nothing) and never the VM's own /dev/shm.
+        for spec in [spec(), trapped_spec(&drawn())] {
+            let a = spec.to_args();
+            let first = a.iter().position(|x| x == "--").unwrap();
+            let at_shm: Vec<(&str, &str)> = a[..first]
+                .windows(2)
+                .filter(|w| w[1].ends_with(":/dev/shm") || w[1] == "/dev/shm")
+                .map(|w| (w[0].as_str(), w[1].as_str()))
+                .collect();
+            assert_eq!(
+                at_shm,
+                [("--bindmount", "/mnt/sandbox/shm:/dev/shm")],
+                "one read-write bind of the claim's shm/, nothing else at /dev/shm"
+            );
+            assert!(
+                !a[..first].iter().any(|x| x.starts_with("/dev/shm:")),
+                "the VM's /dev/shm is never bound in"
+            );
+            assert!(
+                a[first..]
+                    .windows(2)
+                    .any(|w| w[0] == "--writable" && w[1] == "/dev/shm"),
+                "Landlock grants /dev/shm like /tmp"
+            );
+        }
+        assert!(WRITABLE_IN_JAIL.contains(&"/dev/shm"));
     }
 
     #[test]
@@ -722,6 +768,8 @@ mod tests {
                 "/tmp",
                 "--writable",
                 "/home/sandbox",
+                "--writable",
+                "/dev/shm",
                 "--writable-file",
                 "/dev/null",
                 "--connect-port",
@@ -821,7 +869,7 @@ mod tests {
     }
 
     #[test]
-    fn the_agent_binary_is_mounted_read_only_and_nothing_else_is_writable_but_work_tmp_and_home() {
+    fn the_binary_is_read_only_and_only_work_tmp_home_and_shm_are_writable() {
         let s = JailSpec {
             agent_binary: "/opt/mediatore/bin/mediatore".into(),
             ..spec()
@@ -848,9 +896,10 @@ mod tests {
             [
                 "/mnt/sandbox/work:/work",
                 "/mnt/sandbox/tmp:/tmp",
-                "/mnt/sandbox/home:/home/sandbox"
+                "/mnt/sandbox/home:/home/sandbox",
+                "/mnt/sandbox/shm:/dev/shm"
             ],
-            "the work dir, /tmp and the home, all directories on the claim's tmpfs"
+            "the work dir, /tmp, the home and /dev/shm, all directories on the claim's tmpfs"
         );
     }
 }

@@ -323,11 +323,15 @@ pub struct Layout {
     /// decision 2, amended 2026-12-04). It was `nsjail`'s own `--tmpfsmount`, 4 MiB and
     /// private to the jail's mount namespace.
     pub tmp: PathBuf,
+    /// Bound at `/dev/shm`, the sandbox user's, mode 0700 (ADR-0058): POSIX shared memory and
+    /// named semaphores, on the claim's tmpfs like [`Self::tmp`], so they share its size bound
+    /// and a held VM freezes them with the rest.
+    pub shm: PathBuf,
 }
 
 /// Every directory of the claim's under the sandbox root: [`prepare`]'s and the planted
 /// home. The teardown removes each when there was no mount to take them.
-pub const WIPED_DIRS: [&str; 6] = ["work", "layers", "rootfs", "egress", "tmp", HOME_DIR];
+pub const WIPED_DIRS: [&str; 7] = ["work", "layers", "rootfs", "egress", "tmp", "shm", HOME_DIR];
 
 /// Create the layout under `root` for the sandbox user `uid`:`gid`, the egress proxy running
 /// as the same user (a claim whose guest predates ADR-0110's split, and the tests).
@@ -336,10 +340,15 @@ pub fn prepare(root: &Path, uid: u32, gid: u32) -> anyhow::Result<Layout> {
 }
 
 /// Who owns each of the layout's directories that is not root's (ADR-0021, ADR-0110 decision
-/// 5): `work/` and `tmp/` the sandbox user, `egress/` the proxy's user.
+/// 5): `work/`, `tmp/` and `shm/` (ADR-0058) the sandbox user, `egress/` the proxy's user.
 #[must_use]
-pub fn owners(sandbox: (u32, u32), proxy: (u32, u32)) -> [(&'static str, (u32, u32)); 3] {
-    [("work", sandbox), ("tmp", sandbox), ("egress", proxy)]
+pub fn owners(sandbox: (u32, u32), proxy: (u32, u32)) -> [(&'static str, (u32, u32)); 4] {
+    [
+        ("work", sandbox),
+        ("tmp", sandbox),
+        ("shm", sandbox),
+        ("egress", proxy),
+    ]
 }
 
 /// Create the layout under `root` for the sandbox user `sandbox` (uid, gid) and the egress
@@ -356,6 +365,7 @@ pub fn prepare_split(
         layers: root.join("layers"),
         egress: root.join("egress"),
         tmp: root.join("tmp"),
+        shm: root.join("shm"),
     };
     for (dir, mode) in [
         (&layout.rootfs, 0o755),
@@ -363,6 +373,7 @@ pub fn prepare_split(
         (&layout.layers, 0o700),
         (&layout.egress, 0o700),
         (&layout.tmp, 0o700),
+        (&layout.shm, 0o700),
     ] {
         std::fs::create_dir_all(dir)?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))?;
@@ -530,12 +541,14 @@ mod tests {
         assert_eq!(l.layers, root.join("layers"));
         assert_eq!(l.egress, root.join("egress"));
         assert_eq!(l.tmp, root.join("tmp"));
+        assert_eq!(l.shm, root.join("shm"));
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode(&l.rootfs), 0o755);
         assert_eq!(mode(&l.work), 0o700);
         assert_eq!(mode(&l.layers), 0o700);
         assert_eq!(mode(&l.egress), 0o700);
         assert_eq!(mode(&l.tmp), 0o700);
+        assert_eq!(mode(&l.shm), 0o700);
         let work = std::fs::metadata(&l.work).unwrap();
         assert_eq!((work.uid(), work.gid()), (uid, gid));
         let tmp = std::fs::metadata(&l.tmp).unwrap();
@@ -543,6 +556,12 @@ mod tests {
             (tmp.uid(), tmp.gid()),
             (uid, gid),
             "the jail's /tmp is the sandbox user's, on the claim's tmpfs (ADR-0079, amended 2026-12-04)"
+        );
+        let shm = std::fs::metadata(&l.shm).unwrap();
+        assert_eq!(
+            (shm.uid(), shm.gid()),
+            (uid, gid),
+            "the jail's /dev/shm is the sandbox user's, on the claim's tmpfs (ADR-0058)"
         );
         let egress = std::fs::metadata(&l.egress).unwrap();
         assert_eq!(
@@ -558,13 +577,15 @@ mod tests {
 
     #[test]
     fn the_proxy_s_directory_is_its_own_user_s_and_the_workload_s_are_the_sandbox_user_s() {
-        // ADR-0110 decision 5: the sandbox user is given work/ and tmp/, never egress/.
+        // ADR-0110 decision 5: the sandbox user is given work/, tmp/ and shm/ (ADR-0058), never
+        // egress/.
         let plan = owners((1001, 1001), (1002, 1003));
         assert_eq!(
             plan,
             [
                 ("work", (1001, 1001)),
                 ("tmp", (1001, 1001)),
+                ("shm", (1001, 1001)),
                 ("egress", (1002, 1003))
             ]
         );
@@ -589,6 +610,7 @@ mod tests {
         };
         assert_eq!(owner(&l.work), (64_001, 64_001, 0o700));
         assert_eq!(owner(&l.tmp), (64_001, 64_001, 0o700));
+        assert_eq!(owner(&l.shm), (64_001, 64_001, 0o700));
         assert_eq!(owner(&l.egress), (64_002, 64_003, 0o700));
         assert_eq!(owner(&l.rootfs), (0, 0, 0o755));
         assert_eq!(owner(&l.layers), (0, 0, 0o700));
@@ -601,7 +623,7 @@ mod tests {
         let root = mediatore_testkit::tempdir();
         let me = std::fs::metadata(&root).unwrap();
         let l = prepare(&root, me.uid(), me.gid()).unwrap();
-        for dir in [&l.rootfs, &l.work, &l.layers, &l.egress, &l.tmp] {
+        for dir in [&l.rootfs, &l.work, &l.layers, &l.egress, &l.tmp, &l.shm] {
             let name = dir.file_name().unwrap().to_str().unwrap();
             assert!(WIPED_DIRS.contains(&name), "{name} is not wiped");
         }
