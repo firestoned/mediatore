@@ -240,8 +240,9 @@ twice: the gate cannot say "this group may claim here". The decision:
   authenticates can then log in (and can claim nowhere the map does not allow).
 - **One refusal for "not listed" and "not qualified".** On create the `403` is byte-identical in
   both cases and names neither groups nor other namespaces. On `GET` and `DELETE`, a namespace that
-  is not in the map, one the caller is not in the groups of, and a claim that is not there are all
-  `404`.
+  is not in the map, one the caller is not in the groups of, a claim that is not there and another
+  subject's claim are all the same `404`, body included
+  ([ADR-0116](../adr/0116-a-sandbox-the-caller-may-not-see-is-answered-as-one-that-does-not-exist.md)).
 - **Membership gates create, get and delete.** A person who leaves a namespace's group can no longer
   read or delete the sandbox they created through the broker; it runs to its TTL. The owner check
   (the claim's subject) still applies on top. Break-glass: a cluster administrator's

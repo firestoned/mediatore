@@ -385,6 +385,7 @@ impl Harness {
                 subject_qualifier: qualifier.map(ToOwned::to_owned),
                 single_account_system: qualifier.is_none(),
                 authorized_parties: None,
+                allow_any_authorized_party: false,
             }]),
             sts: Some(sts),
             audiences: if file {
@@ -764,7 +765,10 @@ async fn a_workloads_output_is_shipped_by_its_node_and_read_by_its_owner_alone()
 
     // Only the owner reads (decision 5).
     let (status, _) = h.read_logs(&h.login("hexley"), &claim.name, "").await;
-    assert_eq!(status, 403, "another subject");
+    assert_eq!(
+        status, 404,
+        "another subject: as no such sandbox (ADR-0116)"
+    );
     let resp = h
         .http
         .get(format!("{}/v1/claims/{}/logs", h.user_url, claim.name))
@@ -847,8 +851,8 @@ async fn a_workloads_output_is_shipped_by_its_node_and_read_by_its_owner_alone()
     assert_eq!(end_reason(&lines), Some(LogEnd::ClaimEnded));
     let (status, _) = h.read_logs(&h.login("hexley"), &claim.name, "").await;
     assert_eq!(
-        status, 403,
-        "a released claim's output is still the owner's alone"
+        status, 404,
+        "a released claim's output is still the owner's alone (ADR-0116)"
     );
     // `follow` on an ended claim: the stored output, then the end.
     let (status, lines) = h.read_logs(&user_token, &claim.name, "?follow=true").await;
@@ -1658,6 +1662,49 @@ async fn a_node_svid_gets_no_token() {
     assert_eq!(resp.status(), 403);
 }
 
+/// ADR-0046 decision 20: with no `authorized_parties`, a token that names mediatore among its
+/// audiences but was issued to another client (a Dex cross-client token for an agent) is not a
+/// login, and neither is a several-audience token with no `azp`.
+#[tokio::test]
+async fn a_token_issued_to_another_client_is_unauthorized_by_default() {
+    let h = Harness::start().await;
+    for claims in [
+        serde_json::json!({
+            "aud": ["agent", "mediatore"],
+            "azp": "agent",
+            "preferred_username": "octocat",
+            "groups": [REQUIRED_GROUP],
+        }),
+        serde_json::json!({
+            "aud": ["agent", "mediatore"],
+            "preferred_username": "octocat",
+            "groups": [REQUIRED_GROUP],
+        }),
+    ] {
+        let token = h.idp.token(claims);
+        let resp = h
+            .http
+            .post(format!("{}/v1/claims", h.user_url))
+            .bearer_auth(&token)
+            .json(&ClaimRequest {
+                namespace: None,
+                pool_ref: Some("pool-a".into()),
+                pool_selector: None,
+                selection: None,
+                ttl_seconds: 3600,
+                audiences: vec![],
+                workload: Workload::default(),
+                refresh_token: None,
+                policy_ref: None,
+                delegations: vec![],
+            })
+            .send()
+            .await
+            .expect("create");
+        assert_eq!(resp.status(), 401);
+    }
+}
+
 #[tokio::test]
 async fn a_token_for_another_audience_client_is_unauthorized() {
     let h = Harness::start().await;
@@ -1719,28 +1766,52 @@ async fn a_login_outside_the_required_group_is_forbidden() {
     assert_eq!(resp.status(), 403);
 }
 
+/// ADR-0116: another subject's sandbox is answered exactly as a name that does not exist, on
+/// `GET`, `DELETE` and the output route: the same status and the same body, byte for byte, so
+/// the response does not say whether the name is taken. The claim is untouched.
 #[tokio::test]
-async fn another_subject_cannot_read_or_delete_the_claim() {
-    let h = Harness::start().await;
+async fn another_subjects_sandbox_is_answered_as_no_such_sandbox() {
+    let h = Harness::start_with_logs().await;
     h.register_node().await;
-    let (_, claim) = h.create_claim(&h.login("octocat")).await;
+    let owner = h.login("octocat");
+    let resp = h.create_claim_logs(&owner, true).await;
+    assert_eq!(resp.status(), 201);
+    let claim: ClaimResponse = resp.json().await.expect("claim");
     let other = h.login("hexley");
+    for (method, suffix) in [
+        (reqwest::Method::GET, ""),
+        (reqwest::Method::DELETE, ""),
+        (reqwest::Method::GET, "/logs"),
+    ] {
+        let answer = |name: String| {
+            let req = h
+                .http
+                .request(
+                    method.clone(),
+                    format!("{}/v1/claims/{name}{suffix}", h.user_url),
+                )
+                .bearer_auth(&other);
+            async move {
+                let resp = req.send().await.expect("request");
+                (resp.status().as_u16(), resp.text().await.expect("body"))
+            }
+        };
+        let taken = answer(claim.name.clone()).await;
+        let missing = answer("sandbox-nope".to_owned()).await;
+        assert_eq!(taken.0, 404, "{method} {suffix}: another subject's sandbox");
+        assert_eq!(
+            taken, missing,
+            "{method} {suffix}: the same answer as a name that does not exist"
+        );
+    }
     let read = h
         .http
         .get(format!("{}/v1/claims/{}", h.user_url, claim.name))
-        .bearer_auth(&other)
+        .bearer_auth(&owner)
         .send()
         .await
-        .expect("get");
-    assert_eq!(read.status(), 403);
-    let del = h
-        .http
-        .delete(format!("{}/v1/claims/{}", h.user_url, claim.name))
-        .bearer_auth(&other)
-        .send()
-        .await
-        .expect("delete");
-    assert_eq!(del.status(), 403);
+        .expect("owner get");
+    assert_eq!(read.status(), 200, "the refused delete left the claim");
 }
 
 #[tokio::test]
@@ -5206,6 +5277,7 @@ async fn an_issuer_set_hybrid_only_refuses_a_classical_only_identity_provider() 
         subject_qualifier: None,
         single_account_system: false,
         authorized_parties: None,
+        allow_any_authorized_party: false,
         key_exchange,
     };
     let bearer = bearer_from(&url);
@@ -5483,8 +5555,8 @@ async fn a_qualified_issuer_keeps_one_name_at_two_connectors_apart() {
         let resp = h.claim_at(method.clone(), &ldap, &claim.name, None).await;
         assert_eq!(
             resp.status(),
-            403,
-            "{method} by the other connector's octocat"
+            404,
+            "{method} by the other connector's octocat: no such sandbox (ADR-0116)"
         );
     }
     let resp = h

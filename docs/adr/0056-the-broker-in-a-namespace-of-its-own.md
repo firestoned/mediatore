@@ -129,7 +129,9 @@ the cluster's administrators are trusted. Its revisit condition is this move.
      broker patches by hand, with the parameter's `broker`, the three bindings'
      `paramRef.namespace` and the `ClusterSPIFFEID`'s `namespaceSelector`. Found when the
      rehearsal's overlay (`dev/kind/migration`) rendered the old subjects; the table is in
-     `docs/guides/deploying.md`, and every omission fails closed.
+     `docs/guides/deploying.md`, and every omission fails closed. *Note 2026-12-26:* the
+     overlay was deleted with the rehearsal's namespace-move half (below); the guide now
+     shows the four patches inline.
    - `deploy/audience-credentials/rbac.yaml` ([the signed audiences](0055-audiences-from-signed-sandboxaudience-bundles.md), after this ADR was written) binds
      the broker's `ServiceAccount` too and moved with `deploy/policy-bundles/rbac.yaml`.
    - `deploy/gateway/kustomization.yaml` keeps `namespace: banlieue-system`: its objects
@@ -407,6 +409,14 @@ the cluster's administrators are trusted. Its revisit condition is this move.
    keeps the broker in the old namespace, which is what the rehearsal's overlay is. Unit:
    `a_session_secret_without_an_owner_reference_in_a_new_home_opens_for_its_sandbox`
    (`crates/mediatore-claims/src/kubestore.rs`).
+
+   *Note 2026-12-26:* `make kind-rehearse-migration` no longer runs this move. v0.6.4
+   refuses the shape it started from (the store at home in `banlieue-system`), so the
+   rehearsal was reduced to the store move of
+   [the store namespace](0096-the-stores-secrets-in-a-namespace-of-their-own.md) decision 4,
+   and `dev/kind/migration` was deleted. The version that rehearsed this move is
+   `dev/kind/migration-rehearsal.sh` in the git history before v0.6.4; the transcript above
+   it stood for is the run of 2026-11-27.
 
 ## Security analysis
 

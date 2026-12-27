@@ -67,6 +67,7 @@ fn app_state(idp: &FakeIdp, sandboxes: &Arc<MemorySandboxes>, front_door: bool) 
             subject_qualifier: None,
             single_account_system: false,
             authorized_parties: None,
+            allow_any_authorized_party: false,
         }]),
         sts: None,
         audiences: vec![AUDIENCE.into()],
@@ -299,12 +300,25 @@ async fn get_mirrors_the_resources_status() {
 }
 
 #[tokio::test]
-async fn another_subject_cannot_read_or_delete_and_an_unknown_name_is_not_found() {
+async fn another_subjects_sandbox_and_an_unknown_name_are_the_same_404() {
     let h = Harness::start(true).await;
     let owner = h.login("octocat");
     let created: ClaimResponse = h.create(&owner, &[]).await.json().await.expect("body");
     let other = h.login("hexley");
-    assert_eq!(h.get(&other, &created.name).await.status(), 403);
+    // ADR-0116: the same status and body as a name that does not exist.
+    let taken = h.get(&other, &created.name).await;
+    assert_eq!(taken.status(), 404);
+    let taken = taken.text().await.expect("body");
+    let missing = h
+        .get(&other, "sandbox-nope")
+        .await
+        .text()
+        .await
+        .expect("body");
+    assert_eq!(
+        taken, missing,
+        "another subject's sandbox is no such sandbox"
+    );
     let del = h
         .http
         .delete(format!("{}/v1/claims/{}", h.user_url, created.name))
@@ -312,7 +326,7 @@ async fn another_subject_cannot_read_or_delete_and_an_unknown_name_is_not_found(
         .send()
         .await
         .expect("delete");
-    assert_eq!(del.status(), 403);
+    assert_eq!(del.status(), 404);
     assert_eq!(h.sandboxes.all().len(), 1, "still there");
     assert_eq!(h.get(&owner, "sandbox-nope").await.status(), 404);
     let no_token = h

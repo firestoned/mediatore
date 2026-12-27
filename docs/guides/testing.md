@@ -278,7 +278,8 @@ that user exists (the built image: `podman run --rm --cap-add NET_ADMIN --entryp
 The boot-time bundle fetch ([more details here](../adr/0037-the-pool-fetches-its-spire-bundle-at-boot-through-the-relay.md),
 `image/spire-bundle-fetch`) is pinned the same way by `make bundle-fetch-test`, with a stub for
 curl: the exact request to the gateway's bundle leg, the atomic write, a gateway given by name,
-a missing CA and a reply that is not a SPIFFE bundle refused. The live proof is a pool member's
+no `SPIRE_BUNDLE_CA` (curl never runs), a CA file that is missing or holds no certificate, and a reply
+that is not a SPIFFE bundle refused. The live proof is a pool member's
 boot: `journalctl -u spire-bundle-fetch` shows the write, the relay's access log the
 `upstream=bundle` line.
 
@@ -958,90 +959,119 @@ the `x86_64-unknown-linux-musl` target and a musl C compiler (`musl-tools`) for
 `aws-lc-rs`. `make kind-install` fetches the pinned kind CLI, checksum verified, into
 `KIND_BIN_DIR` (default `/usr/local/bin`).
 
-### The move to `mediatore-system`, rehearsed
+### The store move, rehearsed
 
-`make kind-rehearse-migration` (`dev/kind/migration-rehearsal.sh`) is the procedure for moving the broker to its own namespace
-(more details [here](../adr/0056-the-broker-in-a-namespace-of-its-own.md)) run once, by the
-copy path, with the commands [the deploying guide](deploying.md#moving-a-running-broker-from-banlieue-system-to-mediatore-system)
-gives. It is not part of `make kind-e2e`: run it when that procedure changes, and replace
-the transcript below.
+`make kind-rehearse-migration` (`dev/kind/migration-rehearsal.sh`) is the procedure for moving
+the store to its own namespace (more details [here](../adr/0096-the-stores-secrets-in-a-namespace-of-their-own.md))
+run by the copy path, with the commands
+[the deploying guide](deploying.md#moving-the-store-to-its-own-namespace) gives. It is not part
+of `make kind-e2e`: run it when that procedure changes, and replace the transcript below.
 
-It puts the kind broker back in `banlieue-system` under `dev/kind/migration` (an overlay of
-`dev/kind/broker`, so of `deploy/base`, with the five things an overlay that moves the
-broker must patch: step 1 of the procedure, the fail-closed policies in the old namespace
-with the parameter naming the old username), runs the first half of the Dex tier there (a
-login at Dex, a claim, the session delegated and sealed with the OpenBao transit key, the
-claim bound, a first token), then moves the broker: the namespace and the STS key, the
-OpenBao role bound to both namespaces, the old broker to zero, the `PolicyFloor`s and
-banned `SandboxNode`s (one of each made as a fixture in the old home, since the Dex tier
-reads no bundle and bans nobody, and found unchanged in the new), the session Secrets and
-bound `SandboxNode`s without owner references, the base in `mediatore-system`. The second half of the Dex tier then runs against the new
-broker: the claim bound before the move issues a token from the session copied into the new
-home (Dex's record of the refresh token shows the use), and the tier goes on to its two
-revocations and a second login and claim, so release, the sweep and a fresh claim are
-proven in the new home too. Dex, glauth and OpenBao stay in `mediatore-system` throughout:
-they stand for an issuer and a transit engine outside the broker's namespace. No banlieue
-controller runs and the pool is a fixture, as in the Dex tier.
+It starts from `make kind-broker` and puts the broker in the shape of an install that keeps its
+store at home on v0.6.4: `dev/kind/store-in-home` (the store's Roles in `mediatore-system`, no
+`mediatore-store` Namespace) with `store.namespace: mediatore-system` set in the config. It
+checks the start-up warning and that the broker's token reads the STS key through the API in
+that shape, then runs the first half of the Dex tier (a login at Dex, a claim, the session
+delegated and sealed with the OpenBao transit key, the claim bound, a first token). It makes a
+`PolicyFloor`, a banned `SandboxNode` and a `SubjectBlock` at home as fixtures, since the Dex
+tier reads no bundle, bans nobody and blocks nobody, and then performs the guide's five steps:
+the namespace, the broker to zero, the copies without owner references, the Roles at home
+removed before the base is applied and the broker started, and the copies at home deleted
+once the second half of the Dex tier has run. That half proves the claim bound before the move
+issues a token from the session copied into `mediatore-store` (Dex's record of the refresh
+token shows the use), and goes on to the tier's two revocations and a second login and claim.
+The three fixtures are found unchanged in `mediatore-store` after it, then removed. Dex,
+glauth and OpenBao stay in `mediatore-system` throughout. No banlieue controller runs and the
+pool is a fixture, as in the Dex tier.
 
-The run of 2026-11-27 on the build host (kind, Kubernetes 1.36.4, the transit sealer), as
-the script printed it, the terminal's colours removed:
+Until v0.6.4 the rehearsal first moved the broker itself from `banlieue-system` to
+`mediatore-system` (ADR-0056 decision 7) under an overlay `dev/kind/migration`, with the store
+at home in `banlieue-system`. v0.6.4 refuses that shape, so that half was retired; the last
+version that rehearsed it, and its transcript of 2026-11-27, are in the git history before
+v0.6.4.
+
+The run of 2026-12-27 (UTC) on the build host (kind, Kubernetes 1.36.4, the transit sealer), as
+the script printed it, the terminal's colours and blank lines removed:
 
 ```text
 $ make kind-rehearse-migration
 ./dev/kind/migration-rehearsal.sh .kind/kubeconfig sandbox.test .kind/ek.pem .kind/ek.hash .kind
-== before: the broker as it stood, in banlieue-system (step 1: this build and base, the parameter naming the old username)
-broker in banlieue-system: its self-check passed under the parameter broker=system:serviceaccount:banlieue-system:mediatore
+== before: an install that keeps its store at home (dev/kind/store-in-home, store.namespace: mediatore-system)
+2026-12-27T01:10:02.334725Z  INFO mediatore: store: the Kubernetes API (ADR-0034) namespace="mediatore-system" home=mediatore-system retention_secs=0
+warned at start: the store shares mediatore-system with a mounted Secret, and the broker can read secret/mediatore-sts through the API (ADR-0096)
 == broker: running, with the Dex issuer pinned to the CA kind-dex minted
-broker mediatore-75645c7d7f-tppgf, Dex and glauth up
+broker mediatore-7f5bbf85f5-6hqj2, Dex and glauth up
 == fixtures: a namespace, the directory as shipped, and a node registering the fixture EK over mTLS
 node 72c566555391e835a15c522680b51ec3b840561ed70af5605a5ae4835f040ee8 registered
 == login and claim: the real CLI, from a pod, at the real Dex (PKCE, loopback redirect), the session delegated
-sandbox sandbox-f6a7cb45 created for octocat; one refresh token at Dex, delegated and parked
-claim 0409d94d-121d-4a0d-8749-a7cf4a6cc0da bound; sandbox-f6a7cb45 Ready; the claim SVID assigned to the workload pods
+sandbox sandbox-6e686765 created for octocat; one refresh token at Dex, delegated and parked
+claim d53f1d91-6209-411a-8284-3d32fd6d9591 bound; sandbox-6e686765 Ready; the claim SVID assigned to the workload pods
 == issue: the workload's claim SVID becomes an STS token, after a refresh at Dex
-token for octocat, aud e2e-sts, claim 0409d94d-121d-4a0d-8749-a7cf4a6cc0da; Dex refresh token used at 2026-11-27T13:25:28.69642499Z (was 2026-11-27T13:25:15.566929928Z)
-== PASS (first half): sandbox-f6a7cb45 bound as claim 0409d94d-121d-4a0d-8749-a7cf4a6cc0da and issuing, with the broker in banlieue-system; left standing for the second half
-in banlieue-system: 1 store Secret(s), 2 SandboxNode(s), 1 PolicyFloor(s)
-== step 2: the namespace, and what the operator created, copied (the same STS key, so the kid and the JWKS do not change)
-mediatore-sts in mediatore-system is the key in banlieue-system (digest of the data compared, never printed)
-== step 3: the bindings outside the repository name the new subject beside the old one
-OpenBao role mediatore: bound_service_account_namespaces=banlieue-system,mediatore-system (banlieue's brokers list and a policy namespace's RoleBinding take the same second line; neither exists in this cluster)
-== step 4: the old broker scaled to zero (the one outage starts)
-no broker pod in banlieue-system; the Lease there has no holder to renew it
-== step 5: every PolicyFloor and every banned SandboxNode
-  policyfloor.mediatore.io/mediatore-e2e-migration.rehearsal created
-  sandboxnode.mediatore.io/ba00000000000000000000000000000000000000000000000000000000000007 created
-in mediatore-system as in banlieue-system: floor mediatore-e2e-migration.rehearsal at version 7, node ba0000000000... banned; no unbanned node copied yet
-== step 6 (claims not drained): the store's Secrets and the bound SandboxNodes, with no ownerReferences, uid or resourceVersion
-  secret/mediatore-session-5c246cab-50ef-4224-899a-afe0b9950bf4 created
+groups ["dex:users","dex:sandbox-users"], each behind dex: (ADR-0073)
+token for octocat, aud e2e-sts, claim d53f1d91-6209-411a-8284-3d32fd6d9591; Dex refresh token used at 2026-12-27T01:10:52.757729843Z (was 2026-12-27T01:10:45.179554435Z)
+== key exchange (roadmap 19, K-2 and K-4): the broker to Dex and to OpenBao over X25519MLKEM768, both refusing a classical-only client
+broker to Dex: the broker negotiated X25519MLKEM768 with mediatore-dex.mediatore-system.svc on each of its 1 handshake(s)
+broker to OpenBao: the broker negotiated X25519MLKEM768 with mediatore-openbao.mediatore-system.svc on each of its 1 handshake(s)
+Dex: classical-only (X25519:P-256:P-384) refused with handshake_failure, no certificate shown
+OpenBao: classical-only (X25519:P-256:P-384) refused with handshake_failure, no certificate shown
+== PASS (first half): sandbox-6e686765 bound as claim d53f1d91-6209-411a-8284-3d32fd6d9591 and issuing, with the broker in mediatore-system; left standing for the second half
+in mediatore-system: 1 store Secret(s), 2 SandboxNode(s), 1 PolicyFloor(s), 1 SubjectBlock(s)
+== store step 1: the store's namespace (docs/guides/deploying.md, Moving the store to its own namespace)
+namespace/mediatore-store created
+== store step 2: the broker scaled to zero (the one outage starts)
+deployment.apps/mediatore scaled
+no broker pod in mediatore-system
+== store step 3: the store's Secrets, SandboxNodes, PolicyFloors and SubjectBlocks copied to mediatore-store, with no ownerReferences, uid or resourceVersion
+  secret/mediatore-session-9b21ef03-5549-446c-b6d4-d2def0ae7510 created
   sandboxnode.mediatore.io/72c566555391e835a15c522680b51ec3b840561ed70af5605a5ae4835f040ee8 created
-  sandboxnode.mediatore.io/ba00000000000000000000000000000000000000000000000000000000000007 unchanged
-the copied session of sandbox-f6a7cb45 carries no owner reference
-== step 7: the base in mediatore-system, the parameter naming the new username
-2026-11-27T13:25:42.735951Z  INFO mediatore: store: the Kubernetes API (ADR-0034) namespace="mediatore-system" retention_secs=0
-parameter broker=system:serviceaccount:mediatore-system:mediatore; ClusterRoleBinding subject namespace=mediatore-system; ClusterSPIFFEID selects mediatore-system
-== step 8: verify (the claim bound before the move issues after it, then a new login and claim), then clean banlieue-system
+  sandboxnode.mediatore.io/ba00000000000000000000000000000000000000000000000000000000000007 created
+  policyfloor.mediatore.io/mediatore-e2e-migration.rehearsal created
+  subjectblock.mediatore.io/sb-677161b1c9679dba3222e53c9974f30b03d9acbd created
+in mediatore-store: the session of sandbox-6e686765 (no owner reference), floor mediatore-e2e-migration.rehearsal, node ba0000000000... banned, block sb-677161b1c967...
+== store step 4: the Roles at home removed (the broker at zero), then the base as shipped applied (store.namespace: mediatore-store, the store's Roles there) and the broker started
+rolebinding.rbac.authorization.k8s.io "mediatore-sessions" deleted from mediatore-system namespace
+rolebinding.rbac.authorization.k8s.io "mediatore-store" deleted from mediatore-system namespace
+role.rbac.authorization.k8s.io "mediatore-sessions" deleted from mediatore-system namespace
+role.rbac.authorization.k8s.io "mediatore-store" deleted from mediatore-system namespace
+auth can-i get secret/mediatore-sts -n mediatore-system as the broker: no
+deployment.apps/mediatore scaled
+Waiting for deployment "mediatore" rollout to finish: 0 of 1 updated replicas are available...
+deployment "mediatore" successfully rolled out
+2026-12-27T01:11:09.388522Z  INFO mediatore: store: the Kubernetes API (ADR-0034) namespace="mediatore-store" home=mediatore-system retention_secs=0
+2026-12-27T01:11:13.425424Z  INFO mediatore_claims::watch: claim watcher running
+the broker keeps its store in mediatore-store, warns no more, and reads no Secret in mediatore-system through the API
+== store step 5: verify (the claim bound before the move issues after it, then the tier's revocations and a new login and claim), then delete the copies left at home
 == broker: running, with the Dex issuer pinned to the CA kind-dex minted
-broker mediatore-56578bcb55-xnj4n, Dex and glauth up
-== after the move: the claim bound before it (0409d94d-121d-4a0d-8749-a7cf4a6cc0da, sandbox sandbox-f6a7cb45) issues again, the broker now in mediatore-system
-token for octocat, claim 0409d94d-121d-4a0d-8749-a7cf4a6cc0da, issued by the broker in mediatore-system from the session copied there; Dex refresh token used at 2026-11-27T13:25:58.788312754Z (was 2026-11-27T13:25:28.69642499Z)
+broker mediatore-7f5bbf85f5-cbqxd, Dex and glauth up
+== after the move: the claim bound before it (d53f1d91-6209-411a-8284-3d32fd6d9591, sandbox sandbox-6e686765) issues again, the broker now in mediatore-system
+token for octocat, claim d53f1d91-6209-411a-8284-3d32fd6d9591, issued by the broker in mediatore-system from the session copied there; Dex refresh token used at 2026-12-27T01:11:23.693741727Z (was 2026-12-27T01:10:52.757729843Z)
+== key exchange (roadmap 19, K-2 and K-4): the broker to Dex and to OpenBao over X25519MLKEM768, both refusing a classical-only client
+broker to Dex: the broker negotiated X25519MLKEM768 with mediatore-dex.mediatore-system.svc on each of its 1 handshake(s)
+broker to OpenBao: the broker negotiated X25519MLKEM768 with mediatore-openbao.mediatore-system.svc on each of its 1 handshake(s)
+Dex: classical-only (X25519:P-256:P-384) refused with handshake_failure, no certificate shown
+OpenBao: classical-only (X25519:P-256:P-384) refused with handshake_failure, no certificate shown
 == revoked upstream, one way: octocat leaves the gated group in the directory
 403 session_revoked; the claim released: entry retracted
 == a second login and claim, for the other way
-claim 2adb2754-01f0-4fe3-9fdd-029a6172d596 bound; sandbox-affe8bf4 Ready; the claim SVID assigned to the workload pods
-sandbox sandbox-affe8bf4 created, bound, issuing
+claim 41be0685-eba3-41ab-80ca-2ca56319a1d5 bound; sandbox-33c39912 Ready; the claim SVID assigned to the workload pods
+sandbox sandbox-33c39912 created, bound, issuing
 == revoked upstream, the other way: the refresh token is deleted at Dex
 403 session_revoked; the claim released: entry retracted
 == PASS: ADR-0013 holds against a real Dex (the CLI's PKCE login, the delegated session, a refresh before every issue, revocation by group and by token)
-nothing of the broker's left in banlieue-system; the OpenBao role is bound to mediatore-system alone
-== PASS: ADR-0056 decision 7 by the copy path: claim 0409d94d-121d-4a0d-8749-a7cf4a6cc0da bound with the broker in banlieue-system, its token issued by the broker in mediatore-system
+after the second half, in mediatore-store as made in mediatore-system: floor mediatore-e2e-migration.rehearsal at version 7, node ba0000000000... banned, block sb-677161b1c967... until 2099-01-01T00:00:00Z
+secret "mediatore-session-9b21ef03-5549-446c-b6d4-d2def0ae7510" deleted from mediatore-system namespace
+No resources found
+sandboxnode.mediatore.io "72c566555391e835a15c522680b51ec3b840561ed70af5605a5ae4835f040ee8" deleted from mediatore-system namespace
+sandboxnode.mediatore.io "ba00000000000000000000000000000000000000000000000000000000000007" deleted from mediatore-system namespace
+policyfloor.mediatore.io "mediatore-e2e-migration.rehearsal" deleted from mediatore-system namespace
+subjectblock.mediatore.io "sb-677161b1c9679dba3222e53c9974f30b03d9acbd" deleted from mediatore-system namespace
+no store object left in mediatore-system; the keys stay there, mounted, out of every Role the broker holds
+== PASS: ADR-0096 by the copy path: claim d53f1d91-6209-411a-8284-3d32fd6d9591 bound with the store in mediatore-system, its token issued with the store in mediatore-store; floor, ban and block carried unchanged
 ```
 
-What it does not show, because kind has none of it: banlieue's `brokers` line and an Entra
-federated credential (the OpenBao role is the one binding outside the repository it
-exercises), a `LoadBalancer` address handed from the old Service to the new (the pods dial
-the Service by its new name), and a floor or a ban that the broker itself wrote. No running
-environment was migrated by this rehearsal.
+What it does not show: a floor, a ban or a block that the broker or a responder wrote (the
+fixtures are made with `kubectl`), a responder Role moved with the store, and several
+replicas. No running environment was moved by this rehearsal.
 
 ## Live against a real cluster: `make live-admission-test`
 

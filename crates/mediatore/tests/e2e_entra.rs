@@ -156,6 +156,7 @@ impl Harness {
             subject_qualifier: None,
             single_account_system: false,
             authorized_parties: None,
+            allow_any_authorized_party: false,
         };
         let dex_issuer = IssuerConfig {
             key_exchange: mediatore_proto::tls::KeyExchange::HybridFirst,
@@ -174,6 +175,7 @@ impl Harness {
             subject_qualifier: None,
             single_account_system: false,
             authorized_parties: None,
+            allow_any_authorized_party: false,
         };
         let assertion = ClientAssertion::build(&entra_cfg)
             .await

@@ -96,6 +96,16 @@ what is left, and it is the widest.
    namespace"). The rehearsal brings the broker into `mediatore-system` with its store still
    at home (`dev/kind/store-in-home`), checks the start-up warning, moves the store with the
    guide's commands, and has the claim bound before both moves issue after them.
+
+   *Amended 2026-12-26.* The procedure copied and cleaned no `SubjectBlock`
+   ([the revocation commands](0099-cutting-a-running-claim-without-waiting-for-its-deadline.md),
+   kept in the store's namespace), so a move made by it lifted every block: step 3 and step 5
+   now carry them. Step 4 deletes the Roles at home before the overlay is applied, so a
+   broker that the apply starts never reads the home keys through the API. The rehearsal is
+   now the store move alone, from a broker with `store.namespace: mediatore-system` and the
+   component (the shape v0.6.4 accepts with the warning), with a `PolicyFloor`, a banned
+   `SandboxNode` and a `SubjectBlock` carried unchanged; ADR-0056's namespace move, which it
+   also ran, was retired from it (that version is in the git history before v0.6.4).
 5. **Pinned.** The Role pin asserts that no Role in the broker's home namespace grants a verb on
    `secrets`, and that the store's Roles are in the store's namespace. Amended 2026-12-20 by
    [the issuerPrefixes start check](0113-two-declarative-issuers-the-broker-reads-issuerprefixes-and-refuses-to-start-without-them.md)
@@ -171,14 +181,19 @@ are what they were.
    namespace. `dev_mode` keeps its store in memory, so the key may be absent there. Test:
    `a_config_outside_dev_mode_without_the_stores_namespace_is_refused`
    (`crates/mediatore/src/config.rs`). An install whose store is still at home moves it on the
-   release it runs before taking v0.6.4.
+   release it runs before taking v0.6.4. *Corrected 2026-12-26:* or it keeps the store at home
+   by naming it, `store.namespace: mediatore-system` with `deploy/components/store-in-home`,
+   which v0.6.4 accepts with the warning of decision 6; the move can be made on any release.
 3. **This release (v0.6.0) warns** at start when the store's namespace is the home namespace and that
    namespace holds a Secret the broker mounts (decision 6). **The release after v0.6.0 refuses** to
    start in that shape, and `deploy/components/store-in-home` is removed with it.
 
    *Not yet built* (v0.6.4 still warns): the refusal needs the migration rehearsal
    (`dev/kind/migration-rehearsal.sh`) reworked first, since it runs a broker with its store
-   at home through `deploy/components/store-in-home`.
+   at home through `deploy/components/store-in-home`. *2026-12-26:* reworked to the store
+   move alone, starting from `store.namespace: mediatore-system` with the component; the
+   refusal would still make that starting shape fail, so the release that refuses it also
+   changes what the rehearsal starts from (an older image, or the rehearsal retired).
 
 ## Follow-on work
 

@@ -169,8 +169,8 @@ and the ConfigMap that names the broker to the admission policies.
 
 The base also ships the store's namespace, `mediatore-store`, labelled the same way (more
 details [here](../adr/0096-the-stores-secrets-in-a-namespace-of-their-own.md)). It holds the
-session, delegation and log Secrets the store writes and the `SandboxNode` and `PolicyFloor`
-resources, and nothing runs in it. The broker's `Role` on Secrets cannot be narrowed by name
+session, delegation and log Secrets the store writes and the `SandboxNode`, `PolicyFloor` and
+`SubjectBlock` resources, and nothing runs in it. The broker's `Role` on Secrets cannot be narrowed by name
 (the store makes one Secret per sandbox), so that namespace is its bound, and the keys in
 `mediatore-system` are outside every Role the broker holds. The example overlays' configs
 point the broker at it with `store.namespace: mediatore-store`; the release manifest ships no
@@ -195,12 +195,13 @@ Only `dev_mode`, whose store is in memory, runs without it.
       unsetOnly: true
   ```
 
-- **An install whose store has not moved yet** (`store.namespace` unset) does not start on
-  v0.6.4 or later. Move it first, on the release it runs (v0.6.0 to v0.6.3), with
-  [the procedure below](#moving-the-store-to-its-own-namespace), then upgrade. For the time of
-  the move the component `deploy/components/store-in-home` keeps the two store Roles in
-  `mediatore-system` and drops the `mediatore-store` Namespace; the broker warns at every
-  start in that shape.
+- **An install whose store has not moved yet** keeps it at home by naming the home:
+  `store.namespace: mediatore-system`, with the component `deploy/components/store-in-home`,
+  which keeps the two store Roles in `mediatore-system` and drops the `mediatore-store`
+  Namespace. The broker warns at every start in that shape, and a later release may refuse it
+  (threat model R-118). Move the store with
+  [the procedure below](#moving-the-store-to-its-own-namespace), on any release, the v0.6.4
+  upgrade included.
 
 - **Pools, claims and sandboxes live somewhere else**: banlieue's namespace, `sandboxes`, a
   team's. The broker reaches them through its `ClusterRole`, which holds no verb on Secrets
@@ -231,8 +232,41 @@ Only `dev_mode`, whose store is in memory, runs without it.
   | `namespaceSelector` | the `ClusterSPIFFEID` `mediatore` (`deploy/base/clusterspiffeid.yaml`) | the broker is issued no SVID and does not start |
   | the subject's namespace | the `RoleBinding`s of `deploy/policy-bundles` and `deploy/audience-credentials` in each namespace that has one | bundles and credentials there are not read |
 
-  Every row fails closed. `dev/kind/migration/kustomization.yaml` is a worked overlay with
-  the first four patches (it is what the migration rehearsal runs the broker under).
+  Every row fails closed. The first four rows as kustomize patches, for a broker whose
+  namespace is `<namespace>` (each names the base's object as the base ships it):
+
+  ```yaml
+  patches:
+    - patch: |-
+        apiVersion: v1
+        kind: ConfigMap
+        metadata:
+          name: mediatore-agentsandbox-subject-policy
+          namespace: mediatore-system
+        data:
+          broker: system:serviceaccount:<namespace>:mediatore
+    - target:
+        kind: ValidatingAdmissionPolicyBinding
+        name: mediatore-(agentsandbox-subject|agentsandbox-status|clusterstaticentry|clusterspiffeid)
+      patch: |-
+        - op: replace
+          path: /spec/paramRef/namespace
+          value: <namespace>
+    - target:
+        kind: ClusterSPIFFEID
+        name: mediatore
+      patch: |-
+        - op: replace
+          path: /spec/namespaceSelector/matchLabels/kubernetes.io~1metadata.name
+          value: <namespace>
+    - target:
+        kind: (ClusterRoleBinding|RoleBinding)
+        name: mediatore(-sessions|-store|-watcher-lease)?
+      patch: |-
+        - op: replace
+          path: /subjects/0/namespace
+          value: <namespace>
+  ```
 
 One parameter names the broker to four admission policies: the key `broker` of that
 ConfigMap, read by the subject policy (the broker's exemption), the status policy (the one
@@ -889,6 +923,15 @@ inside it (more details [here](../adr/0028-egress-gateway-envoy-with-spiffe-iden
 own `5xx` is skipped, and a gateway's refusal (`4xx`, the authorizer's `403`) is `502` with
 `gateway_refused` at the workload and the authorizer's code in the proxy's log. The proxy's log names the audience, the host, the method, the path, the
 gateway and the status of every request it forwards or refuses, never a token.
+
+A claim's connections are capped (more details [here](../adr/0117-the-egress-proxys-files-on-a-tmpfs-of-their-own-and-caps-on-a-claims-connections.md)):
+the workload may hold at most 256 connections open to the proxy and open 50 new ones a second once a burst of 256
+is spent, and the proxy's own dials at most 320 and 100; past either the claim's table refuses the connection at
+once, and the proxy accepts no more than 256 at a time. `MEDIATORE_EGRESS_MAX_CONNECTIONS` and
+`MEDIATORE_EGRESS_CONNECTION_RATE` in `/etc/mediatore-guest/env` raise the workload's numbers (the proxy's follow);
+no value removes a cap. Size them against the host's conntrack table and the number of members on a host: one claim
+holds at most about 12,000 entries there at the defaults. The proxy's files (the routes, the gateways, the phantom)
+sit on a tmpfs of their own at `egress/`, 4 MiB and 64 inodes, out of the claim's tmpfs bound.
 
 The guest pulls each claim's `workload.image` itself (more details [here](../adr/0021-sandbox-filesystem-tmpfs-and-rootfs-from-the-registry.md)): over HTTPS with the
 Mozilla roots, anonymously, into a tmpfs it mounts at `/mnt/sandbox` for that claim
@@ -1677,14 +1720,19 @@ is a gateway's sandbox address with port `3129`, `MEDIATORE_URL` is
 `https://<the same address>:3130`, `/etc/mediatore/gateways` lists the three sandbox
 addresses with the data port, the list the guest uses until the broker's `gateways` arrives (more details [here](../adr/0027-control-plane-relay-on-the-egress-gateway.md)). It names no registry: the image is pulled through the claim's egress
 proxy and a gateway (below). Where the
-SPIRE servers publish a bundle endpoint with a certificate from a CA the image trusts, a fourth
+SPIRE servers publish a bundle endpoint with a certificate from a web PKI CA, a fourth
 place replaces the baked bundle (more details [here](../adr/0037-the-pool-fetches-its-spire-bundle-at-boot-through-the-relay.md)):
 the gateways' env names the endpoint (`RELAY_BUNDLE_PORT=3131`, `SPIRE_BUNDLE_ADDRESS`,
 `SPIRE_BUNDLE_PORT=8443`), the pool's `/etc/mediatore-guest/env` names `SPIRE_BUNDLE_HOST` (the
 endpoint's hostname, as its certificate names it), `SPIRE_BUNDLE_PORT=3131`,
-`SPIRE_BUNDLE_GATEWAY` (a gateway's sandbox address) and optionally `SPIRE_BUNDLE_CA`, and the
+`SPIRE_BUNDLE_GATEWAY` (a gateway's sandbox address) and `SPIRE_BUNDLE_CA` (a PEM of the CAs
+the endpoint's certificate chains to, the only ones trusted for it), and the
 agent reads `/run/spire/bundle.json` in the `spiffe` format. The bundle is fetched at every boot
-by `spire-bundle-fetch.service`, which the agent requires, so it cannot go stale. The broker's
+by `spire-bundle-fetch.service`, which the agent requires, so it cannot go stale. Without
+`SPIRE_BUNDLE_CA` the fetch refuses to run and the agent stays down: it never falls back to
+the image's system trust store. A deployment that does choose the whole store names its file
+(`/etc/ssl/certs/ca-certificates.crt` on the Debian base) in `SPIRE_BUNDLE_CA`, so the choice
+is written in its layer. The broker's
 `gateways` lists the same three. The agent holds one server address, so it fails over
 between gateways only when it restarts; the forwarder fails over per connection, asks first
 the gateway that last carried a tunnel for the claim, and tries a gateway it could not reach
@@ -1902,9 +1950,11 @@ two leaders.
 
 **Drain or copy.** The recommended path is the drain: let the claims end (they are hours
 long at most), then move with nothing in the store but what step 5 copies. Step 6 is for an
-environment that cannot drain, and is the path the rehearsal in
-[the testing guide](testing.md#the-move-to-mediatore-system-rehearsed) proves: a claim
-bound before the move, its token issued after.
+environment that cannot drain. It was rehearsed in kind by the copy path on 2026-11-27 (a
+claim bound before the move, its token issued after). That half of the rehearsal was retired
+for v0.6.4, which refuses the shape it started from (the store at home in `banlieue-system`);
+its last version is `dev/kind/migration-rehearsal.sh` in the git history before v0.6.4.
+[The testing guide](testing.md#the-store-move-rehearsed) now rehearses the store's move alone.
 
 The commands use `OLD=banlieue-system` and `NEW=mediatore-system`, and this filter, which
 re-creates an object in another namespace with the same name, labels and data and none of
@@ -1966,13 +2016,15 @@ copied() {   # a kubectl JSON list on stdin, the copies for $1 on stdout
    ```
 
 5. **Copy what must survive**: every `PolicyFloor` (the replay floor; without it an older
-   signed bundle would be admitted again) and every banned `SandboxNode` (a ban is a security
-   record). Unbanned nodes need no copy after a drain: an idle guest is refused once,
+   signed bundle would be admitted again), every banned `SandboxNode` (a ban is a security
+   record) and every `SubjectBlock` (a responder's block on a subject, on a release that has
+   the kind). Unbanned nodes need no copy after a drain: an idle guest is refused once,
    restarts and registers again.
 
    ```sh
    kubectl -n $OLD get policyfloors -o json | copied $NEW | kubectl apply -f -
    kubectl -n $OLD get sandboxnodes -o json | jq '.items |= map(select(.spec.banned == true))' | copied $NEW | kubectl apply -f -
+   kubectl -n $OLD get subjectblocks -o json | copied $NEW | kubectl apply -f -
    ```
 
 6. **Only if claims were not drained**: copy their session and delegation Secrets, their
@@ -2028,37 +2080,43 @@ copied() {   # a kubectl JSON list on stdin, the copies for $1 on stdout
      networkpolicy/mediatore --ignore-not-found
    kubectl -n $OLD delete secrets -l mediatore.io/sandbox-uid
    kubectl -n $OLD delete secrets -l mediatore.io/logs
-   kubectl -n $OLD delete sandboxnodes,policyfloors --all
+   kubectl -n $OLD delete sandboxnodes,policyfloors,subjectblocks --all
    kubectl -n $OLD delete secret mediatore-sts mediatore-sealing mediatore-audience-secrets mediatore-registry --ignore-not-found
    ```
 
    Leave banlieue's own objects alone: its controller, its Secrets and ConfigMaps (the claim
    subject policy among them), the pools and the gateways' objects stay where they are.
 
-   This procedure is made on the release the broker runs before v0.6.4: from v0.6.4
-   `store.namespace` is required and may not be `banlieue-system`, so a broker still in
-   banlieue's namespace does not start on it. Either copy straight to `mediatore-store` in
-   steps 5 and 6 and set `store.namespace` in step 7, or land the store in `mediatore-system`
-   with the broker (`store.namespace` unset and `deploy/components/store-in-home` in the
-   overlay) and move it with the next section, before taking v0.6.4.
+   From v0.6.4 `store.namespace` is required and may not be `banlieue-system`, so a broker
+   whose store is still at home in banlieue's namespace does not start on it: make this move
+   on the release the broker runs, before the upgrade. Either copy straight to
+   `mediatore-store` in steps 5 and 6 and set `store.namespace: mediatore-store` in step 7,
+   or land the store in `mediatore-system` with the broker (`store.namespace:
+   mediatore-system` and `deploy/components/store-in-home` in the overlay) and move it with
+   the next section, on that release or any later one.
 
 ## Moving the store to its own namespace
 
 Before [ADR-0096](../adr/0096-the-stores-secrets-in-a-namespace-of-their-own.md) the store
-kept its Secrets, `SandboxNode`s and `PolicyFloor`s in the broker's home, `mediatore-system`,
-beside the keys the broker mounts, and the `mediatore-sessions` Role, which cannot be bounded
-by name, reached all of them. The base now ships `mediatore-store` and puts the store's two
-Roles there. From v0.6.4 `store.namespace` is required and a broker without it does not
-start, so this move is made on the release the broker runs before it (v0.6.0 to v0.6.3).
-There, a broker whose `store.namespace` is unset keeps its store at home and logs at start:
+kept its Secrets, `SandboxNode`s, `PolicyFloor`s and `SubjectBlock`s in the broker's home,
+`mediatore-system`, beside the keys the broker mounts, and the `mediatore-sessions` Role,
+which cannot be bounded by name, reached all of them. The base now ships `mediatore-store`
+and puts the store's two Roles there.
+
+From v0.6.4 `store.namespace` is required: a broker whose config does not set it refuses to
+start. An install that keeps its store at home sets it to the home namespace,
+`store.namespace: mediatore-system`, and adds `deploy/components/store-in-home` to the
+overlay's `components:`, which keeps the two Roles at home. Without the component the base's
+Roles are in `mediatore-store` and a broker whose store is still at home is refused every
+Secret it reads or writes. The broker accepts that shape and logs at every start:
 
 ```text
 WARN ... the store's Secrets share the broker's home with the Secrets it mounts ... The next release refuses to start in this shape (ADR-0096) namespace=mediatore-system keys=["sts.signing_key_file", ...]
 ```
 
-**Until you move, keep the Roles at home**: add `deploy/components/store-in-home` to the
-overlay's `components:`. Without it the base's Roles are in `mediatore-store` and a broker
-whose store is still at home is refused every Secret it reads or writes.
+A later release may refuse it (threat model R-118). The move can be made on any release,
+including in the same change as the v0.6.4 upgrade: the new image goes in with the apply of step 4.
+Or upgrade first, with `store.namespace: mediatore-system` and the component, and move later.
 
 The move has one outage, between steps 2 and 4, as short as a restart: no token is issued and
 no claim binds; running sandboxes keep their SVIDs and the tokens their proxies hold. Claims
@@ -2081,25 +2139,33 @@ namespace, so a copy opens in the new one. The commands use the `copied` filter 
    ```
 
 3. **Copy the store's objects**: the session and delegation Secrets, the stored output, every
-   `SandboxNode` (a ban is a security record) and every `PolicyFloor` (the replay floor). The
-   filter drops `ownerReferences`, `uid` and `resourceVersion`: an owner reference cannot
-   cross a namespace, and the garbage collector would delete a copy that carried one.
+   `SandboxNode` (a ban is a security record), every `PolicyFloor` (the replay floor) and
+   every `SubjectBlock` (a responder's block on a subject; a block left behind is lifted by
+   the move). The filter drops `ownerReferences`, `uid` and `resourceVersion`: an owner
+   reference cannot cross a namespace, and the garbage collector would delete a copy that
+   carried one.
 
    ```sh
    kubectl -n $BROKER get secrets -l mediatore.io/sandbox-uid -o json | copied $STORE | kubectl apply -f -
    kubectl -n $BROKER get secrets -l mediatore.io/logs -o json | copied $STORE | kubectl apply -f -
    kubectl -n $BROKER get sandboxnodes -o json | copied $STORE | kubectl apply -f -
    kubectl -n $BROKER get policyfloors -o json | copied $STORE | kubectl apply -f -
+   kubectl -n $BROKER get subjectblocks -o json | copied $STORE | kubectl apply -f -
    ```
 
-4. **Set `store.namespace: mediatore-store`** in the broker's config, take
-   `deploy/components/store-in-home` out of the overlay, apply it, remove the two Roles the
-   apply left at home, and start the broker.
+4. **Remove the two Roles at home, then apply the overlay and start the broker.** Set
+   `store.namespace: mediatore-store` in the broker's config and take
+   `deploy/components/store-in-home` out of the overlay. Delete the Roles first, while the
+   broker is at zero: an overlay with a fixed replica count starts the broker during the
+   apply, and a broker started while the Roles are still at home reads the keys there
+   through the API, if only for a moment.
 
    ```sh
+   kubectl -n $BROKER delete rolebinding/mediatore-sessions rolebinding/mediatore-store \
+     role/mediatore-sessions role/mediatore-store
+   kubectl auth can-i get secret/mediatore-sts -n $BROKER \
+     --as=system:serviceaccount:mediatore-system:mediatore     # no
    kubectl apply -k <your overlay>
-   kubectl -n $BROKER delete rolebinding/mediatore-sessions rolebinding/mediatore-store      role/mediatore-sessions role/mediatore-store
-   kubectl auth can-i get secret/mediatore-sts -n $BROKER      --as=system:serviceaccount:mediatore-system:mediatore     # no
    kubectl -n $BROKER scale deploy/mediatore --replicas=<your replicas>
    kubectl -n $BROKER rollout status deploy/mediatore
    kubectl -n $BROKER logs deploy/mediatore | grep -E 'store:|claim watcher running'
@@ -2107,7 +2173,9 @@ namespace, so a copy opens in the new one. The commands use the `copied` filter 
    ```
 
    The warning is gone from the start-up log. If the broker logs `403` on a Secret, the
-   store's Roles are not in the namespace `store.namespace` names.
+   store's Roles are not in the namespace `store.namespace` names. A responder Role
+   (`deploy/responder`) whose namespace was set to the home moves to `mediatore-store` with
+   its RoleBinding, and the responders stop passing `mediatore revoke --namespace`.
 
 5. **Verify, then delete the copies left at home.** A login, a claim, a token; for a claim
    that was running, a token from its workload. Then:
@@ -2115,20 +2183,21 @@ namespace, so a copy opens in the new one. The commands use the `copied` filter 
    ```sh
    kubectl -n $BROKER delete secrets -l mediatore.io/sandbox-uid
    kubectl -n $BROKER delete secrets -l mediatore.io/logs
-   kubectl -n $BROKER delete sandboxnodes,policyfloors --all
+   kubectl -n $BROKER delete sandboxnodes,policyfloors,subjectblocks --all
    ```
 
    The keys (`mediatore-sts`, `mediatore-sealing`, `mediatore-traps-slice`, credential
    Secrets) stay in `mediatore-system`, mounted, and no Role the broker holds reaches them.
 
-**Rolling back** before step 5 (on the release the move is made on, which still accepts an
-unset key): scale to zero, put `store.namespace` back to unset and the component back in the
-overlay, apply, and start; the originals are still at home. A claim
-that rotated its session after step 4 has its newer envelope only in `mediatore-store`, so
-copy the Secrets back the same way first.
+**Rolling back** before step 5: scale the broker to zero, copy the store's objects back to
+`mediatore-system` with the commands of step 3 in the other direction (a claim that rotated
+its session after step 4 has its newer envelope only in `mediatore-store`; the other
+originals are still at home), set `store.namespace: mediatore-system` and put
+`deploy/components/store-in-home` back in the overlay, apply it, and start the broker. It
+warns at start again.
 
-The rehearsal of this section and of the move above is `make kind-rehearse-migration`
-(`dev/kind/migration-rehearsal.sh`).
+The rehearsal of this section is `make kind-rehearse-migration`
+(`dev/kind/migration-rehearsal.sh`, [the testing guide](testing.md#the-store-move-rehearsed)).
 
 ## What the NetworkPolicy allows
 

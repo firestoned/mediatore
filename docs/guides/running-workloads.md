@@ -64,6 +64,9 @@ brew install firestoned/tap/mediatore
    its ID token is the bearer for the API.
 
    The token's `aud` is mediatore and (on Entra) `scp` contains `sandbox.access`.
+   A token from `az` names the Azure CLI's application id in `azp`: the issuer lists it in
+   `authorized_parties`, or the broker refuses the login (it takes tokens issued to
+   `client_id` alone by default).
    A kubectl/kubelogin token for the Kubernetes API does **not** work here: wrong
    audience, rejected with 401 by design.
 
@@ -198,7 +201,9 @@ At runtime the agent exchanges every user's token before claiming
 (`grant_type=jwt-bearer`, `requested_token_use=on_behalf_of`, its own
 `client_assertion`). The result: `spec.subject.id` is the **human's** `oid`, the
 sandbox belongs to the user, not to the agent. The agent shows up as `azp` in
-mediatore's audit log, exactly like mediatore itself shows up as `azp` downstream.
+mediatore's audit log, exactly like mediatore itself shows up as `azp` downstream. The
+issuer lists the agent's application id in `authorized_parties`: a token issued to a
+client that is neither `client_id` nor listed is refused.
 This is runbook §4.3 and the recommendation of open decision #10: an agent claiming
 for a user must present an OBO chain, so `subject` is always a human unless the
 caller is explicitly app-only.
@@ -214,8 +219,9 @@ Two properties worth noticing:
 cross-client flow: the agent's Dex client lists `mediatore` in its audience request
 (`audience:server:client_id:mediatore` scope), producing an ID token with
 `aud: [agent, mediatore]` and the user's login as subject. Same shape, weaker
-attestation of the agent; acceptable at homelab trust levels. Such a token logs in,
-but a session issuer also needs a refresh token issued to mediatore's own client (more details [here](../adr/0013-dex-session-delegation.md)), which an agent gets by running the same PKCE flow as the CLI
+attestation of the agent; acceptable at homelab trust levels. Such a token logs in
+once the issuer lists the agent's client (`authorized_parties: [agent]`; Dex names it in
+`azp`), but a session issuer also needs a refresh token issued to mediatore's own client (more details [here](../adr/0013-dex-session-delegation.md)), which an agent gets by running the same PKCE flow as the CLI
 against the `mediatore` client.
 
 ## Path C: a service with an app-only JWT (another Entra app)

@@ -761,6 +761,7 @@ mod tests {
             trap_port: None,
             chaff_ports: std::collections::BTreeSet::new(),
             proxy_uid: None,
+            limits: None,
         }
     }
 

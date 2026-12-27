@@ -207,7 +207,7 @@ flowchart TD
     t3["3. POST /v1/me/logs on the leading edge (at once after a quiet half second, otherwise every half second, or at 32 KiB; a line that has not ended goes as a partial record) over the node SVID through the control relay; the broker checks the node is the claim's, the opt-in, the shape, the size and the rate (two batches a second), stores the batch and wakes the claim's followers."]
     t4["4. The batch is appended to the claim's Secret ring; a retried batch is a no-op; the oldest segment goes when the cap is reached and the dropped bytes are counted."]
     t5["5. The workload exits under its restart policy: the guest flushes the queue (five seconds at most), then POSTs /v1/me/exit and the claim is released (ADR-0033)."]
-    t6["6. mediatore sandbox logs <name>: the owner reads the stored output as NDJSON (stdout lines to stdout, stderr to stderr, a gap or a truncation one line on stderr) for the retention window after the claim ended; another subject is 403."]
+    t6["6. mediatore sandbox logs <name>: the owner reads the stored output as NDJSON (stdout lines to stdout, stderr to stderr, a gap or a truncation one line on stderr) for the retention window after the claim ended; another subject is 404, as no such sandbox."]
     t7["7. The leader's resync sweeps the segments logs.retention_secs after the claim ended, or at once when the record is gone; the AgentSandbox's garbage collection takes owned segments with it."]
     t1 --> t2 --> t3 --> t4 --> t5 --> t6 --> t7
 ```

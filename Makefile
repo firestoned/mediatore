@@ -499,7 +499,6 @@ manifests: ## Render deploy/base, the example overlay, the per-namespace bundle 
 	kubectl kustomize deploy/trap-catalogue > /dev/null
 	kubectl kustomize deploy/gateway > /dev/null
 	kubectl kustomize dev/kind/broker > /dev/null
-	kubectl kustomize dev/kind/migration > /dev/null
 	kubectl kustomize dev/kind/store-in-home > /dev/null
 	@# deploy/components/broker-egress renders through the two overlays that take it, the reference example and dev/kind/broker.
 	@echo "✓ deploy/base, deploy/overlays/homelab-example, deploy/overlays/reference-example (with deploy/components/broker-egress), deploy/policy-bundles, deploy/trap-catalogue and deploy/gateway render"
@@ -824,7 +823,7 @@ kind-e2e-tpm: kind-vtpm kind-banlieue-crds kind-broker ## ADR-0018 live: an agen
 	$(KIND_KUBECTL) -n mediatore-system rollout status deploy/mediatore --timeout=300s
 	TPM_PLUGIN_AGENT_IMG=$(TPM_PLUGIN_AGENT_IMG) UPSTREAM_ROOT=$(KIND_DIR)/openbao/upstream-root.pem ./dev/kind/tpm-e2e.sh $(KIND_KUBECONFIG) $(SPIRE_TRUST_DOMAIN) $(KIND_VTPM_DIR)
 
-kind-rehearse-migration: kind-banlieue-crds kind-broker ## ADR-0056 decision 7 rehearsed by the copy path: the broker put back in banlieue-system (dev/kind/migration), a claim bound there, the move to mediatore-system with the guide's commands, the same claim's token issued after; not part of kind-e2e
+kind-rehearse-migration: kind-banlieue-crds kind-broker ## ADR-0096's store move rehearsed by the copy path: the broker with its store at home (dev/kind/store-in-home, store.namespace: mediatore-system), a claim bound there, the store moved to mediatore-store with the guide's commands, the same claim's token issued after, a floor, a ban and a block carried unchanged; the ADR-0056 namespace move half retired for v0.6.4 (git history); not part of kind-e2e
 	$(KIND_KUBECTL) -n mediatore-system rollout restart deploy/mediatore
 	$(KIND_KUBECTL) -n mediatore-system rollout status deploy/mediatore --timeout=300s
 	./dev/kind/migration-rehearsal.sh $(KIND_KUBECONFIG) $(SPIRE_TRUST_DOMAIN) $(KIND_DIR)/ek.pem $(KIND_DIR)/ek.hash $(KIND_DIR)

@@ -28,9 +28,10 @@ EK_PEM=${3:?ek pem}
 EK_HASH=$(tr -d '\n' < "${4:?ek hash file}")
 K=(kubectl --kubeconfig "$KUBECONFIG_PATH")
 # The broker's namespace, and the fixtures' (Dex, glauth): one and the same in the tier.
-# The migration rehearsal (dev/kind/migration-rehearsal.sh, ADR-0056 decision 7) runs the
-# tier in two halves around the move, with the broker first in its old namespace:
-# MEDIATORE_BROKER_NS names where the broker is, MEDIATORE_DEX_PHASE which half
+# The store move rehearsal (dev/kind/migration-rehearsal.sh, ADR-0096) runs the tier in two
+# halves around the move, the store first in the broker's home: MEDIATORE_BROKER_NS names
+# where the broker is (mediatore-system there too; until v0.6.4 the rehearsal also moved
+# the broker from banlieue-system), MEDIATORE_DEX_PHASE which half
 # (`until-first-token` stops after the first issue and leaves everything standing,
 # `from-second-token` takes up the claim recorded in MEDIATORE_DEX_STATE), and a claim
 # bound in the first half must issue again in the second.

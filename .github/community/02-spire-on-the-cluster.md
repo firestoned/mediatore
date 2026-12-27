@@ -173,8 +173,11 @@ rest on 2026-11-27.
 - [x] Threat model pass (2026-12-12): TB-2, TB-3 and TB-9 rows, A-7, A-9 and A-11; R-118 and R-120 new
 - [x] `store.namespace` required: a configuration without it refuses to start outside `dev_mode`
       (2026-12-25, for v0.6.4; ADR-0096)
-- [ ] The store-in-home warning a refusal and `deploy/components/store-in-home` removed, with
-      `dev/kind/migration-rehearsal.sh` reworked, since it starts the broker with the store at home
-      (ADR-0096, threat model R-118)
+- [x] `dev/kind/migration-rehearsal.sh` reworked (2026-12-26, for v0.6.4): the store move alone, from
+      `store.namespace: mediatore-system` with the component, a `PolicyFloor`, a banned `SandboxNode` and
+      a `SubjectBlock` carried unchanged; the deploying guide's move carries `SubjectBlock`s; the
+      `banlieue-system` half retired (in the git history before v0.6.4)
+- [ ] The store-in-home warning a refusal and `deploy/components/store-in-home` removed
+      (ADR-0096, threat model R-118); the rehearsal then starts from an older image or is retired
 - [ ] The running cluster: `configWriters` set for its reconciler before the guard is applied, and the
       store moved by the procedure in `docs/guides/deploying.md`

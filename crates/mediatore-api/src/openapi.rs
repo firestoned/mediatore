@@ -171,6 +171,29 @@ mod tests {
     }
 
     #[test]
+    fn reading_deleting_and_the_output_of_a_named_sandbox_document_no_403() {
+        // Another subject's sandbox is answered as no such sandbox (ADR-0116), so these routes
+        // have no `403` to document.
+        let doc = doc();
+        for (path, method) in [
+            ("/v1/claims/{name}", "get"),
+            ("/v1/claims/{name}", "delete"),
+            ("/v1/claims/{name}/logs", "get"),
+        ] {
+            let responses = &doc["paths"][path][method]["responses"];
+            assert!(
+                responses.get("403").is_none(),
+                "{method} {path} documents 403"
+            );
+            assert_eq!(
+                responses["404"]["content"]["application/json"]["schema"]["$ref"],
+                "#/components/schemas/ErrorBody",
+                "{method} {path} documents 404"
+            );
+        }
+    }
+
+    #[test]
     fn every_route_but_the_probes_asks_for_a_bearer_token() {
         let doc = doc();
         assert_eq!(

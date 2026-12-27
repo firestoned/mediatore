@@ -5,7 +5,7 @@
 
 **Status:** Accepted 2026-11-17 (the seven open questions were answered by the maintainer the same day; their answers are
 folded into decisions 3, 4, 5, 14, 16 and 17 and listed at the end); implemented on `main` (#129)
-and released in v0.3.0 (2026-11-17; v0.2.10 predates it) · **Date:** 2026-11-17 · **Amended:** 2026-11-27 by [ADR-0072](0072-a-hand-created-sandbox-names-only-an-issuer-its-creator-can-come-from.md) (decision 11) and [ADR-0074](0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md) (decisions 3, 14 and 18)
+and released in v0.3.0 (2026-11-17; v0.2.10 predates it) · **Date:** 2026-11-17 · **Amended:** 2026-11-27 by [ADR-0072](0072-a-hand-created-sandbox-names-only-an-issuer-its-creator-can-come-from.md) (decision 11) and [ADR-0074](0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md) (decisions 3, 14 and 18); 2026-12-26, decision 20 added (the `azp` check on by default), and at decision 5 by [ADR-0116](0116-a-sandbox-the-caller-may-not-see-is-answered-as-one-that-does-not-exist.md) (another subject's sandbox is the `404` of no such sandbox, not `403`)
 
 Roadmap 08 (the `AgentSandbox` CRD) and roadmap 04 (issuer profiles). Amends
 [ADR-0017](0017-issuer-profiles.md) (the issuer's `required_group`),
@@ -187,7 +187,7 @@ What is already true and this ADR builds on (verified in the source):
    it is `400 namespace_required`, as for the create (decision 4). `owned_sandbox` reads
    `(namespace, name)`, requires the caller's groups to intersect that namespace's `groups`
    (decision 2's function), and keeps the existing subject check (`spec.subject.issuer` and `.id`
-   equal to the validated subject), `403 claim belongs to another subject` as today.
+   equal to the validated subject), `404 not_found`, detail `no such sandbox`, the same body as a name with no sandbox *(amended 2026-12-26 by [ADR-0116](0116-a-sandbox-the-caller-may-not-see-is-answered-as-one-that-does-not-exist.md); it was `403 claim belongs to another subject`)*.
    **Group membership gates every operation, not only the create:** a person who has left a
    tenant's group can no longer read or delete the sandbox they created through the broker. The
    maintainer chose this over letting the owner check stand alone: access to a namespace is its
@@ -483,6 +483,52 @@ What is already true and this ADR builds on (verified in the source):
     `allow_any_authenticated_with_required_groups_refuses_to_start`,
     `allow_any_authenticated_false_is_not_a_gate`, and in `config.rs`
     `a_google_issuer_needs_the_explicit_marker`.
+
+20. **A login is a token issued to the broker's client, or to a client the issuer lists; the
+    `azp` check is on unless it is written off.** *Added 2026-12-26.* `aud` names the clients
+    a token is for, not the one it was issued to: a Dex cross-client token (`trustedPeers`) and
+    an Entra access token obtained by another application both name the broker's `client_id`
+    in `aud`, so the gate of decision 1 admitted a token another client of the same issuer
+    obtained, and a client that phishes or holds a user's token for itself could present it as
+    a login. v0.6.4 added `issuers[].authorized_parties` as an opt-in; left unset, `azp` was not
+    read. Chosen, the same shape as decision 19 (a permissive reading is written down, never
+    inferred from an absent key):
+
+    - `authorized_parties` absent or `[]`: a token's `azp`, when present, must equal
+      `client_id`, and a token with more than one audience must carry an `azp`. Dex writes no
+      `azp` on a single-audience token and names the requesting client when there are several
+      (`server/tokens/issuer.go`, v2.46.0), so `mediatore login` and kubelogin as the
+      `mediatore` client pass unchanged. Entra writes the client that obtained the token.
+    - `authorized_parties: [a, b]`: `azp` is `client_id`, `a` or `b`. Unchanged from v0.6.4.
+    - `allow_any_authorized_party: true` (a boolean, default false; `false` counts as absent):
+      `azp` is not read, today's v0.6.4 behaviour for an issuer without the list. The broker
+      logs it at start as a `warn` line naming the issuer.
+    - Both the list and the marker, or a list entry that is blank, padded or repeated: a start
+      error naming the issuer and the keys.
+
+    At start each issuer gets one line with the form in force (`client_id only`, `client_id or
+    one of <parties>`, `not checked (explicit)`), beside decision 18's gate line.
+
+    Rejected: an empty list as the off switch. v0.6.4 shipped `[]` meaning "the client alone",
+    so a config written for it would silently flip to "any client"; a check that turns off on
+    an empty value is also the shape decision 19 refused for the group gate. Rejected:
+    deriving the allowed parties from the issuer type (Entra: any; Dex: the client): the broker
+    does not know which product an issuer is, and an Entra tenant is where a stray client's
+    token is likeliest.
+
+    Effect on existing configs: an issuer whose callers log in as the broker's own client (every
+    config in `dev/` and `deploy/`, the kind tiers) is unchanged. An issuer that takes Dex
+    cross-client tokens (the path B of the running-workloads guide), Azure CLI tokens or an
+    agent's OBO result refuses those logins with `401` until it lists those clients or writes
+    the marker; the release notes say so. Tests:
+    `without_authorized_parties_azp_is_mediatores_own_client`,
+    `allow_any_authorized_party_does_not_read_azp`, `the_authorized_party_shape_is_checked_at_start`,
+    `with_authorized_parties_azp_is_the_client_or_listed`,
+    `authorized_parties_reads_from_config_and_defaults_to_the_client_alone`
+    (`crates/mediatore-entra`); in `config.rs`
+    `an_issuer_with_a_party_list_and_allow_any_authorized_party_refuses_to_start` and
+    `startup_logs_each_issuers_authorized_parties_and_warns_when_azp_is_not_read`; in
+    `e2e_dev.rs` `a_token_issued_to_another_client_is_unauthorized_by_default`.
 
 ## Consequences
 
