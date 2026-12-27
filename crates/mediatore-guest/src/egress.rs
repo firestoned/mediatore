@@ -156,7 +156,19 @@ pub struct EgressArgs {
     /// reports ready only once its matcher is built. Absent, the proxy holds no trap and is what it was.
     #[arg(long, value_name = "PATH")]
     pub trap_socket: Option<PathBuf>,
+    /// The most connections from the jail served at once (ADR-0117 decision 4); the next waits in
+    /// the kernel's backlog until one ends. The guest passes the cap it puts in the claim's table.
+    #[arg(
+        long,
+        default_value_t = DEFAULT_MAX_CONNECTIONS,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    pub max_connections: u32,
 }
+
+/// The proxy's accept cap when none is passed (ADR-0117 decision 4): the guest's default for the
+/// claim's table, so a proxy started by hand is capped the same.
+pub const DEFAULT_MAX_CONNECTIONS: u32 = crate::net::DEFAULT_MAX_CONNECTIONS;
 
 /// The trust the guest hands the proxy for upstreams that carry no CA of their own.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1394,7 +1406,26 @@ impl Proxy {
     /// # Errors
     /// When `accept` fails, which ends the proxy and so the claim.
     pub async fn serve(self: Arc<Self>, listener: TcpListener) -> anyhow::Result<()> {
+        self.serve_capped(listener, DEFAULT_MAX_CONNECTIONS).await
+    }
+
+    /// [`Self::serve`] with at most `max` connections from the jail held at once (ADR-0117
+    /// decision 4): a permit is taken before each `accept` and given back when the connection
+    /// ends, so the connection past the cap waits in the kernel's backlog, costing the proxy
+    /// neither a task nor a buffer.
+    ///
+    /// # Errors
+    /// When `accept` fails, which ends the proxy and so the claim.
+    pub async fn serve_capped(
+        self: Arc<Self>,
+        listener: TcpListener,
+        max: u32,
+    ) -> anyhow::Result<()> {
+        let permits = Arc::new(tokio::sync::Semaphore::new(
+            usize::try_from(max.max(1)).unwrap_or(usize::MAX),
+        ));
         loop {
+            let permit = permits.clone().acquire_owned().await?;
             let (stream, peer) = listener.accept().await?;
             // A failure only costs latency (Nagle against delayed ACKs on a streamed answer).
             let _ = stream.set_nodelay(true);
@@ -1412,6 +1443,7 @@ impl Proxy {
                 {
                     tracing::debug!(error = %e, "connection from the jail ended with an error");
                 }
+                drop(permit);
             });
         }
     }
@@ -2258,6 +2290,13 @@ pub fn pull_args(listen: SocketAddr, host: &str) -> Vec<String> {
     ]
 }
 
+/// The option that caps the connections the proxy serves at once (ADR-0117 decision 4), appended
+/// to [`command_args`] by the guest with the cap it puts in the claim's table.
+#[must_use]
+pub fn limit_args(max_connections: u32) -> Vec<String> {
+    vec!["--max-connections".into(), max_connections.to_string()]
+}
+
 /// The option that arms the proxy (ADR-0069 decision 7), appended to [`command_args`] only for a claim whose traps
 /// are armed: under `off` the argument list is what it always was.
 #[must_use]
@@ -2438,7 +2477,8 @@ pub async fn run(args: EgressArgs) -> anyhow::Result<()> {
         None => (proxy, None),
     };
     let proxy = Arc::new(proxy);
-    tracing::info!(%addr, routes = proxy.routes.len(), dial = %proxy.dialer, "egress proxy listening");
+    let max_connections = args.max_connections;
+    tracing::info!(%addr, routes = proxy.routes.len(), dial = %proxy.dialer, max_connections, "egress proxy listening");
     // The one line on standard output: the guest starts the jail when it reads it.
     // The pull listener is bound before the ready line, so the guest's puller never meets a closed port.
     let pull = match (args.pull_listen, args.pull_host.clone()) {
@@ -2456,11 +2496,11 @@ pub async fn run(args: EgressArgs) -> anyhow::Result<()> {
     println!("{READY_LINE} {addr}");
     let serve = async move {
         let Some((pull, pull_host)) = pull else {
-            return proxy.serve(listener).await;
+            return proxy.serve_capped(listener, max_connections).await;
         };
         // Either listener ending ends the proxy, and so the claim.
         tokio::select! {
-            r = proxy.clone().serve(listener) => r,
+            r = proxy.clone().serve_capped(listener, max_connections) => r,
             r = proxy.clone().serve_pull(pull, pull_host) => r,
         }
     };
@@ -3132,6 +3172,45 @@ mod tests {
 
     fn phantom() -> Phantom {
         Phantom::parse("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef").unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_connection_past_the_cap_waits_unanswered_until_one_ends() {
+        // ADR-0117 decision 4: with a cap of one, a second connection is not accepted (no task,
+        // no answer) while the first is open, and is served the moment the first ends.
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let proxy = Arc::new(
+            Proxy::with_webpki_roots(routes(), phantom(), Arc::new(NoTokens), Dialer::Direct)
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(proxy.serve_capped(listener, 1));
+        let first = tokio::net::TcpStream::connect(addr).await.unwrap();
+        // Let the proxy take the first one before the second arrives.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let mut second = tokio::net::TcpStream::connect(addr).await.unwrap();
+        second
+            .write_all(
+                b"GET /nowhere.test/ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let early =
+            tokio::time::timeout(std::time::Duration::from_millis(300), second.read(&mut buf))
+                .await;
+        assert!(
+            early.is_err(),
+            "the second connection was answered past the cap"
+        );
+        drop(first);
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), second.read(&mut buf))
+            .await
+            .expect("served once the first ended")
+            .unwrap();
+        assert!(buf[..n].starts_with(b"HTTP/1.1 "), "{:?}", &buf[..n]);
+        task.abort();
     }
 
     #[test]
@@ -5577,6 +5656,18 @@ mod tests {
             plain.trap_socket, None,
             "no socket unless the guest names one"
         );
+        // ADR-0117 decision 4: capped whether or not the guest says so, never at zero.
+        assert_eq!(plain.max_connections, 256);
+        assert_eq!(limit_args(40), ["--max-connections", "40"]);
+        let mut capped = base.to_vec();
+        capped.extend(["--max-connections", "40"]);
+        assert_eq!(
+            Cli::try_parse_from(capped).unwrap().egress.max_connections,
+            40
+        );
+        let mut zero = base.to_vec();
+        zero.extend(["--max-connections", "0"]);
+        assert!(Cli::try_parse_from(zero).is_err());
         // The option is two arguments of its own, appended by the guest only when it armed.
         assert_eq!(
             trap_args(Path::new("/run/mediatore-guest/trap/trap.sock")),

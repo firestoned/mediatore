@@ -766,6 +766,7 @@ while True:
                 trap_port: None,
                 chaff_ports: BTreeSet::new(),
                 proxy_uid: None,
+                limits: None,
             }
         }
 

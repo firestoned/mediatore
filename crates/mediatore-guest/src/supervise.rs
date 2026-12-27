@@ -664,6 +664,11 @@ pub async fn teardown_held(sandbox_root: &Path, users: &[&str], tripped: bool, q
         tracing::info!(user = username, ?cleanup, tripped, "teardown complete");
         return;
     }
+    // The proxy's own tmpfs first, so the claim's is not refused as busy (ADR-0117 decision 2).
+    let egress = sandboxfs::egress_dir(sandbox_root);
+    if sandboxfs::is_mounted(&egress).unwrap_or(false) {
+        sandboxfs::unmount(&egress).await;
+    }
     match sandboxfs::is_mounted(sandbox_root) {
         Ok(true) => sandboxfs::unmount(sandbox_root).await,
         Ok(false) => {}
@@ -962,6 +967,7 @@ os._exit(0 if os.read(r, 1) == b"x" else 4)
             trap_port: None,
             chaff_ports: std::collections::BTreeSet::new(),
             proxy_uid: None,
+            limits: None,
         }
     }
 

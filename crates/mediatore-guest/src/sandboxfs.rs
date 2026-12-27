@@ -91,6 +91,68 @@ impl Tmpfs {
     }
 }
 
+/// The size of the egress proxy's own tmpfs at `egress/` (ADR-0117 decision 1): the routes, the
+/// gateways and the phantom, with room for a claim's routes that carry CAs.
+pub const EGRESS_SIZE: &str = "4m";
+/// The inodes of that tmpfs: the directory, its three files, and nothing like a flood of empty
+/// ones.
+pub const EGRESS_INODES: u32 = 64;
+
+/// The egress proxy's own tmpfs at the layout's `egress/` (ADR-0117 decision 1): size- and
+/// inode-bounded, `nosuid,nodev,noexec`, mode 0700 and the proxy user's, so nothing the
+/// workload writes in the claim's tmpfs takes its space and nothing written there grows past
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EgressTmpfs {
+    /// The mount point, the layout's `egress/`.
+    pub dir: PathBuf,
+    /// The proxy user's uid and gid, the owner of the mount's root.
+    pub owner: (u32, u32),
+}
+
+impl EgressTmpfs {
+    /// The `mount` argument vector, as data so it is testable.
+    #[must_use]
+    pub fn mount_args(&self) -> Vec<String> {
+        let (uid, gid) = self.owner;
+        vec![
+            "-t".into(),
+            "tmpfs".into(),
+            "-o".into(),
+            format!(
+                "size={EGRESS_SIZE},nr_inodes={EGRESS_INODES},nosuid,nodev,noexec,mode=0700,uid={uid},gid={gid}"
+            ),
+            "tmpfs".into(),
+            self.dir.display().to_string(),
+        ]
+    }
+
+    /// Mount it over the (empty, freshly prepared) directory.
+    ///
+    /// # Errors
+    /// `mount` failed: the claim does not start, its proxy would have no bounded place for
+    /// its files.
+    pub async fn mount(&self) -> anyhow::Result<()> {
+        let out = tokio::process::Command::new("mount")
+            .args(self.mount_args())
+            .output()
+            .await?;
+        anyhow::ensure!(
+            out.status.success(),
+            "mount the egress proxy's tmpfs at {} failed: {} (ADR-0117 decision 1)",
+            self.dir.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        Ok(())
+    }
+}
+
+/// The egress proxy's mount point under a sandbox root (ADR-0117 decision 2).
+#[must_use]
+pub fn egress_dir(root: &Path) -> PathBuf {
+    root.join("egress")
+}
+
 /// Whether `root` is a mount point, read from `/proc/self/mounts`. Not a mount point when
 /// there is no such file (not Linux).
 pub fn is_mounted(root: &Path) -> anyhow::Result<bool> {
@@ -202,6 +264,20 @@ pub async fn freeze(root: &Path) -> anyhow::Result<()> {
         "sandbox root {} is not read-only and noexec after the remount",
         root.display()
     );
+    // The proxy's own tmpfs is a mount of its own: frozen with the rest (ADR-0117 decision 2).
+    let egress = egress_dir(root);
+    if is_mounted(&egress)? {
+        let out = tokio::process::Command::new("mount")
+            .args(freeze_args(&egress))
+            .output()
+            .await?;
+        anyhow::ensure!(
+            out.status.success(),
+            "remount of {} read-only failed: {}",
+            egress.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
     Ok(())
 }
 
@@ -239,7 +315,8 @@ pub struct Layout {
     pub layers: PathBuf,
     /// The egress proxy's files (the routes, the phantom; ADR-0025), the proxy's user's,
     /// mode 0700, outside the jail's mounts: the sandbox user cannot list it when the proxy
-    /// runs as a user of its own (ADR-0110 decision 5).
+    /// runs as a user of its own (ADR-0110 decision 5). The guest mounts [`EgressTmpfs`] over
+    /// it before writing them (ADR-0117 decision 1).
     pub egress: PathBuf,
     /// Bound at `/tmp`, the sandbox user's, mode 0700: on the claim's tmpfs, so it shares
     /// the claim's size bound with `/work`, and a held VM freezes it with the rest (ADR-0079
@@ -400,6 +477,27 @@ mod tests {
             "ADR-0021 decision 1 (amended): root's, traversable by the sandbox user on its way \
              to the egress files the proxy reads, listable by nobody else"
         );
+    }
+
+    #[test]
+    fn the_egress_tmpfs_is_the_proxy_user_s_bounded_in_size_and_inodes_and_runs_nothing() {
+        let t = EgressTmpfs {
+            dir: egress_dir(Path::new("/mnt/sandbox")),
+            owner: (1235, 1235),
+        };
+        assert_eq!(
+            t.mount_args(),
+            [
+                "-t",
+                "tmpfs",
+                "-o",
+                "size=4m,nr_inodes=64,nosuid,nodev,noexec,mode=0700,uid=1235,gid=1235",
+                "tmpfs",
+                "/mnt/sandbox/egress"
+            ],
+            "ADR-0117 decision 1: 4 MiB and 64 inodes of its own, the proxy user's, 0700"
+        );
+        assert!(size_is_valid(EGRESS_SIZE));
     }
 
     #[test]

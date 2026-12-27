@@ -228,6 +228,24 @@ pub struct GuestArgs {
         default_value_t = egress::DEFAULT_PULL_PORT
     )]
     pub egress_pull_port: u16,
+    /// The most connections the workload may hold open to the egress proxy (ADR-0117 decisions 3 and 5): the claim's
+    /// table refuses the next, and the proxy accepts no more at once. The proxy's own dials are capped at this and 64
+    #[arg(
+        long,
+        env = "MEDIATORE_EGRESS_MAX_CONNECTIONS",
+        default_value_t = net::DEFAULT_MAX_CONNECTIONS,
+        value_parser = clap::value_parser!(u32).range(1..=16_384)
+    )]
+    pub egress_max_connections: u32,
+    /// New connections per second the workload may open to the egress proxy once a burst of the open cap is spent
+    /// (ADR-0117 decisions 3 and 5); the proxy's own dials may open twice as many
+    #[arg(
+        long,
+        env = "MEDIATORE_EGRESS_CONNECTION_RATE",
+        default_value_t = net::DEFAULT_CONNECTION_RATE,
+        value_parser = clap::value_parser!(u32).range(1..=10_000)
+    )]
+    pub egress_connection_rate: u32,
     /// How long the pull may go with nothing read, in seconds (ADR-0063 decision 9): a registry, proxy or gateway that
     /// stalls fails the claim before the jail, with the registry named
     #[arg(long, env = "MEDIATORE_PULL_IDLE_SECS", default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
@@ -918,6 +936,13 @@ async fn serve_claim(
     tmpfs.mount().await?;
     // The proxy's files are its user's, out of the sandbox user's reach (ADR-0110 decision 5).
     let layout = sandboxfs::prepare_split(&args.sandbox_root, (uid, gid), (ids.puid, ids.pgid))?;
+    // The proxy's files on a tmpfs of their own, bounded, out of the workload's space (ADR-0117 decision 1).
+    sandboxfs::EgressTmpfs {
+        dir: layout.egress.clone(),
+        owner: (ids.puid, ids.pgid),
+    }
+    .mount()
+    .await?;
     lap.done("tmpfs");
     let bounds = pull_bounds(
         args.pull_idle_secs,
@@ -1022,6 +1047,9 @@ async fn serve_claim(
     } else {
         ruleset
     };
+    // Each uid's connections counted and rated in the table (ADR-0117 decision 3).
+    let limits = net::ConnLimits::new(args.egress_max_connections, args.egress_connection_rate)?;
+    let ruleset = ruleset.with_limits(limits);
     if !inject_ports.is_empty() {
         tracing::info!(
             claim_uid = %me.claim_uid,
@@ -1059,6 +1087,8 @@ async fn serve_claim(
     );
     let pull_addr = std::net::SocketAddr::from(([127, 0, 0, 1], args.egress_pull_port));
     let mut proxy_args = proxy_args;
+    // The proxy holds no more at once than the table admits (ADR-0117 decision 4).
+    proxy_args.extend(egress::limit_args(limits.concurrent));
     if let Some(host) = &pull_host {
         // The pull port must be one no jail rule lists: not the proxy's, and not a port of any destination the
         // sandbox uid's table names (Landlock admits a listed port at any address; the table is what pins the address).
@@ -1118,6 +1148,8 @@ async fn serve_claim(
         destinations,
         resolvers = ruleset.dns.len(),
         proxy_port = ruleset.proxy_port,
+        max_connections = limits.concurrent,
+        connection_rate = limits.per_second,
         ruleset_sha256 = %sha256,
         "sandbox ruleset loaded"
     );
@@ -1618,6 +1650,43 @@ mod tests {
         let reg = super::registration(EK.into(), None, uuid::Uuid::nil(), "member".into(), None);
         assert!(reg.proxy_user);
         assert_eq!(serde_json::to_value(&reg).unwrap()["proxy_user"], true);
+    }
+
+    #[test]
+    fn the_connection_caps_default_to_256_open_and_50_a_second_and_refuse_zero() {
+        // ADR-0117 decision 5: capped by default, and no setting removes a cap.
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            guest: super::GuestArgs,
+        }
+        let parse = |extra: &[&str]| {
+            let mut v = vec!["guest", "--mediatore-url", "https://192.0.2.1:3130"];
+            v.extend_from_slice(extra);
+            Cli::try_parse_from(v).map(|c| c.guest)
+        };
+        let plain = parse(&[]).unwrap();
+        assert_eq!(
+            (plain.egress_max_connections, plain.egress_connection_rate),
+            (256, 50)
+        );
+        let set = parse(&[
+            "--egress-max-connections=1024",
+            "--egress-connection-rate=200",
+        ])
+        .unwrap();
+        assert_eq!(
+            (set.egress_max_connections, set.egress_connection_rate),
+            (1024, 200)
+        );
+        for bad in [
+            "--egress-max-connections=0",
+            "--egress-connection-rate=0",
+            "--egress-max-connections=16385",
+        ] {
+            assert!(parse(&[bad]).is_err(), "{bad}");
+        }
     }
 
     #[test]

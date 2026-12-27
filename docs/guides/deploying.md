@@ -890,6 +890,15 @@ own `5xx` is skipped, and a gateway's refusal (`4xx`, the authorizer's `403`) is
 `gateway_refused` at the workload and the authorizer's code in the proxy's log. The proxy's log names the audience, the host, the method, the path, the
 gateway and the status of every request it forwards or refuses, never a token.
 
+A claim's connections are capped (more details [here](../adr/0117-the-egress-proxys-files-on-a-tmpfs-of-their-own-and-caps-on-a-claims-connections.md)):
+the workload may hold at most 256 connections open to the proxy and open 50 new ones a second once a burst of 256
+is spent, and the proxy's own dials at most 320 and 100; past either the claim's table refuses the connection at
+once, and the proxy accepts no more than 256 at a time. `MEDIATORE_EGRESS_MAX_CONNECTIONS` and
+`MEDIATORE_EGRESS_CONNECTION_RATE` in `/etc/mediatore-guest/env` raise the workload's numbers (the proxy's follow);
+no value removes a cap. Size them against the host's conntrack table and the number of members on a host: one claim
+holds at most about 12,000 entries there at the defaults. The proxy's files (the routes, the gateways, the phantom)
+sit on a tmpfs of their own at `egress/`, 4 MiB and 64 inodes, out of the claim's tmpfs bound.
+
 The guest pulls each claim's `workload.image` itself (more details [here](../adr/0021-sandbox-filesystem-tmpfs-and-rootfs-from-the-registry.md)): over HTTPS with the
 Mozilla roots, anonymously, into a tmpfs it mounts at `/mnt/sandbox` for that claim
 (`nosuid,nodev`, mode 0711). Two things follow for the deployment. The segment's

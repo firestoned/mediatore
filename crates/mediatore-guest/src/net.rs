@@ -101,6 +101,20 @@ pub const METADATA_PORT: u16 = 80;
 pub const NFT_OUTPUT_MAX: usize = 4 * 1024 * 1024;
 /// The most of its standard error that is kept, for the log line.
 const NFT_STDERR_MAX: usize = 16 * 1024;
+/// The chain the sandbox uid's new connections to the proxy jump to (ADR-0117 decision 3): the
+/// count and the rate, then the accept. In the one-uid table, every admitted destination's.
+pub const ADMIT_SANDBOX: &str = "admit_sandbox";
+/// The chain the proxy uid's new connections jump to (ADR-0117 decision 3).
+pub const ADMIT_PROXY: &str = "admit_proxy";
+/// The workload's open connections unless the guest is told otherwise
+/// (`MEDIATORE_EGRESS_MAX_CONNECTIONS`, ADR-0117 decision 5): also the proxy's own accept cap.
+pub const DEFAULT_MAX_CONNECTIONS: u32 = 256;
+/// The workload's new connections per second unless the guest is told otherwise
+/// (`MEDIATORE_EGRESS_CONNECTION_RATE`, ADR-0117 decision 5).
+pub const DEFAULT_CONNECTION_RATE: u32 = 50;
+/// The proxy's open connections beyond the workload's (ADR-0117 decision 3): its own calls, the
+/// tokens, the anonymous realm and the pull listener's upstream.
+pub const PROXY_HEADROOM: u32 = 64;
 
 /// What one `nft` process answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,6 +264,69 @@ pub struct Ruleset {
     /// own. `None`, or the sandbox uid itself, renders the one-uid script, byte for byte what
     /// it was before the ADR.
     pub proxy_uid: Option<u32>,
+    /// The caps on the claim's connections (ADR-0117 decision 3), each admitting rule jumping
+    /// to a chain that counts and rates before it accepts. `None` renders the script byte for
+    /// byte as it was before the ADR; the guest always sets them.
+    pub limits: Option<ConnLimits>,
+}
+
+/// The caps on a claim's connections (ADR-0117 decisions 3 and 5): the workload's open
+/// connections and new connections per second; the proxy's and the one-uid table's follow from
+/// them. The burst of new connections is the open count: a workload may open its whole
+/// allowance at once, then [`Self::per_second`] more each second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnLimits {
+    /// Open connections at once.
+    pub concurrent: u32,
+    /// New connections per second once the burst is spent.
+    pub per_second: u32,
+}
+
+impl Default for ConnLimits {
+    fn default() -> Self {
+        Self {
+            concurrent: DEFAULT_MAX_CONNECTIONS,
+            per_second: DEFAULT_CONNECTION_RATE,
+        }
+    }
+}
+
+impl ConnLimits {
+    /// The caps for the workload's uid.
+    ///
+    /// # Errors
+    /// Either number is zero: a cap of zero admits nothing, and no cap is not a setting
+    /// (ADR-0117 decision 5).
+    pub fn new(concurrent: u32, per_second: u32) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            concurrent > 0 && per_second > 0,
+            "a connection cap of zero admits nothing (ADR-0117 decision 5): got {concurrent} open, {per_second} per second"
+        );
+        Ok(Self {
+            concurrent,
+            per_second,
+        })
+    }
+
+    /// The proxy uid's: the workload's open connections and [`PROXY_HEADROOM`], twice its rate
+    /// (one upstream connection per request).
+    #[must_use]
+    pub fn proxy(self) -> Self {
+        Self {
+            concurrent: self.concurrent.saturating_add(PROXY_HEADROOM),
+            per_second: self.per_second.saturating_mul(2),
+        }
+    }
+
+    /// The one-uid table's, where the workload and the proxy share a uid and a chain: the sum.
+    #[must_use]
+    pub fn one_uid(self) -> Self {
+        let proxy = self.proxy();
+        Self {
+            concurrent: self.concurrent.saturating_add(proxy.concurrent),
+            per_second: self.per_second.saturating_add(proxy.per_second),
+        }
+    }
 }
 
 impl Ruleset {
@@ -342,6 +419,7 @@ impl Ruleset {
             trap_port: None,
             chaff_ports: BTreeSet::new(),
             proxy_uid: None,
+            limits: None,
         })
     }
 
@@ -525,6 +603,23 @@ impl Ruleset {
         Ok(self)
     }
 
+    /// The same list with the connection caps (ADR-0117 decision 3).
+    #[must_use]
+    pub fn with_limits(mut self, limits: ConnLimits) -> Self {
+        self.limits = Some(limits);
+        self
+    }
+
+    /// The verdict of a rule that admits a new connection: a jump to `chain` when the list
+    /// carries caps, `accept` otherwise.
+    fn admit(&self, chain: &str) -> String {
+        if self.limits.is_some() {
+            format!("jump {chain}")
+        } else {
+            "accept".to_owned()
+        }
+    }
+
     /// The proxy's own uid when it differs from the sandbox uid (ADR-0110).
     #[must_use]
     pub fn split_proxy_uid(&self) -> Option<u32> {
@@ -610,6 +705,10 @@ impl Ruleset {
         if armed {
             self.render_draw_sets(&mut out);
         }
+        if let Some(limits) = self.limits {
+            // One uid for the workload and the proxy: one chain, at the sum (ADR-0117 decision 3).
+            render_admit(&mut out, ADMIT_SANDBOX, limits.one_uid());
+        }
         let _ = writeln!(out, "  chain output {{");
         let _ = writeln!(
             out,
@@ -636,23 +735,14 @@ impl Ruleset {
         let _ = writeln!(out, "    meta skuid {uid} jump sandbox");
         let _ = writeln!(out, "  }}");
         let _ = writeln!(out, "  chain sandbox {{");
-        for rule in [
-            "ct state established,related accept",
-            "ip daddr . tcp dport @allow4 accept",
-            "ip6 daddr . tcp dport @allow6 accept",
-        ] {
-            let _ = writeln!(out, "    {rule}");
+        let _ = writeln!(out, "    ct state established,related accept");
+        if let (Some(trap), Some(_)) = (self.trap_port, self.limits) {
+            // A decoy's connection, redirected to the trap listener, is never refused by a cap:
+            // a refused connection would be a missed use (ADR-0117 decision 3).
+            let _ = writeln!(out, "    ip daddr 127.0.0.1 tcp dport {trap} accept");
         }
-        if self.shape == Shape::Direct {
-            for rule in [
-                "ip daddr @dns4 udp dport 53 accept",
-                "ip daddr @dns4 tcp dport 53 accept",
-                "ip6 daddr @dns6 udp dport 53 accept",
-                "ip6 daddr @dns6 tcp dport 53 accept",
-            ] {
-                let _ = writeln!(out, "    {rule}");
-            }
-        }
+        let admit = self.admit(ADMIT_SANDBOX);
+        render_destination_rules(&mut out, &admit, self.shape == Shape::Direct);
         if !self.chaff_ports.is_empty() {
             // ADR-0077 decision 3: the SYN is the use, at any address and in either family,
             // counted by port before `connect` returns; nothing logged, nothing answered.
@@ -735,6 +825,10 @@ impl Ruleset {
         if armed {
             self.render_draw_sets(&mut out);
         }
+        if let Some(limits) = self.limits {
+            render_admit(&mut out, ADMIT_SANDBOX, limits);
+            render_admit(&mut out, ADMIT_PROXY, limits.proxy());
+        }
         let _ = writeln!(out, "  chain output {{");
         let _ = writeln!(
             out,
@@ -761,7 +855,11 @@ impl Ruleset {
         // listener. Nothing the proxy dials.
         let _ = writeln!(out, "  chain sandbox {{");
         let _ = writeln!(out, "    ct state established,related accept");
-        let _ = writeln!(out, "    ip daddr 127.0.0.1 tcp dport {proxy} accept");
+        let _ = writeln!(
+            out,
+            "    ip daddr 127.0.0.1 tcp dport {proxy} {}",
+            self.admit(ADMIT_SANDBOX)
+        );
         if let Some(trap) = self.trap_port {
             let _ = writeln!(out, "    ip daddr 127.0.0.1 tcp dport {trap} accept");
         }
@@ -778,23 +876,9 @@ impl Ruleset {
         let _ = writeln!(out, "  }}");
         // The proxy's: what it dials, and its drops are no use of the workload's (no `denied`).
         let _ = writeln!(out, "  chain proxy {{");
-        for rule in [
-            "ct state established,related accept",
-            "ip daddr . tcp dport @allow4 accept",
-            "ip6 daddr . tcp dport @allow6 accept",
-        ] {
-            let _ = writeln!(out, "    {rule}");
-        }
-        if self.shape == Shape::Direct {
-            for rule in [
-                "ip daddr @dns4 udp dport 53 accept",
-                "ip daddr @dns4 tcp dport 53 accept",
-                "ip6 daddr @dns6 udp dport 53 accept",
-                "ip6 daddr @dns6 tcp dport 53 accept",
-            ] {
-                let _ = writeln!(out, "    {rule}");
-            }
-        }
+        let _ = writeln!(out, "    ct state established,related accept");
+        let admit = self.admit(ADMIT_PROXY);
+        render_destination_rules(&mut out, &admit, self.shape == Shape::Direct);
         let _ = writeln!(out, "    log prefix \"{LOG_PROXY_PREFIX}\" counter drop");
         let _ = writeln!(out, "  }}");
         if let Some(trap) = self.trap_port {
@@ -865,6 +949,46 @@ impl Ruleset {
 /// ADR-0069 decision 10: a new TCP connection the chain refuses is kept, by destination, for
 /// the guest to read. The update comes before the log: with a set full the rest of the rule
 /// is skipped and the chain's last rule drops and logs.
+/// The rules that admit a new connection to a listed destination and, in the direct shape, to a
+/// resolver, each ending in `verdict` (`accept`, or the jump to a cap chain).
+fn render_destination_rules(out: &mut String, verdict: &str, dns: bool) {
+    for rule in [
+        "ip daddr . tcp dport @allow4",
+        "ip6 daddr . tcp dport @allow6",
+    ] {
+        let _ = writeln!(out, "    {rule} {verdict}");
+    }
+    if dns {
+        for rule in [
+            "ip daddr @dns4 udp dport 53",
+            "ip daddr @dns4 tcp dport 53",
+            "ip6 daddr @dns6 udp dport 53",
+            "ip6 daddr @dns6 tcp dport 53",
+        ] {
+            let _ = writeln!(out, "    {rule} {verdict}");
+        }
+    }
+}
+
+/// A cap chain (ADR-0117 decision 3): a new connection past `limits.concurrent` open, or past
+/// the rate after a burst of as many, is refused at once (`reject`, so `connect` fails rather
+/// than hangs) and counted, never logged; anything else is accepted. Rendered before the output
+/// chain, which jumps to it.
+fn render_admit(out: &mut String, name: &str, limits: ConnLimits) {
+    let ConnLimits {
+        concurrent,
+        per_second,
+    } = limits;
+    let _ = writeln!(out, "  chain {name} {{");
+    let _ = writeln!(out, "    ct count over {concurrent} counter reject");
+    let _ = writeln!(
+        out,
+        "    limit rate over {per_second}/second burst {concurrent} packets counter reject"
+    );
+    let _ = writeln!(out, "    accept");
+    let _ = writeln!(out, "  }}");
+}
+
 fn render_denied_rules(out: &mut String) {
     for (nfproto, name, daddr) in [("ipv4", DENIED4, "ip"), ("ipv6", DENIED6, "ip6")] {
         let _ = writeln!(
@@ -1380,6 +1504,7 @@ mod tests {
             trap_port: None,
             chaff_ports: BTreeSet::new(),
             proxy_uid: None,
+            limits: None,
         }
     }
 
@@ -1900,6 +2025,7 @@ table inet mediatore_sandbox {
             trap_port: None,
             chaff_ports: BTreeSet::new(),
             proxy_uid: None,
+            limits: None,
         }
     }
 
@@ -2024,6 +2150,127 @@ table inet mediatore_sandbox {
         assert!(!sandbox.contains("dns"), "the workload resolves nothing");
         assert!(sandbox.contains("ip daddr 127.0.0.1 tcp dport 3128 accept"));
         assert!(text.contains("198.51.100.7 . 443"));
+    }
+
+    /// The text of chain `name` in `text`, from its line to its closing brace.
+    fn chain<'a>(text: &'a str, name: &str) -> &'a str {
+        let start = text
+            .find(&format!("  chain {name} {{"))
+            .unwrap_or_else(|| panic!("no chain {name} in:\n{text}"));
+        let end = text[start..].find("\n  }").expect("a closing brace") + start;
+        &text[start..end]
+    }
+
+    #[test]
+    fn with_caps_each_uid_s_new_connections_jump_to_a_chain_that_counts_and_rates_them() {
+        // ADR-0117 decision 3: the workload's connections to the proxy at the workload's caps,
+        // everything the proxy dials at the proxy's, the chains before the output chain.
+        let text = split().with_limits(ConnLimits::default()).render();
+        assert_eq!(
+            chain(&text, ADMIT_SANDBOX),
+            "  chain admit_sandbox {\n    ct count over 256 counter reject\n    limit rate over 50/second burst 256 packets counter reject\n    accept"
+        );
+        assert_eq!(
+            chain(&text, ADMIT_PROXY),
+            "  chain admit_proxy {\n    ct count over 320 counter reject\n    limit rate over 100/second burst 320 packets counter reject\n    accept"
+        );
+        let output = text.find("  chain output {").unwrap();
+        assert!(text.find("  chain admit_sandbox {").unwrap() < output);
+        assert!(text.find("  chain admit_proxy {").unwrap() < output);
+        let sandbox = chain(&text, "sandbox");
+        assert!(sandbox.contains("ip daddr 127.0.0.1 tcp dport 3128 jump admit_sandbox"));
+        assert!(!sandbox.contains("3128 accept"), "{sandbox}");
+        let proxy = chain(&text, "proxy");
+        assert!(proxy.contains("ip daddr . tcp dport @allow4 jump admit_proxy"));
+        assert!(proxy.contains("ip6 daddr . tcp dport @allow6 jump admit_proxy"));
+        assert!(!proxy.contains("@allow4 accept"), "{proxy}");
+        // Established traffic is never counted again.
+        assert!(sandbox.contains("ct state established,related accept"));
+        assert!(proxy.contains("ct state established,related accept"));
+    }
+
+    #[test]
+    fn with_caps_the_proxy_s_resolvers_are_capped_too_in_the_direct_shape() {
+        let text = full()
+            .with_proxy_uid(1235)
+            .unwrap()
+            .with_limits(ConnLimits::new(10, 5).unwrap())
+            .render();
+        let proxy = chain(&text, "proxy");
+        for rule in [
+            "ip daddr @dns4 udp dport 53 jump admit_proxy",
+            "ip6 daddr @dns6 tcp dport 53 jump admit_proxy",
+        ] {
+            assert!(proxy.contains(rule), "{rule} in {proxy}");
+        }
+        assert!(chain(&text, ADMIT_PROXY).contains("ct count over 74 counter reject"));
+        assert!(
+            chain(&text, ADMIT_PROXY)
+                .contains("limit rate over 10/second burst 74 packets counter reject")
+        );
+    }
+
+    #[test]
+    fn with_caps_the_one_uid_table_has_one_chain_at_the_sum() {
+        let text = full().with_limits(ConnLimits::default()).render();
+        assert!(!text.contains(ADMIT_PROXY));
+        assert_eq!(
+            chain(&text, ADMIT_SANDBOX),
+            "  chain admit_sandbox {\n    ct count over 576 counter reject\n    limit rate over 150/second burst 576 packets counter reject\n    accept"
+        );
+        let sandbox = chain(&text, "sandbox");
+        for rule in [
+            "ip daddr . tcp dport @allow4 jump admit_sandbox",
+            "ip6 daddr . tcp dport @allow6 jump admit_sandbox",
+            "ip daddr @dns4 udp dport 53 jump admit_sandbox",
+        ] {
+            assert!(sandbox.contains(rule), "{rule} in {sandbox}");
+        }
+    }
+
+    #[test]
+    fn a_cap_never_stands_between_a_decoy_and_the_trap_listener() {
+        // ADR-0117 decision 3: the trap listener is a plain accept in both shapes, and the chaff
+        // and `denied` rules are outside the cap chains, so a refusal is never a missed use.
+        for rs in [drawn(), drawn().with_proxy_uid(1235).unwrap()] {
+            let text = rs.with_limits(ConnLimits::default()).render();
+            let sandbox = chain(&text, "sandbox");
+            assert!(
+                sandbox.contains("ip daddr 127.0.0.1 tcp dport 41001 accept"),
+                "{sandbox}"
+            );
+            for name in [ADMIT_SANDBOX, ADMIT_PROXY] {
+                if text.contains(&format!("  chain {name} {{")) {
+                    let admit = chain(&text, name);
+                    assert!(
+                        !admit.contains(DENIED4) && !admit.contains(CHAFF),
+                        "{admit}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn without_caps_the_script_is_what_it_was_and_a_cap_of_zero_is_refused() {
+        for rs in [full(), gateways(), drawn(), split()] {
+            let text = rs.render();
+            assert!(
+                !text.contains("ct count") && !text.contains("admit_"),
+                "{text}"
+            );
+        }
+        assert!(ConnLimits::new(0, 50).is_err());
+        assert!(ConnLimits::new(256, 0).is_err());
+        assert_eq!(ConnLimits::new(256, 50).unwrap(), ConnLimits::default());
+        // The burst is the open count, the proxy's numbers saturate rather than wrap.
+        assert_eq!(
+            ConnLimits::new(u32::MAX, u32::MAX).unwrap().one_uid(),
+            ConnLimits {
+                concurrent: u32::MAX,
+                per_second: u32::MAX
+            }
+        );
     }
 
     #[test]
@@ -2172,6 +2419,7 @@ table inet mediatore_sandbox {
             trap_port: None,
             chaff_ports: BTreeSet::new(),
             proxy_uid: None,
+            limits: None,
             ..gateways()
         };
         let err = direct
@@ -2275,6 +2523,7 @@ table inet mediatore_sandbox {
             trap_port: None,
             chaff_ports: BTreeSet::new(),
             proxy_uid: None,
+            limits: None,
         };
         let text = rs.render();
         assert!(text.contains(
@@ -2603,6 +2852,7 @@ table inet mediatore_sandbox {
             trap_port: None,
             chaff_ports: BTreeSet::new(),
             proxy_uid: None,
+            limits: None,
         };
         for rs in [
             full(),
@@ -2610,6 +2860,14 @@ table inet mediatore_sandbox {
             gateways(),
             split(),
             full().with_proxy_uid(8).unwrap(),
+            // ADR-0117: the capped scripts, both shapes, one uid and two, armed.
+            full().with_limits(ConnLimits::default()),
+            split().with_limits(ConnLimits::default()),
+            drawn().with_limits(ConnLimits::default()),
+            drawn()
+                .with_proxy_uid(1235)
+                .unwrap()
+                .with_limits(ConnLimits::default()),
         ] {
             check(program, &args, &rs.render()).await;
         }
