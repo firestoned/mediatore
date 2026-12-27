@@ -490,8 +490,11 @@ What is already true and this ADR builds on (verified in the source):
     an Entra access token obtained by another application both name the broker's `client_id`
     in `aud`, so the gate of decision 1 admitted a token another client of the same issuer
     obtained, and a client that phishes or holds a user's token for itself could present it as
-    a login. v0.6.4 added `issuers[].authorized_parties` as an opt-in; left unset, `azp` was not
-    read. Chosen, the same shape as decision 19 (a permissive reading is written down, never
+    a login. v0.6.3 and every release before it read no `azp`. `issuers[].authorized_parties`
+    was first built as an opt-in (#283: left unset, `azp` was not read, and `[]` meant the client
+    alone); that form never reached a release, and v0.6.4 ships the check below, on by default
+    (#289). *Corrected 2026-12-27:* this decision first described the opt-in as v0.6.4's
+    behaviour. Chosen, the same shape as decision 19 (a permissive reading is written down, never
     inferred from an absent key):
 
     - `authorized_parties` absent or `[]`: a token's `azp`, when present, must equal
@@ -499,9 +502,9 @@ What is already true and this ADR builds on (verified in the source):
       `azp` on a single-audience token and names the requesting client when there are several
       (`server/tokens/issuer.go`, v2.46.0), so `mediatore login` and kubelogin as the
       `mediatore` client pass unchanged. Entra writes the client that obtained the token.
-    - `authorized_parties: [a, b]`: `azp` is `client_id`, `a` or `b`. Unchanged from v0.6.4.
+    - `authorized_parties: [a, b]`: `azp` is `client_id`, `a` or `b`, as in the opt-in.
     - `allow_any_authorized_party: true` (a boolean, default false; `false` counts as absent):
-      `azp` is not read, today's v0.6.4 behaviour for an issuer without the list. The broker
+      `azp` is not read, what v0.6.3 and earlier did for every issuer. The broker
       logs it at start as a `warn` line naming the issuer.
     - Both the list and the marker, or a list entry that is blank, padded or repeated: a start
       error naming the issuer and the keys.
@@ -509,18 +512,18 @@ What is already true and this ADR builds on (verified in the source):
     At start each issuer gets one line with the form in force (`client_id only`, `client_id or
     one of <parties>`, `not checked (explicit)`), beside decision 18's gate line.
 
-    Rejected: an empty list as the off switch. v0.6.4 shipped `[]` meaning "the client alone",
-    so a config written for it would silently flip to "any client"; a check that turns off on
+    Rejected: an empty list as the off switch. The opt-in read `[]` as "the client alone", so
+    a config written against it would silently flip to "any client"; a check that turns off on
     an empty value is also the shape decision 19 refused for the group gate. Rejected:
     deriving the allowed parties from the issuer type (Entra: any; Dex: the client): the broker
     does not know which product an issuer is, and an Entra tenant is where a stray client's
     token is likeliest.
 
-    Effect on existing configs: an issuer whose callers log in as the broker's own client (every
-    config in `dev/` and `deploy/`, the kind tiers) is unchanged. An issuer that takes Dex
-    cross-client tokens (the path B of the running-workloads guide), Azure CLI tokens or an
-    agent's OBO result refuses those logins with `401` until it lists those clients or writes
-    the marker; the release notes say so. Tests:
+    Effect on a config moving from v0.6.3: an issuer whose callers log in as the broker's own
+    client (every config in `dev/` and `deploy/`, the kind tiers) is unchanged. An issuer that
+    takes Dex cross-client tokens (the path B of the running-workloads guide), Azure CLI tokens
+    or an agent's OBO result refuses those logins with `401` until it lists those clients or
+    writes the marker; the release notes say so. Tests:
     `without_authorized_parties_azp_is_mediatores_own_client`,
     `allow_any_authorized_party_does_not_read_azp`, `the_authorized_party_shape_is_checked_at_start`,
     `with_authorized_parties_azp_is_the_client_or_listed`,
