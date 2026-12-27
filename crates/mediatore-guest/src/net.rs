@@ -2111,7 +2111,7 @@ table inet mediatore_sandbox {
         let chain = |name: &str| -> String {
             let start = text
                 .find(&format!("  chain {name} {{\n"))
-                .unwrap_or_else(|| panic!("no chain {name}: {text}"));
+                .unwrap_or_else(|| panic!("no chain {name} in the rendered script"));
             let rest = &text[start..];
             rest[..rest.find("\n  }\n").unwrap()].to_owned()
         };
@@ -2156,7 +2156,7 @@ table inet mediatore_sandbox {
     fn chain<'a>(text: &'a str, name: &str) -> &'a str {
         let start = text
             .find(&format!("  chain {name} {{"))
-            .unwrap_or_else(|| panic!("no chain {name} in:\n{text}"));
+            .unwrap_or_else(|| panic!("no chain {name} in the rendered script"));
         let end = text[start..].find("\n  }").expect("a closing brace") + start;
         &text[start..end]
     }
@@ -2179,11 +2179,17 @@ table inet mediatore_sandbox {
         assert!(text.find("  chain admit_proxy {").unwrap() < output);
         let sandbox = chain(&text, "sandbox");
         assert!(sandbox.contains("ip daddr 127.0.0.1 tcp dport 3128 jump admit_sandbox"));
-        assert!(!sandbox.contains("3128 accept"), "{sandbox}");
+        assert!(
+            !sandbox.contains("3128 accept"),
+            "the workload's proxy port jumps to the cap chain, not a plain accept"
+        );
         let proxy = chain(&text, "proxy");
         assert!(proxy.contains("ip daddr . tcp dport @allow4 jump admit_proxy"));
         assert!(proxy.contains("ip6 daddr . tcp dport @allow6 jump admit_proxy"));
-        assert!(!proxy.contains("@allow4 accept"), "{proxy}");
+        assert!(
+            !proxy.contains("@allow4 accept"),
+            "the proxy's allowed dials jump to the cap chain, not a plain accept"
+        );
         // Established traffic is never counted again.
         assert!(sandbox.contains("ct state established,related accept"));
         assert!(proxy.contains("ct state established,related accept"));
@@ -2201,7 +2207,7 @@ table inet mediatore_sandbox {
             "ip daddr @dns4 udp dport 53 jump admit_proxy",
             "ip6 daddr @dns6 tcp dport 53 jump admit_proxy",
         ] {
-            assert!(proxy.contains(rule), "{rule} in {proxy}");
+            assert!(proxy.contains(rule), "{rule} in the proxy chain");
         }
         assert!(chain(&text, ADMIT_PROXY).contains("ct count over 74 counter reject"));
         assert!(
@@ -2224,7 +2230,7 @@ table inet mediatore_sandbox {
             "ip6 daddr . tcp dport @allow6 jump admit_sandbox",
             "ip daddr @dns4 udp dport 53 jump admit_sandbox",
         ] {
-            assert!(sandbox.contains(rule), "{rule} in {sandbox}");
+            assert!(sandbox.contains(rule), "{rule} in the sandbox chain");
         }
     }
 
@@ -2237,14 +2243,14 @@ table inet mediatore_sandbox {
             let sandbox = chain(&text, "sandbox");
             assert!(
                 sandbox.contains("ip daddr 127.0.0.1 tcp dport 41001 accept"),
-                "{sandbox}"
+                "the trap listener is a plain accept"
             );
             for name in [ADMIT_SANDBOX, ADMIT_PROXY] {
                 if text.contains(&format!("  chain {name} {{")) {
                     let admit = chain(&text, name);
                     assert!(
                         !admit.contains(DENIED4) && !admit.contains(CHAFF),
-                        "{admit}"
+                        "{name} holds no denied or chaff rule"
                     );
                 }
             }
@@ -2257,7 +2263,7 @@ table inet mediatore_sandbox {
             let text = rs.render();
             assert!(
                 !text.contains("ct count") && !text.contains("admit_"),
-                "{text}"
+                "no cap chain or ct count without caps"
             );
         }
         assert!(ConnLimits::new(0, 50).is_err());
