@@ -67,6 +67,7 @@ fn app_state(idp: &FakeIdp, sandboxes: &Arc<MemorySandboxes>, front_door: bool) 
             subject_qualifier: None,
             single_account_system: false,
             authorized_parties: None,
+            allow_any_authorized_party: false,
         }]),
         sts: None,
         audiences: vec![AUDIENCE.into()],

@@ -30,7 +30,9 @@ One app registration for the broker. On it:
   consent, so the exchange needs no user interaction.
 - **Known client applications** or pre-authorised clients: the Azure CLI, an
   orchestrating agent, whatever obtains the user's token for mediatore (the paths A, B
-  and C of [running workloads](running-workloads.md)).
+  and C of [running workloads](running-workloads.md)). Each of them other than
+  mediatore's own client is also listed in `issuers[].authorized_parties` by its
+  application id: the broker refuses a token whose `azp` is neither `client_id` nor listed.
 - **Groups or app roles in the token**, if `required_group` is set: the gate reads
   `groups` and `roles` from the login and from every token Entra mints for mediatore.
 - **A credential**, one of the three below.

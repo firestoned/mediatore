@@ -5372,6 +5372,7 @@ mod tests {
             subject_qualifier: None,
             single_account_system: false,
             authorized_parties: None,
+            allow_any_authorized_party: false,
         }
     }
 
@@ -7942,6 +7943,7 @@ mod tests {
             subject_qualifier: None,
             single_account_system: false,
             authorized_parties: None,
+            allow_any_authorized_party: false,
         };
         st.validator = Validator::new(vec![issuer(&b.idp.issuer), issuer(&second.issuer)]);
         st.namespaces = with_issuers(st.namespaces.clone(), SECOND_ISSUER, &second.issuer);
@@ -8021,6 +8023,7 @@ mod tests {
             subject_qualifier: None,
             single_account_system: false,
             authorized_parties: None,
+            allow_any_authorized_party: false,
         }]);
         st.namespaces = with_issuers(namespaces, FIXTURE_ISSUER, &idp.issuer);
         st.dev_mode = dev_mode;
@@ -8580,6 +8583,7 @@ mod tests {
                 subject_qualifier: None,
                 single_account_system: false,
                 authorized_parties: None,
+                allow_any_authorized_party: false,
             }]);
         }
         let mut body = request(Some("team-a"));
@@ -8681,6 +8685,7 @@ mod tests {
             subject_qualifier: None,
             single_account_system: false,
             authorized_parties: None,
+            allow_any_authorized_party: false,
         }]);
         marking
     }
@@ -8845,6 +8850,7 @@ mod tests {
                 subject_qualifier: None,
                 single_account_system: false,
                 authorized_parties: None,
+                allow_any_authorized_party: false,
             }]);
         }
         let mut body = request(None);
@@ -10374,6 +10380,7 @@ mod tests {
                     subject_qualifier: None,
                     single_account_system: false,
                     authorized_parties: None,
+                    allow_any_authorized_party: false,
                 };
                 st.validator = Validator::new(vec![
                     issuer(&b.idp.issuer, "dex:"),

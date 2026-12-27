@@ -187,14 +187,19 @@ pub struct IssuerConfig {
     #[serde(default)]
     pub single_account_system: bool,
     /// The clients a login token of this issuer may have been issued to, besides `client_id`
-    /// itself: when set, a token's `azp` (OIDC Core, section 2: the client the token
-    /// was issued to) must be `client_id` or one of these, and a token with more than one
-    /// audience must carry an `azp`. An empty list accepts tokens issued to `client_id`
-    /// alone. Absent, `azp` is not read, as before: a Dex cross-client token (`trustedPeers`)
-    /// names the agent's client there, and an Entra access token names whatever obtained it
-    /// (the Azure CLI, a known client application), so a check by default would refuse them.
+    /// itself (ADR-0046 decision 20): a token's `azp` (OIDC Core, section 2: the client the
+    /// token was issued to), when present, must be `client_id` or one of these, and a token
+    /// with more than one audience must carry an `azp`. Absent or empty, the check still runs
+    /// and accepts tokens issued to `client_id` alone. A Dex cross-client token
+    /// (`trustedPeers`) names the agent's client there, and an Entra access token names
+    /// whatever obtained it (the Azure CLI, a known client application): list those clients.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorized_parties: Option<Vec<String>>,
+    /// The operator's statement that this issuer's `azp` is not read at all (ADR-0046
+    /// decision 20): any client whose token names `client_id` in `aud` may log in. Logged as a
+    /// warning at start; refused beside `authorized_parties`. `false` counts as absent.
+    #[serde(default)]
+    pub allow_any_authorized_party: bool,
 }
 
 /// Subject claims that hold a name: unique within one upstream account system, not across the
@@ -280,20 +285,22 @@ impl IssuerConfig {
         Ok(())
     }
 
-    /// Check a validated token's `azp` against [`IssuerConfig::authorized_parties`], when the
-    /// issuer sets it: present, it is `client_id` or listed; absent, the token has one
-    /// audience (which validation already found to be `client_id`). Unset, nothing is read.
+    /// Check a validated token's `azp` against `client_id` and
+    /// [`IssuerConfig::authorized_parties`] (ADR-0046 decision 20): present, it is `client_id`
+    /// or listed; absent, the token has one audience (which validation already found to be
+    /// `client_id`). Only `allow_any_authorized_party: true` skips the check.
     fn check_authorized_party(&self, claims: &serde_json::Value) -> Result<(), IdpError> {
-        let Some(listed) = &self.authorized_parties else {
+        if self.allow_any_authorized_party {
             return Ok(());
-        };
+        }
+        let listed = self.authorized_parties.as_deref().unwrap_or_default();
         match claims.get("azp") {
             Some(serde_json::Value::String(azp)) => {
                 if !azp.is_empty() && (*azp == self.client_id || listed.contains(azp)) {
                     Ok(())
                 } else {
                     Err(IdpError::Invalid(format!(
-                        "token issued to client {azp:?}, which is not {} or one of the issuer's authorized_parties",
+                        "token issued to client {azp:?}, which is not {} or one of the issuer's authorized_parties (ADR-0046 decision 20)",
                         self.client_id
                     )))
                 }
@@ -301,10 +308,62 @@ impl IssuerConfig {
             Some(_) => Err(IdpError::Invalid("azp is not a string".into())),
             None => match claims.get("aud") {
                 Some(serde_json::Value::Array(auds)) if auds.len() > 1 => Err(IdpError::Invalid(
-                    "a token with several audiences and no azp is refused by an issuer with authorized_parties".into(),
+                    "a token with several audiences and no azp is refused unless the issuer sets allow_any_authorized_party (ADR-0046 decision 20)".into(),
                 )),
                 _ => Ok(()),
             },
+        }
+    }
+
+    /// Check the shape of this issuer's `azp` keys at start (ADR-0046 decision 20):
+    /// `allow_any_authorized_party: true` and `authorized_parties` are not both set, and no
+    /// listed party is blank, padded or listed twice.
+    ///
+    /// # Errors
+    /// [`GateError`], naming the issuer url and the keys.
+    pub fn check_authorized_parties(&self) -> Result<(), GateError> {
+        let err = |reason: String| GateError {
+            issuer: self.url.clone(),
+            reason,
+        };
+        let Some(listed) = &self.authorized_parties else {
+            return Ok(());
+        };
+        if self.allow_any_authorized_party {
+            return Err(err(
+                "authorized_parties and allow_any_authorized_party: true are both set; set one: the list names the clients a login may come from, the marker reads no azp at all (ADR-0046 decision 20)".to_owned(),
+            ));
+        }
+        for (i, p) in listed.iter().enumerate() {
+            if p.trim().is_empty() {
+                return Err(err(
+                    "authorized_parties has an empty or blank entry".to_owned()
+                ));
+            }
+            if p.trim() != p {
+                return Err(err(
+                    "authorized_parties has an entry with leading or trailing whitespace"
+                        .to_owned(),
+                ));
+            }
+            if listed[..i].contains(p) {
+                return Err(err("authorized_parties has a duplicate entry".to_owned()));
+            }
+        }
+        Ok(())
+    }
+
+    /// The `azp` check in force, for the startup log (ADR-0046 decision 20): `client_id only`,
+    /// `client_id or one of <parties>`, or `not checked (explicit)`. Configuration, never
+    /// token content.
+    #[must_use]
+    pub fn authorized_party_form(&self) -> String {
+        if self.allow_any_authorized_party {
+            return "not checked (explicit)".to_owned();
+        }
+        match self.authorized_parties.as_deref() {
+            None | Some([]) => "client_id only".to_owned(),
+            Some(listed) => format!("client_id or one of {}", listed.join(", ")),
         }
     }
 
@@ -1380,6 +1439,7 @@ mod tests {
             subject_qualifier: None,
             single_account_system: false,
             authorized_parties: None,
+            allow_any_authorized_party: false,
         }
     }
 
@@ -2028,6 +2088,7 @@ mod tests {
             subject_qualifier: None,
             single_account_system: false,
             authorized_parties: None,
+            allow_any_authorized_party: false,
         };
         let assertion = ClientAssertion::build(&cfg).await.unwrap();
         let v = Validator::new(vec![issuer.clone()]).with_client_assertion(&idp.issuer, assertion);
@@ -2770,15 +2831,108 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn without_authorized_parties_azp_is_not_read() {
+    async fn without_authorized_parties_azp_is_mediatores_own_client() {
         let idp = FakeIdp::start().await;
         let v = Validator::new(vec![issuer_config(&idp)]);
-        // A Dex cross-client token: issued to the agent's client, mediatore among its audiences.
-        let cross = token_with(
-            &idp,
-            &serde_json::json!({ "aud": ["agent", "mediatore"], "azp": "agent" }),
+        // Issued to mediatore's own client: Dex writes no azp for one audience, Entra its client.
+        for ok in [
+            serde_json::json!({}),
+            serde_json::json!({ "azp": "mediatore" }),
+            serde_json::json!({ "aud": ["mediatore"] }),
+        ] {
+            v.validate(&token_with(&idp, &ok)).await.unwrap();
+        }
+        // A Dex cross-client token (issued to the agent's client, mediatore among its
+        // audiences), another client's token and a several-audience token with no azp.
+        for bad in [
+            serde_json::json!({ "aud": ["agent", "mediatore"], "azp": "agent" }),
+            serde_json::json!({ "azp": "agent" }),
+            serde_json::json!({ "azp": "" }),
+            serde_json::json!({ "aud": ["agent", "mediatore"] }),
+        ] {
+            let err = v.validate(&token_with(&idp, &bad)).await.unwrap_err();
+            assert!(
+                matches!(&err, IdpError::Invalid(m) if m.contains("azp") || m.contains("authorized_parties")),
+                "{bad}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn allow_any_authorized_party_does_not_read_azp() {
+        let idp = FakeIdp::start().await;
+        let mut cfg = issuer_config(&idp);
+        cfg.allow_any_authorized_party = true;
+        let v = Validator::new(vec![cfg]);
+        for ok in [
+            serde_json::json!({ "aud": ["agent", "mediatore"], "azp": "agent" }),
+            serde_json::json!({ "azp": "other" }),
+            serde_json::json!({ "aud": ["agent", "mediatore"] }),
+        ] {
+            v.validate(&token_with(&idp, &ok)).await.unwrap();
+        }
+        // The audience is still checked.
+        let err = v
+            .validate(&token_with(
+                &idp,
+                &serde_json::json!({ "aud": "other", "azp": "other" }),
+            ))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IdpError::Invalid(_)), "{err}");
+    }
+
+    #[test]
+    fn the_authorized_party_shape_is_checked_at_start() {
+        let base = serde_json::json!({
+            "url": "https://dex.home.example",
+            "backend": "sts",
+            "client_id": "mediatore",
+            "allow_any_authenticated": true,
+        });
+        let parse = |extra: serde_json::Value| -> IssuerConfig {
+            let mut v = base.clone();
+            for (k, x) in extra.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            serde_json::from_value(v).unwrap()
+        };
+        let unset = parse(serde_json::json!({}));
+        assert_eq!(unset.check_authorized_parties(), Ok(()));
+        assert_eq!(unset.authorized_party_form(), "client_id only");
+        let listed = parse(serde_json::json!({ "authorized_parties": ["agent", "cli"] }));
+        assert_eq!(listed.check_authorized_parties(), Ok(()));
+        assert_eq!(
+            listed.authorized_party_form(),
+            "client_id or one of agent, cli"
         );
-        v.validate(&cross).await.unwrap();
+        let empty = parse(serde_json::json!({ "authorized_parties": [] }));
+        assert_eq!(empty.authorized_party_form(), "client_id only");
+        let any = parse(serde_json::json!({ "allow_any_authorized_party": true }));
+        assert_eq!(any.check_authorized_parties(), Ok(()));
+        assert_eq!(any.authorized_party_form(), "not checked (explicit)");
+        let both = parse(serde_json::json!({
+            "allow_any_authorized_party": true,
+            "authorized_parties": ["agent"],
+        }));
+        let err = both.check_authorized_parties().unwrap_err().to_string();
+        assert!(
+            err.contains("dex.home.example")
+                && err.contains("authorized_parties")
+                && err.contains("allow_any_authorized_party"),
+            "{err}"
+        );
+        for bad in [
+            serde_json::json!([""]),
+            serde_json::json!([" agent"]),
+            serde_json::json!(["a", "a"]),
+        ] {
+            let err = parse(serde_json::json!({ "authorized_parties": bad.clone() }))
+                .check_authorized_parties()
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("authorized_parties"), "{bad}: {err}");
+        }
     }
 
     #[tokio::test]
@@ -2825,7 +2979,7 @@ mod tests {
     }
 
     #[test]
-    fn authorized_parties_reads_from_config_and_defaults_to_unset() {
+    fn authorized_parties_reads_from_config_and_defaults_to_the_client_alone() {
         let base = serde_json::json!({
             "url": "https://dex.home.example",
             "backend": "sts",
@@ -2834,6 +2988,7 @@ mod tests {
         });
         let unset: IssuerConfig = serde_json::from_value(base.clone()).unwrap();
         assert_eq!(unset.authorized_parties, None);
+        assert!(!unset.allow_any_authorized_party);
         let mut listed = base;
         listed["authorized_parties"] = serde_json::json!(["agent"]);
         let listed: IssuerConfig = serde_json::from_value(listed).unwrap();

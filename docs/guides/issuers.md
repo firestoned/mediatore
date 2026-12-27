@@ -76,14 +76,16 @@ start
 - `subject_claim: sub`: Dex's own opaque id, unique by construction and unreadable in logs,
   `sub` and policy subjects. Needs neither key.
 
-**Which client a login was issued to.** The broker takes any token of the issuer whose `aud`
-holds its `client_id`. A Dex whose only client that logs people in for mediatore is
-`mediatore` itself can say so with `authorized_parties: []`: a token Dex issued to another
-client (its `azp`), even one that names `mediatore` among its audiences, is then refused. List
-the agents' clients there when the cross-client path of
-[running workloads](running-workloads.md) is in use (`authorized_parties: [agent]`). Left out,
-as before, `azp` is not read; at Entra the token's `azp` is whatever obtained it (the Azure CLI,
-a known client application), so list those clients or leave the field out.
+**Which client a login was issued to.** The broker takes a token of the issuer whose `aud`
+holds its `client_id` and that was issued to that client: Dex writes no `azp` on a token with
+one audience and names the requesting client in `azp` when there are several, so a token Dex
+issued to another client, even one that names `mediatore` among its audiences, is refused.
+List the agents' clients when the cross-client path of
+[running workloads](running-workloads.md) is in use (`authorized_parties: [agent]`). At Entra
+the token's `azp` is whatever obtained it: `mediatore login` as mediatore's own client passes
+as it is, a token from the Azure CLI or an orchestrating agent needs that client's application
+id listed. `allow_any_authorized_party: true` turns the check off for an issuer, and the broker
+logs a warning at start saying so; it cannot be set beside the list.
 
 The kind tier `make kind-e2e-dex` runs exactly this against a real Dex (with an LDAP
 directory behind it instead of GitHub) and is where a change to the session path is

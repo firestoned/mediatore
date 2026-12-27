@@ -12,11 +12,15 @@
 //! MEDIATORE_LIVE_ENTRA_KEY_FILE=key.pem \
 //! MEDIATORE_LIVE_ENTRA_USER_TOKEN=$(az account get-access-token --scope <broker app id>/.default --query accessToken -o tsv) \
 //! MEDIATORE_LIVE_ENTRA_AUDIENCE=api://trading-data \
+//! MEDIATORE_LIVE_ENTRA_AUTHORIZED_PARTIES=<the Azure CLI's application id> \
 //! cargo test -p mediatore --test live_entra -- --ignored --nocapture
 //! ```
 //!
 //! `MEDIATORE_LIVE_ENTRA_TOKEN_FILE` in place of the certificate and key uses a federated
-//! credential. Nothing secret is printed: the test reports claim names and expiries.
+//! credential. `MEDIATORE_LIVE_ENTRA_AUTHORIZED_PARTIES` (comma-separated) is the issuer's
+//! `authorized_parties` (ADR-0046 decision 20): a token from `az` names the Azure CLI in `azp`,
+//! and without it listed the login is refused. Leave it out for a token mediatore's own client
+//! obtained. Nothing secret is printed: the test reports claim names and expiries.
 
 use mediatore_entra::{Backend, ClientAssertion, EntraConfig, IdpError, IssuerConfig, Validator};
 
@@ -58,7 +62,10 @@ async fn the_live_tenant_exchanges_refreshes_for_mediatore_and_refreshes_for_the
         subject_prefix: None,
         subject_qualifier: None,
         single_account_system: false,
-        authorized_parties: None,
+        authorized_parties: std::env::var("MEDIATORE_LIVE_ENTRA_AUTHORIZED_PARTIES")
+            .ok()
+            .map(|v| v.split(',').map(|p| p.trim().to_owned()).collect()),
+        allow_any_authorized_party: false,
     };
     let assertion = ClientAssertion::build(&entra)
         .await

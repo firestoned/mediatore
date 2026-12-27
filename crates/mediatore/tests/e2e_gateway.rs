@@ -128,6 +128,7 @@ fn state_in(
             subject_qualifier: None,
             single_account_system: false,
             authorized_parties: None,
+            allow_any_authorized_party: false,
         }]),
         sts: Some(sts),
         audiences: vec![AUDIENCE.into()],

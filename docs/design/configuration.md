@@ -17,7 +17,7 @@ Every value in the example is a placeholder.
 | `trust_domain` | the SPIFFE trust domain of the deployment | the identity scheme, the mTLS verifiers ([Identity and mTLS](identity-and-mtls.md)) |
 | `listen` | `user`, `sandbox`: the two listener addresses | [Broker API](broker-api.md) |
 | `spire` | `workload_api_socket`; `entries.class_name` (the SPIRE Controller Manager's class) | [Identity and mTLS](identity-and-mtls.md) |
-| `issuers[]` | `url`, `backend`, `client_id`, `subject_claim`, `required_group`, `required_groups`, `allow_any_authenticated`, `groups_claim`, `session`, `entra`, `ca_file`, `subject_prefix`, `subject_qualifier`, `single_account_system`, `authorized_parties`, `key_exchange` (as below) | [Issuers and audiences](issuers-and-audiences.md) |
+| `issuers[]` | `url`, `backend`, `client_id`, `subject_claim`, `required_group`, `required_groups`, `allow_any_authenticated`, `groups_claim`, `session`, `entra`, `ca_file`, `subject_prefix`, `subject_qualifier`, `single_account_system`, `authorized_parties`, `allow_any_authorized_party`, `key_exchange` (as below) | [Issuers and audiences](issuers-and-audiences.md) |
 | `audiences[]` | `name`, `via`, `max_ttl`, `egress`, `rules`, `ca_file`, `secret_file`, `secret_header`, `secret_extra_headers`, `header`, `extra_headers`, `refresh`, `inject`, `allow_long_lived_on_vm`, `credential`, `traps_body` (`match`, the default, or `skip`:), `key_exchange` (as below) | [Issuers and audiences](issuers-and-audiences.md) |
 | `sts` | `issuer`, `kid`, `signing_key_file` | the token service |
 | `registries[]` | `host`, `username`, `password_file`, `reach` (`segment` or `relay`) | the pull ([The guest](guest.md)) |
@@ -255,6 +255,9 @@ These rules live in `Config::parse` and the section types, so a bad file never r
 - with `gateways` set, a registry with no `reach`, or one listed twice (Docker Hub and its API host are one host);
 - an issuer with no gate (`required_group`, `required_groups` or `allow_any_authenticated: true`), with more than one,
   or with an empty or padded `required_groups` list;
+- an issuer with both `authorized_parties` and `allow_any_authorized_party: true`, or an `authorized_parties` entry that
+  is blank, padded or listed twice (more details
+  [here](../adr/0046-who-may-claim-a-list-of-groups-and-a-namespace-to-groups-mapping.md), decision 20);
 - `sandboxes.namespaces` empty, with a key that is not an RFC 1123 label, a duplicate key, an entry with no, empty,
   padded or repeated `groups`, or written together with `sandboxes.namespace`; and, outside `dev_mode`, a map on a broker
   with no Kubernetes front;

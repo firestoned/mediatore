@@ -2698,6 +2698,7 @@ impl Config {
     fn check_gates(&self) -> anyhow::Result<()> {
         for issuer in &self.issuers {
             issuer.gate()?;
+            issuer.check_authorized_parties()?;
         }
         Ok(())
     }
@@ -2967,6 +2968,13 @@ impl Config {
                 .gate_form()
                 .unwrap_or_else(|e| format!("invalid ({e})"));
             tracing::info!(issuer = %issuer.url, gate = %form, "issuer gate in force");
+            // ADR-0046 decision 20: the clients a login of this issuer may have been issued to.
+            let parties = issuer.authorized_party_form();
+            if issuer.allow_any_authorized_party {
+                tracing::warn!(issuer = %issuer.url, authorized_parties = %parties, "allow_any_authorized_party: a token any client of this issuer obtained is a login when its aud names client_id (ADR-0046 decision 20)");
+            } else {
+                tracing::info!(issuer = %issuer.url, authorized_parties = %parties, "login tokens must have been issued to these clients (ADR-0046 decision 20)");
+            }
             // ADR-0097: how this issuer's subject ids stay unique, checked at load.
             match issuer.subject_qualifier.as_deref() {
                 Some(q) => {
@@ -6795,6 +6803,45 @@ store: {{ namespace: mediatore-store }}
         );
         assert!(line("https://accounts.example.com").contains("none (explicit)"));
         assert!(line("https://old.example.com").contains("required_group (LEGACY)"));
+    }
+
+    #[test]
+    fn startup_logs_each_issuers_authorized_parties_and_warns_when_azp_is_not_read() {
+        let logs = startup_log(&two_issuers(""));
+        assert!(
+            logs.lines()
+                .any(|l| l.contains("https://dex.example.com") && l.contains("client_id only")),
+            "{logs}"
+        );
+        assert!(!logs.contains("allow_any_authorized_party"), "{logs}");
+        let cfg = Config::parse(&issuer_cfg(
+            "    required_group: G\n    allow_any_authorized_party: true\n",
+        ))
+        .unwrap();
+        let logs = startup_log(&cfg);
+        let warn = logs
+            .lines()
+            .find(|l| l.contains("WARN") && l.contains("allow_any_authorized_party"))
+            .unwrap_or_else(|| panic!("a warning for the unchecked azp in {logs}"));
+        assert!(warn.contains("not checked (explicit)"), "{warn}");
+        let cfg = Config::parse(&issuer_cfg(
+            "    required_group: G\n    authorized_parties: [agent]\n",
+        ))
+        .unwrap();
+        assert!(startup_log(&cfg).contains("client_id or one of agent"));
+    }
+
+    #[test]
+    fn an_issuer_with_a_party_list_and_allow_any_authorized_party_refuses_to_start() {
+        let err = Config::parse(&issuer_cfg(
+            "    required_group: G\n    authorized_parties: [agent]\n    allow_any_authorized_party: true\n",
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("authorized_parties") && err.contains("allow_any_authorized_party"),
+            "{err}"
+        );
     }
 
     #[test]

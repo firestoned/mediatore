@@ -385,6 +385,7 @@ impl Harness {
                 subject_qualifier: qualifier.map(ToOwned::to_owned),
                 single_account_system: qualifier.is_none(),
                 authorized_parties: None,
+                allow_any_authorized_party: false,
             }]),
             sts: Some(sts),
             audiences: if file {
@@ -1656,6 +1657,49 @@ async fn a_node_svid_gets_no_token() {
     // Root on the VM holds the node identity, not the claim's. 403, per the runbook.
     let resp = h.token_for(&node_svid(), AUDIENCE).await;
     assert_eq!(resp.status(), 403);
+}
+
+/// ADR-0046 decision 20: with no `authorized_parties`, a token that names mediatore among its
+/// audiences but was issued to another client (a Dex cross-client token for an agent) is not a
+/// login, and neither is a several-audience token with no `azp`.
+#[tokio::test]
+async fn a_token_issued_to_another_client_is_unauthorized_by_default() {
+    let h = Harness::start().await;
+    for claims in [
+        serde_json::json!({
+            "aud": ["agent", "mediatore"],
+            "azp": "agent",
+            "preferred_username": "octocat",
+            "groups": [REQUIRED_GROUP],
+        }),
+        serde_json::json!({
+            "aud": ["agent", "mediatore"],
+            "preferred_username": "octocat",
+            "groups": [REQUIRED_GROUP],
+        }),
+    ] {
+        let token = h.idp.token(claims);
+        let resp = h
+            .http
+            .post(format!("{}/v1/claims", h.user_url))
+            .bearer_auth(&token)
+            .json(&ClaimRequest {
+                namespace: None,
+                pool_ref: Some("pool-a".into()),
+                pool_selector: None,
+                selection: None,
+                ttl_seconds: 3600,
+                audiences: vec![],
+                workload: Workload::default(),
+                refresh_token: None,
+                policy_ref: None,
+                delegations: vec![],
+            })
+            .send()
+            .await
+            .expect("create");
+        assert_eq!(resp.status(), 401);
+    }
 }
 
 #[tokio::test]
@@ -5206,6 +5250,7 @@ async fn an_issuer_set_hybrid_only_refuses_a_classical_only_identity_provider() 
         subject_qualifier: None,
         single_account_system: false,
         authorized_parties: None,
+        allow_any_authorized_party: false,
         key_exchange,
     };
     let bearer = bearer_from(&url);
