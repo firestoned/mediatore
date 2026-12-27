@@ -500,7 +500,7 @@ impl NsDenied {
             Self::Forbidden(ns) => ApiError::forbidden(format!(
                 "not permitted to create sandboxes in namespace {ns}"
             )),
-            Self::NotFound => ApiError::not_found("no such sandbox"),
+            Self::NotFound => no_such_sandbox(),
         }
     }
 }
@@ -2247,11 +2247,19 @@ fn require_sandbox_name(name: &str) -> Result<(), ApiError> {
     }
 }
 
+/// The one answer for a sandbox the caller may not see (ADR-0116): a name that is not an RFC
+/// 1123 label, a namespace the caller's groups do not admit, a name with no sandbox, and another
+/// subject's sandbox are all this `404`, byte for byte, so the answer does not say whether a name
+/// is taken.
+fn no_such_sandbox() -> ApiError {
+    ApiError::not_found("no such sandbox")
+}
+
 /// Fetch a sandbox by name in its namespace and require the caller to be in that namespace's
 /// groups and to be its subject (ADR-0046 decision 5). A name that is not an RFC 1123 label
 /// and a namespace the caller may not use are `404`, before any read; a sandbox that does not
-/// exist and one that belongs to someone else are told apart (404 / 403): the names are random
-/// and the subject check is the control.
+/// exist and one that belongs to someone else are the same `404` (ADR-0116, which replaced the
+/// `403` this check answered): the broker's log tells them apart, the response does not.
 async fn owned_sandbox(
     st: &AppState,
     headers: &HeaderMap,
@@ -2269,11 +2277,12 @@ async fn owned_sandbox(
     let sb = front
         .get(&namespace, name)
         .await?
-        .ok_or_else(|| ApiError::not_found(format!("no sandbox named {name}")))?;
+        .ok_or_else(no_such_sandbox)?;
     if sb.spec.subject.issuer != validated.subject.issuer
         || sb.spec.subject.id != validated.subject.id
     {
-        return Err(ApiError::forbidden("claim belongs to another subject"));
+        tracing::warn!(sandbox = %name, %namespace, subject = %validated.subject.id, issuer = %validated.subject.issuer, "sandbox refused: it belongs to another subject; answered as no such sandbox");
+        return Err(no_such_sandbox());
     }
     Ok((namespace, sb))
 }
@@ -2292,9 +2301,13 @@ async fn owned_claim(
         .store
         .get_claim_by_name(&namespace, name)
         .await
-        .map_err(|e| ApiError::not_found(e.to_string()))?;
+        .map_err(|e| match e {
+            StoreError::NotFound(_) => no_such_sandbox(),
+            other => store_error(other),
+        })?;
     if rec.subject.issuer != validated.subject.issuer || rec.subject.id != validated.subject.id {
-        return Err(ApiError::forbidden("claim belongs to another subject"));
+        tracing::warn!(sandbox = %name, %namespace, subject = %validated.subject.id, issuer = %validated.subject.issuer, "sandbox refused: it belongs to another subject; answered as no such sandbox");
+        return Err(no_such_sandbox());
     }
     Ok(rec)
 }
@@ -2303,15 +2316,14 @@ async fn owned_claim(
     get,
     path = "/v1/claims/{name}",
     summary = "Read a sandbox's status.",
-    description = "Only the sandbox's subject may read it, in a namespace their groups admit. A namespace they do not admit answers `404`, the status of no such sandbox; another subject's sandbox in an admitted namespace answers `403`.",
+    description = "Only the sandbox's subject may read it, in a namespace their groups admit. A namespace they do not admit, and another subject's sandbox, answer `404` as a sandbox that does not exist.",
     tag = "claims",
     security(("bearer" = [])),
     params(("name" = String, Path, description = "The sandbox's name."), NamespaceQuery),
     responses(
         (status = 200, description = "The sandbox's status.", body = ClaimResponse),
         (status = 401, description = "No bearer token, or one that does not validate.", body = ErrorBody),
-        (status = 403, description = "A sandbox of that name exists in the namespace and belongs to another subject (`forbidden`, detail `claim belongs to another subject`). Told apart from `404` on purpose: the names the broker gives are random and the subject check is the control, so a caller learns that the name exists and nothing about the sandbox.", body = ErrorBody),
-        (status = 404, description = "No sandbox of that name in the namespace, a name that is not an RFC 1123 label, or a namespace the caller's groups do not admit (`not_found`). The last two are answered before anything is read, with the detail `no such sandbox`; a name missing from an admitted namespace has another detail (`no sandbox named <name>`; under `dev_mode`, the store's error).", body = ErrorBody),
+        (status = 404, description = "No sandbox the caller may see by that name (`not_found`, detail `no such sandbox`): none in the namespace, a sandbox there that belongs to another subject, a name that is not an RFC 1123 label, or a namespace the caller's groups do not admit. One answer, byte for byte, for all four, so it does not say whether the name is taken.", body = ErrorBody),
         (status = 503, description = "The store or the Kubernetes API cannot be reached.", body = ErrorBody),
     )
 )]
@@ -2344,15 +2356,14 @@ async fn get_claim(
     delete,
     path = "/v1/claims/{name}",
     summary = "Delete a sandbox.",
-    description = "Deletes the `AgentSandbox`; its finalizer retracts the registration entry, revokes the record and releases the claim. The same namespace and subject checks as reading it: `404` for a namespace the caller's groups do not admit, `403` for another subject's sandbox.",
+    description = "Deletes the `AgentSandbox`; its finalizer retracts the registration entry, revokes the record and releases the claim. The same namespace and subject checks as reading it: a namespace the caller's groups do not admit, and another subject's sandbox, are `404` as a sandbox that does not exist.",
     tag = "claims",
     security(("bearer" = [])),
     params(("name" = String, Path, description = "The sandbox's name."), NamespaceQuery),
     responses(
         (status = 204, description = "The sandbox is deleted; its finalizer releases the claim."),
         (status = 401, description = "No bearer token, or one that does not validate.", body = ErrorBody),
-        (status = 403, description = "A sandbox of that name exists in the namespace and belongs to another subject (`forbidden`, detail `claim belongs to another subject`). Told apart from `404` on purpose: the names the broker gives are random and the subject check is the control, so a caller learns that the name exists and nothing about the sandbox.", body = ErrorBody),
-        (status = 404, description = "No sandbox of that name in the namespace, a name that is not an RFC 1123 label, or a namespace the caller's groups do not admit (`not_found`). The last two are answered before anything is read, with the detail `no such sandbox`; a name missing from an admitted namespace has another detail (`no sandbox named <name>`; under `dev_mode`, the store's error).", body = ErrorBody),
+        (status = 404, description = "No sandbox the caller may see by that name (`not_found`, detail `no such sandbox`): none in the namespace, a sandbox there that belongs to another subject, a name that is not an RFC 1123 label, or a namespace the caller's groups do not admit. One answer, byte for byte, for all four, so it does not say whether the name is taken.", body = ErrorBody),
         (status = 501, description = "Deletion through the Kubernetes API is not available.", body = ErrorBody),
     )
 )]
@@ -2585,8 +2596,7 @@ impl Outgoing {
     responses(
         (status = 200, description = "The workload's redacted output as NDJSON: a header, the records and gaps in sequence, an end line.", body = mediatore_proto::LogLine, content_type = "application/x-ndjson"),
         (status = 401, description = "No bearer token, or one that does not validate.", body = ErrorBody),
-        (status = 403, description = "A sandbox of that name exists in the namespace and belongs to another subject (`forbidden`, detail `claim belongs to another subject`). Told apart from `404` on purpose: the names the broker gives are random and the subject check is the control, so a caller learns that the name exists and nothing about the sandbox.", body = ErrorBody),
-        (status = 404, description = "No sandbox of that name in the namespace, a name that is not an RFC 1123 label, or a namespace the caller's groups do not admit (`not_found`). The last two are answered before anything is read, with the detail `no such sandbox`; a name missing from an admitted namespace has another detail (`no sandbox named <name>`; under `dev_mode`, the store's error).", body = ErrorBody),
+        (status = 404, description = "No sandbox the caller may see by that name (`not_found`, detail `no such sandbox`): none in the namespace, a sandbox there that belongs to another subject, a name that is not an RFC 1123 label, or a namespace the caller's groups do not admit. One answer, byte for byte, for all four, so it does not say whether the name is taken.", body = ErrorBody),
         (status = 429, description = "A follow past the followers one sandbox's output, or the broker, holds at once.", body = ErrorBody),
         (status = 501, description = "The broker's logs.enabled is off.", body = ErrorBody),
         (status = 503, description = "The store cannot be read.", body = ErrorBody),
@@ -9094,16 +9104,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn another_subject_in_the_same_namespace_is_403() {
+    async fn another_subject_in_the_same_namespace_is_no_such_sandbox() {
+        // ADR-0116: the answer for another subject's sandbox is the answer for a name that
+        // does not exist, body included.
         let b = broker(tenant_map(), false).await;
         let name = created(&b.create(&b.token("alice", &[TEAM_A]), Some("team-a")).await);
         let bob = b.token("bob", &[TEAM_A]);
+        let missing = b.get(&bob, "sandbox-nope", Some("team-a")).await;
+        assert_eq!(missing.0, StatusCode::NOT_FOUND);
         for r in [
             b.get(&bob, &name, Some("team-a")).await,
             b.delete(&bob, &name, Some("team-a")).await,
+            b.delete(&bob, "sandbox-nope", Some("team-a")).await,
         ] {
-            assert_eq!(r.0, StatusCode::FORBIDDEN);
-            assert_eq!(r.1["detail"], "claim belongs to another subject");
+            assert_eq!(r.0, StatusCode::NOT_FOUND);
+            assert_eq!(r.1, missing.1, "the same body as no such sandbox");
+            assert_eq!(r.1["detail"], "no such sandbox");
         }
         assert_eq!(b.front.all().len(), 1);
     }
@@ -9240,15 +9256,16 @@ mod tests {
             b.delete(&admin, &name, Some("team-a")).await.0,
             StatusCode::NOT_FOUND
         );
-        // One who is in both is qualified for team-a and is still not the claim's subject.
+        // One who is in both is qualified for team-a and is still not the claim's subject:
+        // the same not found (ADR-0116).
         let both = b.token("carol", &[ADMIN, TEAM_A]);
         assert_eq!(
             b.get(&both, &name, Some("team-a")).await.0,
-            StatusCode::FORBIDDEN
+            StatusCode::NOT_FOUND
         );
         assert_eq!(
             b.delete(&both, &name, Some("team-a")).await.0,
-            StatusCode::FORBIDDEN
+            StatusCode::NOT_FOUND
         );
         assert_eq!(b.front.all().len(), 1, "the claim still exists");
     }
@@ -9585,16 +9602,19 @@ mod tests {
                 serde_json::Value::Null,
             )
             .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        let refused = captured()
+        // ADR-0116: answered as no such sandbox; the log line says it was another subject.
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let logs = captured();
+        let refused = logs
             .lines()
             .find(|l| l.contains("workload output read refused"))
             .map(str::to_owned)
             .expect("a refusal line");
         assert!(
-            refused.contains("WARN") && refused.contains("reason=forbidden"),
+            refused.contains("WARN") && refused.contains("reason=not_found"),
             "{refused}"
         );
+        assert!(logs.contains("it belongs to another subject") && !logs.contains(other.as_str()));
     }
 
     /// ADR-0045 decision 9: a read sends every stored record and then the end line, however

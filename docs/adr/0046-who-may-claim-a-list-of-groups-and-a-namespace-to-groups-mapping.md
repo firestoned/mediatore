@@ -5,7 +5,7 @@
 
 **Status:** Accepted 2026-11-17 (the seven open questions were answered by the maintainer the same day; their answers are
 folded into decisions 3, 4, 5, 14, 16 and 17 and listed at the end); implemented on `main` (#129)
-and released in v0.3.0 (2026-11-17; v0.2.10 predates it) · **Date:** 2026-11-17 · **Amended:** 2026-11-27 by [ADR-0072](0072-a-hand-created-sandbox-names-only-an-issuer-its-creator-can-come-from.md) (decision 11) and [ADR-0074](0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md) (decisions 3, 14 and 18); 2026-12-26, decision 20 added (the `azp` check on by default)
+and released in v0.3.0 (2026-11-17; v0.2.10 predates it) · **Date:** 2026-11-17 · **Amended:** 2026-11-27 by [ADR-0072](0072-a-hand-created-sandbox-names-only-an-issuer-its-creator-can-come-from.md) (decision 11) and [ADR-0074](0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md) (decisions 3, 14 and 18); 2026-12-26, decision 20 added (the `azp` check on by default), and at decision 5 by [ADR-0116](0116-a-sandbox-the-caller-may-not-see-is-answered-as-one-that-does-not-exist.md) (another subject's sandbox is the `404` of no such sandbox, not `403`)
 
 Roadmap 08 (the `AgentSandbox` CRD) and roadmap 04 (issuer profiles). Amends
 [ADR-0017](0017-issuer-profiles.md) (the issuer's `required_group`),
@@ -187,7 +187,7 @@ What is already true and this ADR builds on (verified in the source):
    it is `400 namespace_required`, as for the create (decision 4). `owned_sandbox` reads
    `(namespace, name)`, requires the caller's groups to intersect that namespace's `groups`
    (decision 2's function), and keeps the existing subject check (`spec.subject.issuer` and `.id`
-   equal to the validated subject), `403 claim belongs to another subject` as today.
+   equal to the validated subject), `404 not_found`, detail `no such sandbox`, the same body as a name with no sandbox *(amended 2026-12-26 by [ADR-0116](0116-a-sandbox-the-caller-may-not-see-is-answered-as-one-that-does-not-exist.md); it was `403 claim belongs to another subject`)*.
    **Group membership gates every operation, not only the create:** a person who has left a
    tenant's group can no longer read or delete the sandbox they created through the broker. The
    maintainer chose this over letting the owner check stand alone: access to a namespace is its

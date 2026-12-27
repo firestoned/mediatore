@@ -2261,7 +2261,7 @@
         {
           "sequence-number": 6,
           "relationship-unique-id": "rel-user-mediatore-claims",
-          "description": "mediatore sandbox logs <name>: the owner reads the stored output as NDJSON (stdout lines to stdout, stderr to stderr, a gap or a truncation one line on stderr) for the retention window after the claim ended; another subject is 403."
+          "description": "mediatore sandbox logs <name>: the owner reads the stored output as NDJSON (stdout lines to stdout, stderr to stderr, a gap or a truncation one line on stderr) for the retention window after the claim ended; another subject is 404, as no such sandbox."
         },
         {
           "sequence-number": 7,

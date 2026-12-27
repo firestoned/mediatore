@@ -1412,7 +1412,7 @@
     },
     "/v1/claims/{name}": {
       "delete": {
-        "description": "Deletes the `AgentSandbox`; its finalizer retracts the registration entry, revokes the record and releases the claim. The same namespace and subject checks as reading it: `404` for a namespace the caller's groups do not admit, `403` for another subject's sandbox.",
+        "description": "Deletes the `AgentSandbox`; its finalizer retracts the registration entry, revokes the record and releases the claim. The same namespace and subject checks as reading it: a namespace the caller's groups do not admit, and another subject's sandbox, are `404` as a sandbox that does not exist.",
         "operationId": "delete_claim",
         "parameters": [
           {
@@ -1448,16 +1448,6 @@
             },
             "description": "No bearer token, or one that does not validate."
           },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            },
-            "description": "A sandbox of that name exists in the namespace and belongs to another subject (`forbidden`, detail `claim belongs to another subject`). Told apart from `404` on purpose: the names the broker gives are random and the subject check is the control, so a caller learns that the name exists and nothing about the sandbox."
-          },
           "404": {
             "content": {
               "application/json": {
@@ -1466,7 +1456,7 @@
                 }
               }
             },
-            "description": "No sandbox of that name in the namespace, a name that is not an RFC 1123 label, or a namespace the caller's groups do not admit (`not_found`). The last two are answered before anything is read, with the detail `no such sandbox`; a name missing from an admitted namespace has another detail (`no sandbox named <name>`; under `dev_mode`, the store's error)."
+            "description": "No sandbox the caller may see by that name (`not_found`, detail `no such sandbox`): none in the namespace, a sandbox there that belongs to another subject, a name that is not an RFC 1123 label, or a namespace the caller's groups do not admit. One answer, byte for byte, for all four, so it does not say whether the name is taken."
           },
           "501": {
             "content": {
@@ -1490,7 +1480,7 @@
         ]
       },
       "get": {
-        "description": "Only the sandbox's subject may read it, in a namespace their groups admit. A namespace they do not admit answers `404`, the status of no such sandbox; another subject's sandbox in an admitted namespace answers `403`.",
+        "description": "Only the sandbox's subject may read it, in a namespace their groups admit. A namespace they do not admit, and another subject's sandbox, answer `404` as a sandbox that does not exist.",
         "operationId": "get_claim",
         "parameters": [
           {
@@ -1533,16 +1523,6 @@
             },
             "description": "No bearer token, or one that does not validate."
           },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            },
-            "description": "A sandbox of that name exists in the namespace and belongs to another subject (`forbidden`, detail `claim belongs to another subject`). Told apart from `404` on purpose: the names the broker gives are random and the subject check is the control, so a caller learns that the name exists and nothing about the sandbox."
-          },
           "404": {
             "content": {
               "application/json": {
@@ -1551,7 +1531,7 @@
                 }
               }
             },
-            "description": "No sandbox of that name in the namespace, a name that is not an RFC 1123 label, or a namespace the caller's groups do not admit (`not_found`). The last two are answered before anything is read, with the detail `no such sandbox`; a name missing from an admitted namespace has another detail (`no sandbox named <name>`; under `dev_mode`, the store's error)."
+            "description": "No sandbox the caller may see by that name (`not_found`, detail `no such sandbox`): none in the namespace, a sandbox there that belongs to another subject, a name that is not an RFC 1123 label, or a namespace the caller's groups do not admit. One answer, byte for byte, for all four, so it does not say whether the name is taken."
           },
           "503": {
             "content": {
@@ -1650,16 +1630,6 @@
             },
             "description": "No bearer token, or one that does not validate."
           },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            },
-            "description": "A sandbox of that name exists in the namespace and belongs to another subject (`forbidden`, detail `claim belongs to another subject`). Told apart from `404` on purpose: the names the broker gives are random and the subject check is the control, so a caller learns that the name exists and nothing about the sandbox."
-          },
           "404": {
             "content": {
               "application/json": {
@@ -1668,7 +1638,7 @@
                 }
               }
             },
-            "description": "No sandbox of that name in the namespace, a name that is not an RFC 1123 label, or a namespace the caller's groups do not admit (`not_found`). The last two are answered before anything is read, with the detail `no such sandbox`; a name missing from an admitted namespace has another detail (`no sandbox named <name>`; under `dev_mode`, the store's error)."
+            "description": "No sandbox the caller may see by that name (`not_found`, detail `no such sandbox`): none in the namespace, a sandbox there that belongs to another subject, a name that is not an RFC 1123 label, or a namespace the caller's groups do not admit. One answer, byte for byte, for all four, so it does not say whether the name is taken."
           },
           "429": {
             "content": {

@@ -771,7 +771,8 @@ impl Api {
     ///
     /// # Errors
     /// The request failing, or a non-success status (`501` when the broker stores no output,
-    /// `403` another subject's claim, `404` no such claim), with the broker's body.
+    /// `404` no such claim, which is also the answer for another subject's), with the broker's
+    /// body.
     pub async fn logs(
         &self,
         session: &Session,
