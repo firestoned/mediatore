@@ -2405,7 +2405,7 @@ table inet mediatore_sandbox {
         let text = placed.render();
         assert!(
             text.contains("198.51.100.1 . 3133") && text.contains("198.51.100.2 . 3133"),
-            "{text}"
+            "a gateway-placed route admits the inject port on both gateways"
         );
         assert_eq!(
             plain.allow.len() + 2,
@@ -2618,7 +2618,7 @@ table inet mediatore_sandbox {
         for leg in ["3132", "3131", "3129"] {
             assert!(
                 !text.contains(&format!(" . {leg}")),
-                "no relay leg but the broker's is in the jail's table ({leg}): {text}"
+                "no relay leg but the broker's is in the jail's table ({leg})"
             );
         }
         assert!(
