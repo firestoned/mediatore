@@ -4149,7 +4149,10 @@ mod tests {
         let store = fake::store(&state);
         store.revoke_claim(claim, Timestamp::now()).await.unwrap();
         let st = state.lock().unwrap();
-        assert!(st.secrets.is_empty(), "left: {:?}", fake::secret_names(&st));
+        assert!(
+            st.secrets.is_empty(),
+            "a Secret of the claim's was left behind"
+        );
         fake::assert_only_home_secrets(&st);
     }
 
@@ -4160,7 +4163,10 @@ mod tests {
         let swept = store.sweep(Timestamp::now()).await.unwrap();
         assert_eq!(swept, 1);
         let st = state.lock().unwrap();
-        assert!(st.secrets.is_empty(), "left: {:?}", fake::secret_names(&st));
+        assert!(
+            st.secrets.is_empty(),
+            "a Secret of the claim's was left behind"
+        );
         fake::assert_only_home_secrets(&st);
     }
 
@@ -6098,7 +6104,10 @@ mod tests {
             .unwrap();
         assert_eq!(store.sweep(Timestamp::now()).await.unwrap(), 1);
         let st = state.lock().unwrap();
-        assert!(st.secrets.is_empty(), "left: {:?}", fake::secret_names(&st));
+        assert!(
+            st.secrets.is_empty(),
+            "a Secret of the claim's was left behind"
+        );
         fake::assert_only_home_secrets(&st);
     }
 
@@ -6243,8 +6252,7 @@ mod tests {
         }
         assert!(
             segments.len() <= 2,
-            "a cap of one segment's weight keeps at most the newest two: {}",
-            segments.len()
+            "a cap of one segment's weight keeps at most the newest two"
         );
         let chunk = store.read_logs(claim, None).await.unwrap();
         assert!(
@@ -6735,7 +6743,10 @@ mod tests {
             then_deletes && writes.len() == 3,
             "then the session and the delegation Secrets are deleted"
         );
-        assert!(st.secrets.is_empty(), "left: {:?}", fake::secret_names(&st));
+        assert!(
+            st.secrets.is_empty(),
+            "a Secret of the claim's was left behind"
+        );
     }
 
     #[tokio::test]

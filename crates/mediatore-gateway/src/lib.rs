@@ -1658,7 +1658,7 @@ mod tests {
         let (a, _) = injector("x-api-key", creds.clone(), CacheConfig::default());
         let uid = Uuid::new_v4();
         let ok = |m: &str, h: &str, p: &str| (claim(uid), m.to_owned(), h.to_owned(), p.to_owned());
-        for (peer, method, host, path, why) in [
+        for (case, (peer, method, host, path, why)) in [
             // not a claim identity
             (
                 format!("spiffe://{TD}/gateway"),
@@ -1726,13 +1726,12 @@ mod tests {
                 "/v1/messages/batches",
                 Refusal::NotAllowed,
             ),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let d = a.authorize_inject(&peer, method, host, path).await;
-            assert_eq!(
-                d.verdict.map(|_| ()),
-                Err(why),
-                "{peer} {method} {host} {path}"
-            );
+            assert_eq!(d.verdict.map(|_| ()), Err(why), "case {case}");
         }
         let _ = ok;
         assert_eq!(

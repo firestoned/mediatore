@@ -4,7 +4,7 @@
 #
 # Prove `make base-pin-check` (scripts/base-pin-check.py): it passes the tree, and in a
 # scratch copy of the Dockerfiles it refuses a FROM by tag, a base ARG by tag, a FROM that
-# names an undeclared ARG, and an allowance that covers nothing; a stage reference and
+# names an undeclared ARG, and the overlays' VM base by tag; a stage reference and
 # `scratch` stay allowed.
 #
 # Usage: base-pin-check-test.sh   (from anywhere in the repo)
@@ -57,8 +57,8 @@ refused "a FROM by tag" "dev/kind/Dockerfile.e2e:"
 reset; edit image/base/Dockerfile 's/^FROM \$\{KAIROS_BASE\}$/FROM ${UNDECLARED_BASE}/'
 refused "a FROM naming an undeclared ARG" "names an ARG the file does not declare"
 
-reset; edit image/gateway/Dockerfile 's/^ARG VM_BASE=(.*)$/ARG VM_BASE_RENAMED=\1/'
-refused "an allowance that covers nothing" "the allowance image/gateway/Dockerfile VM_BASE covers nothing"
+reset; edit image/gateway/Dockerfile 's/^(ARG VM_BASE=[^@]+)@sha256:[0-9a-f]{64}$/\1/'
+refused "the overlay's VM base by tag" "ARG VM_BASE="
 
 reset
 printf 'FROM scratch AS a\nFROM a AS b\nARG X=b\nFROM b\n' >"$work/extra.Dockerfile"

@@ -21,11 +21,11 @@
 # plugin's checksum is verified against the one image/spire/agent.conf carries;
 # NSJAIL_COMMIT pins the source nsjail (the jail, ADR-0020) is built from.
 ARG BINARY_FROM=image
-# The VM base this overlays (image/base/Dockerfile, `make base-image`). A moving tag until
-# the Build workflow has published it: pin it here as <tag>@sha256:<digest> then, from
-# `crane digest ghcr.io/firestoned/mediatore-vm-base:latest`. CI builds against the base
-# it publishes in the same run, by digest.
-ARG VM_BASE=ghcr.io/firestoned/mediatore-vm-base:latest
+# The VM base this overlays (image/base/Dockerfile, `make base-image`), pinned by digest
+# (`crane digest ghcr.io/firestoned/mediatore-vm-base:latest`; Dependabot keeps it current).
+# CI builds against the base it publishes in the same run, by digest, and `make` passes
+# VM_BASE itself, so this default only serves a bare `docker build`.
+ARG VM_BASE=ghcr.io/firestoned/mediatore-vm-base:latest@sha256:90e3243f815a6f6ec8258b821fa28a9bfb63566d33244166c606e3c8cbfc37ca
 # The mediatore container image BINARY_FROM=image takes the binary from (the static musl
 # build at /usr/bin/mediatore, the root Dockerfile). Bump it with the release the pool runs.
 ARG MEDIATORE_IMG=ghcr.io/firestoned/mediatore:sha-4c653fb@sha256:3e1ff6061d83047f163261b6b30b58b17508bde33caff9a0a2c5df931e92ea6e

@@ -5747,11 +5747,11 @@ mod tests {
             format!("spiffe://{TD}/gateway/authorizer/Extra"),
             naming().gateway_authorizer_id(),
         ];
-        for peer in &not_authorizers {
+        for (case, peer) in not_authorizers.iter().enumerate() {
             let (status, body, text) = ask(&st, rec.uid, Some(peer), "anthropic").await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{peer}: {text}");
-            assert_eq!(code(&body), "forbidden", "{peer}");
-            assert!(!text.contains(SECRET_VALUE), "{peer}: {text}");
+            assert_eq!(status, StatusCode::FORBIDDEN, "case {case}");
+            assert_eq!(code(&body), "forbidden", "case {case}");
+            assert!(!text.contains(SECRET_VALUE), "case {case}");
         }
         let (status, _, text) = ask(&st, rec.uid, None, "anthropic").await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "no peer identity: {text}");
@@ -5797,21 +5797,24 @@ mod tests {
             (Uuid::new_v4().to_string(), StatusCode::NOT_FOUND),
             ("not-a-uuid".to_owned(), StatusCode::BAD_REQUEST),
         ];
-        for (uid, as_authorizer) in &asked {
+        for (case, (uid, as_authorizer)) in asked.iter().enumerate() {
             let (status, body, text) = ask(&st, uid, Some(&plain), "anthropic").await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "credential, {uid}: {text}");
-            assert_eq!(code(&body), "forbidden", "credential, {uid}");
-            assert!(!text.contains(SECRET_VALUE), "credential, {uid}");
-            let (status, body, text) = ask_egress(&st, uid, &plain).await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "egress, {uid}: {text}");
-            assert_eq!(code(&body), "forbidden", "egress, {uid}");
+            assert_eq!(status, StatusCode::FORBIDDEN, "credential, case {case}");
+            assert_eq!(code(&body), "forbidden", "credential, case {case}");
+            assert!(!text.contains(SECRET_VALUE), "credential, case {case}");
+            let (status, body, _) = ask_egress(&st, uid, &plain).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "egress, case {case}");
+            assert_eq!(code(&body), "forbidden", "egress, case {case}");
             let (status, _, _) = ask(&st, uid, Some(&authorizer), "anthropic").await;
             assert_eq!(
                 status, *as_authorizer,
-                "the authorizer's credential ask, {uid}"
+                "the authorizer's credential ask, case {case}"
             );
             let (status, _, _) = ask_egress(&st, uid, &authorizer).await;
-            assert_eq!(status, *as_authorizer, "the authorizer's egress ask, {uid}");
+            assert_eq!(
+                status, *as_authorizer,
+                "the authorizer's egress ask, case {case}"
+            );
         }
     }
 
@@ -5877,14 +5880,17 @@ mod tests {
         capture_logs();
         let st: Shared = Arc::new(placed_state());
         let uid = Uuid::new_v4();
-        for peer in [
+        for (case, peer) in [
             naming().gateway_id(),
             naming().claim_id(uid),
             naming().node_id("ekhash"),
-        ] {
-            let (status, body, text) = report(&st, &peer, decisions("pypi.org:443")).await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{peer}: {text}");
-            assert_eq!(code(&body), "forbidden", "{peer}");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (status, body, _) = report(&st, &peer, decisions("pypi.org:443")).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "case {case}");
+            assert_eq!(code(&body), "forbidden", "case {case}");
         }
         let (status, body, text) =
             report(&st, &gateway_peer(), decisions("pypi.org:443\nforged")).await;
@@ -6105,14 +6111,17 @@ mod tests {
         let mut unbound = claim(&["anthropic"], None);
         unbound.expires_at = None;
         let unbound = stored(&st, unbound).await;
-        for (what, uid) in [
+        for (case, (_what, uid)) in [
             ("revoked", revoked.uid),
             ("expired", expired.uid),
             ("unbound", unbound.uid),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let (status, _, text) = ask(&st, uid, Some(&gw), "anthropic").await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{what}: {text}");
-            assert!(!text.contains(SECRET_VALUE), "{what}");
+            assert_eq!(status, StatusCode::NOT_FOUND, "case {case}");
+            assert!(!text.contains(SECRET_VALUE), "case {case}");
         }
         let (status, body, _) = ask(&st, "not-a-uuid", Some(&gw), "anthropic").await;
         assert_eq!(
@@ -6400,11 +6409,14 @@ mod tests {
         let expired = stored(&st, expired).await;
         let none = stored(&st, claim(&["claude"], None)).await;
         let gw = gateway_peer();
-        for (what, uid) in [("expired", expired.uid), ("never delegated", none.uid)] {
+        for (case, (_what, uid)) in [("expired", expired.uid), ("never delegated", none.uid)]
+            .into_iter()
+            .enumerate()
+        {
             let (status, body, text) = ask(&st, uid, Some(&gw), "claude").await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {text}");
-            assert_eq!(code(&body), "forbidden", "{what}");
-            assert!(!text.contains(SESSION_TOKEN), "{what}");
+            assert_eq!(status, StatusCode::FORBIDDEN, "case {case}");
+            assert_eq!(code(&body), "forbidden", "case {case}");
+            assert!(!text.contains(SESSION_TOKEN), "case {case}");
         }
     }
 
@@ -7873,10 +7885,13 @@ mod tests {
         }
         let logs = captured();
         assert_ne!(jwt, "", "the minted token was captured for the check");
-        for secret_bytes in [SECRET_VALUE, SESSION_TOKEN, jwt.as_str()] {
+        for (case, secret_bytes) in [SECRET_VALUE, SESSION_TOKEN, jwt.as_str()]
+            .into_iter()
+            .enumerate()
+        {
             assert!(
                 !logs.contains(secret_bytes),
-                "the credential must never reach a log line, found {secret_bytes:?} in:\n{logs}"
+                "the credential must never reach a log line (secret {case})"
             );
         }
     }

@@ -596,15 +596,18 @@ mod tests {
     #[test]
     fn the_shapes_the_broker_trusts_pass() {
         let uid = "0b7f7d3e-34d1-4f6a-9d2b-3c1b2a0e9f11";
-        for id in [
+        for (case, id) in [
             "spiffe://sandbox.test/mediatore".to_owned(),
             "spiffe://sandbox.test/gateway".to_owned(),
             "spiffe://sandbox.test/gateway/authorizer".to_owned(),
             format!("spiffe://sandbox.test/banlieue/claim/{uid}"),
             format!("spiffe://sandbox.test/banlieue/node/{}", "ab".repeat(32)),
             format!("spiffe://sandbox.test/spire/agent/tpm/{}", "c0".repeat(32)),
-        ] {
-            assert!(Attr::spiffe_id(&id).is_some(), "{id}");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(Attr::spiffe_id(&id).is_some(), "case {case}");
         }
         assert!(Key::ClaimUid.checked(uid, false).is_some());
         assert!(
