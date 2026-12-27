@@ -115,8 +115,9 @@ stages:
             198.51.100.2:8443
             198.51.100.3:8443
         # The roots the bundle endpoint's certificate chains to (SPIRE_BUNDLE_CA in the env
-        # above), public material; leave it out, and the line, when the image's own trust
-        # store already holds them (ADR-0037).
+        # above), public material, and the only CAs the fetch trusts for it. Required with
+        # SPIRE_BUNDLE_HOST: the fetch refuses to run without it and never falls back to the
+        # image's trust store (ADR-0037 decision 4, amended 2026-12-26).
         - path: /etc/mediatore/bundle-ca.pem
           permissions: 0644
           owner: 0

@@ -278,7 +278,8 @@ that user exists (the built image: `podman run --rm --cap-add NET_ADMIN --entryp
 The boot-time bundle fetch ([more details here](../adr/0037-the-pool-fetches-its-spire-bundle-at-boot-through-the-relay.md),
 `image/spire-bundle-fetch`) is pinned the same way by `make bundle-fetch-test`, with a stub for
 curl: the exact request to the gateway's bundle leg, the atomic write, a gateway given by name,
-a missing CA and a reply that is not a SPIFFE bundle refused. The live proof is a pool member's
+no `SPIRE_BUNDLE_CA` (curl never runs), a CA file that is missing or holds no certificate, and a reply
+that is not a SPIFFE bundle refused. The live proof is a pool member's
 boot: `journalctl -u spire-bundle-fetch` shows the write, the relay's access log the
 `upstream=bundle` line.
 

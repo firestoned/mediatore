@@ -16,8 +16,10 @@
 #   SPIRE_BUNDLE_HOST     the bundle endpoint's hostname, as its certificate names it
 #   SPIRE_BUNDLE_PORT     the relay's bundle port on the gateway (RELAY_BUNDLE_PORT, 3131)
 #   SPIRE_BUNDLE_GATEWAY  a gateway's sandbox address (IPv4)
-#   SPIRE_BUNDLE_CA       optional: a PEM of the CAs the endpoint's certificate chains to; the
-#                         system trust store when unset
+#   SPIRE_BUNDLE_CA       required: a PEM of the CAs the endpoint's certificate chains to, and
+#                         nothing else is trusted for it. Unset, it refuses to fetch (ADR-0037
+#                         decision 4, amended 2026-12-26): no fallback to the system trust store.
+#                         A deployment that chooses the whole store names its file here.
 # With SPIRE_BUNDLE_HOST unset this does nothing: the pool carries its bundle as a file.
 # SPIRE_BUNDLE_OUT (default /run/spire/bundle.json) and CURL are for tests and odd layouts.
 set -eu
@@ -45,25 +47,20 @@ printf '%s' "$host" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$' \
 printf '%s' "$port" | grep -Eq '^[1-9][0-9]{0,4}$' || die "SPIRE_BUNDLE_PORT is required and must be a port"
 printf '%s' "$gw" | grep -Eq '^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$' \
   || die "SPIRE_BUNDLE_GATEWAY $gw is not an IPv4 address (the segment has no resolver)"
-[ -z "$ca" ] || [ -f "$ca" ] || die "SPIRE_BUNDLE_CA $ca: no such file"
-# ADR-0037 decision 4: without a CA file the first contact anchors on the image's whole system
-# store. Said on every boot, so the journal shows which anchor the bundle came under.
-[ -n "$ca" ] || echo "spire-bundle-fetch: SPIRE_BUNDLE_CA is not set: the bundle endpoint's certificate is checked against the system trust store (ADR-0037 decision 4); set it to pin the endpoint's own CA" >&2
+# ADR-0037 decision 4, amended 2026-12-26: the first contact anchors on the CAs the operator
+# named, never silently on the image's whole system store.
+[ -n "$ca" ] || die "SPIRE_BUNDLE_CA is required: name a PEM of the CAs the bundle endpoint's certificate chains to (ADR-0037 decision 4); not fetching"
+[ -f "$ca" ] || die "SPIRE_BUNDLE_CA $ca: no such file"
+grep -q -- '-----BEGIN CERTIFICATE-----' "$ca" || die "SPIRE_BUNDLE_CA $ca holds no PEM certificate"
 
 dir=$(dirname "$out")
 [ -d "$dir" ] || install -d -m 0755 "$dir"
 tmp="$out.tmp.$$"
 trap 'rm -f "$tmp"' EXIT
 
-if [ -n "$ca" ]; then
-  "$curl" --fail --silent --show-error --proto =https --tlsv1.3 --curves "$curves" --connect-timeout 5 --max-time 20 \
-    --retry 10 --retry-delay 3 --retry-all-errors --resolve "$host:$port:$gw" --cacert "$ca" \
-    --output "$tmp" "https://$host:$port/" || die "fetching the bundle from https://$host:$port/ through $gw failed"
-else
-  "$curl" --fail --silent --show-error --proto =https --tlsv1.3 --curves "$curves" --connect-timeout 5 --max-time 20 \
-    --retry 10 --retry-delay 3 --retry-all-errors --resolve "$host:$port:$gw" \
-    --output "$tmp" "https://$host:$port/" || die "fetching the bundle from https://$host:$port/ through $gw failed"
-fi
+"$curl" --fail --silent --show-error --proto =https --tlsv1.3 --curves "$curves" --connect-timeout 5 --max-time 20 \
+  --retry 10 --retry-delay 3 --retry-all-errors --resolve "$host:$port:$gw" --cacert "$ca" \
+  --output "$tmp" "https://$host:$port/" || die "fetching the bundle from https://$host:$port/ through $gw failed"
 
 grep -q '"keys"' "$tmp" && grep -q '"x509-svid"' "$tmp" \
   || die "the reply from https://$host:$port/ is not a SPIFFE bundle (no x509-svid key); keeping the previous file"

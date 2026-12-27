@@ -3,7 +3,7 @@
 
 # ADR-0037: The pool fetches its SPIRE bundle at boot, through a third leg of the control relay
 
-**Status:** Accepted, implemented in the repository 2026-11-14 (the relay's third leg, the host table's element, the fetch script and unit, their pinned tests; the live proof is a gateway and a pool member booted from the images that carry them) · **Date:** 2026-11-14
+**Status:** Accepted, implemented in the repository 2026-11-14 (the relay's third leg, the host table's element, the fetch script and unit, their pinned tests; the live proof is a gateway and a pool member booted from the images that carry them); amended 2026-12-26 at decisions 2, 3 and 4: `SPIRE_BUNDLE_CA` is required and the fetch never falls back to the image's system trust store · **Date:** 2026-11-14
 
 Roadmap 10 (the gateway) and roadmap 06 (the guest). Amends
 [ADR-0027](0027-control-plane-relay-on-the-egress-gateway.md) decisions 2 and 3 (the relay has
@@ -50,7 +50,8 @@ nothing carries it there.
    `spire-bundle-fetch.service` (a oneshot, `After` the host table, `Before`
    `spire-agent.service`, which `Requires` it), runs one request:
    `curl --proto =https --tlsv1.2 --retry 10 --retry-all-errors --resolve
-   <host>:<port>:<gateway> [--cacert <ca>] https://<host>:<port>/`. The hostname is the bundle
+   <host>:<port>:<gateway> --cacert <ca> https://<host>:<port>/` (the CA file required since
+   the 2026-12-26 amendment of decision 4). The hostname is the bundle
    endpoint's own, as its certificate names it, and it is the pin: curl verifies the
    certificate against that name and the CA set, and `--resolve` only says where to dial it,
    the segment having no resolver. The reply is the SPIFFE-format bundle the endpoint serves;
@@ -63,9 +64,9 @@ nothing carries it there.
 
 3. **The configuration is four names in the guest's env.** `/etc/mediatore-guest/env` carries
    `SPIRE_BUNDLE_HOST` (the endpoint's hostname), `SPIRE_BUNDLE_PORT` (the relay's bundle
-   port), `SPIRE_BUNDLE_GATEWAY` (a gateway's sandbox address, IPv4) and optionally
-   `SPIRE_BUNDLE_CA` (a PEM of the CAs the certificate chains to; the image's system store when
-   unset). With `SPIRE_BUNDLE_HOST` unset the script does nothing and the unit succeeds: a
+   port), `SPIRE_BUNDLE_GATEWAY` (a gateway's sandbox address, IPv4) and `SPIRE_BUNDLE_CA` (a
+   PEM of the CAs the certificate chains to; optional as first decided, the image's system
+   store when unset, and required since the 2026-12-26 amendment of decision 4). With `SPIRE_BUNDLE_HOST` unset the script does nothing and the unit succeeds: a
    deployment with no bundle endpoint still carries a PEM file, as before. The host table
    reads `SPIRE_BUNDLE_GATEWAY` and `SPIRE_BUNDLE_PORT` from the same file and admits that one
    address and port for the fetch, by address, with the same refusal of names ([the image pull on a routeless segment](0029-the-pull-on-a-routeless-segment-and-the-pool-vms-root-rules.md)). The
@@ -87,6 +88,29 @@ nothing carries it there.
    holds. It is a stronger one than `insecure_bootstrap`, and a stronger operating posture
    than a baked bundle that expires and is refreshed by hand, which in practice means an
    image nobody can scale.
+
+   *Amended 2026-12-26: the anchor is the CA set the operator names, never the image's whole
+   store by default.* As first built, an unset `SPIRE_BUNDLE_CA` meant the system store (about
+   a hundred and forty roots on the Debian base), said in one journal line per boot. Any one of
+   those roots that issues a certificate for `SPIRE_BUNDLE_HOST` could then hand a member its
+   first bundle, and a notice in a journal nobody reads at boot is not a control. Now:
+
+   - With `SPIRE_BUNDLE_HOST` set, `SPIRE_BUNDLE_CA` is required. Unset, the script refuses
+     to fetch, runs no curl and writes nothing, so `spire-agent.service`, which requires the
+     unit, stays down (fail closed, as for a fetch that fails). A file that is missing, or
+     that holds no PEM certificate, is refused the same way. curl is always given
+     `--cacert`, so nothing outside that file is trusted for the endpoint.
+   - There is no opt-out flag. Nothing in this repository boots a pool image (no kind tier
+     does), and both example layers already set it; no deployment path needed the fallback.
+     A deployment that does choose the whole store names its file
+     (`/etc/ssl/certs/ca-certificates.crt` on the Debian base) in `SPIRE_BUNDLE_CA`, so the
+     choice is written in its layer and reviewed with it, not taken by leaving a line out.
+   - With `SPIRE_BUNDLE_HOST` unset nothing changes: the layer carries its bundle as a file
+     and the script does nothing.
+
+   The residual risk narrows from "any CA in the image" to "a CA the operator named" (R-24).
+   An image whose layer sets `SPIRE_BUNDLE_HOST` without the CA stops booting agents at its
+   next boot; the journal line names the variable.
 
 5. **It coexists with [the trust anchor](0031-a-trust-anchor-that-outlives-the-servers-ca.md); neither replaces the other.** [the trust anchor](0031-a-trust-anchor-that-outlives-the-servers-ca.md) rejected
    `trust_bundle_url` because the endpoint's certificate needs an anchor the agent already
@@ -120,6 +144,8 @@ nothing carries it there.
   member's first boot keeps the member down until it is back (the same dependency the agent
   already has on the SPIRE leg).
 - The image grows by `curl` and `ca-certificates` (the Kairos base may already carry both).
+- Since the 2026-12-26 amendment, a layer that sets `SPIRE_BUNDLE_HOST` carries the PEM of
+  the endpoint's CAs too, as both example layers do; one that does not keeps its agent down.
 
 ## Alternatives rejected
 

@@ -1686,14 +1686,19 @@ is a gateway's sandbox address with port `3129`, `MEDIATORE_URL` is
 `https://<the same address>:3130`, `/etc/mediatore/gateways` lists the three sandbox
 addresses with the data port, the list the guest uses until the broker's `gateways` arrives (more details [here](../adr/0027-control-plane-relay-on-the-egress-gateway.md)). It names no registry: the image is pulled through the claim's egress
 proxy and a gateway (below). Where the
-SPIRE servers publish a bundle endpoint with a certificate from a CA the image trusts, a fourth
+SPIRE servers publish a bundle endpoint with a certificate from a web PKI CA, a fourth
 place replaces the baked bundle (more details [here](../adr/0037-the-pool-fetches-its-spire-bundle-at-boot-through-the-relay.md)):
 the gateways' env names the endpoint (`RELAY_BUNDLE_PORT=3131`, `SPIRE_BUNDLE_ADDRESS`,
 `SPIRE_BUNDLE_PORT=8443`), the pool's `/etc/mediatore-guest/env` names `SPIRE_BUNDLE_HOST` (the
 endpoint's hostname, as its certificate names it), `SPIRE_BUNDLE_PORT=3131`,
-`SPIRE_BUNDLE_GATEWAY` (a gateway's sandbox address) and optionally `SPIRE_BUNDLE_CA`, and the
+`SPIRE_BUNDLE_GATEWAY` (a gateway's sandbox address) and `SPIRE_BUNDLE_CA` (a PEM of the CAs
+the endpoint's certificate chains to, the only ones trusted for it), and the
 agent reads `/run/spire/bundle.json` in the `spiffe` format. The bundle is fetched at every boot
-by `spire-bundle-fetch.service`, which the agent requires, so it cannot go stale. The broker's
+by `spire-bundle-fetch.service`, which the agent requires, so it cannot go stale. Without
+`SPIRE_BUNDLE_CA` the fetch refuses to run and the agent stays down: it never falls back to
+the image's system trust store. A deployment that does choose the whole store names its file
+(`/etc/ssl/certs/ca-certificates.crt` on the Debian base) in `SPIRE_BUNDLE_CA`, so the choice
+is written in its layer. The broker's
 `gateways` lists the same three. The agent holds one server address, so it fails over
 between gateways only when it restarts; the forwarder fails over per connection, asks first
 the gateway that last carried a tunnel for the claim, and tries a gateway it could not reach
