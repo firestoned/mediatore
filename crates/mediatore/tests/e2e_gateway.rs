@@ -580,11 +580,11 @@ async fn decisions_are_taken_from_the_authorizer_alone_and_a_bad_batch_is_refuse
         .expect("report");
     assert_eq!(taken.status(), 204);
 
-    for peer in [claim_svid(&uid), node_svid()] {
+    for (case, peer) in [claim_svid(&uid), node_svid()].into_iter().enumerate() {
         let refused = post(h.mtls_as(&peer), batch(ALLOWED[0]))
             .await
             .expect("report");
-        assert_eq!(refused.status(), 403, "{peer}");
+        assert_eq!(refused.status(), 403, "case {case}");
     }
     assert!(
         post(h.mtls_as(&gateway_svid()), batch(ALLOWED[0]))

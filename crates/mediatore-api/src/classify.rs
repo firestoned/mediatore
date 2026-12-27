@@ -2172,7 +2172,7 @@ mod tests {
         ] {
             assert!(lines[0].contains(want), "{want} in {}", lines[0]);
         }
-        for want in [
+        for (case, want) in [
             "class=\"audience_outside_rendered\"".to_owned(),
             "scope=\"claim\"".to_owned(),
             "action=\"report\"".to_owned(),
@@ -2182,8 +2182,11 @@ mod tests {
             "audience=\"elsewhere\"".to_owned(),
             "authority=\"\"".to_owned(),
             "count=1".to_owned(),
-        ] {
-            assert!(lines[1].contains(&want), "{want} in {}", lines[1]);
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(lines[1].contains(&want), "field {case} of the report line");
         }
         // A flush with nothing counted writes nothing.
         capture_logs();

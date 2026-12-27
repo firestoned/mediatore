@@ -4142,7 +4142,7 @@ async fn the_authorizers_classes_never_end_a_claim() {
     let audience = |a: &str| Some(serde_json::json!({ "audience": a }));
     let get = reqwest::Method::GET;
     let post = reqwest::Method::POST;
-    for (method, path, body, status) in [
+    for (case, (method, path, body, status)) in [
         // `claim_never_issued`: a uid the store holds no record of.
         (
             get.clone(),
@@ -4180,11 +4180,14 @@ async fn the_authorizers_classes_never_end_a_claim() {
             403,
         ),
         (get, "/v1/gateway/routes".to_owned(), None, 404),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let (got, _) = h
             .sandbox(method.clone(), &path, &authorizer_svid(), body)
             .await;
-        assert_eq!(got, status, "{method} {path}");
+        assert_eq!(got, status, "case {case}");
     }
     let held = h.claim_after_flushes(&user, &claim.name).await;
     assert_eq!(held.phase, mediatore_proto::ClaimPhase::Bound);
@@ -4863,7 +4866,10 @@ async fn a_guest_that_declares_the_proxy_user_has_its_claim_entry_select_that_us
     assert_eq!(claim.phase, mediatore_proto::ClaimPhase::Bound);
     let me = h.me_of_node().await;
     let proxy = me.subject.proxy_username();
-    assert!(proxy.starts_with("sp-") && proxy.len() == 27, "{proxy}");
+    assert!(
+        proxy.starts_with("sp-") && proxy.len() == 27,
+        "the proxy user is sp- and 24 hex characters"
+    );
     let entry = mediatore_spire::claim_entry_name(claim.uid.expect("uid"));
     assert_eq!(
         h.entries.unix_user_of(&entry).as_deref(),

@@ -858,16 +858,19 @@ mod tests {
         async fn a_catalogue_read_from_another_secret_or_namespace_is_refused() {
             let store = MemoryStore::default();
             let env = signed(1, now(), 7);
-            for (ns, secret, code) in [
+            for (case, (ns, secret, code)) in [
                 (NS, "other-traps", "WrongSubject"),
                 (NS, "deployment", "WrongSubject"),
                 (NS, "-traps", "WrongSubject"),
                 ("mediatore-system", SECRET, "Misplaced"),
-            ] {
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let err = admit_trap_catalogue(&store, &env, ns, secret, &keys(), now())
                     .await
                     .unwrap_err();
-                assert_eq!(err.code(), code, "{ns}/{secret}: {err}");
+                assert_eq!(err.code(), code, "case {case}");
             }
             assert!(floor(&store).await.is_none());
         }
