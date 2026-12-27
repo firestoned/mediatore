@@ -1,13 +1,13 @@
 # Copyright (c) 2026 Erick Bourgeois, mediatore
 # SPDX-License-Identifier: Apache-2.0
 #
-# For an install whose store has not moved yet (ADR-0096): store.namespace unset in the
-# broker's config, so the session Secrets, SandboxNodes and PolicyFloors are still in the
-# broker's home namespace. It puts the base's two store Roles (mediatore-sessions,
-# mediatore-store) and their bindings back in mediatore-system and drops the
-# mediatore-store Namespace, which is the grant v0.6.0 ships for the last time. The
-# broker warns at start while it runs in this shape. Since v0.6.4 store.namespace is
-# required, so this component serves the move made on v0.6.0 to v0.6.3, before the upgrade.
+# For an install whose store has not moved yet (ADR-0096): the session Secrets,
+# SandboxNodes, PolicyFloors and SubjectBlocks are still in the broker's home namespace.
+# It puts the base's two store Roles (mediatore-sessions, mediatore-store) and their
+# bindings back in mediatore-system and drops the mediatore-store Namespace. Since v0.6.4
+# store.namespace is required, so such an install sets it to the home
+# (`store.namespace: mediatore-system`) beside this component. The broker warns at start
+# while it runs in this shape, and a later release may refuse it (threat model R-118).
 #
 # Add it to an overlay as `components: [<path>/deploy/components/store-in-home]`, and
 # remove it when the store moves (docs/guides/deploying.md, "Moving the store to its own

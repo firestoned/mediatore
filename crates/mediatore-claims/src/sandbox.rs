@@ -6717,11 +6717,13 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
                 "a kind fixture the policy refuses is not excluded: {name}"
             );
         }
-        let migration =
-            std::fs::read_to_string(format!("{kind}/migration/kustomization.yaml")).unwrap();
+        // The move between namespaces is the deploying guide's worked patch since the kind
+        // overlay that rehearsed it was retired (ADR-0096 rehearsal, v0.6.4).
+        let guide =
+            std::fs::read_to_string(format!("{kind}/../../docs/guides/deploying.md")).unwrap();
         assert!(
-            migration.contains("|clusterspiffeid)"),
-            "the migration overlay does not move this binding's paramRef"
+            guide.contains("|clusterspiffeid)"),
+            "the deploying guide's move does not patch this binding's paramRef"
         );
     }
 

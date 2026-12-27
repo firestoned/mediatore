@@ -3111,7 +3111,7 @@ impl Config {
         let Some(store) = &self.store.namespace else {
             anyhow::ensure!(
                 self.dev_mode,
-                "store.namespace is required: the namespace the store's Secrets, SandboxNodes, PolicyFloors and SubjectBlocks live in, apart from the Secrets the broker mounts. Set `store: {{ namespace: mediatore-store }}` (the namespace and its Roles deploy/base ships), or the namespace an overlay renames it to; an install whose store is still in the broker's home moves it first (docs/guides/deploying.md, \"Moving the store to its own namespace\"; ADR-0096)"
+                "store.namespace is required: the namespace the store's Secrets, SandboxNodes, PolicyFloors and SubjectBlocks live in, apart from the Secrets the broker mounts. Set `store: {{ namespace: mediatore-store }}` (the namespace and its Roles deploy/base ships), or the namespace an overlay renames it to; an install whose store is still in the broker's home names that namespace with deploy/components/store-in-home until it moves (docs/guides/deploying.md, \"Moving the store to its own namespace\"; ADR-0096)"
             );
             return Ok(());
         };
