@@ -136,7 +136,8 @@ The workloads this sandbox runs are agent tools and what they drive: Claude Code
   with `-XX:+UseNUMA`, `numactl`), CRIU and other users of `kcmp`, tools on the new mount API,
   Wine (`modify_ldt`), and a glibc that enables CET shadow stacks (`map_shadow_stack`, off by
   default in Debian 13's glibc). Each fails with `EPERM` or `ENOSYS`, not a crash. Python's
-  `multiprocessing` locks already failed (Landlock refuses `/dev/shm`), and are not this ADR's.
+  `multiprocessing` locks already failed (Landlock refuses `/dev/shm`), and are not this ADR's
+  ([ADR-0058](0058-a-dev-shm-of-the-jails-own.md) gives the jail a `/dev/shm`).
 - Checked by hand on the build host (Debian 13, 6.12) under `jail-exec`: `cargo new`, `cargo test`
   (threads, a child, `rustc` and `lld`), a Go binary (`kind version`, the Go runtime's threads and
   signals), a C program with threads built by `cc`, `make`, `tar` with `gzip`, Node, git and curl.

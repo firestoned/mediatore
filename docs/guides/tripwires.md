@@ -372,7 +372,7 @@ tripwire counts are a lower bound of what was reported, not a ledger
   line whose guest and broker both have attribution, and on no `segment` or `protocol` line. An
   entry keeps the first process folded into it; later uses by other executables change its
   count, never its process.
-  - The origin: `image` (in the unpacked image), `writable` (under `/work`, `/tmp` or the
+  - The origin: `image` (in the unpacked image), `writable` (under `/work`, `/tmp`, `/dev/shm` or the
     sandbox home: written during the run, a downloaded or built binary), `deleted` (the file was
     removed after it was started), `anonymous` (run from memory, no file at all), `outside` (not
     from the sandbox at all: the VM's own binaries).

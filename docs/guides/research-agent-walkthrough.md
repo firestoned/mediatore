@@ -305,7 +305,7 @@ diagram):
    [more details here](../adr/0028-egress-gateway-envoy-with-spiffe-identity.md)) and a fresh
    phantom token, and starts the argv under `nsjail` as that user with the
    phantom in its environment; inside, the binary applies Landlock to its own process
-   before the argv runs, so writes stay in `/work`, `/tmp` and the home and TCP reaches
+   before the argv runs, so writes stay in `/work`, `/tmp`, the home and `/dev/shm` and TCP reaches
    the proxy's port only (more details [here](../adr/0024-landlock-inside-the-jail.md) and [here](../adr/0025-phantom-token-egress-proxy.md)).
 
    ```

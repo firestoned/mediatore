@@ -7,7 +7,9 @@
 [ADR-0025](0025-phantom-token-egress-proxy.md) (decision 2: the workload connects to the
 proxy port only); 2026-11-12 by
 [ADR-0036](0036-proc-inside-the-jail-the-workloads-own-processes-only.md) (decision 1: a
-`subset=pid` `/proc`); 2026-12-11 (decision 4: ABI 6 required, the scopes never dropped)
+`subset=pid` `/proc`); 2026-12-11 (decision 4: ABI 6 required, the scopes never dropped);
+2026-12-27 by [ADR-0058](0058-a-dev-shm-of-the-jails-own.md) (decision 2: `/dev/shm` writable, a
+directory on the claim's tmpfs)
 
 Roadmap 06, the confinement item (listed until now as "a real seccomp policy for
 nsjail"). Adds an inner layer to the jail of
@@ -75,7 +77,7 @@ of this workspace ([the broker identity and mutual TLS](0007-broker-identity-and
 
 2. **The capability set is the claim's, as data.** The whole rootfs readable and
    executable (the jail's `/`, which is the image plus the two mounts), `/work`, `/tmp`
-   and the home writable, nothing else writable whatever the image's modes say; TCP
+   and the home writable (and `/dev/shm` since [ADR-0058](0058-a-dev-shm-of-the-jails-own.md)), nothing else writable whatever the image's modes say; TCP
    `connect()` only to the ports of the broker and of the claim's `egress` endpoints,
    the same destinations the ruleset of [the jail network](0020-jail-network-nftables-keyed-by-sandbox-uid.md) resolved, taken from it so the two
    layers cannot disagree; no TCP `bind()` at all; signals and abstract Unix sockets

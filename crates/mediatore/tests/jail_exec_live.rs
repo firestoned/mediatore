@@ -19,8 +19,9 @@
 //! and `clone3` fails `ENOSYS`, while threads and child processes still start; since ADR-0109
 //! a call off the allowlist fails `EPERM` and one above its highest number `ENOSYS`. Needs
 //! `python3` on the host. The second test runs what a workload runs (a shell pipeline,
-//! `git`, `node`, `python3` with threads, `curl` to a local server) under the same policy, and
-//! needs each of them on `PATH`.
+//! `git`, `node`, `python3` with threads and, since ADR-0058, a `multiprocessing` pool on the
+//! jail's `/dev/shm` grant, `curl` to a local server) under the same policy, and needs each of
+//! them on `PATH`.
 //!
 //! # The tripwire tests (ADR-0069)
 //!
@@ -111,6 +112,20 @@ print(n, db.execute("select x from t").fetchone()[0], subprocess.check_output(["
             "256 1 True\n",
         ),
         (
+            // ADR-0058: every lock, queue and pool makes a named semaphore under /dev/shm. The
+            // forkserver start method, Python 3.14's default, also puts its socket in TMPDIR
+            // (the jail's /tmp): pinned here so an older Python on the build host runs it too.
+            "python with a multiprocessing pool and a lock, on the /dev/shm grant",
+            r#"python3 -I -c '
+import multiprocessing as mp
+if __name__ == "__main__":
+    ctx = mp.get_context("forkserver")
+    lock = ctx.Lock()
+    with lock, ctx.Pool(2) as pool:
+        print(sum(pool.map(abs, [-1, -2, -3])))'"#,
+            "6\n",
+        ),
+        (
             "curl to a server on the connect port",
             r#"curl -sS --max-time 10 "http://127.0.0.1:$PORT/""#,
             "ok",
@@ -145,6 +160,9 @@ print(n, db.execute("select x from t").fetchone()[0], subprocess.check_output(["
             let out = Command::new(bin)
                 .args(["jail-exec", "--writable"])
                 .arg(w)
+                // As the guest passes it (`WRITABLE_IN_JAIL`, ADR-0058): POSIX shared memory
+                // and named semaphores. The host's here; the jail's is the claim's `shm/`.
+                .args(["--writable", "/dev/shm"])
                 // As the guest passes it (`WRITABLE_FILES_IN_JAIL`): shells and git open it.
                 .args(["--writable-file", "/dev/null"])
                 .args([
@@ -157,6 +175,8 @@ print(n, db.execute("select x from t").fetchone()[0], subprocess.check_output(["
                 ])
                 .env("W", w)
                 .env("HOME", w)
+                // The jail's /tmp is writable; here the workload's own directory stands in.
+                .env("TMPDIR", w)
                 .env("PORT", port.to_string())
                 .output()
                 .expect("spawn mediatore jail-exec");
@@ -394,9 +414,13 @@ live!(
     nothing_is_open_under_off
 );
 live!(
-    /// ADR-0069 decision 2, amended 2026-12-04: the jail's view of its home, `/tmp` and `/work` (the mount's
+    /// ADR-0069 decision 2, amended 2026-12-04: the jail's view of its home, `/tmp`, `/work` and, since ADR-0058, `/dev/shm` (the mount's
     /// filesystem, size and flags, from its own mountinfo) is the same under `off` and armed.
     the_jails_home_tmp_and_work_mount_alike_armed_and_off
+);
+live!(
+    /// ADR-0058: the jail writes and reads its `/dev/shm`, and the file lands in the claim's `shm/`.
+    the_jail_writes_its_dev_shm_on_the_claims_tmpfs
 );
 live!(
     /// Under `enforce` a connect to a decoy port ends the run: the uid is cut, every process of it is gone, and the
@@ -645,6 +669,7 @@ while True:
         rootfs: PathBuf,
         work: PathBuf,
         tmp: PathBuf,
+        shm: PathBuf,
     }
 
     impl Live {
@@ -743,6 +768,7 @@ while True:
                 rootfs: layout.rootfs,
                 work: layout.work,
                 tmp: layout.tmp,
+                shm: layout.shm,
             }
         }
 
@@ -852,6 +878,7 @@ while True:
                 work: self.work.clone(),
                 tmp: self.tmp.clone(),
                 home,
+                shm: self.shm.clone(),
                 agent_binary: PathBuf::from(env!("CARGO_BIN_EXE_mediatore")),
                 argv: vec!["/usr/bin/bash".into(), "-c".into(), script.to_owned()],
                 rlimit_as_mib: 8192,
@@ -1118,7 +1145,7 @@ while True:
         supervise::teardown_after(&live.root, &[live.user.as_str()], false).await;
     }
 
-    /// The jail's own mountinfo lines for its home, `/tmp` and `/work`, with what names a mount
+    /// The jail's own mountinfo lines for its home, `/tmp`, `/work` and `/dev/shm`, with what names a mount
     /// instance (its id, its parent's, the device number and the propagation fields) left out:
     /// the root inside the filesystem, the mount point, the per-mount flags, the filesystem
     /// type, the source and the superblock options (the tmpfs size among them).
@@ -1126,7 +1153,7 @@ while True:
         let broker = Arc::new(Broker::default());
         let (mut loaded, mut proxy) = live.load(mode, DeniedSwitches::default(), &broker).await;
         assert_eq!(loaded.is_armed(), mode.is_some());
-        let script = "while read -r l; do case \"$l\" in *' /home/sandbox '*|*' /tmp '*|*' /work '*) echo \"mount $l\";; esac; done < /proc/self/mountinfo; echo done";
+        let script = "while read -r l; do case \"$l\" in *' /home/sandbox '*|*' /tmp '*|*' /work '*|*' /dev/shm '*) echo \"mount $l\";; esac; done < /proc/self/mountinfo; echo done";
         let (outcome, lines) = live.jail(&mut loaded, &mut proxy, script).await;
         assert!(
             matches!(outcome, Outcome::WorkloadDone { status, .. } if status.success()),
@@ -1157,7 +1184,11 @@ while True:
     pub async fn the_jails_home_tmp_and_work_mount_alike_armed_and_off() {
         let live = Live::start().await;
         let off = writable_mounts(&live, None).await;
-        assert_eq!(off.len(), 3, "the home, /tmp and /work: {off:?}");
+        assert_eq!(
+            off.len(),
+            4,
+            "the home, /tmp, /work and /dev/shm (ADR-0058): {off:?}"
+        );
         assert!(
             off.iter()
                 .all(|m| m.contains(" tmpfs ") && !m.contains("size=4096k")),
@@ -1174,6 +1205,42 @@ while True:
             "LIVE the_jails_home_tmp_and_work_mount_alike_armed_and_off: {}",
             off.join(" | ")
         );
+        supervise::teardown_after(&live.root, &[live.user.as_str()], false).await;
+    }
+
+    /// ADR-0058: the jail's `/dev/shm` is there (nsjail makes the mount point; the image has
+    /// none), the workload writes and reads files in it as `sem_open` does, and what it wrote
+    /// lands in the claim's `shm/`, not the VM's `/dev/shm`.
+    pub async fn the_jail_writes_its_dev_shm_on_the_claims_tmpfs() {
+        let live = Live::start().await;
+        assert!(
+            !live.rootfs.join("dev/shm").exists(),
+            "the image has no /dev/shm: nsjail must make it"
+        );
+        let broker = Arc::new(Broker::default());
+        let (mut loaded, mut proxy) = live.load(None, DeniedSwitches::default(), &broker).await;
+        // Bash builtins and `cat` alone: the test's image has no `rm`.
+        let script = "set -e; echo seg > /dev/shm/sem.mediatore-live; cat /dev/shm/sem.mediatore-live; \
+                      echo kept > /dev/shm/kept; echo done";
+        let (outcome, lines) = live.jail(&mut loaded, &mut proxy, script).await;
+        assert!(
+            matches!(outcome, Outcome::WorkloadDone { status, .. } if status.success()),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l == "seg"), "{lines:?}");
+        assert_eq!(
+            std::fs::read_to_string(live.shm.join("kept")).expect("written to the claim's shm/"),
+            "kept\n"
+        );
+        assert!(
+            !Path::new("/dev/shm/kept").exists(),
+            "the VM's own /dev/shm was not touched"
+        );
+        assert!(broker.events().is_empty(), "writing /dev/shm tripped");
+        drop(loaded);
+        let _ = proxy.start_kill();
+        let _ = proxy.wait().await;
+        println!("LIVE the_jail_writes_its_dev_shm_on_the_claims_tmpfs: ok");
         supervise::teardown_after(&live.root, &[live.user.as_str()], false).await;
     }
 
@@ -1352,6 +1419,7 @@ while True:
             work: live.work.clone(),
             tmp: live.tmp.clone(),
             home: live.root.join(sandboxfs::HOME_DIR),
+            shm: live.shm.clone(),
             agent_binary: PathBuf::from(env!("CARGO_BIN_EXE_mediatore")),
             argv: vec![],
             rlimit_as_mib: 0,
