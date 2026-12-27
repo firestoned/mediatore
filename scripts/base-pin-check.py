@@ -22,14 +22,9 @@ import re
 import subprocess
 import sys
 
-# (file, ARG): allowed as a tag. VM_BASE is the VM base this repository builds itself
-# (image/base/Dockerfile, pinned by digest); CI passes the digest it pushed in the same run
-# and `make guest-image` / `make gateway-image` the local build, so the default is only the
-# fallback of a hand-run docker build.
-ALLOWED_TAGS = {
-    ("image/Dockerfile", "VM_BASE"),
-    ("image/gateway/Dockerfile", "VM_BASE"),
-}
+# (file, ARG): allowed as a tag, each with why. None today: the overlays' VM_BASE was one
+# until its default was pinned by digest too (2026-12-27, Scorecard Pinned-Dependencies).
+ALLOWED_TAGS = set()
 
 DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
 ARG_REF = re.compile(r"^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$")
