@@ -112,13 +112,16 @@ print(n, db.execute("select x from t").fetchone()[0], subprocess.check_output(["
             "256 1 True\n",
         ),
         (
-            // ADR-0058: every lock, queue and pool makes a named semaphore under /dev/shm.
+            // ADR-0058: every lock, queue and pool makes a named semaphore under /dev/shm. The
+            // forkserver start method, Python 3.14's default, also puts its socket in TMPDIR
+            // (the jail's /tmp): pinned here so an older Python on the build host runs it too.
             "python with a multiprocessing pool and a lock, on the /dev/shm grant",
             r#"python3 -I -c '
 import multiprocessing as mp
 if __name__ == "__main__":
-    lock = mp.Lock()
-    with lock, mp.Pool(2) as pool:
+    ctx = mp.get_context("forkserver")
+    lock = ctx.Lock()
+    with lock, ctx.Pool(2) as pool:
         print(sum(pool.map(abs, [-1, -2, -3])))'"#,
             "6\n",
         ),
@@ -172,6 +175,8 @@ if __name__ == "__main__":
                 ])
                 .env("W", w)
                 .env("HOME", w)
+                // The jail's /tmp is writable; here the workload's own directory stands in.
+                .env("TMPDIR", w)
                 .env("PORT", port.to_string())
                 .output()
                 .expect("spawn mediatore jail-exec");
