@@ -1,0 +1,9 @@
+{
+  "name": "mediatore-example-claude-code",
+  "private": true,
+  "description": "Claude Code for the example workload image (examples/claude-code/Dockerfile): installed with npm ci from package-lock.json, so every package is checked against its integrity hash.",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.322"
+  }
+}

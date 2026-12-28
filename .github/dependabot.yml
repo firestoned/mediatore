@@ -76,3 +76,14 @@ updates:
     groups:
       calm:
         patterns: ["*"]
+
+  # Claude Code in the example workload image (examples/claude-code/package-lock.json, npm ci).
+  - package-ecosystem: "npm"
+    directory: "/examples/claude-code"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    groups:
+      claude-code:
+        patterns: ["*"]
