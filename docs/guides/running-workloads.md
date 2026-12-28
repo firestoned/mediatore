@@ -317,6 +317,11 @@ The jail sets no `PATH` and reads nothing of the image's configuration (`ENTRYPO
 `ENV`, `WORKDIR`): `workload.args` is the whole argv, so name the interpreter and the
 program by absolute path (`/usr/local/bin/python3 /usr/local/bin/research-agent …`), and
 expect a `127` from the supervisor when a bare name is not under `/bin` or `/usr/bin`.
+The same holds inside a shell script: `/bin/sh` finds `python3` through a default `PATH` it
+does not export, so Python starts with an empty `sys.executable`, and `multiprocessing`'s
+`spawn` and `forkserver` (the default from Python 3.14) fail with a `BrokenPipeError` when they
+start their helper. Call Python by absolute path there too; `/dev/shm`, which their locks and
+queues need, is the jail's own ([ADR-0058](../adr/0058-a-dev-shm-of-the-jails-own.md)).
 What happens when your command exits before the deadline is the claim's `workload.restart` (more details [here](../adr/0033-a-one-shot-workload-the-restart-policy-and-the-claim-released-when-it-is-done.md)):
 `always` restarts it (the default: an agent that runs until told), `on-failure` restarts a
 non-zero exit and ends the claim on `0` (an agent that runs once), `never` ends the claim
