@@ -33,6 +33,7 @@ board is [`ROADMAPS.md`](../../ROADMAPS.md) at the repo root.
 | 20 | [20-federated-audience-credentials.md](20-federated-audience-credentials.md) | An audience's credential as a federated exchange of the broker's STS token at the upstream's token endpoint, signed in OpenBao transit: no stored credential for an upstream that federates. Anthropic first |
 | 21 | [21-github-app-installation-tokens.md](21-github-app-installation-tokens.md) | GitHub accepts no outside JWT, so a per-claim App installation token scoped to repository ids and permissions, placed at the gateway, revoked at release, and the person recovered by a `hashed_token` join; ADR-0107 |
 | 22 | [22-artifactory-federated-tokens.md](22-artifactory-federated-tokens.md) | JFrog federates: a per-claim token from its OIDC exchange acting as the person's own Artifactory user, a profile of roadmap 20 |
+| 23 | [23-fuzzing.md](23-fuzzing.md) | cargo-fuzz targets on the parsers that read untrusted input, run by ClusterFuzzLite in CI |
 
 Dependency shape: 01 unblocks 02 (the agents need something to present SVIDs
 to) and 03–05 build on both; 06 needs 02; 07 builds on 04; 08 builds on 03 and narrows 05; 09 builds on 05 and 08; 10 needs 02 and 06's image work, and 07 builds on 10; 15 needs 01, 05 and 10; 16 builds on 06, 07, 09 and 11; 17 builds on 06, 07, 08 and 09, and its OTel signals on 15; 19 builds on 01, 02 and 10, and its later phases wait on SPIRE, notaio and the JOSE libraries; 20 builds on 04 and 19, 21 on 07, 10 and 15, and 22 on 20.
