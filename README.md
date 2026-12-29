@@ -9,6 +9,7 @@
 [![E2E](https://github.com/firestoned/mediatore/actions/workflows/e2e.yaml/badge.svg?branch=main)](https://github.com/firestoned/mediatore/actions/workflows/e2e.yaml)
 [![Documentation](https://github.com/firestoned/mediatore/actions/workflows/docs.yaml/badge.svg?branch=main)](https://firestoned.github.io/mediatore/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/19034/badge)](https://www.bestpractices.dev/projects/19034)
 
 **mediatore lets you run code (an AI agent, a script, a build) in a throwaway virtual
 machine that can act for you, without ever giving that machine your password or your login.**
