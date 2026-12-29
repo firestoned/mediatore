@@ -212,9 +212,18 @@ impl WorkloadApiSource {
         })
     }
 
-    /// Stop the background stream.
-    pub async fn shutdown(&self) {
-        self.source.shutdown().await;
+    /// Stop the background stream, waiting at most the source's shutdown timeout (30 s, the
+    /// spiffe default) before the stream task is aborted.
+    ///
+    /// # Errors
+    ///
+    /// [`TlsError::WorkloadApi`] when the stream did not stop within that timeout (it is
+    /// aborted and has finished by the time this returns).
+    pub async fn shutdown(&self) -> Result<(), TlsError> {
+        self.source
+            .shutdown()
+            .await
+            .map_err(|e| TlsError::WorkloadApi(e.to_string()))
     }
 }
 
