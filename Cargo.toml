@@ -135,7 +135,7 @@ tar          = "0.4"
 flate2       = "1"
 # SPIFFE: Workload API client (X509Source, in memory, rotated by the agent), SPIFFE ID and
 # SVID parsing. The TLS verifiers over that material are mediatore-tls (ADR-0007).
-spiffe       = { version = "0.19", default-features = false, features = ["x509-source"] }
+spiffe       = { version = "0.20", default-features = false, features = ["x509-source"] }
 # EK certificate parsing: the SubjectPublicKeyInfo is what the tpm attestor hashes (ADR-0006)
 x509-cert    = { version = "0.3", default-features = false, features = ["pem"] }
 uuid         = { version = "1", features = ["v4", "serde"] }
