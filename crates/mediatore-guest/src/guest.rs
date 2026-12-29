@@ -1235,6 +1235,25 @@ async fn serve_claim(
             "the report did not reach the broker; the record will show none"
         ),
     }
+    // The jail's uid and gid named in the workload's own /etc, so a program that looks up its
+    // user finds one (ADR-0118). A refusal leaves the claim as it ran before: no entry.
+    match crate::passwd::name_jail_user(&layout.rootfs, uid, gid, jail::JAIL_HOME) {
+        Ok(named) => tracing::info!(
+            claim_uid = %me.claim_uid,
+            uid,
+            gid,
+            passwd = ?named.passwd,
+            group = ?named.group,
+            "the jail user is named in the rootfs"
+        ),
+        Err(e) => tracing::warn!(
+            claim_uid = %me.claim_uid,
+            uid,
+            gid,
+            error = %e,
+            "the jail user is not named in the rootfs; lookups of it will fail"
+        ),
+    }
     let spec = jail::JailSpec {
         user: username.to_string(),
         rootfs: layout.rootfs,
