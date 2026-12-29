@@ -112,7 +112,8 @@ signature, encrypted format or cryptographic dependency is added or changed.
   the tmpfs is full, then `/work` and `/tmp` are full too).
 - The hold keeps the segments only since 2026-12-29: until then the guest's unit had a mount
   namespace of its own, and a held VM kept none of the claim's files, `/dev/shm` included
-  (ADR-0079 decision 2, amended 2026-12-29).
+  (ADR-0079 decision 2, amended 2026-12-29). Seen live with the fix on 2026-12-29: a held
+  member kept `/dev/shm`'s marker and segment, read-only.
 - ADR-0024 is annotated where it lists the writable directories, and ADR-0109's consequence
   that names the gap points here.
 - Rejected:

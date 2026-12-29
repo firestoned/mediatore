@@ -147,7 +147,10 @@ workload. A quarantine that kept such a VM would keep a live workload.
    of these paths (its devices are bound one by one, and its `/proc` is its own,
    [ADR-0036](0036-proc-inside-the-jail-the-workloads-own-processes-only.md)).
    The normal teardown is unchanged, because it unmounts the proxy's tmpfs and the claim's
-   itself.*
+   itself. Proven live on 2026-12-29 on a Cloud Hypervisor member built from `main` with #304: after
+   a trip and the guest's exit, the host's mount table still had the claim's tmpfs at
+   `/run/mediatore-sandbox`, `ro,nosuid,nodev,noexec`, with the workload's files in `/work`,
+   `/tmp` and `/dev/shm` and its shared-memory segment, until the hold ended.*
 
 3. **Only a trip the VM contained is held.** The broker sets the hold only when the record's
    `tripped` came from a node's `POST /v1/me/trip`, its first event is of kind `port`, `route`,
