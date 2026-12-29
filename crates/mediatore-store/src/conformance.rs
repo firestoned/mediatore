@@ -918,6 +918,7 @@ fn floor(name: &str, uid: &str, version: u64, issued_at: Timestamp) -> PolicyFlo
         uid: uid.into(),
         version,
         issued_at,
+        content_digest: Some(format!("sha256:{uid}-{version}")),
     }
 }
 
@@ -972,6 +973,16 @@ pub(crate) async fn a_policy_floor_moves_only_from_what_is_held(s: &dyn ClaimSto
         .await
         .unwrap_err();
     assert!(matches!(err, StoreError::Conflict(_)), "{err}");
+    // Nor is one that differs in the content digest alone, or has none.
+    for digest in [None, Some("sha256:other".to_owned())] {
+        let mut other = v4.clone();
+        other.content_digest = digest;
+        let err = s
+            .advance_policy_floor(Some(&other), floor("agent", "uid-1", 5, at(20)))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Conflict(_)), "{err}");
+    }
     assert_eq!(
         s.get_policy_floor("sandboxes", "agent").await.unwrap(),
         Some(v4.clone())

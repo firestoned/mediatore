@@ -1071,8 +1071,9 @@ impl AudienceReflector {
             // notaio labels its policy bundles the same way: those are the policy reflector's.
             return AudienceOutcome::Ignored("no audience.dsse.json");
         };
-        let Ok(envelope) = serde_json::from_str::<Envelope>(text) else {
-            tracing::warn!(namespace = %namespace, configmap = %configmap, "audience bundle ignored: the envelope does not parse");
+        // Bounded before it is parsed (notaio ADR-0044).
+        let Ok(envelope) = Envelope::from_json(text.as_bytes()) else {
+            tracing::warn!(namespace = %namespace, configmap = %configmap, "audience bundle ignored: the envelope does not parse, or is over notaio's bounds");
             return AudienceOutcome::Ignored("the envelope does not parse");
         };
         let payload = match admit_audience(

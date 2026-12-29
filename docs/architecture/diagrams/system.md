@@ -48,6 +48,7 @@ flowchart LR
     data-asset-policy-bundles["SandboxPolicy bundles (ConfigMaps)"]
     data-asset-audience-bundles["SandboxAudience bundles (ConfigMaps)"]
     data-asset-policy-trusted-keys["Policy trust anchor (configured keys)"]
+    data-asset-guest-bundle-trust["Guest bundle trust (configured keys)"]
     service-spire-server["SPIRE Server (downstream)"]
     service-spire-controller-manager["SPIRE Controller Manager"]
     data-asset-cluster-static-entries["ClusterStaticEntry resources"]
@@ -89,6 +90,7 @@ flowchart LR
         service-egress-proxy
         service-sandbox-workload
         data-asset-trap-draw
+        data-asset-guest-bundle-trust
     end
     subgraph sg_network-sandbox-segment [Network Sandbox Segment]
         system-sandbox-vm

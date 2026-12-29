@@ -231,7 +231,7 @@ impl BundleSource {
             )));
         }
         let envelope: Envelope =
-            serde_json::from_slice(&raw).map_err(|e| named(format!("not a DSSE envelope: {e}")))?;
+            Envelope::from_json(&raw).map_err(|e| named(format!("not a DSSE envelope: {e}")))?;
         let payload = admit_trap_catalogue(
             self.store.as_ref(),
             &envelope,
@@ -1129,7 +1129,11 @@ mod tests {
                     now() + jiff::SignedDuration::from_hours(1),
                     "Expired",
                 ),
-                (Some(envelope(2, later, &[2], 7)), later, "version 2 again"),
+                (
+                    Some(envelope(2, later, &[2], 7)),
+                    later,
+                    "ConflictingContent",
+                ),
             ] {
                 *slot.lock().unwrap() = bytes;
                 match cat.reload_bundle(at).await {

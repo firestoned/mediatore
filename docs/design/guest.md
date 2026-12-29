@@ -36,6 +36,16 @@ down: there is no partial-trust mode.
 7. **`serve_claim`**, below.
 8. **Tear down** (`supervise::teardown`), also on an error: the tmpfs is unmounted and the user's processes are gone.
 
+## Before anything is built: the signed policy
+
+With a trust file (`/etc/mediatore/bundle-trust.json`, or the path in `MEDIATORE_BUNDLE_TRUST`) the
+guest checks the broker's answer in `bundle.rs` as soon as it has one: the claim's policy bundle is
+verified under the file's keys, and every route, every destination and the deadline must lie inside
+it. A refused claim is asked for twice more and then ended with `policy_refused`; no user, tmpfs,
+ruleset, pull or jail exists by then. A trust file that is named and missing, or that does not parse,
+stops the guest before it registers. Without one the guest logs a warning at every start and verifies
+nothing (more details [here](../adr/0119-the-guest-verifies-the-signed-policy-bundle-before-it-serves-a-claim.md)).
+
 ## `serve_claim`: building the sandbox
 
 | Step | Module | What it does |

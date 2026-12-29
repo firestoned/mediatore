@@ -1,0 +1,24 @@
+[package]
+name = "mediatore-bundle"
+description = "Verifying a notaio bundle and comparing an answer with it, for the broker and the guest (ADR-0119): configured keys, bounds, rule and egress coverage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# No doctests in this workspace: skip the rustdoc pass `cargo test` would run for none.
+[lib]
+doctest = false
+
+[dependencies]
+sandboxpolicy-bundle.workspace = true
+mediatore-proto.workspace = true
+base64.workspace = true
+jiff.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

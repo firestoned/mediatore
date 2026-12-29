@@ -15,6 +15,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -2288,6 +2289,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "mediatore-bundle"
+version = "0.6.0"
+dependencies = [
+ "base64 0.23.1",
+ "jiff 0.2.46",
+ "mediatore-proto",
+ "sandboxpolicy-bundle",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "mediatore-claims"
 version = "0.6.0"
 dependencies = [
@@ -2302,6 +2315,7 @@ dependencies = [
  "jiff 0.2.46",
  "k8s-openapi",
  "kube",
+ "mediatore-bundle",
  "mediatore-openbao",
  "mediatore-policy",
  "mediatore-proto",
@@ -2411,6 +2425,7 @@ dependencies = [
  "hyper-util",
  "jiff 0.2.46",
  "libc",
+ "mediatore-bundle",
  "mediatore-proto",
  "mediatore-testkit",
  "mediatore-tls",
@@ -2420,6 +2435,8 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rustls",
+ "sandboxpolicy-bundle",
+ "sandboxpolicy-types",
  "seccompiler",
  "serde",
  "serde_json",
@@ -2456,10 +2473,10 @@ version = "0.6.0"
 dependencies = [
  "base64 0.23.1",
  "jiff 0.2.46",
+ "mediatore-bundle",
  "mediatore-store",
  "sandboxpolicy-bundle",
  "sandboxpolicy-types",
- "serde",
  "serde_json",
  "thiserror",
  "tokio",
@@ -3636,8 +3653,8 @@ dependencies = [
 
 [[package]]
 name = "sandboxpolicy-bundle"
-version = "0.15.0"
-source = "git+https://github.com/firestoned/notaio?tag=v0.15.0#9961b0ca1e4680d97a6d9fdc23e5e50a498c30a2"
+version = "0.17.0"
+source = "git+https://github.com/firestoned/notaio?tag=v0.17.0#20d416769e5ab52d9f8964baba3aacca15300283"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
@@ -3652,8 +3669,8 @@ dependencies = [
 
 [[package]]
 name = "sandboxpolicy-types"
-version = "0.15.0"
-source = "git+https://github.com/firestoned/notaio?tag=v0.15.0#9961b0ca1e4680d97a6d9fdc23e5e50a498c30a2"
+version = "0.17.0"
+source = "git+https://github.com/firestoned/notaio?tag=v0.17.0#20d416769e5ab52d9f8964baba3aacca15300283"
 dependencies = [
  "serde",
  "serde_json",
@@ -3798,7 +3815,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "969cde0349344dbbf58b5f9badbfb8f806db13969364eb8007c057ef687007d9"
 dependencies = [
  "annotate-snippets",
- "base64 0.23.1",
+ "base64 0.22.1",
  "encoding_rs_io",
  "granit-parser 2.2.0",
  "nohash-hasher",
@@ -3815,7 +3832,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5587fbafefea75483aab6909a20bb990d235b20b98e9d021e41c761cc9b38d02"
 dependencies = [
  "annotate-snippets",
- "base64 0.23.1",
+ "base64 0.22.1",
  "encoding_rs_io",
  "granit-parser 3.1.1",
  "nohash-hasher",

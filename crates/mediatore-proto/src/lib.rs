@@ -613,6 +613,46 @@ pub enum ExitReason {
         /// What the last one failed with.
         error: PullError,
     },
+    /// The guest verifies policy bundles and refused what the broker handed it for the claim
+    /// (ADR-0119): nothing was built, pulled or run.
+    PolicyRefused {
+        /// Which kind of check refused it.
+        error: PolicyRefusal,
+    },
+}
+
+/// Why a guest refused a claim under its own trust keys (ADR-0119 decision 5): a closed set, the
+/// detail stays in the guest's journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyRefusal {
+    /// The answer carried no policy bundle: the claim has no policy, its bundle expired, or the
+    /// broker does not relay bundles.
+    Missing,
+    /// The bundle did not verify under the guest's keys, or is for a policy this pool does not
+    /// accept.
+    Invalid,
+    /// The bundle verified, and a route, a destination or the deadline lies outside it.
+    Outside,
+}
+
+impl PolicyRefusal {
+    /// The refusal's name, as on the wire.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Invalid => "invalid",
+            Self::Outside => "outside",
+        }
+    }
+}
+
+impl std::fmt::Display for PolicyRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 impl ExitReason {
@@ -621,6 +661,7 @@ impl ExitReason {
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::PullFailed { .. } => "pull_failed",
+            Self::PolicyRefused { .. } => "policy_refused",
         }
     }
 }
@@ -1260,6 +1301,10 @@ pub const ROUTE_FIELDS_HEADER: &str = "mediatore-route-fields";
 /// route is withheld (ADR-0088 decision 2, roadmap 19 register row K-2).
 pub const ROUTE_FIELD_KEY_EXCHANGE: &str = "key_exchange";
 
+/// The token for [`Me::policy_bundle`] in [`ROUTE_FIELDS_HEADER`], sent only by a guest that
+/// verifies bundles (ADR-0119 decision 2): without it the broker attaches no envelope.
+pub const ROUTE_FIELD_POLICY_BUNDLE: &str = "policy_bundle";
+
 /// What this build's guest sends in [`ROUTE_FIELDS_HEADER`]: every route field it enforces that
 /// an older build would ignore. A later field is appended here, comma-separated.
 pub const ROUTE_FIELDS_ENFORCED: &str = ROUTE_FIELD_KEY_EXCHANGE;
@@ -1694,6 +1739,12 @@ pub struct Me {
     /// proxy then runs as the sandbox user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_user: Option<String>,
+    /// The signed policy bundle `routes` and `egress` were computed from (ADR-0119 decision 2):
+    /// the DSSE envelope's text exactly as notaio published it. Only for a guest that lists
+    /// [`ROUTE_FIELD_POLICY_BUNDLE`]; absent when the claim has no policy or no usable bundle,
+    /// and from an older broker. A guest with trust keys refuses the claim without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_bundle: Option<String>,
 }
 
 impl Me {
@@ -2214,6 +2265,24 @@ mod tests {
             verdict: DecisionVerdict::Allow,
             reason: None,
             served: Some("cache".into()),
+        }
+    }
+
+    #[test]
+    fn a_policy_refusal_exit_is_on_the_wire_as_adr_0119_writes_it() {
+        for (error, word) in [
+            (PolicyRefusal::Missing, "missing"),
+            (PolicyRefusal::Invalid, "invalid"),
+            (PolicyRefusal::Outside, "outside"),
+        ] {
+            let reason = ExitReason::PolicyRefused { error };
+            let wire = serde_json::to_value(reason).unwrap();
+            assert_eq!(
+                wire,
+                serde_json::json!({ "kind": reason.as_str(), "error": word })
+            );
+            assert_eq!(error.to_string(), word);
+            assert_eq!(serde_json::from_value::<ExitReason>(wire).unwrap(), reason);
         }
     }
 
@@ -2872,6 +2941,7 @@ mod tests {
             traps: None,
             sandbox_user,
             proxy_user: None,
+            policy_bundle: None,
         }
     }
 
@@ -2992,6 +3062,7 @@ mod tests {
     fn me_with_proxy(sandbox_user: Option<String>, proxy_user: Option<String>) -> Me {
         Me {
             proxy_user,
+            policy_bundle: None,
             ..me_naming(sandbox_user)
         }
     }

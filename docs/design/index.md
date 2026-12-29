@@ -26,7 +26,7 @@ yet proven on a live cluster, the page says so.
 | [The store and the sealing](store-and-sealing.md) | Where claim records and sealed secrets live, and how long | `crates/mediatore-store`, `crates/mediatore-claims/src/kubestore.rs`, `crates/mediatore-openbao` |
 | [Identity and mTLS](identity-and-mtls.md) | SPIFFE IDs, registration entries, the mutual TLS between parts | `crates/mediatore-spire`, `crates/mediatore-tls` |
 | [Issuers and audiences](issuers-and-audiences.md) | Validating a login, the token backends, how a credential is placed | `crates/mediatore-entra`, `crates/mediatore-sts`, `crates/mediatore/src/config.rs` |
-| [Policy](policy.md) | notaio's signed bundles, the version floor, shadow and enforce | `crates/mediatore-policy`, `crates/mediatore-claims/src/{policy,shadow}.rs` |
+| [Policy](policy.md) | notaio's signed bundles, the version floor, shadow and enforce | `crates/mediatore-policy`, `crates/mediatore-bundle`, `crates/mediatore-claims/src/{policy,shadow}.rs` |
 | [Who may use a policy: overview](policy-subjects-overview.md) | Proposal, plain language: why a policy's groups should be checked | not built |
 | [Who may use a policy: design](policy-subjects.md) | Proposal: carrying `subjects.groups` in the signed bundle and checking it | not built; notaio `crates/sandboxpolicy-bundle`, `crates/mediatore-api` |
 | [The guest](guest.md) | What runs on a pool VM: the lifecycle of a claim from the inside | `crates/mediatore-guest` |

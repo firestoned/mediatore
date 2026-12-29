@@ -5,16 +5,16 @@
 //!
 //! The verifier and the version floor's rule are notaio's (`sandboxpolicy-bundle`), linked at
 //! a release tag and never re-implemented here (decision 1). This crate adds what is the
-//! broker's: the trusted keys come from its configuration (decision 2), and the floor lives in
+//! broker's: the trusted keys come from its configuration (decision 2; `mediatore-bundle`, which
+//! the guest links too, ADR-0119), and the floor lives in
 //! the store, moved by a compare and set so replicas cannot race it down (decisions 4 and 5).
 //! [`admit`] is the one way in: verify, decide the floor, persist it, and only then hand back
 //! the payload. [`admit_audience`] is the same for an audience bundle (ADR-0055), under the same
 //! keys and in the same store. Each key carries its algorithm, and [`Trust`] says whether one
 //! signature is enough or both halves of notaio's hybrid must verify (ADR-0085).
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use jiff::Timestamp;
+use mediatore_bundle::{Unverified, options_at, verify_under};
 use mediatore_store::{ClaimStore, PolicyFloor, StoreError};
 use sandboxpolicy_bundle::conformance::error_name;
 use sandboxpolicy_bundle::floor::{
@@ -22,10 +22,13 @@ use sandboxpolicy_bundle::floor::{
     next_audience_floor, next_floor, next_trap_catalogue_floor, trap_catalogue_floor_name,
 };
 use sandboxpolicy_bundle::{
-    BundleError, VerifyOptions, verify_audience_bundle, verify_bundle, verify_trap_catalogue_bundle,
+    VerifyOptions, verify_audience_bundle, verify_bundle, verify_trap_catalogue_bundle,
 };
-use serde::Deserialize;
 
+pub use mediatore_bundle::{
+    BundleError, KeyError, MAX_PAYLOAD_BYTES, MAX_SIGNATURES, Trust, TrustedKey, trust,
+    trusted_keys,
+};
 pub use sandboxpolicy_bundle::{
     AUDIENCE_PAYLOAD_TYPE, AudienceBundlePayload, BundleContent, BundlePayload, Envelope,
     SchemaVersion, SignatureAlgorithm, SignatureRequirement, TRAP_CATALOGUE_PAYLOAD_TYPE,
@@ -37,245 +40,17 @@ pub use sandboxpolicy_types as types;
 /// How many times [`admit`] reads and decides again after losing a race for the floor.
 const ATTEMPTS: usize = 3;
 
-/// The most signatures an envelope may carry. notaio's hybrid is two; a key rotation that signs
-/// under the old and the new pair at once is four. An envelope with more is refused before any
-/// signature is checked, so the cost of one delivery is bounded whatever the object holds.
-pub const MAX_SIGNATURES: usize = 4;
-
-/// The largest payload an envelope may carry, as its base64 text. A bundle object is at most
-/// about 1 MiB; a payload of half that is far above any bundle notaio writes, and one above it
-/// is refused before any signature is checked.
-pub const MAX_PAYLOAD_BYTES: usize = 512 * 1024;
-
-/// One key notaio signs bundles with, as configured under `policy.trusted_keys`. An unknown
-/// key stops the start: a misspelled `algorithm` would otherwise read as the default.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TrustedKey {
-    /// notaio's key id, `<transit key>:v<version>`, as the envelope's signature names it.
-    pub id: String,
-    /// The key's algorithm (ADR-0085 decision 1): `ed25519`, the default, so a configuration
-    /// written before notaio signed hybrid reads as it did, or `ml-dsa-65`. Configured with the
-    /// key, never inferred from its length or from a signature.
-    #[serde(default)]
-    pub algorithm: SignatureAlgorithm,
-    /// The public key, standard base64: 32 bytes for Ed25519, the 1952-byte FIPS 204 encoding
-    /// for ML-DSA-65.
-    pub public_key: String,
-    /// The hybrid pair this key belongs to, a name the operator chooses (`2026-12`). Optional;
-    /// when any key names a pair, every key must, each pair holds at most one key of each
-    /// algorithm, and under `signatures: hybrid` both halves of a bundle must verify under the
-    /// keys of one pair. Without it, any trusted Ed25519 key and any trusted ML-DSA-65 key
-    /// complete a hybrid, as before; during a rotation that lists a retired key beside the
-    /// current pair, naming the pairs keeps the retired key from completing the current one.
-    #[serde(default)]
-    pub pair: Option<String>,
-}
-
-/// A configured key the broker refuses to start with (ADR-0026 decision 2).
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub enum KeyError {
-    /// The key id is empty.
-    #[error("a trusted key has an empty id")]
-    EmptyId,
-    /// The same id twice: one of them would silently win.
-    #[error("trusted key {0} is listed twice")]
-    Duplicate(String),
-    /// Not standard base64, or not a key of its configured algorithm (a length that is not the
-    /// algorithm's, an Ed25519 key that is not a valid point).
-    #[error("trusted key {id}: {reason}")]
-    Invalid {
-        /// The key's id.
-        id: String,
-        /// Why it was refused.
-        reason: String,
-    },
-    /// `signatures: hybrid` with no trusted key of one algorithm: every bundle would be refused,
-    /// so the start is (ADR-0085 decision 2).
-    #[error("signatures: hybrid needs a trusted key of each algorithm, and none is {0}")]
-    HybridWithout(String),
-    /// Some keys name a pair and this one does not: which pair it completes would be a guess.
-    #[error(
-        "trusted key {0} names no pair, and other trusted keys do: name a pair on every key or on none"
-    )]
-    Unpaired(String),
-    /// A pair with two keys of one algorithm, or (under `signatures: hybrid`) without a key of
-    /// one of them: it could never be the one pair both halves verify under.
-    #[error("trusted key pair {pair}: {reason}")]
-    Pair {
-        /// The pair's name.
-        pair: String,
-        /// What is wrong with it.
-        reason: String,
-    },
-}
-
-/// The configured keys, ready for verification. Every key is checked against its configured
-/// algorithm; any bad one refuses.
-///
-/// # Errors
-/// A [`KeyError`] naming the first key that is empty, listed twice, or not a key of its
-/// algorithm.
-pub fn trusted_keys(configured: &[TrustedKey]) -> Result<TrustedKeys, KeyError> {
-    let mut keys = TrustedKeys::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for k in configured {
-        if k.id.is_empty() {
-            return Err(KeyError::EmptyId);
-        }
-        if !seen.insert(k.id.as_str()) {
-            return Err(KeyError::Duplicate(k.id.clone()));
-        }
-        let invalid = |reason: String| KeyError::Invalid {
-            id: k.id.clone(),
-            reason,
-        };
-        let raw = STANDARD
-            .decode(k.public_key.trim())
-            .map_err(|e| invalid(format!("not standard base64: {e}")))?;
-        keys.insert_key(&k.id, k.algorithm, &raw)
-            .map_err(|e| invalid(e.to_string()))?;
-    }
-    Ok(keys)
-}
-
-/// What a bundle must carry to be admitted: the trusted keys, and which signatures must verify
-/// (ADR-0085). The same for policy and audience bundles.
-#[derive(Debug)]
-pub struct Trust {
-    /// The configured keys, each with its algorithm.
-    pub keys: TrustedKeys,
-    /// `Any`: one valid signature from a trusted key. `Hybrid`: a valid Ed25519 and a valid
-    /// ML-DSA-65 signature, each from a trusted key, so stripping or forging either half
-    /// refuses the bundle.
-    pub signatures: SignatureRequirement,
-    /// The keys of each named pair ([`TrustedKey::pair`]), empty when no key names one. Under
-    /// `Hybrid`, a bundle verified by [`keys`](Self::keys) is admitted only if it also verifies
-    /// under the keys of one pair alone.
-    pub pairs: Vec<TrustedKeys>,
-}
-
-/// Keys alone are trusted under `Any`, what the broker did before ADR-0085. Not the default of
-/// `policy.signatures`, which is `hybrid` since notaio v0.13.0: a downgrade written by hand.
-impl From<TrustedKeys> for Trust {
-    fn from(keys: TrustedKeys) -> Self {
-        Self {
-            keys,
-            signatures: SignatureRequirement::Any,
-            pairs: Vec::new(),
-        }
-    }
-}
-
-/// [`trusted_keys`] under `signatures` (ADR-0085 decision 2).
-///
-/// # Errors
-/// As [`trusted_keys`], [`KeyError::HybridWithout`] for `Hybrid` with no trusted key of one
-/// of the two algorithms, and [`KeyError::Unpaired`] or [`KeyError::Pair`] for pairs that are
-/// named on some keys only, or that could not hold one hybrid.
-pub fn trust(
-    configured: &[TrustedKey],
-    signatures: SignatureRequirement,
-) -> Result<Trust, KeyError> {
-    let keys = trusted_keys(configured)?;
-    if signatures == SignatureRequirement::Hybrid {
-        for algorithm in SignatureAlgorithm::HYBRID {
-            if !configured.iter().any(|k| k.algorithm == algorithm) {
-                return Err(KeyError::HybridWithout(algorithm.as_str().to_string()));
-            }
-        }
-    }
-    let pairs = pairs(configured, signatures)?;
-    Ok(Trust {
-        keys,
-        signatures,
-        pairs,
-    })
-}
-
-/// The keys of each named pair, checked: a pair on every key or on none, at most one key of
-/// each algorithm in a pair, and both algorithms in each pair under `Hybrid`.
-fn pairs(
-    configured: &[TrustedKey],
-    signatures: SignatureRequirement,
-) -> Result<Vec<TrustedKeys>, KeyError> {
-    if configured.iter().all(|k| k.pair.is_none()) {
-        return Ok(Vec::new());
-    }
-    let mut named: std::collections::BTreeMap<&str, Vec<&TrustedKey>> =
-        std::collections::BTreeMap::new();
-    for k in configured {
-        let pair = k
-            .pair
-            .as_deref()
-            .ok_or_else(|| KeyError::Unpaired(k.id.clone()))?;
-        named.entry(pair).or_default().push(k);
-    }
-    let mut out = Vec::with_capacity(named.len());
-    for (pair, members) in named {
-        let problem = |reason: String| KeyError::Pair {
-            pair: pair.to_string(),
-            reason,
-        };
-        for algorithm in SignatureAlgorithm::HYBRID {
-            let n = members.iter().filter(|k| k.algorithm == algorithm).count();
-            if n > 1 {
-                return Err(problem(format!("{n} keys are {}", algorithm.as_str())));
-            }
-            if n == 0 && signatures == SignatureRequirement::Hybrid {
-                return Err(problem(format!(
-                    "no key is {}, and signatures: hybrid needs one of each",
-                    algorithm.as_str()
-                )));
-            }
-        }
-        let owned: Vec<TrustedKey> = members.into_iter().cloned().collect();
-        out.push(trusted_keys(&owned)?);
-    }
-    Ok(out)
-}
-
-/// The verifier's options at `now` under `trust`'s requirement.
-fn options(trust: &Trust, now: Timestamp) -> VerifyOptions {
-    let mut opts = VerifyOptions::at(now);
-    opts.signatures = trust.signatures;
-    opts
-}
-
-/// Refuse an envelope with more than [`MAX_SIGNATURES`] signatures or a payload above
-/// [`MAX_PAYLOAD_BYTES`], before any signature is decoded or checked.
-fn bounded(envelope: &Envelope) -> Result<(), Refusal> {
-    if envelope.signatures.len() > MAX_SIGNATURES {
-        return Err(Refusal::TooManySignatures(envelope.signatures.len()));
-    }
-    if envelope.payload.len() > MAX_PAYLOAD_BYTES {
-        return Err(Refusal::PayloadTooLarge(envelope.payload.len()));
-    }
-    Ok(())
-}
-
-/// Run `verify` (one of notaio's verifiers) on `envelope` under `trust`: bounded first, then
-/// under every trusted key, then, under `Hybrid` with named pairs, under the keys of one pair.
-/// The checks run where they leave the runtime's worker to its other tasks ([`off_the_worker`]).
+/// Run `verify` (one of notaio's verifiers) on `envelope` under `trust` at `now`
+/// ([`verify_under`]), where it leaves the runtime's worker to its other tasks
+/// ([`off_the_worker`]).
 fn verified<T>(
     envelope: &Envelope,
     trust: &Trust,
     now: Timestamp,
     verify: impl Fn(&Envelope, &TrustedKeys, &VerifyOptions) -> Result<T, BundleError>,
 ) -> Result<T, Refusal> {
-    bounded(envelope)?;
-    let opts = options(trust, now);
-    off_the_worker(|| {
-        let whole = verify(envelope, &trust.keys, &opts).map_err(Refusal::Bundle)?;
-        if trust.signatures.is_any() || trust.pairs.is_empty() {
-            return Ok(whole);
-        }
-        trust
-            .pairs
-            .iter()
-            .find_map(|pair| verify(envelope, pair, &opts).ok())
-            .ok_or(Refusal::Unpaired)
-    })
+    let opts = options_at(trust, now);
+    off_the_worker(|| verify_under(envelope, trust, &opts, verify)).map_err(Refusal::from)
 }
 
 /// Run `f` so that the other tasks of the worker it is called on move to another worker
@@ -322,6 +97,23 @@ pub enum Refusal {
     Unpaired,
 }
 
+impl From<BundleError> for Refusal {
+    fn from(e: BundleError) -> Self {
+        Self::Bundle(e)
+    }
+}
+
+impl From<Unverified> for Refusal {
+    fn from(u: Unverified) -> Self {
+        match u {
+            Unverified::Bundle(e) => Self::Bundle(e),
+            Unverified::TooManySignatures(n) => Self::TooManySignatures(n),
+            Unverified::PayloadTooLarge(n) => Self::PayloadTooLarge(n),
+            Unverified::Unpaired => Self::Unpaired,
+        }
+    }
+}
+
 impl Refusal {
     /// A stable name for logs: notaio's error name (as its conformance vectors spell it) for
     /// a bundle it refused, otherwise this crate's.
@@ -343,6 +135,7 @@ fn entry(f: &PolicyFloor) -> FloorEntry {
         uid: f.uid.clone(),
         version: f.version,
         issued_at: f.issued_at,
+        content_digest: f.content_digest.clone(),
     }
 }
 
@@ -506,6 +299,7 @@ async fn hold_floor(
             uid: decided.uid,
             version: decided.version,
             issued_at: decided.issued_at,
+            content_digest: decided.content_digest,
         };
         if held.as_ref() == Some(&next) {
             // A re-delivery that leaves the floor as it is: nothing to write.
@@ -523,6 +317,8 @@ async fn hold_floor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
     use mediatore_store::MemoryStore;
     use sandboxpolicy_bundle::conformance::{self, AudienceSuite, Expect, Suite, Vector};
 
@@ -550,6 +346,7 @@ mod tests {
             uid: e.uid.clone(),
             version: e.version,
             issued_at: e.issued_at,
+            content_digest: e.content_digest.clone(),
         }
     }
 
@@ -625,6 +422,8 @@ mod tests {
 
     mod traps {
         use super::super::*;
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
         use mediatore_store::MemoryStore;
         use sandboxpolicy_bundle::{
             BundleMeta, Ed25519Signer, PolicyRef, ProfileRef, Subjects, TrapCatalogueContent,
@@ -854,6 +653,49 @@ mod tests {
             assert!(store.get_policy_floor(NS, NAME).await.unwrap().is_none());
         }
 
+        /// Another catalogue under the version the floor holds is refused, whenever it was signed;
+        /// the same one re-signed is not. A floor written before the digest was kept takes the next
+        /// bundle at its version and holds its digest from then on.
+        #[tokio::test]
+        async fn another_content_at_the_floors_version_is_refused() {
+            let at = |minutes: i64| now() + jiff::SignedDuration::from_mins(minutes);
+            let other = |issued: Timestamp| {
+                let p = TrapCatalogueBundlePayload::new(
+                    meta(2, issued),
+                    catalogue("uid-t1", vec![47399]),
+                )
+                .unwrap();
+                sign_trap_catalogue_bundle_with(&p, &[&signer(7)]).unwrap()
+            };
+            let store = MemoryStore::default();
+            admitted(&store, &signed(2, now(), 7)).await.unwrap();
+            let held = floor(&store).await.unwrap();
+            assert!(held.content_digest.is_some());
+            let err = admitted_at(&store, &other(at(5)), at(5)).await.unwrap_err();
+            assert_eq!(err.code(), "ConflictingContent", "{err}");
+            assert_eq!(
+                floor(&store).await.unwrap(),
+                held,
+                "the refusal moved nothing"
+            );
+            admitted_at(&store, &signed(2, at(5), 7), at(5))
+                .await
+                .unwrap();
+
+            let old = MemoryStore::default();
+            let before = PolicyFloor {
+                content_digest: None,
+                ..held
+            };
+            old.advance_policy_floor(None, before).await.unwrap();
+            admitted_at(&old, &other(at(5)), at(5)).await.unwrap();
+            assert!(floor(&old).await.unwrap().content_digest.is_some());
+            let err = admitted_at(&old, &signed(2, at(6), 7), at(6))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "ConflictingContent", "{err}");
+        }
+
         #[tokio::test]
         async fn a_catalogue_read_from_another_secret_or_namespace_is_refused() {
             let store = MemoryStore::default();
@@ -1055,6 +897,7 @@ mod tests {
             uid: e.uid.clone(),
             version: e.version,
             issued_at: e.issued_at,
+            content_digest: e.content_digest.clone(),
         }
     }
 
@@ -1248,6 +1091,7 @@ mod tests {
             uid: "policy-uid".into(),
             version: 99,
             issued_at: v.now,
+            content_digest: None,
         };
         store
             .advance_policy_floor(None, policy_floor.clone())
@@ -1562,6 +1406,8 @@ mod tests {
     /// The bounds on an envelope, and hybrid halves bound to one configured pair.
     mod bounds_and_pairs {
         use super::super::*;
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
         use mediatore_store::MemoryStore;
         use sandboxpolicy_bundle::{
             BundleMeta, Ed25519Signer, MlDsa65Signer, PolicyRef, ProfileRef, Signer, Subjects,

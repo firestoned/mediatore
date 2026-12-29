@@ -3,7 +3,7 @@
 
 # ADR-0088: A guest declares the route fields it enforces, and a hybrid-only route is withheld from one that does not
 
-**Status:** Accepted, implemented 2026-12-06 (roadmap 19, K-2) · **Date:** 2026-12-06 · **Amends:** [ADR-0087](0087-post-quantum-cryptography-the-hybrid-where-both-ends-are-ours-ml-dsa-signatures-one-register.md) decision 4
+**Status:** Accepted, implemented 2026-12-06 (roadmap 19, K-2) · **Date:** 2026-12-06 · **Amended:** 2026-12-29 by [ADR-0119](0119-the-guest-verifies-the-signed-policy-bundle-before-it-serves-a-claim.md) (one more token, `policy_bundle`, sent only by a guest that verifies bundles) · **Amends:** [ADR-0087](0087-post-quantum-cryptography-the-hybrid-where-both-ends-are-ours-ml-dsa-signatures-one-register.md) decision 4
 
 ## Context
 

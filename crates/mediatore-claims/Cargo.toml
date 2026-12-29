@@ -21,6 +21,7 @@ test = false
 mediatore-proto.workspace = true
 mediatore-store.workspace = true
 mediatore-spire.workspace = true
+mediatore-bundle.workspace = true
 mediatore-policy.workspace = true
 # A platform audience's credential from OpenBao KV (ADR-0055 decision 5).
 mediatore-openbao.workspace = true

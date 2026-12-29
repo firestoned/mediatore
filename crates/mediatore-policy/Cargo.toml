@@ -15,15 +15,15 @@ doctest = false
 [dependencies]
 sandboxpolicy-bundle.workspace = true
 sandboxpolicy-types.workspace = true
+mediatore-bundle.workspace = true
 mediatore-store.workspace = true
-base64.workspace = true
 jiff.workspace = true
-serde.workspace = true
 thiserror.workspace = true
 # `block_in_place`: verification leaves the worker it runs on to the other tasks.
 tokio.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 serde_json.workspace = true
 
 [lints]

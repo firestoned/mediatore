@@ -274,6 +274,11 @@ pub struct PolicyFloorSpec {
     /// `issuedAt` of the bundle the floor was last moved by, RFC 3339 to the nanosecond
     /// (a Kubernetes `Time` keeps seconds only).
     pub issued_at: String,
+    /// The content digest (`sha256:<hex>`) of the bundle accepted at `version`; another content
+    /// at that version is refused. Absent on a floor written before the broker kept it: the next
+    /// bundle admitted records it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_digest: Option<String>,
 }
 
 /// A block on one subject's next claims (ADR-0099 decision 4), named by [`block_name`]: written
@@ -2247,6 +2252,7 @@ fn floor_of(f: &PolicyFloor) -> Result<mediatore_store::PolicyFloor, StoreError>
             .issued_at
             .parse()
             .map_err(|e| StoreError::Backend(format!("policyfloor issuedAt: {e}")))?,
+        content_digest: f.spec.content_digest.clone(),
     })
 }
 
@@ -2257,6 +2263,7 @@ fn floor_spec_of(f: &mediatore_store::PolicyFloor) -> PolicyFloorSpec {
         uid: f.uid.clone(),
         version: f.version,
         issued_at: format!("{:.9}", f.issued_at),
+        content_digest: f.content_digest.clone(),
     }
 }
 
@@ -5098,6 +5105,7 @@ mod tests {
             uid: "u-1".into(),
             version: 7,
             issued_at: Timestamp::new(1_700_000_000, 123_456_789).unwrap(),
+            content_digest: Some("sha256:c0".into()),
         };
         let spec = floor_spec_of(&floor);
         assert!(
@@ -5173,12 +5181,17 @@ mod tests {
                 uid: "u-1".into(),
                 version: 7,
                 issued_at: "2026-11-15T16:46:49.123456789Z".into(),
+                content_digest: None,
             },
         );
         assert_eq!(
             floor_of(&res).unwrap().issued_at,
             Timestamp::new(1_794_761_209, 123_456_789).unwrap()
         );
+        // It predates the content digest: read as none, and none is written back.
+        assert_eq!(floor_of(&res).unwrap().content_digest, None);
+        let spec = serde_json::to_value(&res.spec).unwrap();
+        assert!(spec.get("contentDigest").is_none(), "{spec}");
         let res = PolicyFloor::new(
             &floor_name("sandboxes", "agents"),
             PolicyFloorSpec {
@@ -5187,6 +5200,7 @@ mod tests {
                 uid: "u-1".into(),
                 version: 7,
                 issued_at: "not a time".into(),
+                content_digest: None,
             },
         );
         assert!(floor_of(&res).is_err());

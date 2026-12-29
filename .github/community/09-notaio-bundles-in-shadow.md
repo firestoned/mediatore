@@ -163,8 +163,22 @@ are the questions it answers, with the recommendation this roadmap is built on.
 - Enforcing the bundle at claim and at every mint, the eligibility admission policy, and removing
   `egress` and `rules` from the broker's configuration: the next roadmap (notaio roadmap 00,
   phase 2).
-- The guest verifying the bundle itself (D4) and a token claim naming the policy (D6): notaio
-  roadmap 00, phases 3 and 2.
+- A token claim naming the policy (D6): notaio roadmap 00, phase 2.
+
+## After this roadmap: the guest verifies the bundle (D4)
+
+notaio's roadmap 00, phase 3, decided in
+[ADR-0119](../../docs/adr/0119-the-guest-verifies-the-signed-policy-bundle-before-it-serves-a-claim.md).
+
+- [x] First phase, built 2026-12-29: the policy bundle relayed on `GET /v1/me`, verified in the VM
+      under keys from the VM's own configuration, and the routes, destinations and deadline held
+      inside it. Off without a trust file.
+- [ ] A pool on a real host booted with a trust file: a claim served, and one refused.
+- [ ] The audience bundles relayed too, so that the CA digest, the credential's placement, the key
+      exchange, the body mark and the registry role are checked in the VM.
+- [ ] The guest asks again while a claim runs, and verifies what it is then given.
+- [ ] The policy bound to the claim by something the broker does not choose; until then the trust
+      file's `policies` bounds which policies a pool accepts.
 
 ## Done when
 

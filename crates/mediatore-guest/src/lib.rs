@@ -21,6 +21,7 @@
 
 pub mod arm;
 pub mod attrib;
+pub mod bundle;
 pub mod client;
 pub mod confine;
 pub mod decoy;
