@@ -423,6 +423,10 @@ live!(
     the_jail_writes_its_dev_shm_on_the_claims_tmpfs
 );
 live!(
+    /// ADR-0118: the workload in the jail finds its own user and group by id, named `sandbox`.
+    the_jail_user_has_a_name_in_the_rootfs
+);
+live!(
     /// Under `enforce` a connect to a decoy port ends the run: the uid is cut, every process of it is gone, and the
     /// measured figure is in the report.
     after_a_trip_nothing_from_the_sandbox_uid_leaves_and_no_jail_process_remains
@@ -1241,6 +1245,51 @@ while True:
         let _ = proxy.start_kill();
         let _ = proxy.wait().await;
         println!("LIVE the_jail_writes_its_dev_shm_on_the_claims_tmpfs: ok");
+        supervise::teardown_after(&live.root, &[live.user.as_str()], false).await;
+    }
+
+    /// ADR-0118: after the guest names the jail's uid and gid in the rootfs, `id -un` and
+    /// `id -gn` in the jail print `sandbox`, the image's own lines are kept, and nothing trips.
+    pub async fn the_jail_user_has_a_name_in_the_rootfs() {
+        let live = Live::start().await;
+        install(&live.rootfs, Path::new("/usr/bin/id"), true);
+        std::fs::write(
+            live.rootfs.join("etc/passwd"),
+            "root:x:0:0:root:/root:/bin/sh\n",
+        )
+        .expect("the image's passwd");
+        let named = mediatore_guest::passwd::name_jail_user(
+            &live.rootfs,
+            live.uid,
+            live.gid,
+            mediatore_guest::jail::JAIL_HOME,
+        )
+        .expect("named");
+        assert_eq!(named.passwd, mediatore_guest::passwd::Entry::Added);
+        let broker = Arc::new(Broker::default());
+        let (mut loaded, mut proxy) = live.load(None, DeniedSwitches::default(), &broker).await;
+        let script = "set -e; /usr/bin/id -un; /usr/bin/id -gn; echo done";
+        let (outcome, lines) = live.jail(&mut loaded, &mut proxy, script).await;
+        assert!(
+            matches!(outcome, Outcome::WorkloadDone { status, .. } if status.success()),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines.iter().filter(|l| *l == "sandbox").count(),
+            2,
+            "the user and the group are named: {lines:?}"
+        );
+        assert!(
+            std::fs::read_to_string(live.rootfs.join("etc/passwd"))
+                .expect("read")
+                .starts_with("root:x:0:0:root:/root:/bin/sh\n"),
+            "the image's own line is kept first"
+        );
+        assert!(broker.events().is_empty(), "looking up the user tripped");
+        drop(loaded);
+        let _ = proxy.start_kill();
+        let _ = proxy.wait().await;
+        println!("LIVE the_jail_user_has_a_name_in_the_rootfs: ok");
         supervise::teardown_after(&live.root, &[live.user.as_str()], false).await;
     }
 
