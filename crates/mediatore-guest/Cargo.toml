@@ -52,6 +52,9 @@ anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+# `O_NOFOLLOW` for the jail user's entry in the rootfs (ADR-0118), the seccomp policy's syscall numbers
+# and the socket families: on every target, since `passwd.rs` builds on all of them (the darwin CLI).
+libc.workspace = true
 
 # The vsock report to a Cloud Hypervisor host (ADR-0019 decision 2); vsock is a Linux socket family.
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -59,9 +62,8 @@ socket2.workspace = true
 # Landlock for the jail's inner layer, applied by `jail-exec` (ADR-0024); Linux's LSM.
 nono.workspace = true
 # The seccomp policy applied after Landlock by `jail-exec` (ADR-0051, ADR-0109): Apache-2.0 OR BSD-3-Clause,
-# rust-vmm, no TLS and no `ring`; `libc` for the syscall numbers it compiles against.
+# rust-vmm, no TLS and no `ring`; `libc` (in the dependencies above) for the syscall numbers it compiles against.
 seccompiler.workspace = true
-libc.workspace = true
 # The egress proxy makes itself non-dumpable (ADR-0110 decision 5): `nix::sys::prctl`, already in
 # the graph through `nono`.
 nix.workspace = true
