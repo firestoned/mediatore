@@ -106,7 +106,13 @@ signature, encrypted format or cryptographic dependency is added or changed.
   pools pick it up when they roll to a guest built from a release that carries this ADR
   (`docs/guides/deploying.md`).
 - Live proof on a pool member before this is called proven: a claim that runs a
-  `multiprocessing.Pool`, or mediatore's own `make docs`.
+  `multiprocessing.Pool`, or mediatore's own `make docs`. Done on the v0.6.5 pools on
+  2026-12-27 and 2026-12-28, on every host. The segments also last across restarts of the
+  workload within the claim, like `/tmp`, and share the claim's one size bound (ENOSPC when
+  the tmpfs is full, then `/work` and `/tmp` are full too).
+- The hold keeps the segments only since 2026-12-29: until then the guest's unit had a mount
+  namespace of its own, and a held VM kept none of the claim's files, `/dev/shm` included
+  (ADR-0079 decision 2, amended 2026-12-29).
 - ADR-0024 is annotated where it lists the writable directories, and ADR-0109's consequence
   that names the gap points here.
 - Rejected:

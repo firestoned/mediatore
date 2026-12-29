@@ -12,7 +12,8 @@ the departures in *As built*: `tripwires.quarantine` (`crates/mediatore/src/conf
 (`crates/mediatore-claims/src/watch.rs`), the sweep held (`kubestore.rs`), and `sandbox get`
 (`crates/mediatore-client/src/cli.rs`). Proven hermetically and on the build host (*As built*);
 not on a booted VM. Amended 2026-12-04 (decision 2: the jail's `/tmp` on the claim's tmpfs, so
-the hold keeps it). · **Date:** 2026-11-28
+the hold keeps it) and 2026-12-29 (decision 2: no mount namespace for the guest's unit, so the
+hold keeps the files at all). · **Date:** 2026-11-28
 
 Answers [ADR-0069](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)'s
 open question 3 ("Quarantine, if a responder's need for a live VM proves real") and revisits the
@@ -122,6 +123,31 @@ workload. A quarantine that kept such a VM would keep a live workload.
    only case a hold follows; since the same day it is there under `off` too
    ([the VM tripwires](0069-tripwires-on-the-vm-a-decoy-the-workload-takes-ends-its-sandbox.md)
    decision 2, amended 2026-12-04).*
+
+   *Amended 2026-12-29: the tmpfs and its freeze live in the VM's own mount table, so the guest's
+   unit never takes a mount namespace of its own. From 2026-12-12 (ADR-0101's hardening of
+   `image/systemd/mediatore-guest.service`) to this date the unit set `ProtectKernelModules=`
+   and `ProtectKernelLogs=`. Each gives a unit a private mount namespace, so the guest's mount
+   of the claim's tmpfs and the remount above existed only there and went when the guest exited
+   after the teardown. It does exit then: "starts nothing more" means the process ends. A held
+   VM kept the cut, the user and the power, but none of the files: `/run/mediatore-sandbox` was
+   an empty directory (found on a held v0.6.5 member's console, 2026-12-28). The two settings
+   are gone. Their seccomp half is `SystemCallFilter=~@module syslog` with
+   `SystemCallErrorNumber=EPERM` (a refused call, not a SIGSYS kill, so the jail's own policy,
+   ADR-0051, still decides how a workload's denied call ends), and their capability half was
+   already the bounding set (no `SYS_MODULE`, no `SYSLOG`). `image/check.sh` refuses every unit
+   setting that makes such a namespace (`Protect*` beyond the clock, `Private*`, the `*Paths=`
+   lists, `MountFlags=`, a root of its own). What the two settings did with the mount
+   namespace, hiding `/proc/kmsg`, `/dev/kmsg` and `/usr/lib/modules`, is covered without it: the
+   kernel refuses both kernel-log files to a reader without `CAP_SYSLOG` under
+   `kernel.dmesg_restrict = 1`, which the guest image sets (`image/sysctl/99-mediatore.conf`,
+   pinned by `image/check.sh`), so the unit's reads of them fail with EPERM (checked under the
+   unit's bounding set and filter on systemd 257, 2026-12-29). Only the listing of
+   `/usr/lib/modules` stays visible to the guest, the trusted side; and the jail never had any
+   of these paths (its devices are bound one by one, and its `/proc` is its own,
+   [ADR-0036](0036-proc-inside-the-jail-the-workloads-own-processes-only.md)).
+   The normal teardown is unchanged, because it unmounts the proxy's tmpfs and the claim's
+   itself.*
 
 3. **Only a trip the VM contained is held.** The broker sets the hold only when the record's
    `tripped` came from a node's `POST /v1/me/trip`, its first event is of kind `port`, `route`,
