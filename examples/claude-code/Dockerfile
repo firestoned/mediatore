@@ -21,10 +21,15 @@ RUN apt-get update \
     # The jail drops setuid bits at the pull anyway (ADR-0021); the image ships none.
     && find / -xdev -perm /6000 -type f -exec chmod a-s {} +
 
-# Claude Code, pinned; it reads CLAUDE_CODE_OAUTH_TOKEN and ANTHROPIC_BASE_URL. Its
-# install script places the platform's native binary, so scripts run here.
-RUN npm install -g @anthropic-ai/claude-code@2.1.322 \
-    && npm cache clean --force
+# Claude Code, pinned by package-lock.json: `npm ci` refuses any package whose integrity
+# hash differs from the lock's. It reads CLAUDE_CODE_OAUTH_TOKEN and ANTHROPIC_BASE_URL. Its
+# install script places the platform's native binary, so scripts run here. Dependabot moves
+# the version (.github/dependabot.yml); the binary is linked where the old global install put it.
+WORKDIR /opt/claude-code
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --no-audit --no-fund \
+    && npm cache clean --force \
+    && ln -s /opt/claude-code/node_modules/.bin/claude /usr/local/bin/claude
 
 COPY claude-sandbox /usr/local/bin/claude-sandbox
 RUN chmod 0755 /usr/local/bin/claude-sandbox
