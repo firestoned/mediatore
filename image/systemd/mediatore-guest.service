@@ -47,8 +47,18 @@ CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_CHROOT CAP_NET_ADMIN CAP_NET_BIND_SE
 # Nothing the guest runs gains a privilege on exec: it is root already, and the jail sets
 # no_new_privs on the workload itself (seccomp, ADR-0051).
 NoNewPrivileges=yes
-ProtectKernelModules=yes
-ProtectKernelLogs=yes
+# No module or kernel-log syscalls, for the guest and everything under it. This is the seccomp
+# half of ProtectKernelModules= and ProtectKernelLogs=, without those two settings: each gives
+# the unit a mount namespace of its own, and the claim's tmpfs and its freeze would then live
+# only in it and go when the guest exits, so a VM held after a trip would keep no files
+# (ADR-0079 decision 2; found live 2026-12-28, image/check.sh refuses every setting that
+# makes such a namespace). The capability half is the bounding set above: no SYS_MODULE, no
+# SYSLOG; with kernel.dmesg_restrict = 1 (image/sysctl/99-mediatore.conf) that also refuses
+# /dev/kmsg and /proc/kmsg, which those settings hid with their namespace. Refused with EPERM,
+# as those settings refuse them, not killed with SIGSYS: the jail's own seccomp policy
+# (ADR-0051) stays what decides how a workload's denied call ends.
+SystemCallFilter=~@module syslog
+SystemCallErrorNumber=EPERM
 ProtectClock=yes
 LockPersonality=yes
 # Native syscalls alone, for the guest and everything under it: no i386 or x32 entry
