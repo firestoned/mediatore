@@ -312,12 +312,34 @@ jobs:
   # (no cross-compile) and attached to every release. Ad-hoc signed by the linker,
   # not notarized: `gh release download` sets no quarantine, a browser does.
   # ───────────────────────────────────────────────────────────────────────────
+  # Hosted macOS arm64 runners are scarce: a job that waits about 15 minutes for one is
+  # cancelled, never run. So a pull request asks for one only when it changes what the
+  # binary is built from (scripts/darwin-needed.sh); a push and a release always build, and
+  # darwin-rerun.yaml reruns a job that was never given a runner.
+  darwin-needed:
+    name: 🍎 Does this need the darwin CLI?
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.decide.outputs.build }}
+    steps:
+      # A pull request checks out its merge commit: the first parent is the base, so two
+      # commits give the PR's whole change, with no token.
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+
+      - name: Decide
+        id: decide
+        run: '{ git diff --name-only HEAD^1 HEAD || true; } | make -s darwin-needed DARWIN_NEEDED_EVENT=${{ github.event_name }} >> "$GITHUB_OUTPUT"'
+
   dist-darwin:
     name: 🍎 CLI (darwin/arm64)
     runs-on: macos-15
     # Beside test, as dist: release-assets, the one consumer, waits on the image jobs
     # and so on test and clippy.
-    needs: [license-check, verify-commits]
+    needs: [license-check, verify-commits, darwin-needed]
+    if: needs.darwin-needed.outputs.build == 'true'
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
