@@ -175,6 +175,7 @@ spec:
     - { name: internal-git, access: Write, maxTtlSeconds: 900, endpoints: ["git.home.example:443"] }
   egressHosts: []
   tools: []
+  profiles: ["standard"]   # the profiles Security approves; since notaio v0.18.0 an empty list approves none (L046)
   maxLeaseSeconds: 14400
   approvals:
     - { role: Security, reference: https://github.com/octocat/sandbox-policy/pull/12 }

@@ -694,7 +694,8 @@ A refused claim ends, and `mediatore sandbox get` shows `reason=policy_refused` 
 | `invalid` | the bundle did not verify, or its policy is not in `policies` | the keys in the file, `max_lifetime_seconds`, the VM's clock |
 | `outside` | the broker handed more than the policy signs | `policy.audiences`; if it is `enforce`, treat this as an incident |
 
-The guest's journal says which check, on which route.
+The guest's journal says which check, on which route. A `mediatore` CLI of v0.6.5 or older cannot read
+this reason and `sandbox get` fails with `unknown variant`: upgrade it with the broker.
 
 What it does not cover: the guest is told which bundle is the claim's, so `policies` is the only bound
 on that choice; an audience's CA, credential placement and key exchange, the image, the command and

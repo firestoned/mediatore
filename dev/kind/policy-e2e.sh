@@ -211,6 +211,8 @@ spec:
       endpoints: ["git.foo.io:443"]
   egressHosts: []
   tools: []
+  # Since notaio v0.18.0 a ceiling approves only the profiles it lists (L046).
+  profiles: ["hardened"]
   maxLeaseSeconds: 14400
   approvals:
     - role: Security
