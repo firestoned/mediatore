@@ -729,8 +729,8 @@ mod tests {
 
     #[test]
     fn verification_is_off_only_when_no_file_is_named_and_none_is_there() {
-        let dir = std::env::temp_dir().join(format!("bundle-trust-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&dir).unwrap();
+        let tmp = mediatore_testkit::tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
         let file = dir.join("trust.json");
         assert!(load_from(None, &file).unwrap().is_none());
         assert!(
@@ -751,7 +751,6 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A fresh answer, valid at the real clock [`vetted`] reads.

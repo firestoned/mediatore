@@ -1196,7 +1196,8 @@ async fn signed_policy(granted: &[&str]) -> SignedPolicy {
         matches!(outcome, mediatore_claims::policy::Outcome::Admitted { .. }),
         "{outcome:?}"
     );
-    let trust = std::env::temp_dir().join(format!("trust-{}.json", uuid::Uuid::new_v4()));
+    let tmp = mediatore_testkit::tempfile::tempdir().unwrap();
+    let trust = tmp.path().join("trust.json");
     std::fs::write(
         &trust,
         serde_json::json!({ "trusted_keys": trusted, "max_lifetime_seconds": 900 }).to_string(),
@@ -1205,7 +1206,6 @@ async fn signed_policy(granted: &[&str]) -> SignedPolicy {
     let verifier = mediatore_guest::bundle::load(Some(&trust))
         .expect("the trust file")
         .expect("named, so it verifies");
-    std::fs::remove_file(&trust).unwrap();
     SignedPolicy {
         bundles: reflector.cache(),
         policy_uid,
