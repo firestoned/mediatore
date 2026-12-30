@@ -343,6 +343,26 @@
               "kind"
             ],
             "type": "object"
+          },
+          {
+            "description": "The guest verifies policy bundles and refused what the broker handed it for the claim: nothing was built, pulled or run.",
+            "properties": {
+              "error": {
+                "$ref": "#/components/schemas/PolicyRefusal",
+                "description": "Which kind of check refused it."
+              },
+              "kind": {
+                "enum": [
+                  "policy_refused"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "error",
+              "kind"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -637,6 +657,15 @@
         "enum": [
           "stdout",
           "stderr"
+        ],
+        "type": "string"
+      },
+      "PolicyRefusal": {
+        "description": "Why a guest refused a claim under its own trust keys: a closed set, the\ndetail stays in the guest's journal.",
+        "enum": [
+          "missing",
+          "invalid",
+          "outside"
         ],
         "type": "string"
       },

@@ -175,7 +175,11 @@ Every bundle carries a version that notaio bumps when the content changes. The b
 keeps, per policy, the highest version it admitted, with the policy's incarnation (its
 `uid`) and the bundle's `issuedAt`, as a `PolicyFloor` resource in the broker's namespace (more details [here](../adr/0034-the-kubernetes-api-as-the-brokers-store.md)), written before the bundle is used (decision 5). A bundle below the floor is refused as a
 `Downgrade`, one from an earlier incarnation of a recreated policy as `StaleIncarnation`,
-and both stay refused after a restart because the floor came back from the store. The
+and both stay refused after a restart because the floor came back from the store. The floor
+also holds the content digest of that version (`contentDigest`), and a bundle with other content
+under the same version is refused as `ConflictingContent`; a floor written by an earlier release
+has none, and the next bundle admitted records it. Apply the CRDs before the broker when you
+upgrade: under the old schema the API server drops the field and this one check does not hold. The
 rule is notaio's (`next_floor`); the store's part is a compare-and-set, so two replicas
 cannot move a floor down between them. A floor is never deleted with its policy.
 
@@ -634,6 +638,67 @@ by Kubernetes RBAC and the admission policy.
 **Rolling it out.** With every policy signed as v4 (above), set `policy.eligibility: shadow`.
 Read the lines: every `not_eligible` is a claim `enforce` would refuse once it is built. There is no
 metric: the broker has no metrics facility yet (roadmap 15), so the log line is the signal.
+
+## The guest checks the bundle too
+
+Everything above is the broker's reading of the bundle, and a sandbox VM takes the broker's word for
+it. With notaio's public keys in the VM's own configuration the guest does not: it asks the broker for
+the claim's signed bundle, verifies it, and refuses the claim unless every route, every destination
+and the deadline it was handed lie inside it
+(more details [here](../adr/0119-the-guest-verifies-the-signed-policy-bundle-before-it-serves-a-claim.md)).
+
+The keys are a file in the pool's deployment layer. They are the same keys as `policy.trusted_keys`,
+written a second time on purpose: a key the broker handed out would prove nothing about the broker.
+
+```json
+{
+  "trusted_keys": [
+    { "id": "notaio:v1", "algorithm": "ed25519", "public_key": "<base64 Ed25519 public key>" },
+    { "id": "notaio-mldsa:v1", "algorithm": "ml-dsa-65", "public_key": "<base64 ML-DSA-65 public key>" }
+  ],
+  "signatures": "hybrid",
+  "max_lifetime_seconds": 900,
+  "policies": ["sandboxes/research-agent"]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `trusted_keys` | as `policy.trusted_keys`, `pair` included |
+| `signatures` | `hybrid` (the default) or `any`, which the guest logs as a warning |
+| `max_lifetime_seconds` | the longest life a bundle may be signed for; a day by default. Set it to notaio's own (`NOTAIO_BUNDLE_LIFETIME_SECONDS`, 900 by default): a VM keeps no version floor, so this is how old a replayed bundle can be |
+| `policies` | the policies this pool may run, `<namespace>/<name>` or `<namespace>/*`. Left out, any policy the keys signed. Set it: it is what keeps a claim from being run under another team's policy |
+
+The guest reads `/etc/mediatore/bundle-trust.json`, or the path in `MEDIATORE_BUNDLE_TRUST`. With the
+file there it enforces. A path that is named and missing, and a file that does not parse, stop the
+guest before it registers, so the pool never hands that member out. With no file it logs
+`no bundle trust file` at every start and verifies nothing.
+
+**Turn it on in this order:**
+
+1. Upgrade the CRDs and the broker.
+2. Set `policy.audiences: enforce` and `policy.egress` to what you run, and give every sandbox a
+   `policyRef`. Without `enforce` the broker does not narrow a claim to its policy, and the guest
+   refuses the claim it would have over-served; a claim with no policy is always refused.
+3. Roll the pools to a guest image of this release, without the file.
+4. Add the file to one pool's layer, watch a claim through, then add it to the rest.
+
+To go back, remove the file from the layer. **When notaio's keys rotate**, add the new pair to the
+file on every pool before notaio signs with it, and remove the old pair afterwards.
+
+A refused claim ends, and `mediatore sandbox get` shows `reason=policy_refused` with one word:
+
+| `error` | Meaning | Look at |
+| --- | --- | --- |
+| `missing` | the broker sent no bundle | the sandbox's `policyRef`, whether the bundle expired, the broker's release |
+| `invalid` | the bundle did not verify, or its policy is not in `policies` | the keys in the file, `max_lifetime_seconds`, the VM's clock |
+| `outside` | the broker handed more than the policy signs | `policy.audiences`; if it is `enforce`, treat this as an incident |
+
+The guest's journal says which check, on which route.
+
+What it does not cover: the guest is told which bundle is the claim's, so `policies` is the only bound
+on that choice; an audience's CA, credential placement and key exchange, the image, the command and
+the subject are still the broker's word; and a running claim is checked once, at its start.
 
 ## What comes next
 

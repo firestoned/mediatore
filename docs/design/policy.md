@@ -18,6 +18,7 @@ its profile and an approved ceiling, signs the result with its own OpenBao trans
 | --- | --- | --- |
 | what is a person in this group allowed to reach | the policy repository, reviewed, signed by notaio | notaio |
 | is this bundle genuine, and is it newer than the last one seen | the broker | `mediatore-policy`, `admit` |
+| does what the broker handed lie inside the signed bundle | the guest, with trust keys | `mediatore-guest`, `bundle.rs` |
 | does the broker's configuration allow more than the bundle | the broker, as findings | `shadow.rs` |
 | does the bundle add reachable hosts or gate a credential | the broker, under `policy.egress: enforce` | the API and the gateway routes |
 

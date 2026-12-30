@@ -93,6 +93,8 @@ pub struct SandboxClient {
     base: String,
     transport: Transport,
     bounds: Bounds,
+    /// Ask for the claim's signed policy bundle on `GET /v1/me` (ADR-0119 decision 2).
+    verifies_bundles: bool,
 }
 
 enum Transport {
@@ -155,6 +157,7 @@ impl SandboxClient {
             base: Self::base_of(mediatore_url),
             transport: Transport::Mtls { source, server },
             bounds: Bounds::default(),
+            verifies_bundles: false,
         })
     }
 
@@ -168,6 +171,7 @@ impl SandboxClient {
             base: Self::base_of(mediatore_url),
             transport: Transport::DevHeader(spiffe_id.to_owned()),
             bounds: Bounds::default(),
+            verifies_bundles: false,
         }
     }
 
@@ -175,6 +179,14 @@ impl SandboxClient {
     #[must_use]
     pub fn with_bounds(mut self, bounds: Bounds) -> Self {
         self.bounds = bounds;
+        self
+    }
+
+    /// Ask for the claim's signed policy bundle on `GET /v1/me`, when `verifies` (ADR-0119
+    /// decision 2): only a guest that verifies it asks.
+    #[must_use]
+    pub fn verifying_bundles(mut self, verifies: bool) -> Self {
+        self.verifies_bundles = verifies;
         self
     }
 
@@ -256,10 +268,20 @@ impl SandboxClient {
         // ADR-0088 decision 1: the route fields this build enforces, on every `GET /v1/me`, so
         // the broker hands it the routes that depend on them (a `hybrid-only` one).
         let req = if asks_routes {
-            req.header(
+            let req = req.header(
                 mediatore_proto::ROUTE_FIELDS_HEADER,
                 mediatore_proto::ROUTE_FIELDS_ENFORCED,
-            )
+            );
+            // ADR-0119 decision 2: the signed bundle, asked for only to be verified. A second
+            // line of the same header, which the broker reads as one list.
+            if self.verifies_bundles {
+                req.header(
+                    mediatore_proto::ROUTE_FIELDS_HEADER,
+                    mediatore_proto::ROUTE_FIELD_POLICY_BUNDLE,
+                )
+            } else {
+                req
+            }
         } else {
             req
         };
@@ -511,6 +533,15 @@ mod tests {
             assert!(head.starts_with("get /v1/me "), "{head}");
             assert!(head.contains(&declared), "{class:?}: {head}");
         }
+        // ADR-0119 decision 2: a guest that verifies bundles asks for one, and no other does.
+        assert!(!declared.contains(mediatore_proto::ROUTE_FIELD_POLICY_BUNDLE));
+        let verifying = echo.client(Bounds::default()).verifying_bundles(true);
+        let head = head_sent(&verifying, CallClass::Stream, Method::GET, "/v1/me").await;
+        assert!(head.contains(&declared), "{head}");
+        assert!(
+            head.contains("mediatore-route-fields: policy_bundle\r\n"),
+            "{head}"
+        );
         // Only the route that hands routes.
         for (method, path) in [(Method::POST, "/v1/me/report"), (Method::GET, "/v1/nodes")] {
             let head = head_sent(&client, CallClass::Control, method, path).await;

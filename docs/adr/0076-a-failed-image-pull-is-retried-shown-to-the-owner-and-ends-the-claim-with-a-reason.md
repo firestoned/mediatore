@@ -4,7 +4,7 @@
 # ADR-0076: A failed image pull is retried, shown to the owner, and ends the claim with a reason
 
 **Status:** Accepted and implemented 2026-11-27 (hermetic proof only; what a live run must still
-show is under *What must be proven*) · **Date:** 2026-11-27
+show is under *What must be proven*) · **Date:** 2026-11-27 · **Amended:** 2026-12-29 by [ADR-0119](0119-the-guest-verifies-the-signed-policy-bundle-before-it-serves-a-claim.md) (one more exit reason, `policy_refused`)
 
 Amends [ADR-0033](0033-a-one-shot-workload-the-restart-policy-and-the-claim-released-when-it-is-done.md)
 decision 2 (`POST /v1/me/exit` gains an optional `reason`),

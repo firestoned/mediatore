@@ -20,7 +20,7 @@ use kube::runtime::watcher::{self, Event};
 use kube::{Api, Client, ResourceExt};
 /// A verified bundle's payload, as the cache hands it out.
 pub use mediatore_policy::BundlePayload;
-use mediatore_policy::{Envelope, Refusal, Trust, admit};
+use mediatore_policy::{BundleError, Envelope, Refusal, Trust, admit};
 use mediatore_proto::Endpoint;
 use mediatore_store::ClaimStore;
 use tokio::sync::broadcast;
@@ -54,6 +54,9 @@ pub enum Outcome {
 /// One admitted bundle, with the `ConfigMap` it came from.
 #[derive(Debug, Clone)]
 struct Verified {
+    /// The envelope as the `ConfigMap` holds it, relayed to a guest that verifies it itself
+    /// (ADR-0119 decision 2).
+    envelope: Arc<str>,
     payload: Arc<BundlePayload>,
     configmap: String,
 }
@@ -88,66 +91,8 @@ impl std::fmt::Display for EgressMode {
     }
 }
 
-/// A direct `egress[]` entry the gateway cannot enforce exactly, and why (ADR-0030 decision 3).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NotServed {
-    /// The entry as the bundle spells it.
-    pub endpoint: String,
-    /// A stable, secret-free reason.
-    pub reason: &'static str,
-}
-
-/// A bundle's direct `egress[]` sorted into what the gateway can serve and what it cannot.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DirectEgress {
-    /// Exact `host:port` entries with a DNS host, lowercased, sorted, deduplicated.
-    pub served: Vec<Endpoint>,
-    /// Entries refused, in bundle order.
-    pub not_served: Vec<NotServed>,
-    /// The served endpoints an entry signs `keyExchange: hybrid-only` (notaio ADR-0034,
-    /// ADR-0089 decision 4): the proxy offers them X25519MLKEM768 alone. Of two entries for one
-    /// endpoint, `hybrid-only` wins.
-    pub hybrid_only: std::collections::BTreeSet<Endpoint>,
-}
-
-/// Sort `bundle`'s direct `egress[]` (ADR-0030 decision 3). The gateway matches the CONNECT
-/// authority exactly and sees no path, so an entry is served only when it is a DNS
-/// `host:port` with no wildcard and no `rules`; anything else is reported, never
-/// reinterpreted.
-#[must_use]
-pub fn direct_egress(bundle: &BundlePayload) -> DirectEgress {
-    let mut out = DirectEgress::default();
-    for entry in &bundle.content.egress {
-        let refuse = |reason| NotServed {
-            endpoint: entry.endpoint.clone(),
-            reason,
-        };
-        if !entry.rules.is_empty() {
-            out.not_served.push(refuse("has_rules"));
-            continue;
-        }
-        let Ok(mut endpoint) = entry.endpoint.parse::<Endpoint>() else {
-            out.not_served.push(refuse("not_host_port"));
-            continue;
-        };
-        if endpoint.host.contains('*') {
-            out.not_served.push(refuse("wildcard"));
-            continue;
-        }
-        if endpoint.host.parse::<std::net::IpAddr>().is_ok() {
-            out.not_served.push(refuse("ip_literal"));
-            continue;
-        }
-        endpoint.host = endpoint.host.to_ascii_lowercase();
-        if entry.key_exchange.is_hybrid_only() {
-            out.hybrid_only.insert(endpoint.clone());
-        }
-        out.served.push(endpoint);
-    }
-    out.served.sort();
-    out.served.dedup();
-    out
-}
+/// What a bundle's direct egress is, shared with the guest (ADR-0119 decision 5).
+pub use mediatore_bundle::{DirectEgress, NotServed, direct_egress};
 
 /// What a claim may do with one audience under a verified bundle (ADR-0053 decision 11): the
 /// bundle's grant bounded by the broker's own configuration, never wider than either.
@@ -482,11 +427,22 @@ impl BundleCache {
     /// current bundle, never the version the claim was created under.
     #[must_use]
     pub fn by_uid(&self, uid: &str, now: Timestamp) -> Option<Arc<BundlePayload>> {
+        self.signed_by_uid(uid, now).map(|(payload, _)| payload)
+    }
+
+    /// [`Self::by_uid`] with the envelope the payload was verified from, as published (ADR-0119
+    /// decision 2).
+    #[must_use]
+    pub fn signed_by_uid(
+        &self,
+        uid: &str,
+        now: Timestamp,
+    ) -> Option<(Arc<BundlePayload>, Arc<str>)> {
         self.read()
             .values()
             .filter(|v| v.payload.meta.not_after > now && v.payload.content.policy.uid == uid)
-            .map(|v| v.payload.clone())
-            .max_by_key(|p| p.meta.version)
+            .max_by_key(|v| v.payload.meta.version)
+            .map(|v| (v.payload.clone(), v.envelope.clone()))
     }
 
     /// How many bundles are cached, expired ones included until the next sweep.
@@ -608,8 +564,18 @@ impl BundleReflector {
             }
             return ignored(&namespace, &name, "no bundle.dsse.json");
         };
-        let Ok(envelope) = serde_json::from_str::<Envelope>(text) else {
-            return ignored(&namespace, &name, "the envelope does not parse");
+        // Bounded before it is parsed (notaio ADR-0044).
+        let envelope = match Envelope::from_json(text.as_bytes()) {
+            Ok(envelope) => envelope,
+            Err(BundleError::Malformed(_)) => {
+                return ignored(&namespace, &name, "the envelope does not parse");
+            }
+            Err(e) => {
+                let refusal = Refusal::from(e);
+                let code = refusal.code();
+                tracing::warn!(namespace = %namespace, configmap = %name, code, reason = %refusal, "policy bundle refused; nothing changed");
+                return Outcome::Refused { code };
+            }
         };
         // The bundle must be the one of the policy its object is named for (`<policy>-bundle`, notaio v0.8.0-rc.1):
         // a valid bundle copied under another policy's name is refused, nothing cached and no floor moved.
@@ -637,6 +603,7 @@ impl BundleReflector {
                 self.cache.put(
                     (namespace.clone(), policy.clone()),
                     Verified {
+                        envelope: text.as_str().into(),
                         payload: Arc::new(payload),
                         configmap: name,
                     },
@@ -1296,6 +1263,7 @@ mod tests {
                     uid: held.uid,
                     version: held.version,
                     issued_at: held.issued_at,
+                    content_digest: held.content_digest,
                 },
             )
             .await
@@ -1491,12 +1459,18 @@ mod tests {
         cache.put(
             key,
             Verified {
+                envelope: "the envelope".into(),
                 payload: Arc::new(fresh),
                 configmap: "cm".into(),
             },
         );
         let now = Timestamp::now();
         assert_eq!(cache.by_uid(&uid, now).map(|p| p.meta.version), Some(3));
+        assert_eq!(
+            cache.signed_by_uid(&uid, now).map(|(_, e)| e.to_string()),
+            Some("the envelope".to_owned()),
+            "with the text it was verified from (ADR-0119)"
+        );
         assert!(cache.by_uid("some-other-uid", now).is_none());
         assert!(
             cache

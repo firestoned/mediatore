@@ -321,6 +321,11 @@ pub struct PolicyFloor {
     pub version: u64,
     /// `issuedAt` of the bundle the floor was last moved by, kept to the nanosecond.
     pub issued_at: Timestamp,
+    /// The content digest of the bundle accepted at `version`: another content at that version
+    /// is refused (notaio's `ConflictingContent`). `None` only on a floor written before the
+    /// broker kept it; the next bundle admitted records it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_digest: Option<String>,
 }
 
 /// A block on one subject's next claims (ADR-0099 decision 4): written by a responder's

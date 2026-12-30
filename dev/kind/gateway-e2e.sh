@@ -365,10 +365,12 @@ spec:
       access: Read
       maxTtlSeconds: 900
       endpoints: ["$DESTINATION"]
-      # The policy is on the `lab` profile: its audiences must be classified LabOnly (notaio L020).
+      # The policy is on the 'lab' profile: its audiences must be classified LabOnly (notaio L020). No backticks: an unquoted heredoc runs them.
       dataScope: LabOnly
   egressHosts: ["$DIRECT", "$RULED"]
   tools: []
+  # Since notaio v0.17.0 a LabOnly profile publishes only when the ceiling names it (L046).
+  profiles: ["lab"]
   maxLeaseSeconds: 3600
   approvals:
     - role: Security
@@ -390,7 +392,10 @@ spec:
       scopes: ["e2e:read"]
       ttlSeconds: 900
       endpoints: ["$DESTINATION"]
-      rules: []
+      # The widest Read notaio accepts: since v0.17.0 a Read audience lists GET or HEAD rules (L044).
+      rules:
+        - { method: GET, path: "/**" }
+        - { method: HEAD, path: "/**" }
   egress:
     - { endpoint: "$DIRECT", rules: [] }
     - endpoint: "$RULED"
@@ -1244,8 +1249,8 @@ YAML
   RENDERED_V=$(field sb-gw '.status.record.rendered.bundle_version')
   [ -n "$RENDERED_V" ] || fail "sb-gw's record holds no rendered (the node pod's first GET /v1/me writes it)"
   [ "$RENDERED_V" = "$BUNDLE_V" ] || fail "sb-gw rendered under v$RENDERED_V, not v$BUNDLE_V, the version it was bound under"
-  sandbox sb-gw | jq -e --arg h "$DEST_HOST" '[.status.record.rendered.routes[] | select(.audience == "e2e-egress" and .endpoint.host == $h and .endpoint.port == 8443 and (.rules | length) == 0)] | length == 1' >/dev/null \
-    || fail "sb-gw's rendered routes are not e2e-egress to $DESTINATION with no rules: $(sandbox sb-gw | jq -c '.status.record.rendered.routes')"
+  sandbox sb-gw | jq -e --arg h "$DEST_HOST" '[.status.record.rendered.routes[] | select(.audience == "e2e-egress" and .endpoint.host == $h and .endpoint.port == 8443 and ([.rules[] | "\(.method) \(.path)"] | sort) == ["GET /**", "HEAD /**"])] | length == 1' >/dev/null \
+    || fail "sb-gw's rendered routes are not e2e-egress to $DESTINATION with GET and HEAD /**: $(sandbox sb-gw | jq -c '.status.record.rendered.routes')"
   [ -z "$(field sb-gw '.status.record.follow')" ] || fail "sb-gw holds a follow verdict before any newer version: $(field sb-gw '.status.record.follow')"
   follow_config shadow
   probe probe-follow-1 claim phantom "$DESTINATION=200"
@@ -1274,7 +1279,7 @@ YAML
   echo "403 policy_changed at the mint (502 token_unavailable at the workload); claim_gone at the gateway; PolicyFollowed: $(followed)"
 
   say "ADR-0061 decision 4: final while enforce stands; a version back inside still refused, then served again under shadow"
-  republish '[]'
+  republish '[{"method": "GET", "path": "/**"}, {"method": "HEAD", "path": "/**"}]'
   WIDE_V=$REPUBLISHED
   sleep $((FRESH_SECS + 1))
   probe probe-follow-5 claim bare "$DESTINATION=502:gateway_refused"

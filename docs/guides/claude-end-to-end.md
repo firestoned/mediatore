@@ -162,7 +162,7 @@ own install guide and `dev/kind/notaio-install.sh` as the reference.
 | Piece | Value |
 | --- | --- |
 | Install | notaio's release manifests (CRDs, then the controller and the built-in profiles), image by digest, in `notaio-system` with `pod-security.kubernetes.io/enforce: restricted` |
-| Signing key | OpenBao transit key `notaio`, `ed25519`, `exportable=false`; policy `notaio-sign` allowing `transit/sign/notaio` and nothing else; Kubernetes auth role `notaio` bound to the `notaio` ServiceAccount, audience `openbao`, 15 min tokens |
+| Signing key | OpenBao transit key `notaio`, `ed25519`, `exportable=false`; policy `notaio-sign` allowing `transit/sign/notaio` and, since notaio v0.16.0, `read` on `transit/keys/notaio` (its public half, to verify an envelope before publishing it), and nothing else; Kubernetes auth role `notaio` bound to the `notaio` ServiceAccount, audience `openbao`, 15 min tokens |
 | What consumers trust | the key's public half, read from OpenBao once (`notaio:v1 <base64>`), never from the cluster: `policy.trusted_keys` on the broker |
 | Per policy namespace | Role `notaio-bundles` (ConfigMaps `get`, `create`, `patch`) for notaio; Role `mediatore-policy-bundles` (`deploy/policy-bundles`, `get`, `list`, `watch`) for the broker |
 | The bundle | ConfigMap `<policy>-bundle` beside the policy, key `bundle.dsse.json`, annotations `sandbox.firestoned.io/bundle-version` and `bundle-digest`; payload type `application/vnd.firestoned.sandboxpolicy.bundle.v4+json` (schema v4, the only one notaio writes since v0.10.0 and the only one the broker admits) |

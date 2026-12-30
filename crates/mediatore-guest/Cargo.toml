@@ -14,6 +14,8 @@ doctest = false
 
 [dependencies]
 mediatore-proto.workspace = true
+# notaio's bundle verifier under the guest's own trust keys (ADR-0119): pure Rust, no store.
+mediatore-bundle.workspace = true
 mediatore-tls.workspace = true
 reqwest.workspace = true
 # The egress proxy (ADR-0025): HTTP/1.1 on both legs, the upstream over rustls to the Mozilla roots.
@@ -70,6 +72,9 @@ nix.workspace = true
 
 [dev-dependencies]
 mediatore-testkit.workspace = true
+# Bundles signed for the tests of the guest's own check (ADR-0119).
+sandboxpolicy-bundle.workspace = true
+sandboxpolicy-types.workspace = true
 # The fake registry and token host of the anonymous-pull tests (ADR-0082): routers behind the test kit's TLS upstream.
 axum.workspace = true
 # node-cert: the fake signer's validity times.

@@ -62,6 +62,9 @@ bao_root read -format=json transit/keys/notaio-mldsa \
 bao_root_stdin policy write notaio-sign - >/dev/null <<'HCL'
 path "transit/sign/notaio" { capabilities = ["update"] }
 path "transit/sign/notaio-mldsa" { capabilities = ["update"] }
+# Since notaio v0.16.0: the public halves, so it verifies an envelope before it publishes it.
+path "transit/keys/notaio" { capabilities = ["read"] }
+path "transit/keys/notaio-mldsa" { capabilities = ["read"] }
 HCL
 bao_root write auth/kubernetes/role/notaio \
   bound_service_account_names=notaio \

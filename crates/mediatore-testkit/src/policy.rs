@@ -17,8 +17,8 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use sandboxpolicy_bundle::conformance;
 use sandboxpolicy_bundle::{
     AudienceBundleContent, AudienceBundlePayload, AudienceRef, BundleContent, BundleMeta,
-    BundlePayload, Ed25519Signer, Envelope, Signature, Signer as _, Subjects, TrustedKeys,
-    VerifyOptions, sign_audience_bundle_with, sign_bundle_with, verify_bundle,
+    BundlePayload, Ed25519Signer, Envelope, MlDsa65Signer, Signature, Signer as _, Subjects,
+    TrustedKeys, VerifyOptions, sign_audience_bundle_with, sign_bundle_with, verify_bundle,
 };
 use sandboxpolicy_types::{AudienceDefinition, AudienceTraps};
 
@@ -115,6 +115,41 @@ pub fn signed_legacy_v3(now: Timestamp, version: u64, content: BundleContent) ->
         "application/vnd.firestoned.sandboxpolicy.bundle.v3+json",
         &serde_json::to_vec(&payload).expect("a payload serializes"),
     )
+}
+
+/// The public halves of the key pair [`hybrid_bundle`] signs with, standard base64.
+pub struct HybridKeys {
+    /// The Ed25519 key's id.
+    pub ed25519_id: &'static str,
+    /// The Ed25519 public key.
+    pub ed25519: String,
+    /// The ML-DSA-65 key's id.
+    pub ml_dsa_65_id: &'static str,
+    /// The ML-DSA-65 public key.
+    pub ml_dsa_65: String,
+}
+
+/// `content` under `meta`, signed hybrid as notaio signs (Ed25519 and ML-DSA-65), with the keys
+/// to configure for it (ADR-0119): the guest's check runs under `signatures: hybrid`.
+///
+/// # Panics
+/// As [`signed_bundle`].
+#[must_use]
+pub fn hybrid_bundle(meta: BundleMeta, content: BundleContent) -> (Envelope, HybridKeys) {
+    const ML_DSA_65_KEY_ID: &str = "testkit-mldsa:v1";
+    let payload = BundlePayload::new(meta, content).expect("the content is canonical");
+    let (ed, ml) = (
+        signer(),
+        MlDsa65Signer::from_seed(ML_DSA_65_KEY_ID, [43; 32]),
+    );
+    let envelope = sign_bundle_with(&payload, &[&ed, &ml]).expect("signs");
+    let keys = HybridKeys {
+        ed25519_id: KEY_ID,
+        ed25519: STANDARD.encode(ed.verifying_key_bytes()),
+        ml_dsa_65_id: ML_DSA_65_KEY_ID,
+        ml_dsa_65: STANDARD.encode(ml.verifying_key_bytes()),
+    };
+    (envelope, keys)
 }
 
 /// An envelope of `payload_type` carrying `payload` exactly as given, signed under [`KEY_ID`]

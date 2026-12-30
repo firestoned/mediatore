@@ -14,6 +14,8 @@ use mediatore_proto::{Endpoint, EndpointRule};
 
 use crate::policy::{EgressMode, direct_egress};
 use crate::sandbox::AgentSandboxSpec;
+/// Whether one rule covers another, shared with the guest (ADR-0119 decision 5).
+pub use mediatore_bundle::rule_covers;
 
 /// One audience as the broker's configuration has it: what the broker would allow.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -265,42 +267,7 @@ pub fn compare_with(
 /// `false`, and the rule is reported.
 #[must_use]
 pub fn covers(bundle: &mediatore_policy::types::EndpointRule, broker: &EndpointRule) -> bool {
-    admits(&bundle.method, &bundle.path, &broker.method, &broker.path)
-}
-
-/// Whether `ceiling` admits every request `rule` admits (ADR-0053 decision 3): the ceiling of an
-/// audience against a namespace's grant. The same sound-not-complete test as [`covers`]; a covering
-/// it cannot prove is `false`, so a grant is refused rather than guessed at.
-#[must_use]
-pub fn rule_covers(ceiling: &EndpointRule, rule: &EndpointRule) -> bool {
-    admits(&ceiling.method, &ceiling.path, &rule.method, &rule.path)
-}
-
-fn admits(c_method: &str, c_path: &str, r_method: &str, r_path: &str) -> bool {
-    let method = c_method == "*" || c_method.eq_ignore_ascii_case(r_method);
-    method && glob_covers(&segments(c_path), &segments(r_path))
-}
-
-/// A path split into its non-empty segments, as the proxy matches them.
-fn segments(path: &str) -> Vec<&str> {
-    path.split('/').filter(|s| !s.is_empty()).collect()
-}
-
-/// Whether the glob `a` matches every path the glob `b` matches, segment-wise (`*` one
-/// segment, `**` zero or more). Sound, not complete: a `*` or a literal in `a` never covers
-/// a `**` in `b`, and a literal never covers a `*`, because `b` then matches paths `a` does
-/// not.
-fn glob_covers(a: &[&str], b: &[&str]) -> bool {
-    match a.split_first() {
-        None => b.is_empty(),
-        Some((&"**", rest)) => (0..=b.len()).any(|skip| glob_covers(rest, &b[skip..])),
-        Some((&"*", rest)) => b
-            .split_first()
-            .is_some_and(|(head, tail)| *head != "**" && glob_covers(rest, tail)),
-        Some((lit, rest)) => b
-            .split_first()
-            .is_some_and(|(head, tail)| head == lit && glob_covers(rest, tail)),
-    }
+    mediatore_bundle::admits(&bundle.method, &bundle.path, &broker.method, &broker.path)
 }
 
 #[cfg(test)]

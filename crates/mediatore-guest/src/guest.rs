@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::client::{CallClass, SandboxClient};
 use crate::{
-    arm, egress, identity, image, jail, logs, net, pull, ready, report, sandboxfs, segment,
+    arm, bundle, egress, identity, image, jail, logs, net, pull, ready, report, sandboxfs, segment,
     supervise, trip, user,
 };
 
@@ -32,6 +32,9 @@ const ME_POLL_SECS: u64 = 5;
 /// Seconds the guest asks the broker to hold `GET /v1/me` for, while no claim is bound (ADR-0092
 /// decision 5): below the stream call's 30 second idle bound, and the broker's own limit.
 const ME_HOLD_SECS: u64 = 25;
+/// The most bytes of a `GET /v1/me` answer the guest reads (ADR-0119): the largest envelope notaio's
+/// verifier takes is 1 MiB, and the CA of every route and the claim's traps ride beside it.
+const ME_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// How long the egress proxy gets to report ready before the claim fails. Longer than the
 /// proxy's own wait for the claim SVID (`client::WORKLOAD_API_WAIT`), so that a claim
 /// whose entry never reaches the agent ends with the proxy's error, which names it.
@@ -257,6 +260,11 @@ pub struct GuestArgs {
     /// per line, used when the broker lists none; absent on a pool with no gateway
     #[arg(long, env = "MEDIATORE_GATEWAYS_FILE", default_value = net::GATEWAYS_FILE)]
     pub gateways_file: PathBuf,
+    /// The operator's trust file for signed policy bundles (ADR-0119): notaio's public keys and what must verify under
+    /// them. Set, the file must exist. Unset, /etc/mediatore/bundle-trust.json is used when it is there, and without it
+    /// no bundle is verified, which the guest warns about at every start
+    #[arg(long, env = "MEDIATORE_BUNDLE_TRUST", value_name = "JSON")]
+    pub bundle_trust: Option<PathBuf>,
     /// Where the installed-guest marker goes once the node is registered (banlieue
     /// ADR-0043, read by libvirt's provider through the guest agent; ADR-0019)
     #[arg(long, default_value = ready::PHASE_FILE)]
@@ -540,6 +548,61 @@ fn pause_after_no_claim(held: bool, took: std::time::Duration) -> std::time::Dur
     }
 }
 
+/// The body of `response`, refused as soon as it passes `max` bytes.
+async fn bounded(mut response: reqwest::Response, max: usize) -> anyhow::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        anyhow::ensure!(
+            body.len() + chunk.len() <= max,
+            "the broker's answer is over {max} bytes"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// The claim bound to this node: with a `verifier` only one that passed it, `None` when it was
+/// refused and ended (ADR-0119); without, whatever the broker answers.
+async fn subject(
+    client: &SandboxClient,
+    verifier: Option<&bundle::Verifier>,
+) -> anyhow::Result<Option<Me>> {
+    match verifier {
+        Some(verifier) => verified_subject(client, verifier).await,
+        None => wait_for_subject(client).await.map(Some),
+    }
+}
+
+/// The claim bound to this node, once `verifier` has passed it (ADR-0119). `None` when it was
+/// refused and the broker has the exit that ends it: nothing was built, and nothing is left to do.
+///
+/// # Errors
+/// As [`wait_for_subject`], and a refusal the broker did not take: the claim then ends at its
+/// deadline, refused each time the guest is started for it.
+async fn verified_subject(
+    client: &SandboxClient,
+    verifier: &bundle::Verifier,
+) -> anyhow::Result<Option<Me>> {
+    let (me, refused) =
+        match bundle::vetted(verifier, bundle::RETRY_PAUSE, || wait_for_subject(client)).await? {
+            Ok(me) => return Ok(Some(me)),
+            Err(refused) => refused,
+        };
+    let exit = mediatore_proto::GuestExit {
+        code: None,
+        signal: None,
+        restarts: 0,
+        reason: Some(mediatore_proto::ExitReason::PolicyRefused {
+            error: refused.kind,
+        }),
+    };
+    report::send_exit(client, &exit).await.map_err(|e| {
+        anyhow::anyhow!("claim {} refused ({refused}), and the broker did not take the exit: it ends at its deadline: {e:#}", me.claim_uid)
+    })?;
+    tracing::error!(claim_uid = %me.claim_uid, kind = %refused.kind, detail = %refused.detail, "the claim was refused against its signed policy bundle and ended (ADR-0119)");
+    Ok(None)
+}
+
 /// Wait until a claim is bound to this node: one call the broker holds until then (ADR-0092), asked
 /// again as it ends; against a broker that does not hold, a poll every [`ME_POLL_SECS`].
 async fn wait_for_subject(client: &SandboxClient) -> anyhow::Result<Me> {
@@ -556,7 +619,9 @@ async fn wait_for_subject(client: &SandboxClient) -> anyhow::Result<Me> {
             )
             .await
         {
-            Ok(r) if r.status().is_success() => return Ok(r.json().await?),
+            Ok(r) if r.status().is_success() => {
+                return Ok(serde_json::from_slice(&bounded(r, ME_MAX_BYTES).await?)?);
+            }
             Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => {
                 tracing::debug!("no claim bound yet");
                 pause_after_no_claim(was_held(r.headers()), began.elapsed())
@@ -663,6 +728,21 @@ async fn sandbox_user(me: &Me, username: &str) -> anyhow::Result<(u32, u32)> {
     Ok((user::uid(username).await?, user::gid(username).await?))
 }
 
+/// Log which identity the node registers.
+fn say_identity(reg: &NodeRegistration) {
+    match &reg.attestation {
+        Some(Attestation::X509pop {
+            provider,
+            subject_cn,
+        }) => {
+            tracing::info!(attestation = "x509pop", %provider, %subject_cn, dmi = %reg.dmi_uuid, "node identity read from the node certificate");
+        }
+        _ => {
+            tracing::info!(attestation = "tpm", ek_hash = %reg.ek_hash, dmi = %reg.dmi_uuid, "node identity computed");
+        }
+    }
+}
+
 /// What this guest registers: how its agent attested, the VM's DMI UUID, the hostname and
 /// the hypervisor, the width of the sandbox usernames it creates (ADR-0101 decision 3), and
 /// that it runs the egress proxy as a user of its own (ADR-0110 decision 3), so the broker
@@ -699,6 +779,8 @@ pub async fn run(args: GuestArgs) -> anyhow::Result<()> {
         &args,
         !net::bootstrap_gateways(&args.gateways_file)?.is_empty(),
     )?;
+    // The keys this VM verifies policy bundles with, before it is a member anyone can be handed (ADR-0119 decision 4).
+    let verifier = bundle::load(args.bundle_trust.as_deref())?;
     // 1. Who am I, as a node.
     let (ek_hash, attestation) = node_attestation(&args).await?;
     let dmi_uuid = match args.dev_dmi_uuid {
@@ -714,20 +796,10 @@ pub async fn run(args: GuestArgs) -> anyhow::Result<()> {
             .map(Into::into)
             .or_else(|| ready::provider_of(&sys_vendor)),
     );
-    match &reg.attestation {
-        Some(Attestation::X509pop {
-            provider,
-            subject_cn,
-        }) => {
-            tracing::info!(attestation = "x509pop", %provider, %subject_cn, dmi = %reg.dmi_uuid, "node identity read from the node certificate");
-        }
-        _ => {
-            tracing::info!(attestation = "tpm", ek_hash = %reg.ek_hash, dmi = %reg.dmi_uuid, "node identity computed");
-        }
-    }
+    say_identity(&reg);
 
     // 2. Talk to mediatore. Fail closed without a transport identity.
-    let client = Arc::new(connect(&args).await?);
+    let client = Arc::new(connect(&args).await?.verifying_bundles(verifier.is_some()));
     let registered = register(&client, &args, reg).await?;
     tracing::info!(node_id = %registered.node_id, "node registered");
     // The pool VM's segment reader (ADR-0070 decision 4): for the guest's life, a no-op where no host table is loaded.
@@ -743,7 +815,9 @@ pub async fn run(args: GuestArgs) -> anyhow::Result<()> {
         .log();
 
     // 3. Wait for a claim, then learn who the sandbox is for.
-    let me = wait_for_subject(&client).await?;
+    let Some(me) = subject(&client, verifier.as_ref()).await? else {
+        return Ok(());
+    };
     // The name the claim entry selects, as the broker names it (ADR-0101 decision 3), once
     // it is checked to be the subject's.
     let username = me.sandbox_username().map_err(anyhow::Error::msg)?;

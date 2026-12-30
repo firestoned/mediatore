@@ -1139,6 +1139,188 @@ async fn enforcing_serves_a_policys_direct_egress_and_shadow_serves_none_of_it()
     }
 }
 
+/// A policy as notaio publishes it, held by the broker's cache, and the guest's own verifier.
+struct SignedPolicy {
+    bundles: Arc<mediatore_claims::policy::BundleCache>,
+    policy_uid: String,
+    /// The `ConfigMap`'s text.
+    published: String,
+    verifier: mediatore_guest::bundle::Verifier,
+}
+
+/// A hybrid-signed policy granting the test's audience `granted` and one direct egress entry,
+/// admitted by a broker and to be verified by a guest that trust the same keys, each from its own
+/// configuration.
+async fn signed_policy(granted: &[&str]) -> SignedPolicy {
+    let now = jiff::Timestamp::now();
+    let mut content = mediatore_testkit::policy::fresh_bundle(now, 1)
+        .payload
+        .content;
+    content.audiences.truncate(1);
+    content.audiences[0].name = AUDIENCE.into();
+    content.audiences[0].endpoints = granted.iter().map(|e| (*e).to_owned()).collect();
+    content.audiences[0].rules = vec![];
+    content.lease.max_duration_seconds = 3600;
+    content.egress = vec![
+        mediatore_policy::types::EgressRule {
+            endpoint: DIRECT.into(),
+            rules: vec![],
+            key_exchange: mediatore_policy::types::KeyExchange::HybridFirst,
+        }
+        .into(),
+    ];
+    let policy_uid = content.policy.uid.clone();
+    let namespace = content.policy.namespace.clone();
+    let meta = sandboxpolicy_bundle::BundleMeta {
+        version: 3,
+        issued_at: now - jiff::SignedDuration::from_mins(1),
+        not_after: now + jiff::SignedDuration::from_mins(14),
+    };
+    let (envelope, keys) = mediatore_testkit::policy::hybrid_bundle(meta, content);
+    // One set of keys, configured twice by the operator: at the broker and in the VM.
+    let trusted = serde_json::json!([
+        { "id": keys.ed25519_id, "algorithm": "ed25519", "public_key": keys.ed25519 },
+        { "id": keys.ml_dsa_65_id, "algorithm": "ml-dsa-65", "public_key": keys.ml_dsa_65 },
+    ]);
+    let configured: Vec<mediatore_policy::TrustedKey> =
+        serde_json::from_value(trusted.clone()).unwrap();
+    let reflector = mediatore_claims::policy::BundleReflector::new(
+        MemoryStore::shared(),
+        mediatore_policy::trust(&configured, mediatore_policy::SignatureRequirement::Hybrid)
+            .unwrap(),
+        vec![namespace.clone()],
+    );
+    let cm = mediatore_testkit::policy::bundle_configmap(&namespace, "agent-bundle", &envelope);
+    let outcome = reflector.applied_at(&cm, now).await;
+    assert!(
+        matches!(outcome, mediatore_claims::policy::Outcome::Admitted { .. }),
+        "{outcome:?}"
+    );
+    let tmp = mediatore_testkit::tempfile::tempdir().unwrap();
+    let trust = tmp.path().join("trust.json");
+    std::fs::write(
+        &trust,
+        serde_json::json!({ "trusted_keys": trusted, "max_lifetime_seconds": 900 }).to_string(),
+    )
+    .unwrap();
+    let verifier = mediatore_guest::bundle::load(Some(&trust))
+        .expect("the trust file")
+        .expect("named, so it verifies");
+    SignedPolicy {
+        bundles: reflector.cache(),
+        policy_uid,
+        published: cm.data.unwrap()["bundle.dsse.json"].clone(),
+        verifier,
+    }
+}
+
+/// `GET /v1/me` as a guest that verifies bundles sends it (ADR-0119 decision 2).
+async fn me_verifying(h: &Harness) -> mediatore_proto::Me {
+    h.mtls_as(&node_svid())
+        .get(format!("{}/v1/me", h.sandbox_url))
+        .header(
+            mediatore_proto::ROUTE_FIELDS_HEADER,
+            mediatore_proto::ROUTE_FIELDS_ENFORCED,
+        )
+        .header(
+            mediatore_proto::ROUTE_FIELDS_HEADER,
+            mediatore_proto::ROUTE_FIELD_POLICY_BUNDLE,
+        )
+        .send()
+        .await
+        .expect("me")
+        .json()
+        .await
+        .expect("me body")
+}
+
+mediatore_testkit::each_trust_domain!(
+    a_guest_with_trust_keys_checks_the_brokers_answer_against_the_signed_bundle
+);
+/// ADR-0119, the broker and the guest's own check together, over the real listener: the envelope
+/// is relayed only to a guest that asks, byte for byte, and verifies under the guest's trust file;
+/// a broker that hands more than the policy signs (here `policy.audiences: shadow`, which does not
+/// narrow to the grant) is caught by the guest; and the exit that says so releases the claim.
+async fn a_guest_with_trust_keys_checks_the_brokers_answer_against_the_signed_bundle() {
+    for (granted, accepted) in [(&ALLOWED[..], true), (&ALLOWED[..1], false)] {
+        let SignedPolicy {
+            bundles,
+            policy_uid,
+            published,
+            verifier,
+        } = signed_policy(granted).await;
+        let h = Harness::start_with(
+            &authorizer_svid(),
+            CacheConfig::default(),
+            None,
+            Some(mediatore_api::PolicyEgress {
+                eligibility: mediatore_claims::eligibility::EligibilityMode::Off,
+                follow: mediatore_claims::policy::EgressMode::Shadow,
+                bundles,
+                mode: mediatore_claims::policy::EgressMode::Enforce,
+                sources: drawing("sandboxes", POLICY_NS),
+                audiences: mediatore_claims::policy::EgressMode::Shadow,
+            }),
+        )
+        .await;
+        let (_, claim) = h.bound_claim().await;
+        let uid = claim.uid.expect("uid");
+        name_policy(&h, &uid, &policy_uid).await;
+
+        // A guest that does not verify is sent no envelope, and refuses nothing.
+        let plain = h.me().await;
+        assert_eq!(plain.policy_bundle, None);
+
+        assert_eq!(
+            verifier
+                .check(&plain, jiff::Timestamp::now())
+                .unwrap_err()
+                .kind,
+            mediatore_proto::PolicyRefusal::Missing,
+            "an older broker's answer"
+        );
+
+        let me = me_verifying(&h).await;
+        assert_eq!(
+            me.policy_bundle.as_deref(),
+            Some(published.as_str()),
+            "as published, byte for byte"
+        );
+        assert_eq!(me.routes, plain.routes);
+        assert!(me.routes.iter().any(|r| r.endpoint.to_string() == DIRECT));
+        let checked = verifier.check(&me, jiff::Timestamp::now());
+        if accepted {
+            assert_eq!(checked.expect("inside the policy").meta.version, 3);
+            continue;
+        }
+        let refused = checked.expect_err("the second endpoint is not in the grant");
+        assert_eq!(refused.kind, mediatore_proto::PolicyRefusal::Outside);
+        assert!(refused.detail.contains(ALLOWED[1]), "{refused}");
+        let resp = h
+            .mtls_as(&node_svid())
+            .post(format!("{}/v1/me/exit", h.sandbox_url))
+            .json(&mediatore_proto::GuestExit {
+                code: None,
+                signal: None,
+                restarts: 0,
+                reason: Some(mediatore_proto::ExitReason::PolicyRefused {
+                    error: refused.kind,
+                }),
+            })
+            .send()
+            .await
+            .expect("exit");
+        assert_eq!(resp.status(), 204);
+        let gone = h
+            .mtls_as(&node_svid())
+            .get(format!("{}/v1/me", h.sandbox_url))
+            .send()
+            .await
+            .expect("me");
+        assert_eq!(gone.status(), 404, "the claim was released");
+    }
+}
+
 mediatore_testkit::each_trust_domain!(
     a_claim_with_no_policy_or_a_bundle_the_cache_does_not_hold_gets_the_audience_endpoints_only
 );

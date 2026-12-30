@@ -3312,6 +3312,15 @@ async fn exit(
             image = %rec.workload.image,
             "the claim's image could not be pulled and the guest ends the claim (ADR-0076)"
         ),
+        // The guest verifies policy bundles and did not accept what it was handed (ADR-0119).
+        Some(mediatore_proto::ExitReason::PolicyRefused { error }) => tracing::warn!(
+            claim_uid = %rec.uid,
+            subject = %rec.subject.id,
+            reason = "policy_refused",
+            error = error.as_str(),
+            policy_uid = rec.policy_uid.as_deref(),
+            "the guest refused the claim against its signed policy bundle and ends it (ADR-0119)"
+        ),
         None => tracing::info!(
             claim_uid = %rec.uid,
             subject = %rec.subject.id,
@@ -3557,13 +3566,7 @@ fn withhold_undeclared(
     routes: Vec<Route>,
 ) -> (Vec<Endpoint>, Vec<Route>) {
     use mediatore_proto::tls::KeyExchange;
-    let declared = mediatore_proto::route_fields_declare(
-        headers
-            .get_all(mediatore_proto::ROUTE_FIELDS_HEADER)
-            .iter()
-            .filter_map(|v| v.to_str().ok()),
-        mediatore_proto::ROUTE_FIELD_KEY_EXCHANGE,
-    );
+    let declared = guest_declares(headers, mediatore_proto::ROUTE_FIELD_KEY_EXCHANGE);
     if declared
         || routes
             .iter()
@@ -3661,7 +3664,7 @@ async fn me_answer(
         })?;
     let rendering = rec.rendered.is_none();
     follow::gate(&st, &rec, rendering).await?;
-    let (egress, every_route) = handed(&st, &rec);
+    let ((egress, every_route), policy_bundle) = handed_with_bundle(&st, &rec, headers);
     // ADR-0088 decision 2: the slice is drawn from every route, so a decoy never lands on a
     // withheld upstream and one claim gets one slice whichever guest asks.
     let traps = st.tripwires.policy_for(rec.uid, &every_route);
@@ -3691,7 +3694,46 @@ async fn me_answer(
         gateways: st.gateways.clone(),
         sandbox_user: Some(users.sandbox),
         proxy_user: users.proxy,
+        policy_bundle,
     })
+}
+
+/// [`handed`], and for a guest that lists `policy_bundle` in `Mediatore-Route-Fields` the signed
+/// bundle it was computed from (ADR-0119 decision 2). A bundle replaced while the routes were
+/// computed would make the guest refuse a good answer, so they are computed again under the new
+/// one; one that moves twice in that time is left to the guest's next ask.
+fn handed_with_bundle(
+    st: &AppState,
+    rec: &ClaimRecord,
+    headers: &HeaderMap,
+) -> ((Vec<Endpoint>, Vec<Route>), Option<String>) {
+    if !guest_declares(headers, mediatore_proto::ROUTE_FIELD_POLICY_BUNDLE) {
+        return (handed(st, rec), None);
+    }
+    let envelope = || {
+        let pe = st.policy_egress.as_ref()?;
+        claims_signed_bundle(pe, rec).map(|(_, envelope)| envelope)
+    };
+    let before = envelope();
+    let answer = handed(st, rec);
+    let after = envelope();
+    let answer = if before == after {
+        answer
+    } else {
+        handed(st, rec)
+    };
+    (answer, after.map(|e| e.to_string()))
+}
+
+/// Whether the guest lists `field` in `Mediatore-Route-Fields` (ADR-0088 decision 1).
+fn guest_declares(headers: &HeaderMap, field: &str) -> bool {
+    mediatore_proto::route_fields_declare(
+        headers
+            .get_all(mediatore_proto::ROUTE_FIELDS_HEADER)
+            .iter()
+            .filter_map(|v| v.to_str().ok()),
+        field,
+    )
 }
 
 /// An operator-held credential for an audience `via: secret` (ADR-0032), as the broker
@@ -3790,8 +3832,17 @@ fn claims_bundle(
     pe: &PolicyEgress,
     rec: &ClaimRecord,
 ) -> Option<Arc<mediatore_claims::policy::BundlePayload>> {
+    claims_signed_bundle(pe, rec).map(|(bundle, _)| bundle)
+}
+
+/// [`claims_bundle`] with the envelope it was verified from, as notaio published it (ADR-0119
+/// decision 2).
+fn claims_signed_bundle(
+    pe: &PolicyEgress,
+    rec: &ClaimRecord,
+) -> Option<(Arc<mediatore_claims::policy::BundlePayload>, Arc<str>)> {
     let uid = rec.policy_uid.as_deref()?;
-    let bundle = pe.bundles.by_uid(uid, Timestamp::now())?;
+    let (bundle, envelope) = pe.bundles.signed_by_uid(uid, Timestamp::now())?;
     let policy_namespace = bundle.content.policy.namespace.as_str();
     if !pe.sources.draws_from(&rec.namespace, policy_namespace) {
         tracing::warn!(
@@ -3803,7 +3854,7 @@ fn claims_bundle(
         );
         return None;
     }
-    Some(bundle)
+    Some((bundle, envelope))
 }
 
 /// The `host:port` pairs a claim may reach: the union of its audiences' `egress` and, when

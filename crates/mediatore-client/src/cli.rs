@@ -739,6 +739,13 @@ fn report_lines(claim: &mediatore_proto::ClaimResponse) -> Vec<String> {
                 format_args!("\treason=pull_failed\tattempts={attempts}\terror={error}"),
             );
         }
+        // The guest refused the claim against its signed policy (ADR-0119).
+        if let Some(mediatore_proto::ExitReason::PolicyRefused { error }) = x.exit.reason {
+            let _ = std::fmt::Write::write_fmt(
+                &mut line,
+                format_args!("\treason=policy_refused\terror={error}"),
+            );
+        }
         lines.push(line);
     }
     if let Some(r) = &claim.report {

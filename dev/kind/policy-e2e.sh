@@ -86,8 +86,9 @@ bundle_version() { "${K[@]}" -n "$NS" get configmap "$BUNDLE_CM" -o jsonpath="{.
 
 dump() {
   printf '\n--- broker (last 60 lines)\n'; broker_logs | tail -60
-  printf '\n--- notaio (last 30 lines)\n'; "${K[@]}" -n "$NOTAIO_NS" logs deploy/notaio --tail=30 2>/dev/null | plain || true
+  printf '\n--- notaio (last 30 lines)\n'; "${K[@]}" -n "$NOTAIO_NS" logs -l app.kubernetes.io/name=notaio --prefix --tail=30 2>/dev/null | plain || true
   printf '\n--- %s\n' "$NS"; "${K[@]}" -n "$NS" get sandboxpolicies,exposureceilings,configmaps,agentsandboxes,virtualmachineclaims 2>/dev/null || true
+  "${K[@]}" get sandboxpolicies -A -o json 2>/dev/null | jq -c '.items[] | {name: .metadata.name, conditions: .status.conditions}' || true
   printf '\n--- %s\n' "$NSP"; "${K[@]}" -n "$NSP" get sandboxpolicies,exposureceilings,configmaps 2>/dev/null || true
   printf '\n--- verdicts\n'
   for sb in sb-ok sb-gap sb-none sb-orphan sb-elsewhere sb-elsewhere-enf sb-nowhere-enf sb-own-enf sb-mapped; do
@@ -297,6 +298,11 @@ expect sb-gap "False Gaps" "P001 audience e2e"
 echo "v$V2 admitted; every sandbox compared again"
 "${K[@]}" -n "$NS" get configmap "$BUNDLE_CM" -o jsonpath='{.data.bundle\.dsse\.json}' > "$DIR/bundle-v$V2.json"
 [ -s "$DIR/bundle-v$V2.json" ] || fail "the bundle ConfigMap carries no envelope at v$V2"
+# notaio v0.17.0: the floor keeps the digest of the content it accepted, so another content at v$V2 is refused.
+FLOOR=$("${K[@]}" get policyfloors -A -o json | jq -c --arg ns "$NS" --arg p "$POLICY" '.items[].spec | select(.policyNamespace == $ns and .policyName == $p) | [.version, .contentDigest]')
+SIGNED=$(jq -r .payload "$DIR/bundle-v$V2.json" | base64 -d | jq -c '[.meta.version, .contentDigest]')
+[ "$FLOOR" = "$SIGNED" ] || fail "the floor of $NS/$POLICY holds $FLOOR, and the bundle is $SIGNED"
+echo "the floor holds v$V2 and its content digest"
 
 say "the floor: v$V1 written back into the policy's own object is refused, before and after a broker restart"
 # What a ConfigMap writer can still do (since notaio v0.8.0): put an older signed bundle into the object notaio

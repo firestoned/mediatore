@@ -41,6 +41,13 @@ spec:
               The version floor of one notaio policy (ADR-0026 decision 5, ADR-0034 decision 3),
               named `<policy namespace>.<policy name>`; moved by compare-and-set on `resourceVersion`.
             properties:
+              contentDigest:
+                description: |-
+                  The content digest (`sha256:<hex>`) of the bundle accepted at `version`; another content
+                  at that version is refused. Absent on a floor written before the broker kept it: the next
+                  bundle admitted records it.
+                nullable: true
+                type: string
               issuedAt:
                 description: |-
                   `issuedAt` of the bundle the floor was last moved by, RFC 3339 to the nanosecond

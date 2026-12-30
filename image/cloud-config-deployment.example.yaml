@@ -100,6 +100,25 @@ stages:
             # gateway, from a registry the claim's namespace was granted as an audience of `role: registry`
             # (ADR-0063); the guest refuses MEDIATORE_RELAY_REGISTRIES and MEDIATORE_PLAIN_HTTP_REGISTRIES.
             RUST_LOG=info
+    # notaio's public keys, for the VM's own check of each claim's signed policy (ADR-0119).
+    # Commented out: with the file present the guest refuses every claim without a policy, so
+    # first read "The guest checks the bundle too" in docs/guides/the-policy-bundle.md.
+    # - name: mediatore-bundle-trust
+    #   files:
+    #     - path: /etc/mediatore/bundle-trust.json
+    #       permissions: 0644
+    #       owner: 0
+    #       group: 0
+    #       content: |
+    #         {
+    #           "trusted_keys": [
+    #             { "id": "notaio:v1", "algorithm": "ed25519", "public_key": "<base64>" },
+    #             { "id": "notaio-mldsa:v1", "algorithm": "ml-dsa-65", "public_key": "<base64>" }
+    #           ],
+    #           "signatures": "hybrid",
+    #           "max_lifetime_seconds": 900,
+    #           "policies": ["sandboxes/research-agent"]
+    #         }
     - name: mediatore-gateways
       files:
         # The pool's bootstrap list of egress gateways (ADR-0027 decision 4): the three
