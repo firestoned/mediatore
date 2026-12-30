@@ -369,6 +369,8 @@ spec:
       dataScope: LabOnly
   egressHosts: ["$DIRECT", "$RULED"]
   tools: []
+  # Since notaio v0.17.0 a LabOnly profile publishes only when the ceiling names it (L046).
+  profiles: ["lab"]
   maxLeaseSeconds: 3600
   approvals:
     - role: Security
