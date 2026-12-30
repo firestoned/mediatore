@@ -173,7 +173,8 @@ notaio's roadmap 00, phase 3, decided in
 - [x] First phase, built 2026-12-29: the policy bundle relayed on `GET /v1/me`, verified in the VM
       under keys from the VM's own configuration, and the routes, destinations and deadline held
       inside it. Off without a trust file.
-- [ ] A pool on a real host booted with a trust file: a claim served, and one refused.
+- [x] A pool on a real host booted with a trust file: a claim served, and one refused (2026-12-29,
+      `invalid`: a policy outside the file's `policies`).
 - [ ] The audience bundles relayed too, so that the CA digest, the credential's placement, the key
       exchange, the body mark and the registry role are checked in the VM.
 - [ ] The guest asks again while a claim runs, and verifies what it is then given.

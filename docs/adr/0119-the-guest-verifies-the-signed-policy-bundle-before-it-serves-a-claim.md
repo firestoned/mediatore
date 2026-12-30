@@ -4,8 +4,8 @@
 # ADR-0119: The guest verifies the signed policy bundle before it serves a claim
 
 **Status:** Accepted, implemented 2026-12-29 (`crates/mediatore-bundle`,
-`crates/mediatore-guest/src/bundle.rs`, `guest.rs`, `crates/mediatore-api/src/lib.rs`; no guest image
-has booted with it yet) · **Date:** 2026-12-29 ·
+`crates/mediatore-guest/src/bundle.rs`, `guest.rs`, `crates/mediatore-api/src/lib.rs`), proven live
+the same day (below) · **Date:** 2026-12-29 ·
 **Amends:** [ADR-0026](0026-notaio-bundles-verified-in-shadow.md) (decision 1: the verifier's trust and
 bounds move to a crate the guest links too),
 [ADR-0076](0076-a-failed-image-pull-is-retried-shown-to-the-owner-and-ends-the-claim-with-a-reason.md)
@@ -144,6 +144,23 @@ So the order is: the broker first; `policy.audiences: enforce`, with every sandb
 the guest image; then the trust file on one pool, then the rest. Removing the file (a pool layer change)
 is the way back. A key rotation adds the new pair to the trust file of every pool before notaio signs
 with it, and removes the old one after.
+
+A `mediatore` CLI of v0.6.5 or older does not know the reason `policy_refused`: `sandbox get` on a claim
+that ended with it fails with `unknown variant`. Upgrade the CLI with the broker.
+
+## Proven live
+
+2026-12-29, on x509pop pools on Cloud Hypervisor, the broker and the guest image both of main at 1505374,
+`policy.audiences: enforce`, `signatures: hybrid`, `max_lifetime_seconds: 900`:
+
+- **Served.** On a pool whose trust file holds notaio's two keys and accepts the policies' namespace, a
+  claim ran as before: its audience `200` with and without the bearer, `403` outside its rules, `404` for
+  another host and for the pull-only registry.
+- **Refused.** The same request on a pool whose trust file accepts only a policy that does not exist ended
+  about six seconds after it was created, `policy_refused` with `invalid`, and its workload never ran.
+- **An older guest** (no `policy_bundle` token) was served by the new broker as before.
+
+`missing` and `outside` were not provoked live: the unit tests and `e2e_gateway.rs` cover them.
 
 ## Post-quantum posture
 

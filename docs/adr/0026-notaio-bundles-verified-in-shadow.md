@@ -15,7 +15,8 @@ ADR-0022) · 2026-12-04 by
 (decision 2: each trusted key names its algorithm, `ed25519` or `ml-dsa-65`, and
 `policy.signatures: hybrid` requires both of notaio's signatures) · 2026-12-29 (decision 5: the pin is
 notaio v0.17.0, and the floor keeps the content digest, so other content at the held version is
-refused as `ConflictingContent`; a floor without one takes the next bundle and records it) and by
+refused as `ConflictingContent`; a floor without one takes the next bundle and records it; the same
+day v0.18.0, whose verifier is unchanged) and by
 [ADR-0119](0119-the-guest-verifies-the-signed-policy-bundle-before-it-serves-a-claim.md)
 (decision 1: the verifier's keys and bounds move to `mediatore-bundle`, which the guest links)
 
