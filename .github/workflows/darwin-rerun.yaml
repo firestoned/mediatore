@@ -1,0 +1,56 @@
+# Copyright (c) 2026 Erick Bourgeois, mediatore
+# SPDX-License-Identifier: Apache-2.0
+#
+# Rerun a Build run's darwin job when GitHub never gave it a runner. Hosted macOS arm64
+# runners are scarce: a job that waits about 15 minutes for one is cancelled ("not
+# acquired by Runner of type hosted"), and on a release that holds back the release
+# assets, which need the darwin binary. scripts/ci-darwin-rerun.sh reruns the job (and the
+# jobs that need it) only when it was cancelled for that reason, the run is still the
+# newest of its event and branch, and fewer than three attempts have run.
+#
+# workflow_run runs this file as it is on the default branch and checks out the default
+# branch: no code from the run it reacts to is executed here.
+
+name: Darwin Rerun
+
+on:
+  workflow_run:
+    workflows: [Build]
+    types: [completed]
+  # By hand, or from another workflow, for one run.
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: The Build run whose darwin job to rerun
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      run_id:
+        description: The Build run whose darwin job to rerun
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  rerun:
+    name: 🍎 Rerun the darwin CLI job if it never got a runner
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion != 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write # rerun the job
+      checks: read # the cancelled job's annotation
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Rerun the darwin job
+        # A run id is digits only; anything else never reaches make or the shell it runs.
+        run: '[[ "$RUN_ID" =~ ^[0-9]+$ ]] && make ci-darwin-rerun CI_DARWIN_RUN_ID="$RUN_ID"'
+        env:
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
