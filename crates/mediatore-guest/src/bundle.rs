@@ -729,16 +729,15 @@ mod tests {
 
     #[test]
     fn verification_is_off_only_when_no_file_is_named_and_none_is_there() {
-        let dir = std::env::temp_dir().join(format!("bundle-trust-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&dir).unwrap();
-        let file = dir.join("trust.json");
+        let dir = mediatore_testkit::tempfile::tempdir().unwrap();
+        let file = dir.path().join("trust.json");
         assert!(load_from(None, &file).unwrap().is_none());
         assert!(
-            load_from(Some(&file), &dir.join("other")).is_err(),
+            load_from(Some(&file), &dir.path().join("other")).is_err(),
             "named and missing"
         );
         // A dangling link is not an absent file.
-        std::os::unix::fs::symlink(dir.join("gone"), &file).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("gone"), &file).unwrap();
         assert!(load_from(None, &file).is_err());
         std::fs::remove_file(&file).unwrap();
         std::fs::write(&file, "{}").unwrap();
@@ -747,11 +746,10 @@ mod tests {
         std::fs::write(&file, trust_json(&keys, &serde_json::json!({}))).unwrap();
         assert!(load_from(None, &file).unwrap().is_some());
         assert!(
-            load_from(Some(&file), &dir.join("other"))
+            load_from(Some(&file), &dir.path().join("other"))
                 .unwrap()
                 .is_some()
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A fresh answer, valid at the real clock [`vetted`] reads.
