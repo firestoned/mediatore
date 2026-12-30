@@ -1037,7 +1037,10 @@ spec:
     source:
       secretRef: { name: e2e-egress-token, tokenKey: token }
   endpoints: ["$DESTINATION"]
-  rules: []
+  # The policy's rules (L044 since notaio v0.17.0), so the definition and the grant agree.
+  rules:
+    - { method: GET, path: "/**" }
+    - { method: HEAD, path: "/**" }
   maxTtlSeconds: 900
 ---
 apiVersion: sandbox.firestoned.io/v1alpha2
