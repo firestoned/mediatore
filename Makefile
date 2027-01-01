@@ -4,7 +4,7 @@
 # All CI logic lives here (rules/github-workflows.md): workflows install tools
 # and call these targets, and every target runs identically locally.
 
-.PHONY: all help fmt fmt-check lint test deny audit openapi adr-numbers adr-numbers-test risk-ids attest-verify-check pqc-check pqc-check-test spire-pq-check spire-pq-check-test release-cache-check release-cache-check-test base-pin-check base-pin-check-test release-tag-test version-line-check version-line-check-test release-on-main release-on-main-test automerge-owner-check automerge-owner-check-test tool-pin-check tool-pin-check-test ci-apt-install ci-apt-install-test set-version-from-tag release-assets-from-tag static-base-verify image-scan jail-live-test workflow-checks check ci-preempt ci-darwin-rerun ci-darwin-rerun-test darwin-needed darwin-needed-test sbom dist dist-e2e dist-chmod image base-image guest-image guest-image-check crds e2e live-admission-test release-assets release-assets-test dist-darwin set-version set-version-test \
+.PHONY: all help fmt fmt-check lint test deny audit openapi adr-numbers adr-numbers-test risk-ids attest-verify-check pqc-check pqc-check-test spire-pq-check spire-pq-check-test release-cache-check release-cache-check-test base-pin-check base-pin-check-test release-tag-test version-line-check version-line-check-test release-on-main release-on-main-test automerge-owner-check automerge-owner-check-test tool-pin-check tool-pin-check-test ci-apt-install ci-apt-install-test set-version-from-tag release-assets-from-tag static-base-verify image-scan jail-live-test workflow-checks check ci-preempt ci-preempt-test ci-darwin-rerun ci-darwin-rerun-test darwin-needed darwin-needed-test sbom dist dist-e2e dist-chmod image base-image guest-image guest-image-check crds e2e live-admission-test release-assets release-assets-test dist-darwin set-version set-version-test \
         kind-install kind-create kind-delete kind-down kind-spire kind-deploy kind-up \
         kind-images kind-dex kind-openbao kind-broker kind-banlieue-crds kind-e2e-entries kind-e2e-mtls kind-e2e-watcher kind-e2e-sandbox \
         kind-e2e-dex kind-e2e kind-e2e-ci kind-e2e-logs \
@@ -171,7 +171,7 @@ spire-pq-check: ## Refuse drift in SPIRE's require_pq_kem between deploy/spire-p
 spire-pq-check-test: ## Prove spire-pq-check passes the tree and refuses a source set to false, unset, set twice or missing
 	./scripts/spire-pq-check-test.sh
 
-workflow-checks: release-cache-check release-cache-check-test base-pin-check base-pin-check-test release-tag-test version-line-check version-line-check-test release-on-main-test automerge-owner-check automerge-owner-check-test tool-pin-check tool-pin-check-test ci-apt-install-test darwin-needed-test ci-darwin-rerun-test ## The supply-chain checks of the workflows and Dockerfiles, and their self-tests (seconds, no network)
+workflow-checks: release-cache-check release-cache-check-test base-pin-check base-pin-check-test release-tag-test version-line-check version-line-check-test release-on-main-test automerge-owner-check automerge-owner-check-test tool-pin-check tool-pin-check-test ci-apt-install-test darwin-needed-test ci-darwin-rerun-test ci-preempt-test ## The supply-chain checks of the workflows and Dockerfiles, and their self-tests (seconds, no network)
 
 release-cache-check: ## Refuse a cache restored on the release path: no cargo cache, actions/cache or cache-from in a job that runs on release
 	python3 -I ./scripts/release-cache-check.py
@@ -213,8 +213,11 @@ automerge-owner-check: ## Refuse a Dependabot auto-merge workflow that takes a h
 automerge-owner-check-test: ## Prove automerge-owner-check passes the tree and refuses MEMBER or COLLABORATOR in either approval filter
 	./scripts/automerge-owner-check-test.sh
 
-ci-preempt: ## Cancel the CI runs CI_PREEMPT_EVENT supersedes (push: the runs of the PR that GITHUB_SHA merged; release: main's runs); needs gh and GH_REPO
+ci-preempt: ## Cancel the CI runs CI_PREEMPT_EVENT supersedes (push: the runs of the PR that GITHUB_SHA merged; release: main's runs but the documentation one, which deploys the site); needs gh and GH_REPO
 	./scripts/ci-preempt.sh $(CI_PREEMPT_EVENT)
+
+ci-preempt-test: ## Prove ci-preempt leaves main's documentation run on a release, and cancels the rest and a merged PR's runs (a stub gh, no network)
+	./scripts/ci-preempt-test.sh
 
 ci-darwin-rerun: ## Rerun Build run CI_DARWIN_RUN_ID's darwin job when it was cancelled for want of a macOS runner, the run is still the newest, and attempts remain; needs gh and GH_REPO
 	./scripts/ci-darwin-rerun.sh $(CI_DARWIN_RUN_ID)

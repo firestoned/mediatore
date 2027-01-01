@@ -56,7 +56,8 @@ env:
 jobs:
   # ───────────────────────────────────────────────────────────────────────────
   # Preempt: a merge to main cancels the merged PR's runs still going, a release cancels
-  # main's, so a hot fix is not queued behind work it supersedes. Nothing waits
+  # main's but the documentation run, which deploys the site, so a hot fix is not queued
+  # behind work it supersedes. Nothing waits
   # on this job; it only frees runners (scripts/ci-preempt.sh).
   # ───────────────────────────────────────────────────────────────────────────
   preempt:

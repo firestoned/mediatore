@@ -8,7 +8,9 @@
 #   push (a merge to main)  cancels the queued or running pull_request runs of the PR
 #                           the pushed commit merged, and of no other PR: an open PR's
 #                           runs are still wanted, and nothing would restart them;
-#   release                 cancels every queued or running push run on main.
+#   release                 cancels every queued or running push run on main but the
+#                           documentation one: it deploys the site and the release run does not,
+#                           so cancelling it would leave the release's pages unpublished.
 #
 # A GitHub Actions `concurrency` group only cancels within the same group, so crossing
 # events is done here, with the API. Needs gh with a token that may write actions
@@ -24,6 +26,8 @@ repo=${GH_REPO:?GH_REPO (owner/name) is not set}
 
 # One query per set of runs to cancel.
 queries=()
+# The workflow file (never its display name) whose runs are left alone; none by default.
+keep=
 case "$event" in
   push)
     sha=${GITHUB_SHA:?GITHUB_SHA (the pushed commit) is not set}
@@ -39,7 +43,10 @@ case "$event" in
       exit 0
     fi
     ;;
-  release) queries+=('event=push&branch=main') ;;
+  release)
+    queries+=('event=push&branch=main')
+    keep=.github/workflows/docs.yaml
+    ;;
   *)
     echo "ci-preempt: unknown event '$event' (push or release)" >&2
     exit 2
@@ -59,7 +66,7 @@ for query in "${queries[@]}"; do
         echo "  not cancelled (it finished first?)"
       fi
     done < <(gh api --paginate "repos/$repo/actions/runs?${query}&status=${status}&per_page=100" \
-      --jq '.workflow_runs[] | "\(.id) \(.name | gsub(" "; "_")) \(.head_branch)"')
+      --jq '.workflow_runs[] | select((.path | split("@")[0]) != "'"$keep"'") | "\(.id) \(.name | gsub(" "; "_")) \(.head_branch)"')
   done
 done
 echo "ci-preempt: cancelled $cancelled run(s) superseded by this $event"
