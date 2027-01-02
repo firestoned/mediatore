@@ -505,18 +505,19 @@ dist-tpm-plugin: ## Extract the pinned tpm attestor binaries (server and agent) 
 	  echo "✓ dist/$$bin ($$sha)"; \
 	done
 
-manifests: ## Render deploy/base, the example overlay, the per-namespace bundle RBAC and the gateway's objects with kustomize, as a check that all still build
+manifests: ## Render deploy/base, the example overlay, the per-namespace bundle RBAC, a team's objects and the gateway's objects with kustomize, as a check that all still build
 	@command -v kubectl >/dev/null 2>&1 || { echo "Error: kubectl not found"; exit 1; }
 	kubectl kustomize deploy/base > /dev/null
 	kubectl kustomize deploy/overlays/homelab-example > /dev/null
 	kubectl kustomize deploy/overlays/reference-example > /dev/null
 	kubectl kustomize deploy/policy-bundles > /dev/null
+	kubectl kustomize deploy/team > /dev/null
 	kubectl kustomize deploy/trap-catalogue > /dev/null
 	kubectl kustomize deploy/gateway > /dev/null
 	kubectl kustomize dev/kind/broker > /dev/null
 	kubectl kustomize dev/kind/store-in-home > /dev/null
 	@# deploy/components/broker-egress renders through the two overlays that take it, the reference example and dev/kind/broker.
-	@echo "✓ deploy/base, deploy/overlays/homelab-example, deploy/overlays/reference-example (with deploy/components/broker-egress), deploy/policy-bundles, deploy/trap-catalogue and deploy/gateway render"
+	@echo "✓ deploy/base, deploy/overlays/homelab-example, deploy/overlays/reference-example (with deploy/components/broker-egress), deploy/policy-bundles, deploy/team, deploy/trap-catalogue and deploy/gateway render"
 
 # ----- Release assets: what the release page carries beside the two images --------------
 #

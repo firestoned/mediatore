@@ -21,13 +21,14 @@ import yaml
 # Namespace and three Roles since ADR-0056 (the watcher Lease, the session Secrets, the store's
 # kinds), the last two in the store's own Namespace since ADR-0096, and a fourth in the home
 # Namespace since ADR-0113 (one get on the subject policy's parameter ConfigMap); the one NetworkPolicy,
-# whose placeholder peers admit nothing until an overlay patches them. Five admission
-# policies, each with its binding: the subject, status and two entries policies, and the
-# ClusterSPIFFEID policy since ADR-0075. One PodDisruptionBudget, so a drain takes one
+# whose placeholder peers admit nothing until an overlay patches them. Seven admission
+# policies, each with its binding: the subject, status and two entries policies, the
+# ClusterSPIFFEID policy since ADR-0075, the ConfigMap guard since ADR-0095, and the
+# SandboxNamespace guard, with the fifth CRD, since ADR-0121. One PodDisruptionBudget, so a drain takes one
 # broker pod at a time.
 EXPECTED_KINDS = {
     "Namespace": 2,
-    "CustomResourceDefinition": 4,
+    "CustomResourceDefinition": 5,
     "ServiceAccount": 1,
     "ClusterRole": 1,
     "ClusterRoleBinding": 1,
@@ -39,8 +40,8 @@ EXPECTED_KINDS = {
     "NetworkPolicy": 1,
     "ClusterSPIFFEID": 1,
     "ConfigMap": 1,
-    "ValidatingAdmissionPolicy": 6,
-    "ValidatingAdmissionPolicyBinding": 6,
+    "ValidatingAdmissionPolicy": 7,
+    "ValidatingAdmissionPolicyBinding": 7,
 }
 
 
