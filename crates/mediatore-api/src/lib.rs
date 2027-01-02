@@ -457,6 +457,9 @@ pub enum Namespaces {
     /// `sandboxes.namespaces`: namespace -> the groups (any-of, exact) and the issuers whose
     /// tokens they are read from (ADR-0074). With the map set there is no default namespace.
     Map(BTreeMap<String, NamespaceGrant>),
+    /// `sandboxes.source: objects` (ADR-0121): the same map, from the `SandboxNamespace`s as
+    /// they are when asked.
+    Live(Arc<mediatore_claims::teams::LiveTeams>),
 }
 
 /// One entry of the namespace map (ADR-0046 decision 3, ADR-0074 decision 1): a token
@@ -483,6 +486,9 @@ pub enum NsDenied {
     Forbidden(String),
     /// Get and delete only: unlisted or unqualified, the answer for "no such sandbox": `404`.
     NotFound,
+    /// The teams have not been listed on this replica yet: `503`, whatever was asked, so it
+    /// says nothing of the namespace.
+    NotRead,
 }
 
 impl NsDenied {
@@ -501,11 +507,39 @@ impl NsDenied {
                 "not permitted to create sandboxes in namespace {ns}"
             )),
             Self::NotFound => no_such_sandbox(),
+            Self::NotRead => teams_not_read(),
         }
     }
 }
 
+/// ADR-0121 decision 4: "not read yet" is never answered as "no such namespace".
+fn teams_not_read() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "namespaces_not_synced",
+        Some("the broker has not read which namespaces are open yet; retry".to_owned()),
+    )
+}
+
 impl Namespaces {
+    /// Whether the teams still have to be listed.
+    fn unread(&self) -> bool {
+        matches!(self, Self::Live(t) if !t.snapshot().listed())
+    }
+
+    /// Whether `namespace` is still served for tokens of `issuer`: always in the single form.
+    fn serves(&self, namespace: &str, issuer: &str) -> bool {
+        let lists = |issuers: &[String]| issuers.iter().any(|i| i == issuer);
+        match self {
+            Self::Single(_) => true,
+            Self::Map(m) => m.get(namespace).is_some_and(|g| lists(&g.issuers)),
+            Self::Live(t) => t
+                .snapshot()
+                .get(namespace)
+                .is_some_and(|t| lists(&t.issuers)),
+        }
+    }
+
     /// The namespace a create targets (decision 4). A malformed name is refused first, from
     /// the string alone.
     ///
@@ -531,8 +565,9 @@ impl Namespaces {
             (Self::Single(ns), None) => Ok(ns.clone()),
             (Self::Single(ns), Some(r)) if r == ns => Ok(ns.clone()),
             (Self::Single(_), Some(r)) => Err(NsDenied::Forbidden(r.to_owned())),
-            (Self::Map(_), None) => Err(NsDenied::Required),
-            (Self::Map(_), Some(r)) => {
+            (Self::Map(_) | Self::Live(_), None) => Err(NsDenied::Required),
+            (Self::Live(_), Some(_)) if self.unread() => Err(NsDenied::NotRead),
+            (Self::Map(_) | Self::Live(_), Some(r)) => {
                 if self.matched_group(r, issuer, groups).is_some() {
                     Ok(r.to_owned())
                 } else {
@@ -565,24 +600,31 @@ impl Namespaces {
     /// token's `issuer` is not one the entry lists (ADR-0074), and for the single form, which
     /// has no listed group.
     #[must_use]
-    pub fn matched_group<'a>(
-        &'a self,
+    pub fn matched_group(
+        &self,
         namespace: &str,
         issuer: &str,
         groups: &[String],
-    ) -> Option<&'a str> {
+    ) -> Option<String> {
+        let matched = |listed: &[String], issuers: &[String]| {
+            if !issuers.iter().any(|i| i == issuer) {
+                return None;
+            }
+            listed
+                .iter()
+                .find(|l| mediatore_entra::groups_intersect(groups, std::slice::from_ref(l)))
+                .cloned()
+        };
         match self {
             Self::Single(_) => None,
             Self::Map(m) => {
                 let grant = m.get(namespace)?;
-                if !grant.issuers.iter().any(|i| i == issuer) {
-                    return None;
-                }
-                grant
-                    .groups
-                    .iter()
-                    .find(|l| mediatore_entra::groups_intersect(groups, std::slice::from_ref(l)))
-                    .map(String::as_str)
+                matched(&grant.groups, &grant.issuers)
+            }
+            Self::Live(teams) => {
+                let now = teams.snapshot();
+                let team = now.get(namespace)?;
+                matched(&team.groups, &team.issuers)
             }
         }
     }
@@ -1637,7 +1679,7 @@ fn resolve_create(
             let matched = st
                 .namespaces
                 .matched_group(ns, &validated.subject.issuer, &validated.groups)
-                .unwrap_or("open");
+                .unwrap_or_else(|| "open".to_owned());
             tracing::info!(subject = %validated.subject.id, issuer = %validated.subject.issuer, requested = %shown, namespace = %ns, decision = "allowed", matched_group = %matched, "namespace decision");
         }
         Err(_) => {
@@ -4294,7 +4336,9 @@ async fn refresh_session(
     // gate is. A subject who no longer holds a group the claim's namespace lists, at the
     // issuer the claim was made under, loses the claim as one who left the gated group does.
     if let Some(v) = &validated
-        && matches!(st.namespaces, Namespaces::Map(_))
+        && !matches!(st.namespaces, Namespaces::Single(_))
+        // Teams not read yet release nothing: only a team that was read can refuse.
+        && !st.namespaces.unread()
         && st
             .namespaces
             .matched_group(&rec.namespace, &rec.subject.issuer, &v.groups)
@@ -4573,11 +4617,10 @@ fn still_configured<'a>(
         ));
     };
     // ADR-0046: under the map, the claim's namespace must still be listed for its issuer.
-    if let Namespaces::Map(m) = &st.namespaces
-        && !m
-            .get(&rec.namespace)
-            .is_some_and(|g| g.issuers.contains(&rec.subject.issuer))
-    {
+    if st.namespaces.unread() {
+        return Err(teams_not_read());
+    }
+    if !st.namespaces.serves(&rec.namespace, &rec.subject.issuer) {
         tracing::warn!(%claim_uid, %audience, namespace = %rec.namespace, "token refused: the claim's namespace is no longer served for its issuer");
         return Err(ApiError::forbidden(
             "the claim's namespace is no longer served for its issuer",
@@ -6795,6 +6838,33 @@ mod tests {
         }
     }
 
+    /// ADR-0121 decisions 4 and 5: a broker that has not listed the teams yet answers `503` and
+    /// keeps the claim; one that read there is no such team refuses.
+    #[tokio::test]
+    async fn a_running_claim_waits_for_unread_teams_and_is_refused_once_its_team_is_gone() {
+        let teams = Arc::new(mediatore_claims::teams::LiveTeams::new(
+            vec![subject().issuer],
+            [],
+        ));
+        let mut st = placed_state();
+        st.namespaces = Namespaces::Live(teams.clone());
+        let st: Shared = Arc::new(st);
+        let rec = stored(&st, claim(&["grafana"], None)).await;
+        let status = || async { token_for(&st, &rec, "grafana").await.0 };
+        assert_eq!(status().await, StatusCode::SERVICE_UNAVAILABLE);
+        let kept = st.store.get_claim(rec.uid).await.unwrap();
+        assert!(kept.revoked_at.is_none(), "nothing is released on a guess");
+        let team = serde_json::from_value(serde_json::json!({
+            "apiVersion": "mediatore.io/v1alpha1", "kind": "SandboxNamespace",
+            "metadata": { "name": "sandboxes" }, "spec": { "groups": ["team"] },
+        }))
+        .unwrap();
+        teams.replace(&[team]);
+        assert_eq!(status().await, StatusCode::OK);
+        teams.delete("sandboxes");
+        assert_eq!(status().await, StatusCode::FORBIDDEN);
+    }
+
     #[tokio::test]
     async fn healthz_is_503_while_the_readiness_check_says_no_and_nothing_else_moves() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -7993,7 +8063,7 @@ mod tests {
                     })
                     .collect(),
             ),
-            single @ Namespaces::Single(_) => single,
+            other @ (Namespaces::Single(_) | Namespaces::Live(_)) => other,
         }
     }
 
@@ -8349,10 +8419,11 @@ mod tests {
             Err(NsDenied::Invalid)
         );
         assert_eq!(
-            n.matched_group("team-a", i, &held(&["x", TEAM_A])),
+            n.matched_group("team-a", i, &held(&["x", TEAM_A]))
+                .as_deref(),
             Some(TEAM_A)
         );
-        assert_eq!(n.matched_group("team-a", i, &held(&["x"])), None);
+        assert_eq!(n.matched_group("team-a", i, &held(&["x"])).as_deref(), None);
         assert_eq!(
             n.authorise_existing(None, i, &held(&[TEAM_A])),
             Err(NsDenied::Required)
@@ -8369,11 +8440,13 @@ mod tests {
     fn the_map_form_matches_a_group_only_from_a_listed_issuer() {
         let n = tenant_map();
         assert_eq!(
-            n.matched_group("team-a", FIXTURE_ISSUER, &held(&[TEAM_A])),
+            n.matched_group("team-a", FIXTURE_ISSUER, &held(&[TEAM_A]))
+                .as_deref(),
             Some(TEAM_A)
         );
         assert_eq!(
-            n.matched_group("team-a", SECOND_ISSUER, &held(&[TEAM_A])),
+            n.matched_group("team-a", SECOND_ISSUER, &held(&[TEAM_A]))
+                .as_deref(),
             None,
             "the same name at an issuer the entry does not list"
         );
@@ -8392,7 +8465,7 @@ mod tests {
             "",
         ] {
             assert_eq!(
-                n.matched_group("team-a", near, &held(&[TEAM_A])),
+                n.matched_group("team-a", near, &held(&[TEAM_A])).as_deref(),
                 None,
                 "{near:?}"
             );
@@ -8412,7 +8485,11 @@ mod tests {
                     .as_deref(),
                 Ok("sandboxes")
             );
-            assert_eq!(n.matched_group("sandboxes", issuer, &held(&[TEAM_A])), None);
+            assert_eq!(
+                n.matched_group("sandboxes", issuer, &held(&[TEAM_A]))
+                    .as_deref(),
+                None
+            );
         }
     }
 
@@ -8441,6 +8518,62 @@ mod tests {
         );
         assert_eq!(b.front.all().len(), 1, "nothing created, nothing deleted");
         assert_eq!(b.get(&own, &name, Some("team-a")).await.0, StatusCode::OK);
+    }
+
+    /// ADR-0121: the teams as objects answer as the map does, as they are at each request.
+    #[tokio::test]
+    async fn a_team_is_opened_changed_and_closed_without_a_restart() {
+        use mediatore_claims::teams::LiveTeams;
+        let team = |groups: &[&str]| {
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "mediatore.io/v1alpha1", "kind": "SandboxNamespace",
+                "metadata": { "name": "team-a" }, "spec": { "groups": groups },
+            }))
+            .unwrap()
+        };
+        let mut b = broker(tenant_map(), false).await;
+        let issuer = {
+            let Namespaces::Map(m) = &b.st.namespaces else {
+                unreachable!("the map")
+            };
+            m["team-a"].issuers[0].clone()
+        };
+        let teams = Arc::new(LiveTeams::new(vec![issuer], []));
+        Arc::get_mut(&mut b.st).expect("not shared").namespaces = Namespaces::Live(teams.clone());
+        let bearer = b.token("alice", &[TEAM_A]);
+        assert_eq!(
+            b.create(&bearer, Some("team-a")).await.0,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "not read yet is never no such namespace"
+        );
+        teams.replace(&[]);
+        assert_eq!(
+            b.create(&bearer, Some("team-a")).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(b.create(&bearer, None).await.0, StatusCode::BAD_REQUEST);
+        teams.apply(&team(&[TEAM_A]));
+        let name = created(&b.create(&bearer, Some("team-a")).await);
+        assert_eq!(
+            b.get(&bearer, &name, Some("team-a")).await.0,
+            StatusCode::OK
+        );
+        teams.apply(&team(&[ADMIN]));
+        assert_eq!(
+            b.create(&bearer, Some("team-a")).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            b.get(&bearer, &name, Some("team-a")).await.0,
+            StatusCode::NOT_FOUND
+        );
+        teams.delete("team-a");
+        let admin = b.token("root", &[ADMIN]);
+        assert_eq!(
+            b.create(&admin, Some("team-a")).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert!(!b.st.namespaces.serves("team-a", &b.idp.issuer));
     }
 
     #[tokio::test]

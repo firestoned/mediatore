@@ -699,7 +699,7 @@ impl TwoDirectories {
                     })
                     .collect(),
             ),
-            single @ Namespaces::Single(_) => single,
+            single @ (Namespaces::Single(_) | Namespaces::Live(_)) => single,
         };
         let sts = Sts::new(
             "https://mediatore.test",

@@ -18,12 +18,15 @@ use k8s_openapi::api::core::v1::ConfigMap;
 use kube::runtime::WatchStreamExt as _;
 use kube::runtime::watcher::{self, Event};
 use kube::{Api, Client, ResourceExt};
+
 /// A verified bundle's payload, as the cache hands it out.
 pub use mediatore_policy::BundlePayload;
 use mediatore_policy::{BundleError, Envelope, Refusal, Trust, admit};
 use mediatore_proto::Endpoint;
 use mediatore_store::ClaimStore;
 use tokio::sync::broadcast;
+
+use crate::teams::LiveTeams;
 
 /// The label notaio puts on the `ConfigMap`s it writes; the reflector watches nothing else.
 pub const BUNDLE_SELECTOR: &str = "app.kubernetes.io/managed-by=notaio";
@@ -183,11 +186,14 @@ pub fn not_resolved(policy: &str, sandbox_namespace: &str) -> String {
 
 /// Which policy namespaces a sandbox namespace draws from (`policy.sources`, ADR-0054
 /// decisions 1 and 2). A namespace with no entry draws from itself and from nowhere else;
-/// an entry is the whole of that namespace's sources, its own included only if listed. The
-/// broker's configuration, never cluster state.
+/// an entry is the whole of that namespace's sources, its own included only if listed. With
+/// the teams read live ([`Self::live`]) each draws from its own namespace and the
+/// `policySources` of its object, and a namespace no team opens draws from nowhere.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PolicySources {
     entries: BTreeMap<String, Vec<String>>,
+    /// Under `sandboxes.source: objects`, the teams in place of `entries` (ADR-0121).
+    teams: Option<Arc<LiveTeams>>,
 }
 
 impl PolicySources {
@@ -207,26 +213,45 @@ impl PolicySources {
                 (namespace, sources)
             })
             .collect();
-        Self { entries }
+        Self {
+            entries,
+            teams: None,
+        }
     }
 
-    /// The namespaces `sandbox_namespace` finds a policy in: its entry, or itself alone.
+    /// The sources each team's object gives it, as they are when asked (ADR-0121 decision 2).
     #[must_use]
-    pub fn sources_of<'a>(&'a self, sandbox_namespace: &'a str) -> Vec<&'a str> {
-        self.entries.get(sandbox_namespace).map_or_else(
-            || vec![sandbox_namespace],
-            |listed| listed.iter().map(String::as_str).collect(),
-        )
+    pub const fn live(teams: Arc<LiveTeams>) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            teams: Some(teams),
+        }
+    }
+
+    /// The namespaces `sandbox_namespace` finds a policy in: its entry, or itself alone; its
+    /// team's, when the teams are read live.
+    #[must_use]
+    pub fn sources_of(&self, sandbox_namespace: &str) -> Vec<String> {
+        if let Some(teams) = &self.teams {
+            return teams
+                .snapshot()
+                .get(sandbox_namespace)
+                .map(|t| t.policy_namespaces.clone())
+                .unwrap_or_default();
+        }
+        self.entries
+            .get(sandbox_namespace)
+            .cloned()
+            .unwrap_or_else(|| vec![sandbox_namespace.to_owned()])
     }
 
     /// Whether a sandbox in `sandbox_namespace` may run under a policy of `policy_namespace`:
     /// the one question the reconciler, the front door and the gateway answer all ask.
     #[must_use]
     pub fn draws_from(&self, sandbox_namespace: &str, policy_namespace: &str) -> bool {
-        self.entries.get(sandbox_namespace).map_or_else(
-            || sandbox_namespace == policy_namespace,
-            |listed| listed.iter().any(|n| n == policy_namespace),
-        )
+        self.sources_of(sandbox_namespace)
+            .iter()
+            .any(|n| n == policy_namespace)
     }
 
     /// The namespaces that have an entry, for the start log.
@@ -276,7 +301,7 @@ pub struct BundleCache {
     /// The namespaces the reflector reads (ADR-0026 decision 3), in the order listed. Where
     /// bundles are read and nothing more: which of them a sandbox may draw from is
     /// [`PolicySources`]' (ADR-0054 decision 1).
-    namespaces: Vec<String>,
+    namespaces: RwLock<Vec<String>>,
 }
 
 /// How many changes a slow subscriber may fall behind before it is told it lagged.
@@ -288,7 +313,7 @@ impl Default for BundleCache {
             inner: RwLock::new(HashMap::new()),
             synced: RwLock::new(HashSet::new()),
             changed: broadcast::channel(CHANGES_BUFFERED).0,
-            namespaces: Vec::new(),
+            namespaces: RwLock::default(),
         }
     }
 }
@@ -298,15 +323,32 @@ impl BundleCache {
     #[must_use]
     pub fn watching(namespaces: Vec<String>) -> Self {
         Self {
-            namespaces,
+            namespaces: RwLock::new(namespaces),
             ..Self::default()
         }
     }
 
     /// The namespaces watched, in the order listed.
     #[must_use]
-    pub fn namespaces(&self) -> &[String] {
-        &self.namespaces
+    pub fn namespaces(&self) -> Vec<String> {
+        self.namespaces
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Watch `now` from here on (ADR-0121). What was read in a namespace that left is
+    /// forgotten, that it was listed included, so one that comes back is read again first.
+    fn set_namespaces(&self, now: &[String]) {
+        *self
+            .namespaces
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = now.to_vec();
+        self.synced
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|n| now.contains(n));
+        self.retain(|k, _| now.contains(&k.0));
     }
 
     /// Changes to come: the policy whose entry was admitted at a new version or dropped.
@@ -327,17 +369,15 @@ impl BundleCache {
     }
 
     /// The sources of `sandbox_namespace` that this cache reads. A source the reflector does
-    /// not watch holds nothing and never will: it is skipped, not waited for.
-    fn watched_sources<'a>(
-        &self,
-        sources: &'a PolicySources,
-        sandbox_namespace: &'a str,
-    ) -> Vec<&'a str> {
-        sources
-            .sources_of(sandbox_namespace)
-            .into_iter()
-            .filter(|s| self.namespaces.iter().any(|w| w == s))
-            .collect()
+    /// not watch holds nothing and never will: it is skipped, not waited for. A team's is
+    /// about to be watched, so it is waited for.
+    fn watched_sources(&self, sources: &PolicySources, sandbox_namespace: &str) -> Vec<String> {
+        let mut drawn = sources.sources_of(sandbox_namespace);
+        if sources.teams.is_none() {
+            let watched = self.namespaces();
+            drawn.retain(|s| watched.contains(s));
+        }
+        drawn
     }
 
     /// The watched sources of `sandbox_namespace` whose first list has not completed here:
@@ -345,12 +385,17 @@ impl BundleCache {
     /// (ADR-0054 decision 4). No other watched namespace is waited for.
     #[must_use]
     pub fn unread_sources(&self, sources: &PolicySources, sandbox_namespace: &str) -> Vec<String> {
+        if sources
+            .teams
+            .as_ref()
+            .is_some_and(|t| !t.snapshot().listed())
+        {
+            return vec![sandbox_namespace.to_owned()];
+        }
+        let mut drawn = self.watched_sources(sources, sandbox_namespace);
         let listed = self.synced.read().unwrap_or_else(PoisonError::into_inner);
-        self.watched_sources(sources, sandbox_namespace)
-            .into_iter()
-            .filter(|s| !listed.contains(*s))
-            .map(str::to_owned)
-            .collect()
+        drawn.retain(|s| !listed.contains(s));
+        drawn
     }
 
     /// The verified bundle a sandbox's `policyRef` names (ADR-0054 decisions 1 to 4, amending
@@ -373,7 +418,7 @@ impl BundleCache {
         let mut held = self
             .watched_sources(sources, sandbox_namespace)
             .into_iter()
-            .filter_map(|s| self.get(s, name, now));
+            .filter_map(|s| self.get(&s, name, now));
         match (held.next(), held.next()) {
             (Some(bundle), None) => Resolution::Found(bundle),
             (None, _) => Resolution::NotFound,
@@ -392,15 +437,14 @@ impl BundleCache {
         name: &str,
         now: Timestamp,
     ) -> Vec<String> {
-        self.namespaces
-            .iter()
-            .filter(|n| !sources.draws_from(sandbox_namespace, n))
-            .filter(|n| self.get(n, name, now).is_some())
-            .cloned()
-            .collect()
+        let mut outside = self.namespaces();
+        outside.retain(|n| {
+            !sources.draws_from(sandbox_namespace, n) && self.get(n, name, now).is_some()
+        });
+        outside
     }
 
-    fn mark_synced(&self, namespace: &str) {
+    pub(crate) fn mark_synced(&self, namespace: &str) {
         self.synced
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -509,8 +553,8 @@ impl BundleCache {
 pub struct BundleReflector {
     store: Arc<dyn ClaimStore>,
     trust: Trust,
-    namespaces: Vec<String>,
     cache: Arc<BundleCache>,
+    teams: Option<Arc<LiveTeams>>,
 }
 
 impl BundleReflector {
@@ -522,9 +566,17 @@ impl BundleReflector {
         Self {
             store,
             trust,
-            cache: Arc::new(BundleCache::watching(namespaces.clone())),
-            namespaces,
+            cache: Arc::new(BundleCache::watching(namespaces)),
+            teams: None,
         }
+    }
+
+    /// Read the namespaces the teams draw their policies from, as they come and go (ADR-0121
+    /// decision 3), in place of a fixed list.
+    #[must_use]
+    pub fn with_teams(mut self, teams: Option<Arc<LiveTeams>>) -> Self {
+        self.teams = teams;
+        self
     }
 
     /// The cache the comparison reads.
@@ -533,10 +585,12 @@ impl BundleReflector {
         self.cache.clone()
     }
 
-    /// The namespaces watched.
-    #[must_use]
-    pub fn namespaces(&self) -> &[String] {
-        &self.namespaces
+    /// The namespaces to watch now.
+    fn wanted(&self) -> Vec<String> {
+        self.teams.as_ref().map_or_else(
+            || self.cache.namespaces(),
+            |t| t.snapshot().read_namespaces(),
+        )
     }
 
     /// A `ConfigMap` seen (added, changed, or listed at start), at the current time.
@@ -549,8 +603,8 @@ impl BundleReflector {
     pub async fn applied_at(&self, cm: &ConfigMap, now: Timestamp) -> Outcome {
         let name = cm.name_any();
         let namespace = cm.namespace().unwrap_or_default();
-        if !self.namespaces.contains(&namespace) {
-            return ignored(&namespace, &name, "a namespace not in policy.namespaces");
+        if !self.cache.namespaces().contains(&namespace) {
+            return ignored(&namespace, &name, "a namespace policies are not read in");
         }
         let Some(text) = cm.data.as_ref().and_then(|d| d.get(BUNDLE_KEY)) else {
             if cm
@@ -678,15 +732,13 @@ fn ignored(namespace: &str, name: &str, why: &'static str) -> Outcome {
     Outcome::Ignored(why)
 }
 
-/// One watch per configured namespace and the expiry sweep, until a watch ends (they do
+/// One watch per namespace policies are read in and the expiry sweep, until a watch ends (they do
 /// not end on their own). Run this on every replica.
 pub async fn run(client: Client, reflector: Arc<BundleReflector>) -> anyhow::Result<()> {
-    let mut watches = Vec::new();
-    for ns in reflector.namespaces() {
-        let api = Api::<ConfigMap>::namespaced(client.clone(), ns);
+    let open = |ns: String| -> crate::nswatch::NamespaceWatch {
+        let api = Api::<ConfigMap>::namespaced(client.clone(), &ns);
         let r = reflector.clone();
-        let ns = ns.clone();
-        watches.push(Box::pin(async move {
+        Box::pin(async move {
             let mut seen = HashSet::new();
             let mut events =
                 watcher::watcher(api, watcher::Config::default().labels(BUNDLE_SELECTOR))
@@ -714,9 +766,15 @@ pub async fn run(client: Client, reflector: Arc<BundleReflector>) -> anyhow::Res
                     Err(e) => tracing::warn!(namespace = %ns, error = %e, "bundle watch"),
                 }
             }
-            anyhow::bail!("the bundle watch on {ns} ended")
-        }));
-    }
+            anyhow::anyhow!("the bundle watch on {ns} ended")
+        })
+    };
+    let watches = crate::nswatch::follow(
+        reflector.teams.as_ref(),
+        || reflector.wanted(),
+        |now| reflector.cache.set_namespaces(now),
+        open,
+    );
     let sweep = async {
         let mut tick = tokio::time::interval(SWEEP_EVERY);
         tick.tick().await;
@@ -725,9 +783,9 @@ pub async fn run(client: Client, reflector: Arc<BundleReflector>) -> anyhow::Res
             reflector.sweep(Timestamp::now());
         }
     };
-    tracing::info!(namespaces = ?reflector.namespaces(), "policy bundle reflector running");
+    tracing::info!(namespaces = ?reflector.wanted(), live = reflector.teams.is_some(), "policy bundle reflector running");
     tokio::select! {
-        (r, _, _) = futures::future::select_all(watches) => r,
+        why = watches => Err(why),
         () = sweep => anyhow::bail!("the bundle sweep ended"),
     }
 }
@@ -919,6 +977,44 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    #[test]
+    fn a_team_draws_from_itself_and_its_sources_and_is_waited_for_until_they_are_read() {
+        use crate::teams::tests::{ISSUER, live, object};
+        let now = Timestamp::now();
+        let cache = BundleCache::default();
+        let unread = PolicySources::live(Arc::new(LiveTeams::new(vec![ISSUER.into()], [])));
+        assert!(matches!(
+            cache.resolve(&unread, "team-a", "p", now),
+            Resolution::NotRead
+        ));
+        let teams = live(&[object(
+            "team-a",
+            &serde_json::json!({ "groups": ["a"], "policySources": ["shared"] }),
+        )]);
+        let sources = PolicySources::live(teams.clone());
+        assert_eq!(sources.sources_of("team-a"), ["team-a", "shared"]);
+        assert!(!sources.draws_from("team-a", "team-b"));
+        assert!(
+            sources.sources_of("team-b").is_empty(),
+            "no team, no source"
+        );
+        // Not watched yet reads as not read, never as no policy.
+        assert_eq!(
+            cache.unread_sources(&sources, "team-a"),
+            ["team-a", "shared"]
+        );
+        cache.set_namespaces(&teams.snapshot().read_namespaces());
+        cache.mark_synced("team-a");
+        cache.mark_synced("shared");
+        assert!(matches!(
+            cache.resolve(&sources, "team-a", "p", now),
+            Resolution::NotFound
+        ));
+        // A namespace that leaves is forgotten, so it is read again when it returns.
+        cache.set_namespaces(&["shared".to_owned()]);
+        assert_eq!(cache.unread_sources(&sources, "team-a"), ["team-a"]);
     }
 
     #[tokio::test]
@@ -1203,7 +1299,7 @@ mod tests {
         cm.metadata.namespace = Some("elsewhere".into());
         assert_eq!(
             r.reflector.applied_at(&cm, now).await,
-            Outcome::Ignored("a namespace not in policy.namespaces")
+            Outcome::Ignored("a namespace policies are not read in")
         );
         assert!(r.reflector.cache().is_empty());
         assert_eq!(r.floor().await, None);

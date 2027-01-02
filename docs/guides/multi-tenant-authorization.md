@@ -33,6 +33,9 @@ weakest of them, so know which one you are configuring.
 | Claim subject | banlieue's admission policy `banlieue-virtualmachineclaim-subject-authorization` | that a `VirtualMachineClaim` names its own creator, except for listed brokers | ConfigMap `banlieue-claim-subject-policy` (`brokers`, `issuers`, `usernamePrefix`) |
 | Kubernetes RBAC | the API server | who may create an `AgentSandbox` directly, in which namespace (the declarative path) | a RoleBinding per namespace, for example to a role that grants `create` and `delete` on `agentsandboxes` |
 
+With `sandboxes.source: objects` the namespace groups and the policy sources come from one
+`SandboxNamespace` per team instead ([one object per team](#one-object-per-team-with-no-restart)).
+
 The first, the second (once `sandboxes.namespaces` is set) and the fourth are checked for every
 API claim. The third is checked once the broker reads bundles: in `shadow` (the default) a named
 policy is compared and reported and grants nothing, and under `policy.audiences: enforce` it
@@ -366,6 +369,71 @@ log has one line per issuer naming the gate in force, and one for the namespaces
 on an older broker, is the fail-open case: that broker drops the keys silently and an issuer with
 no `required_group` gates nothing. To roll back to v0.2.10, remove the new keys first. v0.3.0 is
 the floor.
+
+### One object per team, with no restart
+
+With `sandboxes.source: objects` a team is a `SandboxNamespace`, not an entry in `mediatore.yaml`
+(more details [here](../adr/0121-a-team-is-onboarded-by-one-object-the-broker-reads-live.md)). The broker watches the kind, so adding, changing or removing a team restarts nothing. The
+object is cluster-scoped and named after the namespace it opens:
+
+```yaml
+apiVersion: mediatore.io/v1alpha1
+kind: SandboxNamespace
+metadata: { name: team-a }
+spec:
+  groups: ["example-org:team-a"]            # any of, exact
+  issuers: ["https://login.example.com"]    # required once the broker trusts two or more
+  policySources: []                         # shared policy namespaces beside team-a itself
+  pools:
+    - { name: team-a-pool, attestation: tpm, pendingTimeoutSeconds: 600 }   # or x509pop
+  maxLivePerSubject: 10
+  maxLivePerServiceAccount: 50
+```
+
+It replaces five keys, and with `source: objects` writing any of them is a start error:
+
+| Key in `mediatore.yaml` | In the object |
+| --- | --- |
+| `sandboxes.namespaces` | `groups`, `issuers`, `maxLivePerSubject`, `maxLivePerServiceAccount` |
+| `policy.namespaces` | the team's own namespace and its `policySources` |
+| `policy.sources` | `policySources`, which adds to the team's own namespace and never replaces it |
+| `watcher.x509pop_pools` | `pools[].attestation` |
+| `sandboxes.pools` | `pools[].pendingTimeoutSeconds` |
+
+**To onboard a team**, copy `deploy/team` in your git repository, replace every `team-a`, fill in
+the pool, and let your reconciler apply it. The team also needs its group at the identity provider,
+its own `SandboxPolicy` objects in its namespace, notaio's Role there
+([the policy bundle](the-policy-bundle.md)) and its `Provider`
+([section 4](#4-onboarding-a-tenant-namespace-with-one-claim-namespace)). Then:
+
+```sh
+kubectl get sandboxnamespaces
+```
+
+| `Ready` reason | Meaning |
+| --- | --- |
+| `Ready` | the team can claim |
+| `BundlesUnread` | the signed bundles of a namespace it draws from were not read yet; if it stays, the broker's Role (`deploy/team/rbac.yaml`) is missing there |
+| `IssuerNotTrusted` | `issuers` names one the broker is not configured with |
+| `Invalid` | the message says which field (`issuers` missing while the broker trusts several, for one); the namespace is closed until it is fixed |
+
+A mistake closes its own team's namespace and touches no other.
+
+- **Who may write it.** Only the usernames in `configWriters` of
+  `mediatore-agentsandbox-subject-policy`, by default Flux's reconciler: the list that guards
+  `mediatore-config`. A cluster administrator who is not listed is refused.
+- **Taking it away.** Removing a group, a source or the object refuses new claims at once. A running
+  claim is refused at its next token request; `mediatore revoke` ends one immediately.
+- **A sandbox created with `kubectl`** in a namespace no team opens is `Failed`, `namespace_not_open`.
+  The groups are still not checked on that path.
+- **A pool no team lists** gets no node, so it serves no claim. A pool's `attestation` cannot be edited:
+  list a new pool instead.
+
+**Moving an existing broker**: apply `deploy/base` from the release (the CRD, the guard, the
+ClusterRole), write one object per entry of your map, listing every pool in use, then set
+`source: objects` and remove the five keys in one change. That is the last restart onboarding needs.
+To go back, restore the previous file. `source: file` stays the default for one release and is
+deprecated outside `dev_mode`.
 
 ## 6. Which audiences a namespace may use
 

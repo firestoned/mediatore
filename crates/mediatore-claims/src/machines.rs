@@ -89,6 +89,8 @@ struct Machine {
     live: bool,
     addresses: Vec<IpAddr>,
     node_key: Option<String>,
+    /// The pool its label names.
+    pool: Option<String>,
 }
 
 /// One listing's worth of both kinds, and whether each was completed once.
@@ -108,6 +110,8 @@ struct View {
 pub struct MachineCache {
     view: RwLock<View>,
     x509pop_pools: BTreeSet<String>,
+    /// Under `sandboxes.source: objects` the teams, whose pools say it instead (ADR-0121).
+    teams: Option<std::sync::Arc<crate::teams::LiveTeams>>,
     hosts: BTreeMap<IpAddr, String>,
 }
 
@@ -158,6 +162,7 @@ impl Machine {
             live,
             addresses,
             node_key,
+            pool: vm.labels().get(LABEL_POOL).cloned(),
         }
     }
 }
@@ -228,8 +233,29 @@ impl MachineCache {
         Ok(Self {
             view: RwLock::default(),
             x509pop_pools,
+            teams: None,
             hosts: by_address,
         })
+    }
+
+    /// Ask the teams how a pool attests, each time a member is named: the answer changes with
+    /// them, not with the machine.
+    #[must_use]
+    pub fn with_teams(mut self, teams: Option<std::sync::Arc<crate::teams::LiveTeams>>) -> Self {
+        self.teams = teams;
+        self
+    }
+
+    /// The node key a member is named with: its EK's hash, and none for a member of a pool
+    /// that is not a team's TPM pool.
+    fn node_key(&self, namespace: &str, m: &Machine) -> Option<String> {
+        let attests_by_ek = self.teams.as_ref().is_none_or(|t| {
+            m.pool
+                .as_ref()
+                .and_then(|p| t.snapshot().pool(namespace, p))
+                .is_some_and(|p| p.attestation == crate::teams::PoolAttestation::Tpm)
+        });
+        m.node_key.clone().filter(|_| attests_by_ek)
     }
 
     fn is_x509pop(&self, vm: &VirtualMachine) -> bool {
@@ -333,7 +359,7 @@ impl MachineCache {
                 Attribution::Member(Member {
                     namespace: namespace.clone(),
                     name: name.clone(),
-                    node_key: m.node_key.clone(),
+                    node_key: self.node_key(namespace, m),
                     claim_uid,
                 })
             }

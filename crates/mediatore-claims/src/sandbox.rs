@@ -1003,6 +1003,13 @@ pub fn crd_yamls() -> Result<Vec<(&'static str, String)>, serde_saphyr::ser::Err
     Ok(vec![
         (CRD_FILE_NAME, crd_yaml()?),
         (
+            crate::teams::CRD_FILE_NAME,
+            render_crd(
+                crate::teams::SandboxNamespace::crd(),
+                "SandboxNamespace opens the namespace it is named for to one team (ADR-0121): the groups that may claim there, where their policies are read, the pools whose machines serve them and how many sandboxes each may hold. The broker reads it live; only the platform's reconciler may write it.",
+            )?,
+        ),
+        (
             crate::kubestore::NODE_CRD_FILE_NAME,
             render_crd(
                 crate::kubestore::SandboxNode::crd(),
@@ -1025,6 +1032,9 @@ pub fn crd_yamls() -> Result<Vec<(&'static str, String)>, serde_saphyr::ser::Err
         ),
     ])
 }
+
+/// How long a new sandbox waits for its namespace's team to be read here (ADR-0121).
+const TEAM_GRACE: jiff::SignedDuration = jiff::SignedDuration::from_secs(15);
 
 /// One CRD as YAML, its schema's description set to `description`.
 fn render_crd(
@@ -1486,6 +1496,32 @@ impl Watcher {
         None
     }
 
+    /// ADR-0121 decision 4: no team opens `namespace`, so nothing is claimed there, whichever
+    /// way the sandbox was made. `None` when the namespaces come from the file.
+    fn refuse_unopened(&self, namespace: &str) -> Option<String> {
+        let teams = self.cfg.teams.as_ref()?;
+        teams.snapshot().get(namespace).is_none().then(|| {
+            format!(
+                "namespace_not_open: no valid SandboxNamespace opens {namespace} for claims (ADR-0121)"
+            )
+        })
+    }
+
+    /// Whether the sandbox must wait for its team: the teams are not listed here yet, or the
+    /// front door on another replica saw a team this one has not read. A sandbox's spec is
+    /// immutable, so a refusal would be for good; [`TEAM_GRACE`] bounds the wait.
+    fn awaiting_team(&self, sb: &AgentSandbox, namespace: &str) -> bool {
+        let Some(teams) = self.cfg.teams.as_ref().map(|t| t.snapshot()) else {
+            return false;
+        };
+        let young = sb
+            .metadata
+            .creation_timestamp
+            .as_ref()
+            .is_some_and(|c| Timestamp::now().duration_since(c.0) < TEAM_GRACE);
+        !teams.listed() || (teams.get(namespace).is_none() && young)
+    }
+
     /// ADR-0072 decision 4: a sandbox the broker did not create through its API may name only
     /// an issuer of `sandboxes.declarative_issuers` (the resolved set). A sandbox the broker
     /// created is not asked: its issuer is the one that validated the bearer token.
@@ -1764,6 +1800,9 @@ impl Watcher {
             return Ok(None);
         }
         let namespace = sb.namespace().unwrap_or_default();
+        if self.awaiting_team(sb, &namespace) {
+            return Ok(Some(Action::requeue(self.cfg.requeue)));
+        }
         if self.awaiting_bundles(&sb.name_any(), &namespace) {
             return Ok(Some(Action::requeue(self.cfg.requeue)));
         }
@@ -1772,7 +1811,8 @@ impl Watcher {
             return Ok(Some(Action::requeue(self.cfg.requeue)));
         }
         let reason = match self
-            .refuse(&sb.spec, &namespace)
+            .refuse_unopened(&namespace)
+            .or_else(|| self.refuse(&sb.spec, &namespace))
             .or_else(|| self.refuse_declarative_issuer(sb))
         {
             Some(reason) => Some(reason),
@@ -2014,7 +2054,7 @@ impl Watcher {
             held_in = %outside.join(", "),
             sources = %self.cfg.policy_sources.sources_of(&namespace).join(", "),
             mode = %self.cfg.egress_mode,
-            "policy held by a watched namespace outside this sandbox's sources: add a policy.sources entry for the sandbox's namespace if it is meant to draw from there (ADR-0054)"
+            "policy held by a watched namespace outside this sandbox's sources: add it to the policySources of the SandboxNamespace (or to policy.sources) if the sandbox's namespace is meant to draw from there (ADR-0054, ADR-0121)"
         );
     }
 
@@ -4469,6 +4509,11 @@ mod tests {
              "verbs": ["patch"]},
             {"apiGroups": ["mediatore.io"], "resources": ["agentsandboxes/finalizers"],
              "verbs": ["update"]},
+            // ADR-0121: the teams, read live, and their readiness written back; never the spec.
+            {"apiGroups": ["mediatore.io"], "resources": ["sandboxnamespaces"],
+             "verbs": ["list", "watch"]},
+            {"apiGroups": ["mediatore.io"], "resources": ["sandboxnamespaces/status"],
+             "verbs": ["patch"]},
             {"apiGroups": ["banlieue.io"], "resources": ["virtualmachineclaims"],
              "verbs": ["get", "list", "watch", "create", "delete"]},
             {"apiGroups": ["banlieue.io"], "resources": ["virtualmachines"],
@@ -5520,6 +5565,35 @@ mod tests {
     /// alone, Flux's `kustomize-controller` unless the parameter's `configWriters` lists
     /// others; every other writer is refused, the broker included. That an API server
     /// evaluates it so is `make kind-e2e-sandbox`'s.
+    #[test]
+    fn the_teams_are_written_by_the_same_reconciler_as_the_brokers_configuration() {
+        let teams = admission_docs("sandboxnamespace-guard.yaml");
+        let config = admission_docs("configmap-guard.yaml");
+        assert_eq!(teams[0]["spec"]["failurePolicy"], "Fail");
+        let rule = &teams[0]["spec"]["matchConstraints"]["resourceRules"][0];
+        assert_eq!(rule["resources"], serde_json::json!(["sandboxnamespaces"]));
+        assert_eq!(
+            rule["operations"],
+            serde_json::json!(["CREATE", "UPDATE", "DELETE"])
+        );
+        assert_eq!(
+            teams[0]["spec"]["variables"],
+            config[0]["spec"]["variables"]
+        );
+        assert_eq!(
+            teams[0]["spec"]["validations"][0]["expression"],
+            config[0]["spec"]["validations"][0]["expression"]
+        );
+        let binding = &teams[1]["spec"];
+        assert_eq!(binding["validationActions"], serde_json::json!(["Deny"]));
+        assert_eq!(
+            binding["paramRef"]["name"],
+            config[1]["spec"]["paramRef"]["name"]
+        );
+        assert_eq!(binding["paramRef"]["namespace"], HOME);
+        assert_eq!(binding["paramRef"]["parameterNotFoundAction"], "Deny");
+    }
+
     #[test]
     fn the_configmap_guard_admits_the_reconciler_alone() {
         let docs = admission_docs("configmap-guard.yaml");
@@ -7112,6 +7186,7 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
      {
         let r = rig(WatcherConfig {
             pending: crate::limits::PendingTimeouts {
+                teams: None,
                 default: Duration::from_secs(600),
                 pools: BTreeMap::from([("sandboxes/pool".to_owned(), Duration::from_secs(60))]),
             },
@@ -7173,6 +7248,7 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
     async fn a_bound_claim_is_never_timed_out_and_another_pool_takes_the_default() {
         let r = rig(WatcherConfig {
             pending: crate::limits::PendingTimeouts {
+                teams: None,
                 default: Duration::from_secs(600),
                 pools: BTreeMap::from([("sandboxes/fast".to_owned(), Duration::from_secs(1))]),
             },
@@ -7200,6 +7276,7 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
     async fn a_claim_shorter_than_its_pools_timeout_waits_no_longer_than_its_own_ttl() {
         let r = rig(WatcherConfig {
             pending: crate::limits::PendingTimeouts {
+                teams: None,
                 default: Duration::from_secs(600),
                 pools: BTreeMap::new(),
             },
@@ -7254,6 +7331,7 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
      {
         let r = rig(WatcherConfig {
             subject_caps: crate::limits::SubjectCaps {
+                teams: None,
                 default: 1,
                 namespaces: BTreeMap::from([(
                     "ci".to_owned(),
@@ -7302,6 +7380,7 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
         let sa = "system:serviceaccount:ci:builder";
         let r = rig(WatcherConfig {
             subject_caps: crate::limits::SubjectCaps {
+                teams: None,
                 default: 1,
                 namespaces: BTreeMap::from([(
                     "ci".to_owned(),
@@ -7330,6 +7409,7 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
     async fn a_failed_or_released_sandbox_does_not_count_against_its_subject() {
         let r = rig(WatcherConfig {
             subject_caps: crate::limits::SubjectCaps {
+                teams: None,
                 default: 1,
                 namespaces: BTreeMap::new(),
             },
@@ -7735,6 +7815,44 @@ object.spec.workloadSelectorTemplates.exists(s, s == 'k8s:sa:' + variables.broke
             Some("issuer https://third.example.com is not configured")
         );
         assert!(!claimed);
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_where_no_team_opens_the_namespace_is_refused_whoever_made_it() {
+        use crate::teams::tests::{live, object};
+        let with = |teams: Arc<crate::teams::LiveTeams>| {
+            rig(WatcherConfig {
+                teams: Some(teams),
+                ..cfg()
+            })
+        };
+        for through_the_api in [true, false] {
+            let sb = sandbox_at(ISSUER, through_the_api);
+            let r = with(live(&[object("team-b", &json!({ "groups": ["b"] }))]));
+            let (status, claimed) = one_pass(&r, &sb).await;
+            assert_eq!(status.phase, SandboxPhase::Failed);
+            assert!(status.reason.unwrap().starts_with("namespace_not_open"));
+            assert!(!claimed);
+            let r = with(live(&[object("sandboxes", &json!({ "groups": ["a"] }))]));
+            assert!(one_pass(&r, &sb).await.1, "its team opens it");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_waits_for_teams_not_listed_yet_and_a_new_one_for_its_team() {
+        use crate::teams::{LiveTeams, tests::live};
+        let unread = Arc::new(LiveTeams::new(vec![ISSUER.to_owned()], []));
+        let mut young = sandbox_at(ISSUER, true);
+        young.metadata.creation_timestamp = Some(Time(Timestamp::now()));
+        for (teams, sb) in [(unread, sandbox_at(ISSUER, true)), (live(&[]), young)] {
+            let r = rig(WatcherConfig {
+                teams: Some(teams),
+                ..cfg()
+            });
+            let (status, claimed) = one_pass(&r, &sb).await;
+            assert_ne!(status.phase, SandboxPhase::Failed, "{:?}", status.reason);
+            assert!(!claimed);
+        }
     }
 
     #[tokio::test]

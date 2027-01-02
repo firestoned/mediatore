@@ -24,6 +24,7 @@ use mediatore_claims::policy::{BundleCache, BundleReflector};
 use mediatore_claims::sandbox::{KubeSandboxes, SandboxFrontDoor};
 use mediatore_claims::shadow::Audience;
 use mediatore_claims::subjectindex::SubjectIndex;
+use mediatore_claims::teams::LiveTeams;
 use mediatore_claims::watch::{KubeClaimsApi, Watcher, WatcherConfig};
 use mediatore_entra::{Backend, ClientAssertion, Validator};
 use mediatore_spire::{EntryManager, KubeEntryManager, MemoryEntries, Naming};
@@ -231,21 +232,22 @@ async fn serve(path: &std::path::Path, slot: &LayerSlot) -> anyhow::Result<()> {
             (seen.held(), seen.renewal_age(jiff::Timestamp::now()))
         }));
     }
+    let teams = live_teams(&cfg, client.as_ref());
     let (sandboxes, subject_index) = sandbox_front(&cfg, client.as_ref(), &lease)?;
     prove_front_door(&cfg, client.as_ref()).await?;
     prove_issuer_prefixes(&cfg, client.as_ref()).await?;
 
     // The reflector needs the store the state is about to own, and the state needs the
     // reflector's cache (ADR-0030): built first.
-    let reflector = bundle_reflector(&cfg, &store, client.is_some())?;
-    let audiences = audience_definitions(&cfg, &store, client.as_ref()).await?;
+    let reflector = bundle_reflector(&cfg, &store, client.is_some(), teams.as_ref())?;
+    let audiences = audience_definitions(&cfg, &store, client.as_ref(), teams.as_ref()).await?;
     let audience_catalog = serving_catalog(&cfg, audiences.as_ref());
-    let policy_egress = policy_egress(&cfg, reflector.as_deref());
+    let policy_egress = policy_egress(&cfg, reflector.as_deref(), teams.as_ref());
 
     let state = Arc::new(AppState {
         key_exchanges: cfg.audience_key_exchanges(),
         // Tripwires (ADR-0069, ADR-0070): `policy.traps`, the denied switches and the `tripwires` section.
-        tripwires: tripwires(&cfg, &store, client.as_ref()).await?,
+        tripwires: tripwires(&cfg, &store, client.as_ref(), teams.as_ref()).await?,
         // Telemetry export (ADR-0086): off without a `telemetry` section.
         telemetry: telemetry.clone(),
         // Gateway-placed audiences (ADR-0040): the exact routes the broker hands the gateway's authorizer, and the port of the
@@ -264,7 +266,10 @@ async fn serve(path: &std::path::Path, slot: &LayerSlot) -> anyhow::Result<()> {
         log_budget: mediatore_api::LogBudget::new(cfg.logs.max_total_bytes),
         log_wakes: mediatore_api::LogWakes::default(),
         // ADR-0100: the per-subject caps, which the API answers at the request in every mode.
-        load: mediatore_api::Load::with_subject_caps(cfg.sandboxes.subject_caps()),
+        load: mediatore_api::Load::with_subject_caps(mediatore_claims::limits::SubjectCaps {
+            teams: teams.clone(),
+            ..cfg.sandboxes.subject_caps()
+        }),
         // The transition switch of ADR-0103 decision 1: off unless the config says otherwise.
         accept_shared_gateway_authorizer: cfg.accept_shared_gateway_authorizer,
         store,
@@ -283,7 +288,10 @@ async fn serve(path: &std::path::Path, slot: &LayerSlot) -> anyhow::Result<()> {
         delegated: delegated_audiences(&cfg),
         registries: registries(&cfg)?,
         sandboxes,
-        namespaces: cfg.namespaces(),
+        namespaces: match &teams {
+            Some(teams) => mediatore_api::Namespaces::Live(teams.clone()),
+            None => cfg.namespaces(),
+        },
         max_ttl_seconds: cfg.sandboxes.max_ttl_seconds,
         sealer,
         limiter: Limiter::new(cfg.token.rate_per_minute),
@@ -347,6 +355,7 @@ async fn serve(path: &std::path::Path, slot: &LayerSlot) -> anyhow::Result<()> {
         // loops: verifying a delivery never holds up accepting a connection.
         let p = own_task(policy_reflector(policy_client, reflector));
         let aud = own_task(run_audience_definitions(audience_client, audiences));
+        let team = own_task(team_watch(client.clone(), teams.clone()));
         let index_client = client.clone();
         let ni = async {
             match node_index {
@@ -367,13 +376,13 @@ async fn serve(path: &std::path::Path, slot: &LayerSlot) -> anyhow::Result<()> {
         };
         let machines_client = client.clone();
         let w = async {
-            claim_watcher(&cfg, client, &state, bundles, lease)
+            claim_watcher(&cfg, client, &state, bundles, lease, teams)
                 .await
                 .map_err(std::io::Error::other)
         };
         let cache = machine_cache(machines_client, state.tripwires.machines.clone());
         Box::pin(until_drained(async {
-            tokio::try_join!(u, s, w, p, aud, cache, ni, si)
+            tokio::try_join!(u, s, w, p, aud, cache, ni, si, team)
         }))
         .await?;
         // The last batches, sent before the process ends (ADR-0086); a no-op when disabled.
@@ -411,6 +420,7 @@ async fn own_task(
 fn policy_egress(
     cfg: &Config,
     reflector: Option<&BundleReflector>,
+    teams: Option<&Arc<LiveTeams>>,
 ) -> Option<mediatore_api::PolicyEgress> {
     let (reflector, policy) = reflector.zip(cfg.policy.as_ref())?;
     // Named at start so an operator reads the mode off the log (the homelab rollout of
@@ -427,8 +437,52 @@ fn policy_egress(
         eligibility: policy.eligibility,
         // Which policy namespaces a record's namespace draws from (ADR-0054): the same
         // mapping the watcher resolves with, checked again when a bundle is served.
-        sources: cfg.policy_sources(),
+        sources: policy_sources(cfg, teams),
     })
+}
+
+/// The teams as objects (ADR-0121), under `sandboxes.source: objects`; `None` when this file
+/// defines them. The broker's home and its store are never a team's.
+fn live_teams(cfg: &Config, client: Option<&kube::Client>) -> Option<Arc<LiveTeams>> {
+    let client = client.filter(|_| cfg.teams_are_objects())?;
+    let reserved =
+        std::iter::once(client.default_namespace().to_owned()).chain(cfg.store.namespace.clone());
+    Some(Arc::new(LiveTeams::new(cfg.issuer_urls(), reserved)))
+}
+
+/// Where each namespace draws its policies from: its team's object, or `policy.sources`.
+fn policy_sources(
+    cfg: &Config,
+    teams: Option<&Arc<LiveTeams>>,
+) -> mediatore_claims::policy::PolicySources {
+    teams.map_or_else(
+        || cfg.policy_sources(),
+        |t| mediatore_claims::policy::PolicySources::live(t.clone()),
+    )
+}
+
+/// The watch on the teams, on every replica, until shutdown; nothing to do without them. A
+/// watch that ends is an error, so the pod restarts with the cause in its log.
+async fn team_watch(client: kube::Client, teams: Option<Arc<LiveTeams>>) -> anyhow::Result<()> {
+    let Some(teams) = teams else {
+        return Ok(());
+    };
+    tokio::select! {
+        r = mediatore_claims::teams::run(client, teams) => r,
+        () = shutdown() => Ok(()),
+    }
+}
+
+/// Each team's `Ready` condition, written by the leader; pending forever without teams.
+async fn team_report(
+    client: kube::Client,
+    teams: Option<Arc<LiveTeams>>,
+    readers: mediatore_claims::teams::Readers,
+) {
+    match teams {
+        Some(teams) => mediatore_claims::teams::report(client, teams, readers).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// notaio's bundle reflector (ADR-0026 decision 3) over the configured keys and namespaces;
@@ -437,6 +491,7 @@ fn bundle_reflector(
     cfg: &Config,
     store: &Arc<dyn ClaimStore>,
     has_cluster: bool,
+    teams: Option<&Arc<LiveTeams>>,
 ) -> anyhow::Result<Option<Arc<BundleReflector>>> {
     let Some(policy) = cfg.policy.as_ref().filter(|_| has_cluster) else {
         return Ok(None);
@@ -451,11 +506,10 @@ fn bundle_reflector(
         signatures = ?trust.signatures,
         "policy.trusted_keys (ADR-0026, ADR-0085)"
     );
-    Ok(Some(Arc::new(BundleReflector::new(
-        store.clone(),
-        trust,
-        policy.namespaces.clone(),
-    ))))
+    Ok(Some(Arc::new(
+        BundleReflector::new(store.clone(), trust, policy.namespaces.clone())
+            .with_teams(teams.cloned()),
+    )))
 }
 
 /// What ADR-0055 runs beside the file: the reflector that fills the audience catalog and the
@@ -476,6 +530,7 @@ async fn audience_definitions(
     cfg: &Config,
     store: &Arc<dyn ClaimStore>,
     client: Option<&kube::Client>,
+    teams: Option<&Arc<LiveTeams>>,
 ) -> anyhow::Result<Option<AudienceDefinitions>> {
     let mode = cfg.audience_mode();
     let (Some(policy), Some(client)) = (cfg.policy.as_ref(), client) else {
@@ -506,6 +561,7 @@ async fn audience_definitions(
         defs.platform_namespace.clone(),
         namespaces,
     )
+    .with_teams(teams.cloned())
     .with_team_internal_endpoints(defs.team_internal_endpoints);
     let reflector = if mode == config::AudienceMode::Shadow {
         reflector.with_shadow(file_shapes(cfg)?)
@@ -543,8 +599,14 @@ async fn tripwires(
     cfg: &Config,
     store: &Arc<dyn ClaimStore>,
     client: Option<&kube::Client>,
+    teams: Option<&Arc<LiveTeams>>,
 ) -> anyhow::Result<mediatore_api::tripwires::Tripwires> {
     let mut wired = cfg.tripwires()?;
+    if let Some(teams) = teams {
+        let cache = Arc::into_inner(wired.machines)
+            .ok_or_else(|| anyhow::anyhow!("the machine cache is already shared"))?;
+        wired.machines = Arc::new(cache.with_teams(Some(teams.clone())));
+    }
     if let Some(catalogue) = trap_catalogue_bundle(cfg, store, client).await? {
         wired.catalogue = Some(catalogue);
     }
@@ -679,6 +741,7 @@ async fn claim_watcher(
     state: &Arc<AppState>,
     bundles: Option<Arc<BundleCache>>,
     observed: Arc<LeaseObserved>,
+    teams: Option<Arc<LiveTeams>>,
 ) -> anyhow::Result<()> {
     let reconciler = Reconciler {
         store: state.store.clone(),
@@ -720,7 +783,7 @@ async fn claim_watcher(
                 .as_ref()
                 .map(|p| p.eligibility)
                 .unwrap_or_default(),
-            policy_sources: cfg.policy_sources(),
+            policy_sources: policy_sources(cfg, teams.as_ref()),
             delegated_audiences: cfg
                 .audiences
                 .iter()
@@ -732,17 +795,28 @@ async fn claim_watcher(
             // ADR-0049 decisions 9 and 10: which pools attest with x509pop, and where a
             // shared Provider lives.
             x509pop_pools: cfg.watcher.x509pop_pool_set(),
+            teams: teams.clone(),
             provider_namespace: cfg.watcher.provider_namespace.clone(),
             // ADR-0079: how long a VM that contained its own trip is held, and how many at once.
             quarantine: cfg.tripwires.quarantine.watcher(),
             // ADR-0100: what one subject may hold, and how long a claim may wait for a VM.
-            subject_caps: cfg.sandboxes.subject_caps(),
-            pending: cfg.sandboxes.pending_timeouts(),
+            subject_caps: mediatore_claims::limits::SubjectCaps {
+                teams: teams.clone(),
+                ..cfg.sandboxes.subject_caps()
+            },
+            pending: mediatore_claims::limits::PendingTimeouts {
+                teams: teams.clone(),
+                ..cfg.sandboxes.pending_timeouts()
+            },
             // ADR-0102 decision 2: with gateways, a hold waits for one to confirm the cut.
             require_gateway_cut: !cfg.gateways.is_empty(),
             ..WatcherConfig::default()
         },
     );
+    let readers = mediatore_claims::teams::Readers {
+        bundles: bundles.clone(),
+        audiences: state.audience_catalog.as_ref().map(|c| c.live.clone()),
+    };
     if let Some(bundles) = bundles {
         watcher = watcher.with_bundles(bundles);
     }
@@ -763,7 +837,14 @@ async fn claim_watcher(
     };
     let work_client = client.clone();
     let leader = mediatore_claims::lease::run_as_leader(client, lease, observed, move || {
-        mediatore_claims::watch::run(work_client.clone(), watcher.clone())
+        let work = mediatore_claims::watch::run(work_client.clone(), watcher.clone());
+        let report = team_report(work_client.clone(), teams.clone(), readers.clone());
+        async move {
+            tokio::select! {
+                r = work => r,
+                () = report => Ok(()),
+            }
+        }
     });
     tokio::select! {
         r = leader => r,
@@ -1311,6 +1392,7 @@ fn warn_store_beside_keys(
 fn claimable_at_home(home: &str, claimable: &Namespaces) -> Vec<String> {
     match claimable {
         Namespaces::Single(namespace) => vec![namespace.clone()],
+        Namespaces::Live(_) => vec![],
         Namespaces::Map(map) => map.keys().cloned().collect(),
     }
     .into_iter()

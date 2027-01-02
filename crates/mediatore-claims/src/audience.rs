@@ -494,6 +494,14 @@ impl AudienceCatalog {
         (next, held)
     }
 
+    /// The next snapshot with the audiences of `namespaces` alone.
+    #[must_use]
+    fn within(&self, namespaces: &[String]) -> Self {
+        let mut next = self.clone();
+        next.audiences.retain(|k, _| namespaces.contains(&k.0));
+        next
+    }
+
     /// The next snapshot without the definitions expired at `now`, and their keys.
     #[must_use]
     pub fn swept(&self, now: Timestamp) -> (Self, Vec<Key>) {
@@ -882,7 +890,9 @@ pub struct LiveCatalog {
     /// Bumped on every swap, for the credential refresh to read a new audience at once.
     changed: tokio::sync::watch::Sender<u64>,
     synced: RwLock<HashSet<String>>,
-    namespaces: Vec<String>,
+    namespaces: RwLock<Vec<String>>,
+    /// The teams whose namespaces are read beside the platform's (ADR-0121).
+    teams: Option<Arc<crate::teams::LiveTeams>>,
 }
 
 impl LiveCatalog {
@@ -893,7 +903,8 @@ impl LiveCatalog {
             current: RwLock::new(Arc::new(AudienceCatalog::new(platform_namespace))),
             changed: tokio::sync::watch::Sender::new(0),
             synced: RwLock::new(HashSet::new()),
-            namespaces,
+            namespaces: RwLock::new(namespaces),
+            teams: None,
         }
     }
 
@@ -908,8 +919,39 @@ impl LiveCatalog {
 
     /// The namespaces read, in the order listed.
     #[must_use]
-    pub fn namespaces(&self) -> &[String] {
-        &self.namespaces
+    pub fn namespaces(&self) -> Vec<String> {
+        self.namespaces
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The namespaces to read now: the platform's and the teams', when they are read live.
+    fn wanted(&self) -> Vec<String> {
+        let Some(teams) = &self.teams else {
+            return self.namespaces();
+        };
+        let mut now = vec![self.snapshot().platform_namespace().to_owned()];
+        for ns in teams.snapshot().read_namespaces() {
+            if !now.contains(&ns) {
+                now.push(ns);
+            }
+        }
+        now
+    }
+
+    /// Read `now` from here on. The audiences of a namespace that left are withdrawn, and it
+    /// is unread again.
+    fn set_namespaces(&self, now: &[String]) {
+        *self
+            .namespaces
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = now.to_vec();
+        self.synced
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|n| now.contains(n));
+        self.update(|c| (c.within(now), ()));
     }
 
     /// Whether `namespace`'s first list completed.
@@ -926,18 +968,27 @@ impl LiveCatalog {
     #[must_use]
     pub fn all_synced(&self) -> bool {
         let listed = self.synced.read().unwrap_or_else(PoisonError::into_inner);
-        self.namespaces.iter().all(|n| listed.contains(n))
+        self.namespaces().iter().all(|n| listed.contains(n))
     }
 
     /// Whether a claim in `namespace` can be answered: the platform namespace and `namespace`
     /// have completed their first list, so an audience missing from the snapshot is missing, not
-    /// unread. A namespace audiences are not read in holds none and is not waited for.
+    /// unread. A namespace audiences are not read in holds none and is not waited for, unless
+    /// it is a team's, which is about to be read, or the teams are not listed yet.
     #[must_use]
     pub fn ready_for(&self, namespace: &str) -> bool {
         let platform = self.snapshot().platform_namespace().to_owned();
         [platform.as_str(), namespace]
             .iter()
-            .all(|n| !self.namespaces.iter().any(|w| w == n) || self.synced(n))
+            .all(|n| self.synced(n) || !self.to_be_read(n))
+    }
+
+    fn to_be_read(&self, namespace: &str) -> bool {
+        self.namespaces().iter().any(|w| w == namespace)
+            || self.teams.as_ref().is_some_and(|t| {
+                let now = t.snapshot();
+                !now.listed() || now.get(namespace).is_some()
+            })
     }
 
     /// Swap in the next snapshot, built from the current one.
@@ -1037,6 +1088,19 @@ impl AudienceReflector {
         self
     }
 
+    /// Read the teams' namespaces beside the platform's, as they come and go (ADR-0121), in
+    /// place of the fixed list. Before [`Self::live`] is handed out.
+    ///
+    /// # Panics
+    /// The catalog was already shared.
+    #[must_use]
+    pub fn with_teams(mut self, teams: Option<Arc<crate::teams::LiveTeams>>) -> Self {
+        Arc::get_mut(&mut self.live)
+            .expect("the catalog is not shared yet")
+            .teams = teams;
+        self
+    }
+
     /// Compare every change with the file's audiences and log the verdicts (`shadow`).
     #[must_use]
     pub fn with_shadow(mut self, file: BTreeMap<String, Shape>) -> Self {
@@ -1064,7 +1128,7 @@ impl AudienceReflector {
     pub async fn applied_at(&self, cm: &ConfigMap, now: Timestamp) -> AudienceOutcome {
         let configmap = cm.name_any();
         let namespace = cm.namespace().unwrap_or_default();
-        if !self.live.namespaces.contains(&namespace) {
+        if !self.live.namespaces().contains(&namespace) {
             return AudienceOutcome::Ignored("a namespace audiences are not read in");
         }
         let Some(text) = cm.data.as_ref().and_then(|d| d.get(AUDIENCE_KEY)) else {
@@ -1238,12 +1302,10 @@ impl AudienceReflector {
 /// # Errors
 /// When a watch or the sweep ends, which they do not on their own.
 pub async fn run(client: Client, reflector: Arc<AudienceReflector>) -> anyhow::Result<()> {
-    let mut watches = Vec::new();
-    for ns in reflector.live.namespaces() {
-        let api = Api::<ConfigMap>::namespaced(client.clone(), ns);
+    let open = |ns: String| -> crate::nswatch::NamespaceWatch {
+        let api = Api::<ConfigMap>::namespaced(client.clone(), &ns);
         let r = reflector.clone();
-        let ns = ns.clone();
-        watches.push(Box::pin(async move {
+        Box::pin(async move {
             let mut seen = HashSet::new();
             let mut events = watcher::watcher(
                 api,
@@ -1273,9 +1335,15 @@ pub async fn run(client: Client, reflector: Arc<AudienceReflector>) -> anyhow::R
                     Err(e) => tracing::warn!(namespace = %ns, error = %e, "audience watch"),
                 }
             }
-            anyhow::bail!("the audience watch on {ns} ended")
-        }));
-    }
+            anyhow::anyhow!("the audience watch on {ns} ended")
+        })
+    };
+    let watches = crate::nswatch::follow(
+        reflector.live.teams.as_ref(),
+        || reflector.live.wanted(),
+        |now| reflector.live.set_namespaces(now),
+        open,
+    );
     let sweep = async {
         let mut tick = tokio::time::interval(SWEEP_EVERY);
         tick.tick().await;
@@ -1284,9 +1352,9 @@ pub async fn run(client: Client, reflector: Arc<AudienceReflector>) -> anyhow::R
             reflector.sweep(Timestamp::now());
         }
     };
-    tracing::info!(namespaces = ?reflector.live.namespaces(), "audience reflector running");
+    tracing::info!(namespaces = ?reflector.live.wanted(), "audience reflector running");
     tokio::select! {
-        (r, _, _) = futures::future::select_all(watches) => r,
+        why = watches => Err(why),
         () = sweep => anyhow::bail!("the audience sweep ended"),
     }
 }
@@ -2260,6 +2328,25 @@ mod tests {
             assert!(live.ready_for(PLATFORM));
             // A namespace audiences are not read in holds none, and is not waited for.
             assert!(live.ready_for("elsewhere"));
+        }
+
+        #[test]
+        fn a_teams_namespace_is_waited_for_before_it_is_watched() {
+            use crate::teams::tests::{live, object};
+            let teams = live(&[object(TEAM, &serde_json::json!({ "groups": ["a"] }))]);
+            let mut catalog = LiveCatalog::new(PLATFORM.to_owned(), vec![]);
+            catalog.teams = Some(teams.clone());
+            assert_eq!(catalog.wanted(), [PLATFORM, TEAM]);
+            catalog.set_namespaces(&[PLATFORM.to_owned()]);
+            catalog.mark_synced(PLATFORM);
+            assert!(!catalog.ready_for(TEAM));
+            catalog.set_namespaces(&catalog.wanted());
+            catalog.mark_synced(TEAM);
+            assert!(catalog.ready_for(TEAM));
+            teams.delete(TEAM);
+            catalog.set_namespaces(&catalog.wanted());
+            assert!(catalog.ready_for(TEAM), "nothing left to wait for");
+            assert!(!catalog.synced(TEAM));
         }
 
         #[tokio::test]

@@ -23,6 +23,7 @@ resources:
   - crds/mediatore.io_sandboxnodes.yaml
   - crds/mediatore.io_policyfloors.yaml
   - crds/mediatore.io_subjectblocks.yaml
+  - crds/mediatore.io_sandboxnamespaces.yaml
   - serviceaccount.yaml
   - rbac.yaml
   - deployment.yaml
@@ -38,3 +39,4 @@ resources:
   - admission/agentsandbox-subject.yaml
   - admission/agentsandbox-status.yaml
   - admission/configmap-guard.yaml
+  - admission/sandboxnamespace-guard.yaml

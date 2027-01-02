@@ -1,0 +1,19 @@
+# Copyright (c) 2026 Erick Bourgeois, mediatore
+# SPDX-License-Identifier: Apache-2.0
+#
+# Who may claim in team-a, and with what (ADR-0121). The name is the namespace.
+apiVersion: mediatore.io/v1alpha1
+kind: SandboxNamespace
+metadata:
+  name: team-a
+spec:
+  # Any one of these admits, matched exactly as the identity provider spells them.
+  groups: ["example-org:team-a"]
+  # Required when the broker trusts two or more issuers:
+  # issuers: ["https://login.example.com"]
+  #
+  # The team names policies of its own namespace. Shared policy namespaces beside it:
+  # policySources: ["shared-policies"]
+  pools:
+    - name: team-a-pool
+      attestation: tpm # or x509pop

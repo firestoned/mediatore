@@ -34,10 +34,12 @@ pub mod limits;
 pub mod machines;
 pub mod nodegc;
 pub mod nodeindex;
+pub mod nswatch;
 pub mod policy;
 pub mod sandbox;
 pub mod shadow;
 pub mod subjectindex;
+pub mod teams;
 pub mod watch;
 
 /// Decision for one observed claim.

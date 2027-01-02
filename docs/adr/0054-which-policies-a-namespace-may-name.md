@@ -9,7 +9,8 @@ the check by subject, which is not built and waits on notaio's bundle carrying
 each answered by taking the recommendation; amended at implementation, each amendment dated at
 its decision; proven by the unit and end-to-end tests of the quality gate, with what the kind
 tiers showed (both green) and what is not proven under *What was proven, and what was not*;
-nothing has run on a live cluster) · **Date:** 2026-11-19
+nothing has run on a live cluster) · **Date:** 2026-11-19 · **Amended:** 2026-12-30 by
+[ADR-0121](0121-a-team-is-onboarded-by-one-object-the-broker-reads-live.md) (decision 2: the sources may be on the team's object)
 
 Roadmap 09 (notaio's bundles, verified in shadow) and roadmap 11 (a policy's direct egress at
 the gateway); the work lands under roadmap 11, which is the one still open. Amends
