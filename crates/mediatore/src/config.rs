@@ -587,6 +587,12 @@ impl Default for WatcherSection {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxesSection {
+    /// Where the teams are defined (ADR-0121 decision 9): `objects`, one `SandboxNamespace` each,
+    /// read live; or `file`, the default and deprecated outside `dev_mode`: `namespaces`,
+    /// `pools`, `policy.namespaces`, `policy.sources` and `watcher.x509pop_pools`, read once.
+    /// Never both.
+    #[serde(default)]
+    pub source: TeamSource,
     /// Namespace `POST /v1/claims` creates sandboxes in, the single-namespace form. The
     /// `VirtualMachinePool` a request names must live there (the claim's `poolRef` is a
     /// same-namespace reference). `None` is "not written": the default is `sandboxes`, and
@@ -632,9 +638,21 @@ pub struct SandboxesSection {
     pub pools: Option<std::collections::BTreeMap<String, PoolEntry>>,
 }
 
+/// `sandboxes.source` (ADR-0121 decision 9).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TeamSource {
+    /// This file.
+    #[default]
+    File,
+    /// The cluster's `SandboxNamespace`s.
+    Objects,
+}
+
 impl Default for SandboxesSection {
     fn default() -> Self {
         Self {
+            source: TeamSource::File,
             namespace: None,
             namespaces: None,
             max_ttl_seconds: default_max_ttl_seconds(),
@@ -711,6 +729,10 @@ impl SandboxesSection {
     /// allows only when there is one (ADR-0074 decision 3).
     #[must_use]
     pub fn resolve(&self, issuers: &[String]) -> Namespaces {
+        // This file opens none: the broker reads them from the objects.
+        if self.source == TeamSource::Objects {
+            return Namespaces::Map(std::collections::BTreeMap::new());
+        }
         match &self.namespaces {
             Some(map) => Namespaces::Map(
                 map.iter()
@@ -848,6 +870,7 @@ impl SandboxesSection {
     #[must_use]
     pub fn subject_caps(&self) -> mediatore_claims::limits::SubjectCaps {
         mediatore_claims::limits::SubjectCaps {
+            teams: None,
             default: self.max_live_per_subject,
             namespaces: self
                 .namespaces
@@ -871,6 +894,7 @@ impl SandboxesSection {
     pub fn pending_timeouts(&self) -> mediatore_claims::limits::PendingTimeouts {
         let secs = |s: u32| std::time::Duration::from_secs(u64::from(s));
         mediatore_claims::limits::PendingTimeouts {
+            teams: None,
             default: secs(self.pending_timeout_secs),
             pools: self
                 .pools
@@ -890,6 +914,16 @@ impl SandboxesSection {
             );
         }
         self.validate_load_bounds()?;
+        if self.source == TeamSource::Objects {
+            for (key, written) in [
+                ("namespace", self.namespace.is_some()),
+                ("namespaces", self.namespaces.is_some()),
+                ("pools", self.pools.is_some()),
+            ] {
+                anyhow::ensure!(!written, only_objects(&format!("sandboxes.{key}")));
+            }
+            return Ok(());
+        }
         let Some(map) = &self.namespaces else {
             if self.single_namespace().trim().is_empty() {
                 anyhow::bail!("sandboxes.namespace must not be empty");
@@ -934,6 +968,13 @@ impl SandboxesSection {
         }
         Ok(())
     }
+}
+
+/// The refusal of a key that says of a team what its object says (ADR-0121 decision 9).
+fn only_objects(key: &str) -> String {
+    format!(
+        "{key} is written while sandboxes.source is objects: the teams are the cluster's SandboxNamespaces, never both; move it to the team's object and remove it here (ADR-0121)"
+    )
 }
 
 /// One switch that weakens a control (ADR-0100 decision 7): its name in this file, its value
@@ -1895,7 +1936,8 @@ impl Config {
                         "audience {name:?}: namespaces key {ns:?} is not an RFC 1123 label (ADR-0053 decision 6)"
                     );
                 }
-                if !claimable.contains(ns) {
+                // The teams come and go as objects: a key none opens is simply never used.
+                if !self.teams_are_objects() && !claimable.contains(ns) {
                     anyhow::bail!(
                         "audience {name:?}: namespaces key {ns:?} is not a namespace `sandboxes` lets anyone claim in: a typo, not a policy (ADR-0053 decision 6)"
                     );
@@ -2763,6 +2805,12 @@ impl Config {
         self.sandboxes.resolve(&self.issuer_urls())
     }
 
+    /// `sandboxes.source: objects` (ADR-0121).
+    #[must_use]
+    pub fn teams_are_objects(&self) -> bool {
+        self.sandboxes.source == TeamSource::Objects
+    }
+
     /// The configured `issuers[].url`, in configuration order.
     #[must_use]
     pub fn issuer_urls(&self) -> Vec<String> {
@@ -2794,9 +2842,10 @@ impl Config {
     /// # Errors
     /// When `sandboxes.namespaces` is set, the front is absent and this is not `dev_mode`.
     pub fn check_front(&self, front_present: bool) -> anyhow::Result<()> {
-        if self.sandboxes.namespaces.is_some() && !front_present && !self.dev_mode {
+        let mapped = self.sandboxes.namespaces.is_some() || self.teams_are_objects();
+        if mapped && !front_present && !self.dev_mode {
             anyhow::bail!(
-                "sandboxes.namespaces is set but this broker has no Kubernetes front: claim creation would answer 501 (ADR-0046 decision 15)"
+                "sandboxes.namespaces (or source: objects) is set but this broker has no Kubernetes front: claim creation would answer 501 (ADR-0046 decision 15)"
             );
         }
         Ok(())
@@ -3015,7 +3064,7 @@ impl Config {
                     let names = m.keys().cloned().collect::<Vec<_>>().join(", ");
                     tracing::info!(audience = %a.name, namespaces = %names, "audience scoped to namespaces");
                 }
-                None if self.sandboxes.namespaces.is_some() => {
+                None if self.sandboxes.namespaces.is_some() || self.teams_are_objects() => {
                     tracing::warn!(audience = %a.name, "audience unscoped: usable from every namespace");
                 }
                 None => {}
@@ -3024,6 +3073,12 @@ impl Config {
         match self.namespaces() {
             Namespaces::Single(ns) => {
                 tracing::info!(namespaces = %format!("single open namespace {ns}"), "sandbox namespaces in force");
+            }
+            Namespaces::Live(_) => {}
+            Namespaces::Map(_) if self.teams_are_objects() => {
+                tracing::info!(
+                    "sandboxes.source: objects: each team is a SandboxNamespace, read live; this file names none (ADR-0121)"
+                );
             }
             Namespaces::Map(map) => {
                 tracing::info!(
@@ -3054,6 +3109,11 @@ impl Config {
             max_ttl_seconds = self.sandboxes.max_ttl_seconds,
             "longest lifetime a claim may ask for (sandboxes.max_ttl_seconds)"
         );
+        if !self.teams_are_objects() && !self.dev_mode {
+            tracing::warn!(
+                "sandboxes.source is file: teams defined in this file are deprecated and take a restart to change; define each as a SandboxNamespace and set source: objects (ADR-0121)"
+            );
+        }
         self.log_declarative_issuers();
         self.log_policy_sources();
         self.log_tripwires();
@@ -3141,6 +3201,7 @@ impl Config {
     fn namespaces_named_elsewhere(&self) -> Vec<(String, &'static str)> {
         let mut out: Vec<(String, &'static str)> = match self.namespaces() {
             Namespaces::Single(ns) => vec![(ns, "sandboxes.namespace")],
+            Namespaces::Live(_) => vec![],
             Namespaces::Map(map) => map
                 .into_keys()
                 .map(|ns| (ns, "a key of sandboxes.namespaces"))
@@ -3278,6 +3339,16 @@ impl Config {
     /// default namespace. A `policy` section without keys is refused rather than read as "off":
     /// leaving the section out is how the broker is told to read no bundle.
     fn check_policy(&mut self) -> anyhow::Result<()> {
+        let objects = self.teams_are_objects();
+        let x509pop_pools = !self.watcher.x509pop_pools.is_empty();
+        anyhow::ensure!(
+            !(objects && x509pop_pools),
+            only_objects("watcher.x509pop_pools")
+        );
+        anyhow::ensure!(
+            !(objects && self.dev_mode),
+            "sandboxes.source: objects reads the cluster's SandboxNamespaces, and dev_mode has no cluster: use source: file (ADR-0121)"
+        );
         let single = self.sandboxes.namespaces.is_none();
         let default_ns = self.sandboxes.single_namespace();
         let Some(policy) = self.policy.as_mut() else {
@@ -3290,7 +3361,13 @@ impl Config {
         }
         mediatore_policy::trust(&policy.trusted_keys, policy.signatures)
             .map_err(|e| anyhow::anyhow!("policy.trusted_keys: {e} (ADR-0026, ADR-0085)"))?;
-        if policy.namespaces.is_empty() {
+        if objects {
+            anyhow::ensure!(
+                policy.namespaces.is_empty(),
+                only_objects("policy.namespaces")
+            );
+            anyhow::ensure!(policy.sources.is_none(), only_objects("policy.sources"));
+        } else if policy.namespaces.is_empty() {
             // With `sandboxes.namespaces` set there is no default namespace to fall back to
             // (ADR-0046 decision 3), and the map does not widen the policy namespaces
             // (decision 8): the operator lists them.
@@ -3384,6 +3461,7 @@ impl Config {
         let mut out = vec![d.platform_namespace.clone()];
         let sandboxes = match self.namespaces() {
             Namespaces::Single(ns) => vec![ns],
+            Namespaces::Live(_) => vec![],
             Namespaces::Map(m) => m.into_keys().collect(),
         };
         // A team audience is granted by a policy of its own namespace (decision 3), and the
@@ -3450,6 +3528,7 @@ impl Config {
             Namespaces::Single(ns) => {
                 known.insert(ns);
             }
+            Namespaces::Live(_) => {}
             Namespaces::Map(map) => known.extend(map.into_keys()),
         }
         for ns in &known {
@@ -6086,6 +6165,55 @@ store: {{ namespace: mediatore-store }}
     }
 
     const TENANTS: &str = "sandboxes:\n  namespaces:\n    infra: { groups: [ADMIN] }\n    team-a: { groups: [A] }\n    team-b: { groups: [B] }\n";
+
+    /// ADR-0121 decision 9: the teams are the objects or this file's, never both.
+    #[test]
+    fn teams_as_objects_leave_no_team_key_in_the_file() {
+        let policy = format!("policy:\n  trusted_keys: {}\n", trusted_keys());
+        let objects = "sandboxes:\n  source: objects\n";
+        let cfg = Config::parse(&format!("{BASE}{SPIRE}{STORE}{objects}{policy}")).unwrap();
+        assert!(cfg.teams_are_objects());
+        assert_eq!(
+            cfg.namespaces(),
+            Namespaces::Map([].into()),
+            "the file opens none"
+        );
+        for (key, text) in [
+            (
+                "sandboxes.namespace",
+                format!("{objects}  namespace: a\n{policy}"),
+            ),
+            (
+                "sandboxes.namespaces",
+                format!("{objects}  namespaces: {{ a: {{ groups: [A] }} }}\n{policy}"),
+            ),
+            (
+                "sandboxes.pools",
+                format!("{objects}  pools: {{ a/p: {{ pending_timeout_secs: 60 }} }}\n{policy}"),
+            ),
+            (
+                "policy.namespaces",
+                format!("{objects}{policy}  namespaces: [a]\n"),
+            ),
+            (
+                "policy.sources",
+                format!("{objects}{policy}  sources: {{ a: {{ namespaces: [a] }} }}\n"),
+            ),
+            (
+                "watcher.x509pop_pools",
+                format!("{objects}{policy}watcher: {{ x509pop_pools: [a/p] }}\n"),
+            ),
+            ("dev_mode", format!("{objects}{policy}dev_mode: true\n")),
+        ] {
+            let err = Config::parse(&format!("{BASE}{SPIRE}{STORE}{text}"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(key) && err.contains("ADR-0121"),
+                "{key}: {err}"
+            );
+        }
+    }
 
     #[test]
     fn a_config_without_policy_sources_draws_each_namespace_from_itself() {

@@ -46,6 +46,7 @@ flowchart LR
     system-banlieue["banlieue Control Plane"]
     system-notaio["notaio Policy Control Plane"]
     data-asset-policy-bundles["SandboxPolicy bundles (ConfigMaps)"]
+    data-asset-sandbox-namespaces["SandboxNamespace objects (teams)"]
     data-asset-audience-bundles["SandboxAudience bundles (ConfigMaps)"]
     data-asset-policy-trusted-keys["Policy trust anchor (configured keys)"]
     data-asset-guest-bundle-trust["Guest bundle trust (configured keys)"]
@@ -124,6 +125,7 @@ flowchart LR
     system-banlieue -->|HTTPS| service-kubernetes-api
     service-mediatore-watcher -->|HTTPS| service-kubernetes-api
     system-notaio -->|HTTPS| service-kubernetes-api
+    service-mediatore-watcher -->|HTTPS| service-kubernetes-api
     service-mediatore-watcher -->|HTTPS| service-kubernetes-api
     service-mediatore-sandbox-api -->|HTTPS| service-kubernetes-api
     service-mediatore-watcher -->|HTTPS| service-kubernetes-api
@@ -213,6 +215,7 @@ rows of roadmap 19's register of classical exceptions that apply to it
 | `rel-banlieue-kube-api` | banlieue's own TLS stack, not observed | the API server's certificate, classical | K-4 S-9  |
 | `rel-watcher-entries` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | the API server's certificate from the cluster CA, classical | K-2 S-9  |
 | `rel-notaio-kube-api` | notaio's own TLS stack, not observed | the API server's certificate, classical; the bundles notaio writes are Ed25519 and ML-DSA-65 (ADR-0085) | K-4 S-9  |
+| `rel-watcher-sandbox-namespaces` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | the API server's certificate from the cluster CA, classical | K-2 S-9  |
 | `rel-watcher-policy-bundles` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | bundles: Ed25519 and ML-DSA-65 both required under signatures: hybrid, the default (ADR-0085); the API server's certificate | K-2 S-7 S-9  |
 | `rel-sandbox-api-trap-catalogue-bundle` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | the catalogue bundle's notaio signatures (ADR-0080, ADR-0085); the API server's certificate | K-2 S-7 S-9  |
 | `rel-watcher-audience-bundles` | hybrid-first, classical fallback (kube client on aws-lc-rs with prefer-post-quantum; the API server chooses) | bundles: Ed25519 and ML-DSA-65 both required under signatures: hybrid, the default (ADR-0085); the API server's certificate | K-2 S-7 S-9  |

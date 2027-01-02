@@ -306,6 +306,8 @@ nav:
       - "ADR-0117: The egress proxy's files on a tmpfs of their own, and caps on a claim's connections": adr/0117-the-egress-proxys-files-on-a-tmpfs-of-their-own-and-caps-on-a-claims-connections.md
       - "ADR-0118: The jail's user has a name in the workload's own rootfs": adr/0118-the-jails-user-has-a-name-in-the-workloads-own-rootfs.md
       - "ADR-0119: The guest verifies the signed policy bundle before it serves a claim": adr/0119-the-guest-verifies-the-signed-policy-bundle-before-it-serves-a-claim.md
+      - "ADR-0120: The broker may create only where the operator lets people claim": adr/0120-the-broker-may-create-only-where-the-operator-lets-people-claim.md
+      - "ADR-0121: A team is onboarded by one object the broker reads live": adr/0121-a-team-is-onboarded-by-one-object-the-broker-reads-live.md
   - Security:
       - Threat model: security/threat-model.md
       - NIST AI 800-1 crosswalk: security/nist-ai-800-1.md

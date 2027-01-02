@@ -7,7 +7,7 @@
 .PHONY: all help fmt fmt-check lint test deny audit openapi adr-numbers adr-numbers-test risk-ids attest-verify-check pqc-check pqc-check-test spire-pq-check spire-pq-check-test release-cache-check release-cache-check-test base-pin-check base-pin-check-test release-tag-test version-line-check version-line-check-test release-on-main release-on-main-test automerge-owner-check automerge-owner-check-test tool-pin-check tool-pin-check-test ci-apt-install ci-apt-install-test set-version-from-tag release-assets-from-tag static-base-verify image-scan jail-live-test workflow-checks check ci-preempt ci-preempt-test ci-darwin-rerun ci-darwin-rerun-test darwin-needed darwin-needed-test sbom dist dist-e2e dist-chmod image base-image guest-image guest-image-check crds e2e live-admission-test release-assets release-assets-test dist-darwin set-version set-version-test \
         kind-install kind-create kind-delete kind-down kind-spire kind-deploy kind-up \
         kind-images kind-dex kind-openbao kind-broker kind-banlieue-crds kind-e2e-entries kind-e2e-mtls kind-e2e-watcher kind-e2e-sandbox \
-        kind-e2e-dex kind-e2e kind-e2e-ci kind-e2e-logs \
+        kind-e2e-dex kind-e2e-teams kind-e2e kind-e2e-ci kind-e2e-logs \
         kind-spire-render kind-vtpm kind-e2e-tpm kind-e2e-x509pop kind-rehearse-migration calm-install calm-validate calm-diagrams docs docs-serve docs-clean clean manifests dist-tpm-plugin
 
 # VERSION is substituted into the text of the set-version and release-assets recipes, so it
@@ -803,6 +803,9 @@ kind-notaio: kind-create kind-openbao ## notaio from its release manifests (vers
 kind-e2e-policy: kind-banlieue-crds kind-broker kind-notaio ## ADR-0026 live: notaio's signed bundle (schema v4, its groups asserted) admitted and recorded, the PolicyConformant verdicts and codes, a newer version followed, a replay refused by the floor across a restart, nothing refused
 	./dev/kind/policy-e2e.sh $(KIND_KUBECONFIG) $(KIND_SA_KUBECONFIG) $(KIND_DIR)
 
+kind-e2e-teams: kind-banlieue-crds kind-broker kind-notaio ## ADR-0121 live: a team onboarded by one SandboxNamespace, changed and removed on one broker pod, its signed policy read as it comes, the object written by the configured writers alone
+	./dev/kind/teams-e2e.sh $(KIND_KUBECONFIG) $(KIND_SA_KUBECONFIG) $(KIND_DIR)
+
 kind-gateway: kind-broker gateway-render-check ## The egress gateway in kind (ADR-0028): Envoy from its official image, pinned by digest in dev/kind/gateway, on the gateway SVID over SDS, mediatore gateway beside it, and the TLS destination the tier reaches through it (its certificate minted here)
 	$(call testkit,tls-fixture,--out-dir $(KIND_DIR)/gateway --dns destination.mediatore-e2e-gateway.svc.cluster.local)
 	@$(KIND_KUBECTL) get ns mediatore-e2e-gateway >/dev/null 2>&1 || $(KIND_KUBECTL) create ns mediatore-e2e-gateway
@@ -863,7 +866,7 @@ kind-e2e-trap-catalogue: kind-create ## ADR-0080 live: the broker's token reads 
 	MEDIATORE_LIVE_KUBECONFIG=$(CURDIR)/$(KIND_SA_KUBECONFIG) MEDIATORE_LIVE_ADMIN_KUBECONFIG=$(CURDIR)/$(KIND_KUBECONFIG) \
 	  cargo test -p mediatore --test live_trap_catalogue -- --ignored --test-threads=1
 
-kind-e2e: kind-e2e-entries kind-e2e-mtls kind-e2e-watcher kind-e2e-sandbox kind-e2e-dex kind-e2e-policy kind-e2e-trap-catalogue kind-e2e-x509pop kind-e2e-gateway kind-e2e-gateway-audience ## Every live suite against kind that needs nothing of the host (grows with the roadmap); kind-e2e-tpm needs a vTPM
+kind-e2e: kind-e2e-entries kind-e2e-mtls kind-e2e-watcher kind-e2e-sandbox kind-e2e-dex kind-e2e-policy kind-e2e-teams kind-e2e-trap-catalogue kind-e2e-x509pop kind-e2e-gateway kind-e2e-gateway-audience ## Every live suite against kind that needs nothing of the host (grows with the roadmap); kind-e2e-tpm needs a vTPM
 
 kind-e2e-ci: ## CI shape: $(KIND_E2E_SUITES), cluster state on failure, cluster deleted after
 	@$(MAKE) $(KIND_E2E_SUITES) || { $(MAKE) kind-e2e-logs; $(MAKE) kind-delete; exit 1; }
@@ -898,6 +901,7 @@ kind-e2e-logs: ## What a failing live suite needs: entries, policy, broker and c
 	-$(KIND_KUBECTL) -n mediatore-e2e-x509pop logs deploy/member -c spire-agent --tail=80
 	-$(KIND_KUBECTL) -n mediatore-e2e-x509pop logs deploy/member -c guest --tail=40
 	-$(KIND_KUBECTL) get sandboxnodes -A
+	-$(KIND_KUBECTL) get sandboxnamespaces -o yaml
 	-$(KIND_KUBECTL) -n $(SPIRE_NAMESPACE) exec spire-server-0 -c spire-server -- spire-server agent list
 	-$(KIND_KUBECTL) get validatingadmissionpolicy mediatore-clusterstaticentry mediatore-agentsandbox-subject mediatore-agentsandbox-status -o yaml
 	-$(KIND_KUBECTL) -n $(SPIRE_NAMESPACE) logs statefulset/spire-server -c spire-controller-manager --tail=200

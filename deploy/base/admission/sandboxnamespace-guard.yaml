@@ -1,0 +1,71 @@
+# Copyright (c) 2026 Erick Bourgeois, mediatore
+# SPDX-License-Identifier: Apache-2.0
+#
+# Who may write a SandboxNamespace (ADR-0121 decision 6): the platform team, through
+# git. The object opens a namespace to a team, so whoever writes it decides who may
+# claim. A create, update or delete is admitted only from a username listed in the
+# key `configWriters` of the ConfigMap mediatore-agentsandbox-subject-policy, the
+# list that guards the broker's own configuration (configmap-guard.yaml). Absent or
+# blank, it is Flux's kustomize-controller ServiceAccount. Every other writer is
+# refused, a cluster administrator included.
+#
+# The status subresource is not matched: the broker writes its condition there, and
+# its ClusterRole gives it nothing else on the kind.
+#
+# AN OVERLAY THAT MOVES THE BROKER TO ANOTHER NAMESPACE patches paramRef.namespace
+# below, as for the other bindings. Without the parameter every write is refused:
+# apply deploy/base and the ConfigMap first, the teams after.
+#
+# Requires Kubernetes 1.30+ (ValidatingAdmissionPolicy GA).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mediatore-sandboxnamespace-guard
+  labels:
+    app.kubernetes.io/name: mediatore
+    app.kubernetes.io/component: admission
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["mediatore.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["sandboxnamespaces"]
+  variables:
+    # One username per line, blanks dropped; none listed is Flux's reconciler.
+    - name: listed
+      expression: >-
+        params.data.?configWriters.orValue('').split('\n')
+          .filter(l, l.trim() != '').map(l, l.trim())
+    - name: writers
+      expression: >-
+        size(variables.listed) == 0
+          ? ['system:serviceaccount:flux-system:kustomize-controller']
+          : variables.listed
+  validations:
+    - expression: "request.userInfo.username in variables.writers"
+      messageExpression: >-
+        'SandboxNamespace ' + request.name + ' is applied from git by the platform'
+        + ' team\'s reconciler alone (' + variables.writers.join(', ')
+        + '), and you are authenticated as ' + request.userInfo.username
+        + '. Change it in the repository (ADR-0121).'
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mediatore-sandboxnamespace-guard
+  labels:
+    app.kubernetes.io/name: mediatore
+    app.kubernetes.io/component: admission
+spec:
+  policyName: mediatore-sandboxnamespace-guard
+  validationActions: ["Deny"]
+  paramRef:
+    name: mediatore-agentsandbox-subject-policy
+    namespace: mediatore-system
+    parameterNotFoundAction: Deny

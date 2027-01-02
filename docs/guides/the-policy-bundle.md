@@ -235,6 +235,9 @@ under `enforce` it is refused (below). The record is never rewritten by a later 
 namespaces a sandbox may take its policy from is a second, separate statement (more details [here](../adr/0054-which-policies-a-namespace-may-name.md)):
 
 - with nothing written, a sandbox finds a policy in **its own namespace only**;
+- With `sandboxes.source: objects` the `namespaces` and `sources` keys are not written: a team's
+  `SandboxNamespace` says it ([one object per
+  team](multi-tenant-authorization.md#one-object-per-team-with-no-restart)).
 - `policy.sources` gives a sandbox namespace the list of policy namespaces it draws from.
 
 ```yaml

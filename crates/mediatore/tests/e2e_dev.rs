@@ -2215,7 +2215,7 @@ fn with_fixture_issuer(namespaces: Namespaces, issuer: &str) -> Namespaces {
                 })
                 .collect(),
         ),
-        single @ Namespaces::Single(_) => single,
+        other @ (Namespaces::Single(_) | Namespaces::Live(_)) => other,
     }
 }
 

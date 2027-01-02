@@ -73,8 +73,12 @@ in the namespaces the sandbox's own namespace draws from: itself alone by defaul
 - [ ] ADR-0066 in `shadow` on a live cluster: `policy.eligibility: shadow` on every broker, then
       notaio's `NOTAIO_BUNDLE_SCHEMA=v4`, and the lines read until every `not_eligible` is
       expected
-- [ ] ADR-0066 `enforce` (the `403`, `P015` and `P016` refusing): not built, its own change after
-      the shadow run
+- [ ] ADR-0066 `enforce` (the `403`, `P015` and `P016` refusing): not built; its amendment is
+      accepted (2026-12-30)
+- [ ] ADR-0120, `create` for the broker only in claimable namespaces: accepted 2026-12-30, not built
+- [x] ADR-0121, a team onboarded by one `SandboxNamespace` object with no restart: built and proven
+      in kind 2026-12-30 (`make kind-e2e-teams`)
+- [ ] ADR-0121 on a deployed cluster, then the five keys of the file refused outside `dev_mode`
 
 ## A running claim and a newer bundle (ADR-0061)
 

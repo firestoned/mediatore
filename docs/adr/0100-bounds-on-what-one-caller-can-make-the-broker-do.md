@@ -3,7 +3,7 @@
 
 # ADR-0100: Bounds on what one caller can make the broker do
 
-**Status:** Accepted 2026-12-11 · **Date:** 2026-12-11 · **Amends:** [ADR-0012](0012-persistent-store.md) (`/healthz`), [ADR-0045](0045-a-sandbox-workloads-output-streamed-to-its-owner.md) (decision 9, the followers), [ADR-0092](0092-a-guest-waits-for-its-claim-on-one-held-request.md) (the node lookup), [ADR-0086](0086-telemetry-exported-over-otlp-http-on-the-brokers-svid-a-closed-schema-off-by-default.md) (a gauge and two keys added to the closed schema; see its amendment) · **Answers:** [ADR-0093](0093-a-sandbox-may-wait-for-a-vm-made-on-its-claim.md) open questions 1 and 2
+**Status:** Accepted 2026-12-11 · **Date:** 2026-12-11 · **Amended:** 2026-12-30 by [ADR-0121](0121-a-team-is-onboarded-by-one-object-the-broker-reads-live.md) (a namespace's caps and a pool's timeout may be on the team's object) · **Amends:** [ADR-0012](0012-persistent-store.md) (`/healthz`), [ADR-0045](0045-a-sandbox-workloads-output-streamed-to-its-owner.md) (decision 9, the followers), [ADR-0092](0092-a-guest-waits-for-its-claim-on-one-held-request.md) (the node lookup), [ADR-0086](0086-telemetry-exported-over-otlp-http-on-the-brokers-svid-a-closed-schema-off-by-default.md) (a gauge and two keys added to the closed schema; see its amendment) · **Answers:** [ADR-0093](0093-a-sandbox-may-wait-for-a-vm-made-on-its-claim.md) open questions 1 and 2
 
 ## Context
 

@@ -46,6 +46,7 @@ use crate::sandbox::{
     AgentSandbox, AgentSandboxStatus, FINALIZER, KubeSandboxes, SandboxAdmissionError,
 };
 use crate::shadow::Audience;
+use crate::teams::PoolAttestation;
 use crate::{Action as Intent, Reconciler, Release, next_action};
 
 /// Label mediatore puts on every object it creates; the watcher looks at nothing else.
@@ -130,6 +131,9 @@ pub struct WatcherConfig {
     /// label names, in its own namespace. Every other machine is `tpm`. Empty by default:
     /// then nothing here reads a Provider or a machine's subject.
     pub x509pop_pools: std::collections::BTreeSet<String>,
+    /// Under `sandboxes.source: objects` the teams (ADR-0121): the pools they list, in place
+    /// of `x509pop_pools`, and the namespaces anything may be claimed in. `None`: the file.
+    pub teams: Option<Arc<crate::teams::LiveTeams>>,
     /// `watcher.provider_namespace` (ADR-0049 decision 10, banlieue ADR-0133): where a
     /// machine's Provider is looked for when the machine's own namespace holds none.
     pub provider_namespace: Option<String>,
@@ -357,6 +361,7 @@ impl Default for WatcherConfig {
             logs_enabled: false,
             logs_retention: Duration::from_hours(1),
             x509pop_pools: std::collections::BTreeSet::new(),
+            teams: None,
             provider_namespace: None,
             quarantine: QuarantineConfig::default(),
             subject_caps: crate::limits::SubjectCaps::default(),
@@ -705,6 +710,26 @@ pub fn provider_identity(provider: &Provider) -> String {
     )
 }
 
+/// Returns once the teams were listed, when there are any to list (ADR-0121): before that every
+/// pool looks unlisted and every namespace closed.
+async fn teams_listed(watcher: &Watcher) {
+    if let Some(teams) = &watcher.config().teams {
+        teams.wait_listed().await;
+    }
+}
+
+/// One item per change of the teams; none, ever, when the pools come from the file.
+fn team_changes(
+    teams: Option<&Arc<crate::teams::LiveTeams>>,
+) -> impl futures::Stream<Item = ()> + Send + Sync + 'static {
+    futures::stream::unfold(teams.map(|t| t.changes()), |changes| async move {
+        let mut changes = changes?;
+        changes.changed().await.ok()?;
+        Some(((), Some(changes)))
+    })
+    .chain(futures::stream::pending())
+}
+
 /// `<namespace>/<pool>` of a pool member: the pool its `banlieue.io/pool` label names.
 fn pool_key(vm: &VirtualMachine) -> Option<String> {
     let pool = vm.labels().get(LABEL_POOL)?;
@@ -826,8 +851,25 @@ impl Watcher {
     /// Whether the operator listed this machine's pool as `x509pop` (ADR-0049 decision 9).
     /// The one question that chooses the attestor; nothing a machine publishes does.
     fn is_x509pop(&self, vm: &VirtualMachine) -> bool {
-        !self.cfg.x509pop_pools.is_empty()
-            && pool_key(vm).is_some_and(|key| self.cfg.x509pop_pools.contains(&key))
+        self.attests_with(vm) == Some(PoolAttestation::X509pop)
+    }
+
+    /// How the machine's pool attests: with the pools in the file, `x509pop` when listed and
+    /// `tpm` otherwise; with the teams read live, what its team says, and `None` for a pool no
+    /// team lists, whose machines are given nothing (ADR-0121 decision 4).
+    fn attests_with(&self, vm: &VirtualMachine) -> Option<PoolAttestation> {
+        if let Some(teams) = &self.cfg.teams {
+            let pool = vm.labels().get(LABEL_POOL)?;
+            let namespace = vm.namespace().unwrap_or_default();
+            return Some(teams.snapshot().pool(&namespace, pool)?.attestation);
+        }
+        let listed = !self.cfg.x509pop_pools.is_empty()
+            && pool_key(vm).is_some_and(|key| self.cfg.x509pop_pools.contains(&key));
+        Some(if listed {
+            PoolAttestation::X509pop
+        } else {
+            PoolAttestation::Tpm
+        })
     }
 
     /// The node for a `Bound` claim: the registered node whose key is that of the
@@ -876,7 +918,7 @@ impl Watcher {
 
     /// What a `Bound` claim's node is resolved from. See [`Self::resolve`].
     async fn claim_node(&self, claim: &VirtualMachineClaim) -> Result<MachineNode, WatchError> {
-        if self.cfg.x509pop_pools.is_empty() {
+        if self.cfg.x509pop_pools.is_empty() && self.cfg.teams.is_none() {
             return Ok(Self::tpm_node(claim_certificates(claim), "claim"));
         }
         let namespace = claim.namespace().unwrap_or_default();
@@ -893,11 +935,21 @@ impl Watcher {
                 "the claim's machine {namespace}/{machine} does not exist"
             )));
         };
-        if self.is_x509pop(&vm) {
-            self.x509pop_node(&vm).await
-        } else {
-            Ok(Self::tpm_node(claim_certificates(claim), "claim"))
+        match self.attests_with(&vm) {
+            Some(PoolAttestation::X509pop) => self.x509pop_node(&vm).await,
+            Some(PoolAttestation::Tpm) => Ok(Self::tpm_node(claim_certificates(claim), "claim")),
+            None => Ok(Self::unlisted(&vm)),
         }
+    }
+
+    /// A machine of a pool no team lists gives no node. Not final: the team's object may name
+    /// the pool in a moment.
+    fn unlisted(vm: &VirtualMachine) -> MachineNode {
+        MachineNode::NotYet(format!(
+            "machine {}/{} is of a pool no SandboxNamespace lists (ADR-0121)",
+            vm.namespace().unwrap_or_default(),
+            vm.name_any()
+        ))
     }
 
     /// The TPM attestation a set of endorsement certificates gives (ADR-0011 decision 2);
@@ -985,14 +1037,16 @@ impl Watcher {
     /// What a pool member's node entry is declared from: by the pool list, the machine's
     /// `x509pop` attestation or the TPM one of its endorsement certificates.
     async fn machine_node(&self, vm: &VirtualMachine) -> Result<MachineNode, WatchError> {
-        if self.is_x509pop(vm) {
-            self.x509pop_node(vm).await
-        } else {
-            let certs = vm
-                .status
-                .as_ref()
-                .map_or(&[][..], |s| s.tpm_endorsement_certificates.as_slice());
-            Ok(Self::tpm_node(certs, "machine"))
+        match self.attests_with(vm) {
+            Some(PoolAttestation::X509pop) => self.x509pop_node(vm).await,
+            Some(PoolAttestation::Tpm) => {
+                let certs = vm
+                    .status
+                    .as_ref()
+                    .map_or(&[][..], |s| s.tpm_endorsement_certificates.as_slice());
+                Ok(Self::tpm_node(certs, "machine"))
+            }
+            None => Ok(Self::unlisted(vm)),
         }
     }
 
@@ -1009,6 +1063,10 @@ impl Watcher {
     /// provisioned, not one that never will be, which would otherwise stop the collection
     /// of every x509pop pool for as long as it existed.
     ///
+    /// A machine of a pool its team no longer lists protects the node it has, of either kind:
+    /// it is given nothing new, and what runs on it is ended by a revoke, not by a collection
+    /// (ADR-0121 decision 5).
+    ///
     /// # Errors
     /// The Providers could not be listed: no set, so nothing is collected on a guess.
     async fn live_node_keys(&self, machines: &[VirtualMachine]) -> Result<LiveKeys, WatchError> {
@@ -1019,6 +1077,13 @@ impl Watcher {
             x509pop_incomplete: false,
         };
         let mut pass = ProviderPass::default();
+        for vm in machines.iter().filter(|vm| self.attests_with(vm).is_none()) {
+            if let MachineNode::Known(att) = self.x509pop_node_in(&mut pass, vm).await?
+                && let Ok(key) = node_key(&self.reconciler.naming, &att)
+            {
+                live.keys.insert(key);
+            }
+        }
         for vm in listed {
             match self.x509pop_node_in(&mut pass, vm).await? {
                 MachineNode::Known(att) => match node_key(&self.reconciler.naming, &att) {
@@ -1100,7 +1165,8 @@ impl Watcher {
     pub async fn reconcile_machine(&self, vm: &VirtualMachine) -> Result<Action, WatchError> {
         let name = vm.name_any();
         let x509pop = self.is_x509pop(vm);
-        let after = if x509pop {
+        // With the teams read live, a pool may be listed later: the pass comes back for it.
+        let after = if x509pop || self.cfg.teams.is_some() {
             Action::requeue(self.cfg.resync)
         } else {
             Action::await_change()
@@ -1710,6 +1776,7 @@ async fn release_banned_every(watcher: &Watcher) {
 /// The three controllers (claims, pool members, sandboxes) and the resync ticker, until
 /// the first one ends (they do not end on their own). Run this on the Lease holder only.
 pub async fn run(client: Client, watcher: Arc<Watcher>) -> anyhow::Result<()> {
+    teams_listed(&watcher).await;
     let requeue = watcher.config().requeue;
     let (sandboxes, seen) = sandbox_controller(client.clone());
     // The per-subject cap counts from the controller's own cache (ADR-0100).
@@ -1763,6 +1830,8 @@ pub async fn run(client: Client, watcher: Arc<Watcher>) -> anyhow::Result<()> {
         Api::<VirtualMachine>::all(client),
         watcher::Config::default().labels(LABEL_POOL),
     )
+    // A team that lists a pool gets its machines' node entries at once (ADR-0121).
+    .reconcile_all_on(team_changes(watcher.config().teams.as_ref()))
     .run(
         |vm, w: Arc<Watcher>| async move { w.reconcile_machine(&vm).await },
         move |vm, err, _| {
@@ -2899,6 +2968,68 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.entries.names().len(), 1);
+    }
+
+    /// The watcher over `sandboxes`' team listing `pools` (ADR-0121).
+    fn team_listing(
+        pools: &serde_json::Value,
+    ) -> (crate::fakes::Rig, Arc<crate::teams::LiveTeams>) {
+        let teams = crate::teams::tests::live(&[crate::teams::tests::object(
+            "sandboxes",
+            &json!({ "groups": ["g"], "pools": pools }),
+        )]);
+        let r = rig(WatcherConfig {
+            teams: Some(teams.clone()),
+            ..WatcherConfig::default()
+        });
+        r.claims.put_provider(host_provider());
+        (r, teams)
+    }
+
+    #[tokio::test]
+    async fn a_pool_gets_node_entries_from_the_moment_its_team_lists_it_and_as_it_says() {
+        let (r, teams) = team_listing(&json!([]));
+        r.watcher
+            .reconcile_machine(&x509pop_member())
+            .await
+            .unwrap();
+        assert!(
+            r.entries.names().is_empty(),
+            "a pool no team lists gets nothing"
+        );
+        let list = |attestation: &str| {
+            teams.apply(&crate::teams::tests::object(
+                "sandboxes",
+                &json!({ "groups": ["g"], "pools": [{ "name": X509POP_POOL, "attestation": attestation }] }),
+            ));
+        };
+        list("x509pop");
+        r.watcher
+            .reconcile_machine(&x509pop_member())
+            .await
+            .unwrap();
+        let id = x509pop_identity(HOST_ID, SUBJECT);
+        assert_eq!(r.entries.names(), vec![node_entry_name(&id.key)]);
+        let (r, teams) = team_listing(&json!([{ "name": X509POP_POOL, "attestation": "tpm" }]));
+        r.watcher
+            .reconcile_machine(&x509pop_member())
+            .await
+            .unwrap();
+        assert_eq!(r.entries.names(), vec![node_entry_name(RSA_EK_HASH)]);
+        drop(teams);
+    }
+
+    #[tokio::test]
+    async fn a_pool_its_team_no_longer_lists_keeps_the_nodes_it_has_from_collection() {
+        let (r, _teams) = team_listing(&json!([]));
+        let live = r.watcher.live_node_keys(&[x509pop_member()]).await.unwrap();
+        let id = x509pop_identity(HOST_ID, SUBJECT);
+        assert!(live.keys.contains(&id.key), "its x509pop node");
+        assert!(live.keys.contains(RSA_EK_HASH), "its TPM node");
+        assert!(
+            !live.x509pop_incomplete,
+            "and it holds no other pool's collection"
+        );
     }
 
     #[tokio::test]

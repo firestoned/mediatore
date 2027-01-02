@@ -1,0 +1,22 @@
+# Copyright (c) 2026 Erick Bourgeois, mediatore
+# SPDX-License-Identifier: Apache-2.0
+#
+# One team (ADR-0121): copy this directory, replace every `team-a`, fill in pool.yaml
+# and apply it. The broker is not restarted and its configuration is not edited.
+# `kubectl get sandboxnamespaces` says when the team can claim, or what is missing.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+transformers:
+  - |-
+    apiVersion: builtin
+    kind: NamespaceTransformer
+    metadata:
+      name: team
+      namespace: team-a
+    unsetOnly: true
+resources:
+  - namespace.yaml
+  - sandboxnamespace.yaml
+  - rbac.yaml
+  # The team's VirtualMachinePool: the classes, images and address ranges are the site's.
+  # - pool.yaml

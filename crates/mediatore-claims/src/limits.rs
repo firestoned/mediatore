@@ -6,6 +6,7 @@
 //! both front doors (`POST /v1/claims` and an `AgentSandbox` created through the Kubernetes API).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use banlieue_api::banlieue::virtualmachineclaim::VirtualMachineClaim;
@@ -13,6 +14,7 @@ use jiff::Timestamp;
 use kube::ResourceExt as _;
 
 use crate::sandbox::{AgentSandbox, SandboxPhase};
+use crate::teams::LiveTeams;
 
 /// Default of `sandboxes.max_live_per_subject` (ADR-0100): live sandboxes one issuer-qualified
 /// subject may hold at once, `Pending` and `Bound` together. Planned for 3,000 VMs at peak:
@@ -52,6 +54,8 @@ pub struct SubjectCaps {
     pub default: u32,
     /// Per namespace, from `sandboxes.namespaces`.
     pub namespaces: BTreeMap<String, NamespaceCaps>,
+    /// Under `sandboxes.source: objects` the teams, read in place of `namespaces` (ADR-0121).
+    pub teams: Option<Arc<LiveTeams>>,
 }
 
 impl Default for SubjectCaps {
@@ -59,6 +63,7 @@ impl Default for SubjectCaps {
         Self {
             default: DEFAULT_MAX_LIVE_PER_SUBJECT,
             namespaces: BTreeMap::new(),
+            teams: None,
         }
     }
 }
@@ -70,7 +75,11 @@ impl SubjectCaps {
     /// default.
     #[must_use]
     pub fn cap_for(&self, namespace: &str, subject: &str) -> u32 {
-        let ns = self.namespaces.get(namespace).copied().unwrap_or_default();
+        let ns = match &self.teams {
+            Some(teams) => teams.snapshot().get(namespace).map(|t| t.caps),
+            None => self.namespaces.get(namespace).copied(),
+        }
+        .unwrap_or_default();
         let per_subject = ns.per_subject.unwrap_or(self.default);
         if is_service_account(subject) {
             ns.per_service_account.unwrap_or(per_subject)
@@ -126,6 +135,8 @@ pub struct PendingTimeouts {
     pub default: Duration,
     /// `sandboxes.pools.<namespace>/<pool>.pending_timeout_secs`, keyed by `<namespace>/<pool>`.
     pub pools: BTreeMap<String, Duration>,
+    /// Under `sandboxes.source: objects` the teams, read in place of `pools` (ADR-0121).
+    pub teams: Option<Arc<LiveTeams>>,
 }
 
 impl Default for PendingTimeouts {
@@ -133,6 +144,7 @@ impl Default for PendingTimeouts {
         Self {
             default: Duration::from_secs(u64::from(DEFAULT_PENDING_TIMEOUT_SECS)),
             pools: BTreeMap::new(),
+            teams: None,
         }
     }
 }
@@ -142,9 +154,11 @@ impl PendingTimeouts {
     /// pool by label and is not bound yet): the pool's own value, else the default.
     #[must_use]
     pub fn for_pool(&self, namespace: &str, pool: Option<&str>) -> Duration {
-        pool.and_then(|p| self.pools.get(&format!("{namespace}/{p}")))
-            .copied()
-            .unwrap_or(self.default)
+        pool.and_then(|p| match &self.teams {
+            Some(teams) => teams.snapshot().pool(namespace, p)?.pending,
+            None => self.pools.get(&format!("{namespace}/{p}")).copied(),
+        })
+        .unwrap_or(self.default)
     }
 
     /// The timeout of one claim: its pool's ([`Self::for_pool`]), or the claim's own TTL when
@@ -220,6 +234,7 @@ mod tests {
     #[test]
     fn a_namespace_sets_a_person_and_a_service_account_apart_and_the_default_fills_the_rest() {
         let caps = SubjectCaps {
+            teams: None,
             default: 10,
             namespaces: BTreeMap::from([
                 (
@@ -258,6 +273,7 @@ mod tests {
         let t = PendingTimeouts {
             default: Duration::from_secs(600),
             pools: BTreeMap::from([("team-a/fast".to_owned(), Duration::from_secs(60))]),
+            teams: None,
         };
         assert_eq!(t.for_pool("team-a", Some("fast")), Duration::from_secs(60));
         assert_eq!(t.for_pool("team-b", Some("fast")), Duration::from_secs(600));
@@ -273,6 +289,7 @@ mod tests {
         let t = PendingTimeouts {
             default: Duration::from_secs(600),
             pools: BTreeMap::from([("team-a/fast".to_owned(), Duration::from_secs(60))]),
+            teams: None,
         };
         assert_eq!(
             t.for_claim("team-a", None, 30),

@@ -669,6 +669,11 @@ of either ConfigMap is refused. The list is read from the stored ConfigMap, so m
 reconciler is one commit applied by the old one. To edit either by hand when Flux is gone,
 delete the binding `mediatore-configmap-guard`, make the change, and apply the binding again.
 
+The policy `mediatore-sandboxnamespace-guard` holds `SandboxNamespace`, the object that opens a
+namespace to a team, to the same `configWriters` (more details [here](../adr/0121-a-team-is-onboarded-by-one-object-the-broker-reads-live.md)). An overlay
+that runs the broker in another namespace patches its binding's `paramRef.namespace`, as for the
+others; without that ConfigMap every write of the kind is refused.
+
 To hold the broker's entries to one SPIRE controller manager, set the key `className` of
 `mediatore-agentsandbox-subject-policy` to that manager's class, the same value as the broker's
 `spire.entries.class_name` (more details
@@ -1225,6 +1230,9 @@ the reason. It never falls back to the machine's EK. The reasons, as the log giv
 - refused, which waiting does not cure: `Provider <ns>/<name> or machine <ns>/<name>'s
   attestationSubject gives no x509pop agent ID: <the rule>` (a name or a subject outside the
   path-segment alphabet).
+
+With `sandboxes.source: objects` the list is each team's `pools[].attestation: x509pop` instead
+([one object per team](multi-tenant-authorization.md#one-object-per-team-with-no-restart)).
 
 With `watcher.x509pop_pools` set, every `Bound` claim, of a TPM pool too, is resolved
 through the machine its `status.virtualMachineRef` names, since the machine's pool label

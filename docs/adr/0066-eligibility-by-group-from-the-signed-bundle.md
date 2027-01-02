@@ -5,7 +5,8 @@
 
 **Status:** Accepted 2026-11-28, built in shadow only: decision 1's `off` and `shadow` (`enforce` does
 not start), and decisions 2 to 4, 6 to 8 as findings that refuse nothing; decision 5's refusal is not
-built. See the amendments of 2026-11-28 and 2026-11-30 · **Date:** 2026-11-25
+built. See the amendments of 2026-11-28 and 2026-11-30. **The amendment of 2026-12-30, `enforce`, is
+accepted and not built yet** · **Date:** 2026-11-25
 
 Completes [ADR-0054](0054-which-policies-a-namespace-may-name.md) decision 7, which left eligibility
 by subject "to an ADR of its own", and the group-spelling question of
@@ -202,6 +203,78 @@ payload whose schema is not v4, which the verifier refuses and so is not seen in
 check still reads such a payload as no statement, never as open (`judge`,
 `a_payload_that_is_not_schema_v4_is_not_judged_p016_never_open`). Nothing else changes.
 
+## Amendment of 2026-12-30: `enforce`
+
+Accepted 2026-12-30, not built yet. Until it is implemented, `policy.eligibility: enforce` does not start
+(amendment 1 of 2026-11-28), and every statement below is what the build must do.
+
+**Why now.** The namespace map decides who may claim where, and the policy sources decide which
+policies a namespace draws from. Inside one namespace, and wherever a policy namespace is shared on
+purpose, every member may still name every policy. The signed list that says otherwise is read and
+only logged. The first live run in `shadow` (one homelab cluster, since 2026-11-28) shows no
+`not_eligible` line in the log still held, but every policy and every namespace there names the same
+group, so that run proves the plumbing and not the rule.
+
+1. **`policy.eligibility: off | shadow | enforce`, default `off`.** `off` and `shadow` are unchanged.
+   Under `enforce` a requester who holds none of the policy's signed groups is refused, in addition to
+   the issuer gate and the namespace gate. Holding a policy's group never opens a namespace.
+
+2. **`enforce` does not start where it could be walked around.** Each is a start error naming the key:
+   - `policy.audiences` is not `enforce`. Only there must a claim name a policy; otherwise leaving
+     `policy_ref` out would skip the check.
+   - Two or more issuers are trusted and `sandboxes.namespaces` is not set. A bundle's group carries no
+     issuer, so a group of the same name at another issuer would match (R-98). With the map, only the
+     issuers its entry lists are read ([the namespace issuers](0074-a-namespaces-groups-read-only-from-the-issuers-it-names.md)).
+   - The declarative path is open (`sandboxes.declarative_issuers` resolves to any issuer). The broker
+     holds no groups for a sandbox made through the Kubernetes API, so it could only admit it unjudged.
+     This narrows decision 7: under `enforce` that path is closed, not merely uncovered
+     (open question 3).
+
+3. **Where it is checked.** In `admit_under_policy` (`crates/mediatore-api/src/lib.rs`), on the one
+   bundle it resolves, before the grant and the lease are read. An ineligible requester therefore
+   cannot tell from `unknown_audience` or `ttl_exceeds_policy` what the policy grants. Nothing is
+   parked, sealed or created before the answer.
+
+4. **What is answered.**
+
+   | The claim | Answer | Code in the log |
+   | --- | --- | --- |
+   | names no policy | `400 policy_required`, as today | none |
+   | a source is not read yet | `503 policy_not_synced`, as today; never open | none |
+   | the policy does not resolve | `400 unknown_policy`, as today | none |
+   | the requester holds none of its groups, or its list is empty | `403 policy_not_eligible` | `P015` |
+   | the payload states no subjects | `403 policy_not_eligible`, the same body | `P016` |
+
+   The body says "not permitted to use this policy" and names no group and no list (decision 5). The
+   `403` tells a member of the namespace that the policy exists, which its owner needs in order to ask
+   for access; a policy outside the namespace's sources is still `unknown_policy`.
+
+5. **The log line.** `shadow` keeps its message. `enforce` writes the same fields under a message of its
+   own, at `warn` for a refusal, so nobody reads "nothing refused" beside a refusal.
+
+6. **Creation only.** A running claim is not ended by a change of group or of the policy's list: open
+   question 1 stays open. The way to end one is a revoke
+   ([the revocation commands](0099-cutting-a-running-claim-without-waiting-for-its-deadline.md)).
+
+7. **The posture names it.** `policy.eligibility` joins the controls reported at start: `off` and
+   `shadow` are listed as weakened, `enforce` is not.
+
+8. **Post-quantum.** No key, signature or TLS path is added. The list is read from a bundle already
+   verified under the configured signature requirement.
+
+**Tests, written first.** Over real listeners (`crates/mediatore/tests/e2e_dev.rs`): a requester with
+the namespace's group and not the policy's is `403 policy_not_eligible` and no claim exists; with both,
+`201`; with the policy's and not the namespace's, the namespace gate's `403`. Unit: an empty list is
+nobody; a payload with no subjects is refused; an ineligible requester gets the same bytes whatever
+audience and `ttl_seconds` are asked for; an unread source is `503`; each start error of point 2; the
+body and the line carry no group list; `off` and `shadow` answer as before.
+
+**Part of the same change:** the CALM model, `docs/guides/the-policy-bundle.md`, the OpenAPI document,
+and the threat-model pass (R-54, R-97 and R-98, and the TB-1 row that says `enforce` does not start).
+
+**Rollout.** Give the policies distinct groups, read `shadow` until every `not_eligible` is expected,
+then set `enforce`. Going back to `shadow` needs only the key and a restart.
+
 ## Security analysis
 
 | Threat | STRIDE | Control |
@@ -246,3 +319,7 @@ check still reads such a payload as no statement, never as open (`judge`,
    that are working today.
 2. **Should `shadow` also report the namespace gate's verdict beside the policy's?** Useful for
    operators finding which groups to add. *Recommendation:* yes, in the same finding, names only.
+3. **Must `enforce` close the declarative path (amendment of 2026-12-30, point 2)?** The alternative
+   lets the two coexist, and whoever holds `create` on `agentsandboxes` then names any policy the
+   namespace draws from. *Recommendation:* close it. A deployment that needs that path keeps `shadow`.
+   (Answered 2026-12-30: close it.)
